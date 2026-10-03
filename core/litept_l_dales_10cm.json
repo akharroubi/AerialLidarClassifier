@@ -1,15 +1,9 @@
 {
   "id": "litept_l_dales_10cm",
-  "display_name": "LitePT-L (DALES, 10 cm)",
+  "display_name": "LitePT-L Airborne (10 cm)",
   "family": "litept",
   "weights_file": "litept_l_dales_10cm_ema_fp16.pth",
-  "weights_dtype": "float16 (EMA weights of the validation-selected checkpoint)",
-  "source_checkpoint": {
-    "epoch": 110,
-    "global_step": 27492,
-    "best_val_mIoU8": 0.7965650248526399,
-    "timestamp": "2026-09-21T12:11:10.129375+00:00"
-  },
+  "weights_dtype": "float16; loaded as float32 for inference",
   "architecture": {
     "in_channels": 2,
     "order": [
@@ -143,10 +137,5 @@
     "fences",
     "poles",
     "buildings"
-  ],
-  "training": {
-    "dataset": "DALES (Dayton Annotated LiDAR Earth Scan), 32 train / 4 val / 4 test tiles, custom deployment split",
-    "epochs": 200,
-    "seed": 42
-  }
+  ]
 }
