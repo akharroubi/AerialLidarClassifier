@@ -19,3 +19,7 @@ test_logs/
 *.laz
 *.npy
 *.npz
+*.onnx
+*.safetensors
+*.bin
+roofer.log.json
