@@ -43,6 +43,16 @@ and the project follows [Semantic Versioning](https://semver.org/).
   run. They need neither PyTorch nor a GPU, and they do not touch the
   classifiers' environment.
 
+### Fixed
+- The check that says whether the weights on disk are the released ones
+  remembered its answer by size and modification time. A file rewritten with
+  the same size within one tick of the clock could therefore still be
+  reported as verified (the weights were never loaded in that case: the load
+  itself hashes the file every time and refused it). An answer is now
+  remembered only for a file that has not been written for a few seconds, a
+  file that changes while it is read is not remembered, and a refusal at load
+  time makes the next check read the file again. Present since 1.1.
+
 ### Unchanged for existing installations
 - The classifiers' Python environment is not rebuilt or modified by this
   update: no new download for classification.
