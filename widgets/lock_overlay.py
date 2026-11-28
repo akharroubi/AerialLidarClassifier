@@ -15,7 +15,7 @@ veil that carries it over a panel.
 """
 from urllib.parse import urlencode
 
-from qgis.PyQt.QtCore import QEvent, QPointF, QRectF, QUrl, Qt
+from qgis.PyQt.QtCore import QEvent, QPointF, QRectF, QUrl, Qt, pyqtSignal
 from qgis.PyQt.QtGui import QColor, QDesktopServices, QPainter, QPainterPath, QPen
 from qgis.PyQt.QtWidgets import QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
@@ -73,8 +73,17 @@ class _Padlock(QWidget):
             painter.end()
 
 
+_LINK_STYLE = (
+    "QPushButton#lockKey { background: transparent; border: none; color: palette(text);"
+    " text-decoration: underline; padding: 2px 6px; }"
+)
+
+
 class LockNotice(QWidget):
-    """Padlock, name, one line and the button; ``set_classifier`` fills it."""
+    """Padlock, name, one line and the button; ``set_classifier`` fills it.
+    ``key_requested`` is emitted by "I have a licence key"."""
+
+    key_requested = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -108,6 +117,17 @@ class LockNotice(QWidget):
         self.button.clicked.connect(self._open)
         layout.addWidget(self.button, 0, Qt.AlignmentFlag.AlignHCenter)
 
+        # Shown only when this build knows a licence service.
+        self.key_button = QPushButton("I have a licence key")
+        self.key_button.setObjectName("lockKey")
+        self.key_button.setStyleSheet(_LINK_STYLE)
+        self.key_button.setFlat(True)
+        self.key_button.setAutoDefault(False)
+        self.key_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.key_button.clicked.connect(self.key_requested)
+        layout.addWidget(self.key_button, 0, Qt.AlignmentFlag.AlignHCenter)
+        self.key_button.hide()
+
         self.setMaximumWidth(_NOTICE_WIDTH)
         self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
 
@@ -115,14 +135,33 @@ class LockNotice(QWidget):
         self._classifier = classifier
         if classifier is None:
             return
+        from ..core import licence_config
         self.title.setText(classifier.display_name)
+        self.key_button.setVisible(licence_config.available())
+        if getattr(classifier, "licensed_without_model", False):
+            # The key covers it, but this version of the plugin has no model yet.
+            self.text.setText("Included in your licence. The model arrives with a coming "
+                              "version of the plugin.")
+            self.text.setToolTip("")
+            self.button.hide()
+            return
+        self.button.show()
         self.text.setText(classifier.access_line)
         self.text.setToolTip(classifier.access)
-        self.button.setText(classifier.access_button + " ↗")
-        self.button.setToolTip(f"Opens {classifier.access_url} in your browser.")
+        if licence_config.available() and licence_config.PURCHASE_URL:
+            self.button.setText(licence_config.PURCHASE_BUTTON + " ↗")
+            self.button.setToolTip(f"Opens {licence_config.PURCHASE_URL} in your browser.")
+        else:
+            self.button.setText(classifier.access_button + " ↗")
+            self.button.setToolTip(f"Opens {classifier.access_url} in your browser.")
 
     def _open(self):
-        if self._classifier is not None:
+        from ..core import licence_config
+        if self._classifier is None:
+            return
+        if licence_config.available() and licence_config.PURCHASE_URL:
+            QDesktopServices.openUrl(QUrl(licence_config.PURCHASE_URL))
+        else:
             open_access_page(self._classifier)
 
 
@@ -157,6 +196,10 @@ class LockOverlay(QWidget):
     @property
     def button(self):
         return self.notice.button
+
+    @property
+    def key_button(self):
+        return self.notice.key_button
 
     def set_classifier(self, classifier):
         """Show the lock screen of ``classifier``; hide it when it is not locked."""

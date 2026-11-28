@@ -144,6 +144,8 @@ class ClassifierDockWidget(QDockWidget):
     # Emitted with the classifier id when another classifier is shown (a
     # toolbar button of the plugin; there is no selector in the panel).
     classifier_changed = pyqtSignal(str)
+    # "I have a licence key" on the lock screen: the plugin opens the dialog.
+    licence_requested = pyqtSignal()
 
     def __init__(self, iface, parent=None):
         super().__init__(PLUGIN_NAME, parent)
@@ -457,6 +459,7 @@ class ClassifierDockWidget(QDockWidget):
         from ..widgets.lock_overlay import LockOverlay
         self._lockable = (self.message_bar, splitter, footer)
         self.lock_overlay = LockOverlay(root, below=strip)
+        self.lock_overlay.notice.key_requested.connect(self.licence_requested)
 
         self.setWidget(root)
         # Default size: tall enough that every collapsible group title
@@ -1199,6 +1202,11 @@ class ClassifierDockWidget(QDockWidget):
 
     def _on_gpu_toggled(self, _checked=None):
         # The device gate of the selected model depends on the checkbox.
+        self._check_model()
+
+    def refresh_lock(self):
+        """The licence on this computer changed: show the classifier again."""
+        self._show_classifier_header()
         self._check_model()
 
     def _show_lock(self, classifier):

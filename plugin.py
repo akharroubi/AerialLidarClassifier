@@ -95,16 +95,13 @@ class AerialLidarClassifierPlugin:
         # One checkable button per classifier. They share one panel: the
         # checked button is the classifier that panel shows.
         for classifier in CLASSIFIERS:
-            tip = classifier.description
-            if classifier.locked:
-                tip = f"{classifier.access} Click to see how to get access."
             action = self._add_action(
                 classifier_icon(classifier),
                 tr(classifier.list_label),
                 lambda _checked=False, _id=classifier.id: self.open_classifier(_id),
                 checkable=True,
                 add_to_toolbar=True,
-                tooltip=tr(tip),
+                tooltip=tr(self._classifier_tip(classifier)),
             )
             self.iface.addPluginToMenu(MENU_LABEL, action)
             self.classifier_actions[classifier.id] = action
@@ -149,6 +146,15 @@ class AerialLidarClassifierPlugin:
             tr("See the Cohort (it funds the next models)"), lambda: open_cohort("menu"),
         )
         self.iface.addPluginToMenu(MENU_LABEL, training)
+
+        from .core import licence_config
+        if licence_config.available():
+            licence_action = self._add_action(
+                QIcon(":/images/themes/default/mActionPropertiesWidget.svg"),
+                tr("Licence of the members' models..."),
+                self.open_licence_dialog,
+            )
+            self.iface.addPluginToMenu(MENU_LABEL, licence_action)
 
         about_action = self._add_action(
             QIcon(":/images/themes/default/mActionPropertiesWidget.svg"),
@@ -263,6 +269,13 @@ class AerialLidarClassifierPlugin:
             return
 
         classifier = get_classifier(classifier_id) if classifier_id else None
+        if classifier is not None and classifier.access:
+            # A members' classifier: the daily check of the licence, if one is due.
+            from .utils import licence
+            before = classifier.locked
+            licence.refresh_quietly()
+            if classifier.locked != before:
+                self.refresh_locks()
         if not self._deps_ready():
             if classifier is not None and classifier.locked:
                 # Nothing of a members-only classifier runs here: installing
@@ -295,6 +308,34 @@ class AerialLidarClassifierPlugin:
                    if self.dock is not None and self._dock_in_front else None)
         for classifier_id, action in self.classifier_actions.items():
             action.setChecked(classifier_id == current)
+
+    @staticmethod
+    def _classifier_tip(classifier) -> str:
+        if classifier.locked:
+            return f"{classifier.access} Click to see how to get access."
+        return classifier.description
+
+    def refresh_locks(self):
+        """The licence on this computer changed: buttons, menu and panel follow."""
+        from .gui.icons import classifier_icon
+        for classifier in CLASSIFIERS:
+            action = self.classifier_actions.get(classifier.id)
+            if action is None:
+                continue
+            action.setIcon(classifier_icon(classifier))
+            action.setText(tr(classifier.list_label))
+            action.setToolTip(f"<b>{tr(classifier.list_label)}</b><br>"
+                              f"{tr(self._classifier_tip(classifier))}")
+        if self.dock is not None:
+            self.dock.refresh_lock()
+
+    def open_licence_dialog(self):
+        """Enter, check or remove the licence key of the members' models."""
+        from .dialogs.licence_dialog import LicenceDialog
+        dialog = LicenceDialog(self.iface.mainWindow())
+        dialog.changed.connect(self.refresh_locks)
+        dialog.exec()
+        self.refresh_locks()
 
     def _show_access_dialog(self, classifier):
         """The access notice of a members-only classifier, without the panel."""
@@ -552,6 +593,7 @@ class AerialLidarClassifierPlugin:
         self.dock = ClassifierDockWidget(self.iface, self.iface.mainWindow())
         self.dock.visibilityChanged.connect(self._on_dock_visibility_changed)
         self.dock.classifier_changed.connect(self._sync_actions)
+        self.dock.licence_requested.connect(self.open_licence_dialog)
         self.iface.addDockWidget(
             Qt.DockWidgetArea.RightDockWidgetArea, self.dock)
         self._tabify(self.dock)

@@ -50,6 +50,9 @@ class ModelSpec:
     # OUTPUT_CODES_JSON). Such models write the standard classification
     # field only.
     editable_codes: bool = False
+    # A members' model: with a licence on this computer its weights are
+    # downloaded through the licence service (utils/model_manager.py).
+    licensed: bool = False
 
     @property
     def config_path(self) -> Path:
@@ -245,6 +248,7 @@ LITEPT_L_RAIL = ModelSpec(
     attribution="LitePT architecture: Photogrammetry and Remote Sensing Lab, ETH Zurich. Model weights © 2026 Abderrazzaq Kharroubi, GeoScITY Lab, University of Liège.",
     homepage="https://github.com/prs-eth/LitePT",
     editable_codes=True,
+    licensed=True,
 )
 
 # Every model (engine). Append only: the legacy Processing MODEL parameter
@@ -275,6 +279,16 @@ def default_model_for_device(device: str) -> ModelSpec:
 # Classifiers: what the user chooses (one per acquisition type)
 # ---------------------------------------------------------------------------
 
+def _entitled(classifier_id: str) -> bool:
+    """Does the licence on this computer unlock ``classifier_id``? Asked at
+    every refresh, answered from the licence file alone (no network)."""
+    try:
+        from ..utils import licence
+        return bool(licence.entitled(classifier_id))
+    except Exception:
+        return False
+
+
 @dataclass(frozen=True)
 class Classifier:
     id: str
@@ -302,8 +316,17 @@ class Classifier:
 
     @property
     def locked(self) -> bool:
-        """True when the plugin does not run this classifier (see ``access``)."""
-        return bool(self.access) or not self.engines
+        """True when the plugin does not run this classifier here: it has no
+        model in this version, or it is a members' classifier (``access``)
+        and no licence on this computer covers it."""
+        if not self.engines:
+            return True
+        return bool(self.access) and not _entitled(self.id)
+
+    @property
+    def licensed_without_model(self) -> bool:
+        """A licence covers this classifier, but this version has no model for it."""
+        return not self.engines and bool(self.access) and _entitled(self.id)
 
     @property
     def list_label(self) -> str:

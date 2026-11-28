@@ -26,7 +26,9 @@ QGIS_SCRIPTS = ("qgis_release_checks.py", "qgis_mls_checks.py", "qgis_rail_check
                 "qgis_gpu_readiness_checks.py", "qgis_pointcloud_view_checks.py",
                 "qgis_numpy_host_checks.py", "qgis_review_fix_checks.py",
                 # 1.3.5 tools (writes its own test scene)
-                "qgis_tools_checks.py")
+                "qgis_tools_checks.py",
+                # licence of the members' models, against a stand-in service on this computer
+                "qgis_licence_checks.py")
 GPU_SCRIPTS = ("qgis_mls_gpu.py", "qgis_rail_gpu.py")
 DEFAULTS = {
     "venv": os.environ.get("ALC_VENV_PYTHON", str(
