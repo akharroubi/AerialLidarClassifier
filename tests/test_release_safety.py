@@ -116,6 +116,95 @@ class ReleaseSafety(unittest.TestCase):
                    if v.user_id == 'AerialLiDAR']
         self.assertEqual(sorted(r['field'] for r in records), ['ai_label', 'classification'])
 
+    def test_verdict_is_never_reused_for_a_file_rewritten_at_once(self):
+        """Same size, same clock tick: the remembered verdict must not answer
+        for the new content (200 rewrites, none may be reported as verified)."""
+        digest = hashlib.sha256(b'approved').hexdigest()
+        with tempfile.TemporaryDirectory() as folder:
+            stale = 0
+            for trial in range(200):
+                p = Path(folder) / f'w{trial}.pth'
+                p.write_bytes(b'approved')
+                self.assertTrue(weights.is_verified(p, digest))
+                p.write_bytes(b'tampered')
+                stale += bool(weights.is_verified(p, digest))
+            self.assertEqual(stale, 0)
+
+    def test_verdict_is_remembered_only_for_a_settled_file(self):
+        digest = hashlib.sha256(b'approved').hexdigest()
+        reads = []
+        real = weights.digest_stream
+
+        def counting(stream):
+            reads.append(1)
+            return real(stream)
+
+        with tempfile.TemporaryDirectory() as folder, patch.object(weights, 'digest_stream', counting):
+            p = Path(folder) / 'weights.pth'
+            p.write_bytes(b'approved')
+            # Just written: hashed at every call, nothing remembered.
+            self.assertTrue(weights.is_verified(p, digest))
+            self.assertTrue(weights.is_verified(p, digest))
+            self.assertEqual(len(reads), 2)
+            # Not written for ten seconds: hashed once, then remembered.
+            old = p.stat().st_mtime_ns - 10_000_000_000
+            os.utime(p, ns=(old, old))
+            self.assertTrue(weights.is_verified(p, digest))
+            self.assertTrue(weights.is_verified(p, digest))
+            self.assertTrue(weights.is_verified(p, digest))
+            self.assertEqual(len(reads), 3)
+            # Any later change has another time or size: hashed again, refused.
+            p.write_bytes(b'tampered')
+            self.assertFalse(weights.is_verified(p, digest))
+            self.assertEqual(len(reads), 4)
+            # A time in the future never settles.
+            p.write_bytes(b'approved')
+            future = p.stat().st_mtime_ns + 60_000_000_000
+            os.utime(p, ns=(future, future))
+            before = len(reads)
+            self.assertTrue(weights.is_verified(p, digest))
+            self.assertTrue(weights.is_verified(p, digest))
+            self.assertEqual(len(reads), before + 2)
+
+    def test_file_changed_while_it_is_hashed_is_not_remembered(self):
+        digest = hashlib.sha256(b'approved').hexdigest()
+        with tempfile.TemporaryDirectory() as folder:
+            p = Path(folder) / 'weights.pth'
+            p.write_bytes(b'approved')
+            old = p.stat().st_mtime_ns - 10_000_000_000
+            os.utime(p, ns=(old, old))
+            real = weights.digest_stream
+
+            def racing(stream):
+                value = real(stream)
+                later = old + 5_000_000_000
+                os.utime(p, ns=(later, later))        # the file is touched during the read
+                return value
+
+            with patch.object(weights, 'digest_stream', racing):
+                self.assertTrue(weights.is_verified(p, digest))
+            self.assertEqual([key for key in weights._validation_cache if key[0] == str(p.resolve())], [])
+
+    def test_load_guard_mismatch_drops_the_remembered_verdict(self):
+        digest = hashlib.sha256(b'approved').hexdigest()
+        with tempfile.TemporaryDirectory() as folder:
+            p = Path(folder) / 'weights.pth'
+            p.write_bytes(b'approved')
+            old = p.stat().st_mtime_ns - 10_000_000_000
+            os.utime(p, ns=(old, old))
+            self.assertTrue(weights.is_verified(p, digest))
+            key = (str(p.resolve()), digest)
+            self.assertIn(key, weights._validation_cache)
+            # Same size and the same time put back: only the content differs.
+            p.write_bytes(b'tampered')
+            os.utime(p, ns=(old, old))
+            with patch.object(registry, 'get_model', return_value=types.SimpleNamespace(weights_sha256=digest)):
+                with self.assertRaises(ValueError):
+                    with weights.verified_weights(p, 'test'):
+                        self.fail('tampered weights opened')
+            self.assertNotIn(key, weights._validation_cache)
+            self.assertFalse(weights.is_verified(p, digest))
+
     def test_corrupted_cached_weights_rejected_before_deserialization(self):
         with tempfile.TemporaryDirectory() as folder:
             p = Path(folder) / 'weights.pth'
@@ -126,13 +215,6 @@ class ReleaseSafety(unittest.TestCase):
                 with weights.verified_weights(p, 'test') as stream:
                     self.assertEqual(stream.read(), b'approved')
                 p.write_bytes(b'tampered')
-                # is_verified remembers a verdict per (size, modification time).
-                # The two contents have the same size, and two writes within one
-                # tick of the clock carry the same time: give the tampered file
-                # a later one, as any real change has. The load path below does
-                # not use that memory at all: it hashes the file every time.
-                later = p.stat().st_mtime_ns + 2_000_000_000
-                os.utime(p, ns=(later, later))
                 self.assertFalse(weights.is_verified(p, digest))
                 with self.assertRaises(ValueError):
                     with weights.verified_weights(p, 'test'):
