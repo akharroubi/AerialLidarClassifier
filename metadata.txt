@@ -3,7 +3,7 @@ name=LiDAR AI Classifier
 qgisMinimumVersion=3.34
 qgisMaximumVersion=4.99
 description=Classify airborne and mobile mapping LiDAR point clouds with deep learning (LitePT-L), extract building footprints and set classes from polygons; railway and power line models through the author's Cohort.
-version=1.3.5
+version=1.4.0
 author=Abderrazzaq Kharroubi (GeoScITY Lab, University of Liege)
 email=akharroubi2@gmail.com
 license=GPL-3.0-or-later
@@ -51,6 +51,13 @@ hasProcessingProvider=yes
 server=False
 
 changelog=
+    1.4.0
+        - New tool 3D buildings (LoD2): a 3D model of every building from a
+          classified airborne point cloud and building footprints, written
+          as CityJSON and GeoPackage with a review flag per building. The
+          reconstruction is done by roofer 1.0.0 (3DBAG, 3DGI and TU Delft,
+          GPL version 3), downloaded from its official release at the
+          first run and run as a separate program.
     1.3.5
         - One toolbar button per classifier (Airborne, Mobile mapping,
           Railway, Power lines) replaces the selector of the panel.

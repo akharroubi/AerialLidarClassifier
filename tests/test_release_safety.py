@@ -126,6 +126,13 @@ class ReleaseSafety(unittest.TestCase):
                 with weights.verified_weights(p, 'test') as stream:
                     self.assertEqual(stream.read(), b'approved')
                 p.write_bytes(b'tampered')
+                # is_verified remembers a verdict per (size, modification time).
+                # The two contents have the same size, and two writes within one
+                # tick of the clock carry the same time: give the tampered file
+                # a later one, as any real change has. The load path below does
+                # not use that memory at all: it hashes the file every time.
+                later = p.stat().st_mtime_ns + 2_000_000_000
+                os.utime(p, ns=(later, later))
                 self.assertFalse(weights.is_verified(p, digest))
                 with self.assertRaises(ValueError):
                     with weights.verified_weights(p, 'test'):

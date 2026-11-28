@@ -105,6 +105,9 @@ viewing copy when loading the result.
   classified first. See [Tools](#building-footprints).
 - **Class from polygons.** Gives a class (water, for example) to the points
   inside the polygons of a vector layer. See [Tools](#class-from-polygons).
+- **3D buildings (LoD2).** A 3D model of every building, as CityJSON and
+  GeoPackage, from a classified point cloud and building footprints, with
+  roofer. See [Tools](#3d-buildings-lod2).
 - **Your class codes for mobile mapping (and railway).** Each class gets the
   code you choose (0 to 255), saved per classifier, or merged with another
   class by giving both the same code. The editor shows the ASPRS meaning of
@@ -292,10 +295,10 @@ hidden from the Toolbox but still runs from saved models, Python and
 
 ## Tools
 
-Since 1.3.5 the toolbar has two tools next to the classifiers. Each opens a
+Since 1.3.5 the toolbar has tools next to the classifiers (three since 1.4.0). Each opens a
 panel, and each is also a Processing algorithm (Toolbox, Graphical Modeler,
 batch mode, `qgis_process`) with the same parameters, because the panel is
-built from the algorithm. Neither tool needs PyTorch or a GPU.
+built from the algorithm. None of them needs PyTorch or a GPU.
 
 ### Class from polygons
 
@@ -402,6 +405,87 @@ Things to know before relying on the result:
   1 m are listed, not outlined.
 - The tool needs Python 3.10 or later in QGIS.
 
+### 3D buildings (LoD2)
+
+`aeriallidar:buildings3d`, since 1.4.0. Reconstructs a 3D model of every
+building from a classified airborne LAS / LAZ file and a polygon layer of
+building footprints, and writes a CityJSON file and a GeoPackage. The result
+is a **draft for expert review**: every building carries a review flag and the
+reason for it.
+
+The reconstruction is done by [roofer](https://github.com/3DBAG/roofer) 1.0.0,
+the building reconstruction program of the 3DBAG project, developed by 3DGI and
+the 3D geoinformation group of TU Delft and published under the GNU GPL
+version 3. roofer is not part of the plugin. Its official release for your
+system is downloaded once, at the first run of the tool (13 to 20 MB), its
+SHA-256 is checked against the published one, and it is kept in the plugin's
+per-user folder (`roofer/v1.0.0`). It runs as a separate program. The plugin
+pins this one version: a newer roofer arrives with a new version of the
+plugin, after the tool has been checked against it.
+
+**What it needs**
+
+- A LAS / LAZ file with ground points in class 2 and building points in class
+  6 (ASPRS codes), in a projected CRS in metres. Classify it first with the
+  Airborne classifier if it is not.
+- A polygon layer with one outline per building: the *wall footprint* or the
+  *roof outline* of the Building footprints tool, a cadastre, or any other
+  source. Footprints in another CRS are reprojected to the point cloud; a
+  multi-part outline becomes one building per part.
+
+**Parameters**
+
+| Parameter | What it does |
+|---|---|
+| `INPUT` | The LAS / LAZ file (airborne, classified). |
+| `FOOTPRINTS` | The polygon layer of building outlines (or its selection). |
+| `ID_FIELD` | Field used as building identifier. Empty: the feature number. |
+| `LOD` | `0` LoD 2.2, detailed roofs (default); `1` LoD 1.3; `2` LoD 1.2; `3` the three together. |
+| `OUTPUT` | Output folder. |
+| `LOAD_AS_LAYER` | Loads the two layers of the GeoPackage when finished. |
+| `JOBS` (advanced) | Parallel jobs of roofer. `0`: the cores of the computer, 8 at most. |
+| `COMPLEXITY`, `PLANE_EPSILON`, `PLANE_MIN_POINTS`, `DENSITY_CAP`, `CLIP_TERRAIN` (advanced) | Reconstruction settings of roofer, at its defaults. |
+| `CRS` (advanced) | Only for a point cloud that has no CRS. |
+| `ROOFER` (advanced) | Another roofer program to run instead of the pinned one. |
+| `KEEP_RAW` (advanced) | Keeps roofer's own output (CityJSONSeq). |
+
+**What it writes** (output folder, names from the input file)
+
+- `<name>_buildings.city.json`: every building as CityJSON 2.0.
+- `<name>_buildings.gpkg`, layer `buildings`: the outline used for each
+  building, with `modelled`, the review fields, `roof_type`, heights (floor,
+  roof percentiles, ridge), `height`, `volume`, `roof_planes`, `pt_density`,
+  `nodata_frac` and `rmse` (distance between the model and the roof points).
+- Same file, layer `surfaces_3d`: each roof, wall and ground surface as a 3D
+  polygon, with `slope` and `aspect` for the roof planes.
+- `<name>_buildings_run.json`: what was run and what came out.
+
+**Reading the result**
+
+- `modelled = 0`: no 3D model could be built; `roof_type` says why (no points,
+  no planes, too few points). These buildings stay in the layer, hatched in
+  red, and are counted in the message at the end of the run.
+- `review = 1`: check the model. `review_why` gives the reason: `NOT_MODELLED`,
+  `SIMPLE_EXTRUSION` (the detailed model was replaced by a block), `HIGH_RMSE`
+  (more than 1 m from the roof points), `FEW_POINTS` (more than half of the
+  outline has no points), `INVALID_SOLID`, `GLASS_ROOF`.
+- The other buildings have no automatic flag. They are **not verified**.
+
+**Limits to know**
+
+- The model can be no better than the classification and the footprints it is
+  given: a wrong outline or a roof classified as vegetation gives a wrong model.
+- roofer's official builds exist for 64-bit Windows, Linux x86_64 and macOS on
+  Apple silicon. On another system the tool says so; an expert can give the
+  path of a roofer built there.
+- Two runs on the same data are not strictly identical: roofer works on
+  several threads. On a tile of 650 buildings run twice, the flags, the roof
+  types and the heights were the same for every building; the model of 53
+  buildings differed slightly (their volume by up to 125 m3).
+- A result whose layers are loaded in QGIS cannot be replaced on Windows: the
+  tool says so before it runs. Remove the layers or choose another folder.
+- The tool was tested on Windows with QGIS 3.44.10 and 4.2.2.
+
 ### The tools' own Python environment
 
 The tools run in a small Python environment of their own, in the plugin's
@@ -409,7 +493,8 @@ per-user folder next to the classifiers' one (`~/.qgis_aerial_lidar_classifier`,
 folder `tools_py<version>`). It is created by the first run of a tool, with the
 installer the classifiers' Setup uses (prebuilt wheels only, QGIS's proxy
 settings, no admin rights). *Class from polygons* needs about 100 MB there;
-*Building footprints* adds its own packages (about 400 MB more). The
+*Building footprints* adds its own packages (about 400 MB more) and *3D
+buildings* one small package. The
 classifiers' environment is not touched, and nothing of the tools is loaded
 into QGIS itself.
 

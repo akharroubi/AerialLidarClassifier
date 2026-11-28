@@ -4,6 +4,20 @@ All notable changes to **LiDAR AI Classifier** will be documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project follows [Semantic Versioning](https://semver.org/).
 
+## [1.4.0] - unreleased
+
+### Added
+- **3D buildings (LoD2)** tool (`aeriallidar:buildings3d`, toolbar button and
+  Processing): a 3D model of every building (LoD 1.2, 1.3 or 2.2) from a
+  classified airborne point cloud and a layer of building footprints, written
+  as CityJSON 2.0 and as a GeoPackage (buildings with heights, roof type,
+  volume and a review flag; 3D roof, wall and ground surfaces with slope and
+  aspect). The reconstruction is done by roofer 1.0.0 of the 3DBAG project
+  (3DGI and TU Delft, GNU GPL version 3). roofer is not part of the plugin:
+  its official release is downloaded at the first run, its checksum verified,
+  and it runs as a separate program. One version is pinned; a newer one comes
+  with a new version of the plugin.
+
 ## [1.3.5] - 2026-11-27
 
 ### Added
