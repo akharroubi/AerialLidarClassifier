@@ -53,7 +53,11 @@ def run(label, command, log_dir):
                     or "PASS real" in line), "")
     if code == 0 and "Ran " in text:
         summary = next(line for line in text.splitlines() if line.startswith("Ran ")) + ", OK"
-    return code, f"{time.monotonic() - start:6.1f}s", summary.strip(), log
+    elapsed = f"{time.monotonic() - start:6.1f}s"
+    # Said at once, not only in the table at the end: a failure is known
+    # while the following suites still run.
+    print(f"{'PASS' if code == 0 else 'FAIL'}  {label:45} {elapsed:>8}  {summary.strip()}", flush=True)
+    return code, elapsed, summary.strip(), log
 
 
 def main():
@@ -64,6 +68,8 @@ def main():
     parser.add_argument("--skip-gpu", action="store_true",
                         help="skip the real CUDA end-to-end QGIS run")
     parser.add_argument("--logs", default=str(TESTS.parent.parent / "test_logs"))
+    parser.add_argument("--fail-fast", action="store_true",
+                        help="stop at the first suite that fails")
     args = parser.parse_args()
     log_dir = Path(args.logs)
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -75,7 +81,10 @@ def main():
                                                 "-p", "no:cacheprovider"], log_dir)))
     else:
         rows.append(("pytest", 1, "", f"plugin venv Python not found: {args.venv}", None))
+    stopped = args.fail_fast and rows[-1][1] != 0
     for name, launcher in (("QGIS 3", args.qgis3), ("QGIS 4", args.qgis4)):
+        if stopped:
+            break
         if not Path(launcher).is_file():
             rows.append((name, 1, "", f"launcher not found: {launcher}", None))
             continue
@@ -83,6 +92,9 @@ def main():
         for script in scripts:
             label = f"{name} {script[:-3]}"
             rows.append((label, *run(label, [launcher, str(TESTS / script)], log_dir)))
+            if args.fail_fast and rows[-1][1] != 0:
+                stopped = True
+                break
 
     failed = 0
     print(f"\n{'check':45} {'result':6} {'time':>8}  summary")
@@ -90,6 +102,8 @@ def main():
         failed += code != 0
         print(f"{label:45} {'PASS' if code == 0 else 'FAIL':6} {elapsed:>8}  {summary}")
     print(f"\nLogs: {log_dir}")
+    if stopped:
+        print("STOPPED at the first failure (--fail-fast): the remaining suites did not run.")
     print("ALL PASSED" if not failed else f"{failed} CHECK(S) FAILED")
     return 1 if failed else 0
 
