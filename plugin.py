@@ -1,8 +1,12 @@
 """Main plugin class for Aerial LiDAR Classifier.
 
 The plugin contributes:
-  - a checkable toolbar button + menu entry that toggles the main dock
-    panel (right-side, QGIS-native style),
+  - a toolbar and a menu with one checkable button per classifier
+    (core/registry.py: Airborne, Mobile mapping, Railway, Power lines).
+    They all drive the same classification panel, docked on the right,
+    which shows the classifier of the button last clicked,
+  - one button per tool (``TOOLS``: building footprints, class from
+    polygons), each with its own panel stacked as a tab on the first,
   - a Processing provider registered with the QGIS Processing registry,
   - menu actions for opening the documentation, the About dialog and
     for clearing GPU memory.
@@ -21,6 +25,7 @@ from qgis.core import QgsApplication, Qgis
 
 from . import tr
 from .config import PLUGIN_NAME
+from .core.registry import CLASSIFIERS, get_classifier
 from .utils.logger import log_info, log_warning
 import logging
 
@@ -29,6 +34,20 @@ _LOG = logging.getLogger(__name__)
 
 MENU_LABEL = f"&{PLUGIN_NAME}"
 DOCS_URL = "https://github.com/akharroubi/AerialLidarClassifier"
+
+# The tools after the classifiers, in toolbar order:
+# (key, title, icon in assets/icons, Processing algorithm id, tooltip).
+# Each opens a panel built from the parameters of its algorithm
+# (gui/tool_panel.py), so the panel and the Processing Toolbox always
+# offer the same options and run the same code.
+TOOLS = (
+    ("footprints", "Building footprints", "footprints", "aeriallidar:buildingfootprints",
+     "Extract building footprints (roof outline and wall footprint) from a "
+     "classified point cloud; an unclassified one is classified first."),
+    ("polygon_class", "Class from polygons", "polygon_class", "aeriallidar:classfrompolygons",
+     "Give a class (water, for example) to the points inside the polygons of a "
+     "vector layer."),
+)
 
 
 class AerialLidarClassifierPlugin:
@@ -45,8 +64,15 @@ class AerialLidarClassifierPlugin:
         # Dock + provider are created lazily so the AI stack is only
         # touched when the user actually opens the plugin.
         self.dock = None
-        self.toggle_action = None
+        self._dock_in_front = False
+        self.classifier_actions = {}   # classifier id -> checkable QAction
+        self.tool_actions = {}         # tool key -> checkable QAction
+        self.tool_docks = {}           # tool key -> QDockWidget (first click)
         self.provider = None
+        # ("classifier", id or None): the classifier the user asked for
+        # when Setup had to run first; opened when it succeeds.
+        self._pending_open = None
+        self._deps_status_msg = ""
 
         # Dependency-install dock + worker (lazy).
         self._deps_dock = None
@@ -61,16 +87,38 @@ class AerialLidarClassifierPlugin:
         self.toolbar = self.iface.addToolBar(PLUGIN_NAME)
         self.toolbar.setObjectName("AerialLidarClassifierToolbar")
 
-        # Main toggle action (checkable - shows/hides the dock panel)
-        self.toggle_action = self._add_action(
-            QIcon(self.icon_path),
-            tr(PLUGIN_NAME),
-            self.toggle_dock,
-            checkable=True,
-            add_to_toolbar=True,
-            tooltip=tr(f"Show / hide the {PLUGIN_NAME} panel"),
-        )
-        self.iface.addPluginToMenu(MENU_LABEL, self.toggle_action)
+        from .gui.icons import classifier_icon, tool_icon
+
+        # One checkable button per classifier. They share one panel: the
+        # checked button is the classifier that panel shows.
+        for classifier in CLASSIFIERS:
+            tip = classifier.description
+            if classifier.locked:
+                tip = f"{classifier.access} Click to see how to get access."
+            action = self._add_action(
+                classifier_icon(classifier),
+                tr(classifier.list_label),
+                lambda _checked=False, _id=classifier.id: self.open_classifier(_id),
+                checkable=True,
+                add_to_toolbar=True,
+                tooltip=tr(tip),
+            )
+            self.iface.addPluginToMenu(MENU_LABEL, action)
+            self.classifier_actions[classifier.id] = action
+
+        self._add_separator(toolbar=True)
+        for key, title, icon, _algorithm, tip in TOOLS:
+            action = self._add_action(
+                tool_icon(icon),
+                tr(title),
+                lambda _checked=False, _key=key: self.open_tool(_key),
+                checkable=True,
+                add_to_toolbar=True,
+                tooltip=tr(tip),
+            )
+            self.iface.addPluginToMenu(MENU_LABEL, action)
+            self.tool_actions[key] = action
+        self._add_separator()
 
         # Secondary actions (menu only)
         clear_gpu = self._add_action(
@@ -141,6 +189,20 @@ class AerialLidarClassifierPlugin:
                 _LOG.debug("Ignored non-fatal error", exc_info=True)
             self._deps_dock = None
 
+        # Tear down the tool panels (each cancels its own run)
+        for dock in list(self.tool_docks.values()):
+            try:
+                dock.visibilityChanged.disconnect()
+            except Exception:
+                _LOG.debug("Ignored non-fatal error", exc_info=True)
+            try:
+                dock.shutdown()
+                self.iface.removeDockWidget(dock)
+                dock.deleteLater()
+            except Exception:
+                _LOG.debug("Ignored non-fatal error", exc_info=True)
+        self.tool_docks = {}
+
         # Tear down the main dock (it owns running tasks)
         if self.dock is not None:
             try:
@@ -172,42 +234,155 @@ class AerialLidarClassifierPlugin:
             self.provider = None
 
         self.actions = []
-        self.toggle_action = None
+        self.classifier_actions = {}
+        self.tool_actions = {}
+        self._pending_open = None
 
     # ------------------------------------------------------------------
-    # Dock toggle (with dependency gate)
+    # Classifier buttons (one shared panel, with dependency gate)
     # ------------------------------------------------------------------
 
-    def toggle_dock(self):
-        """Show the dock (after dependency check) or hide it if visible."""
-        if self.dock is not None and self.dock.isVisible():
-            self.dock.hide()
+    @staticmethod
+    def _in_front(dock) -> bool:
+        """Visible and not hidden behind another tab of the same dock area."""
+        return dock is not None and dock.isVisible() and not dock.visibleRegion().isEmpty()
+
+    def open_classifier(self, classifier_id=None):
+        """Show the classification panel on ``classifier_id``.
+
+        A second click on the button of the classifier already in front
+        hides the panel. ``None`` keeps the classifier the panel last showed.
+        """
+        dock = self.dock
+        if (dock is not None and self._in_front(dock)
+                and classifier_id in (None, dock.classifier_id)):
+            dock.hide()
             return
 
-        if not self._ensure_dependencies():
-            # Setup dock has been shown; the toggle action's checked
-            # state was reset there.
+        classifier = get_classifier(classifier_id) if classifier_id else None
+        if not self._deps_ready():
+            if classifier is not None and classifier.locked:
+                # Nothing of a members-only classifier runs here: installing
+                # PyTorch first would only delay the same notice.
+                self._sync_actions()
+                self._show_access_dialog(classifier)
+                return
+            self._pending_open = ("classifier", classifier_id)
+            self._ensure_dependencies()
+            self._sync_actions()
             return
 
+        self._show_classifier(classifier_id)
+
+    def _show_classifier(self, classifier_id=None):
+        """Bring the classification panel in front (the environment is ready)."""
         self._create_dock_if_needed()
+        if classifier_id:
+            # False while a run is in progress: the panel says so itself,
+            # and stays on the classifier that is running.
+            self.dock.set_classifier(classifier_id)
         self.dock.show()
         self.dock.raise_()
+        self._dock_in_front = True
+        self._sync_actions()
+
+    def _sync_actions(self, *_args):
+        """Check the button of the classifier in front, uncheck the others."""
+        current = (self.dock.classifier_id
+                   if self.dock is not None and self._dock_in_front else None)
+        for classifier_id, action in self.classifier_actions.items():
+            action.setChecked(classifier_id == current)
+
+    def _show_access_dialog(self, classifier):
+        """The access notice of a members-only classifier, without the panel."""
+        from qgis.PyQt.QtWidgets import QDialog, QDialogButtonBox, QVBoxLayout
+        from .widgets.access_card import AccessCard
+        dialog = QDialog(self.iface.mainWindow())
+        dialog.setWindowTitle(classifier.display_name)
+        layout = QVBoxLayout(dialog)
+        card = AccessCard(parent=dialog)
+        card.set_classifier(classifier)
+        layout.addWidget(card)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(dialog.reject)
+        buttons.accepted.connect(dialog.accept)
+        layout.addWidget(buttons)
+        dialog.setMinimumWidth(420)
+        dialog.exec()
+
+    # ------------------------------------------------------------------
+    # Tool buttons (one panel each)
+    # ------------------------------------------------------------------
+
+    def open_tool(self, key: str):
+        """Show the panel of tool ``key`` (``TOOLS``); hide it when in front."""
+        dock = self.tool_docks.get(key)
+        if dock is not None and self._in_front(dock):
+            dock.hide()
+            return
+        action = self.tool_actions.get(key)
+        # No dependency gate: the tools have their own small Python
+        # environment (utils/tools_env.py), prepared by the first run.
+        if dock is None:
+            try:
+                dock = self._create_tool_dock(key)
+            except Exception as exc:
+                _LOG.exception("Tool panel creation failed")
+                log_warning(f"Could not open the {key} panel: {exc}")
+                self.iface.messageBar().pushMessage(
+                    PLUGIN_NAME, tr("Could not open the panel: {err}").format(err=exc),
+                    level=Qgis.MessageLevel.Warning, duration=10,
+                )
+                if action is not None:
+                    action.setChecked(False)
+                return
+        dock.show()
+        dock.raise_()
+        if action is not None:
+            action.setChecked(True)
+
+    def _create_tool_dock(self, key: str):
+        from .gui.icons import tool_icon
+        from .gui.tool_panel import ToolDock
+        _key, title, icon, algorithm_id, summary = next(t for t in TOOLS if t[0] == key)
+        dock = ToolDock(self.iface, algorithm_id, title, summary, tool_icon(icon),
+                        self.iface.mainWindow())
+        self.iface.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock)
+        self._tabify(dock)
+        dock.visibilityChanged.connect(
+            lambda visible, _key=key: self._on_tool_visibility_changed(_key, visible))
+        self.tool_docks[key] = dock
+        return dock
+
+    def _on_tool_visibility_changed(self, key: str, visible: bool):
+        action = self.tool_actions.get(key)
+        if action is not None:
+            action.setChecked(bool(visible))
+
+    def _tabify(self, dock):
+        """Stack ``dock`` as a tab on a panel of the plugin already docked."""
+        others = [d for d in [self.dock, *self.tool_docks.values()]
+                  if d is not None and d is not dock]
+        for other in reversed(others):
+            try:
+                if not other.isFloating():
+                    self.iface.mainWindow().tabifyDockWidget(other, dock)
+                    return
+            except Exception:
+                _LOG.debug("Ignored non-fatal error", exc_info=True)
 
     # ------------------------------------------------------------------
     # Dependency gating (isolated per-user virtual environment)
     # ------------------------------------------------------------------
 
-    def _ensure_dependencies(self) -> bool:
-        """Return True iff the isolated venv has all packages ready.
+    def _deps_ready(self) -> bool:
+        """True iff the isolated venv has all packages ready (opens nothing).
 
         Logs every decision path so problems are diagnosable from the
         QGIS Log panel (filter on the "Aerial LiDAR Classifier" tag).
         """
         if self._deps_available:
-            log_info("Dependency check: already marked ready this session.")
             return True
-
-        status_msg = ""
         try:
             from .utils.venv_manager import (
                 ensure_venv_packages_available,
@@ -218,6 +393,7 @@ class AerialLidarClassifierPlugin:
                 f"Dependency check: get_venv_status -> "
                 f"ready={is_ready} msg={status_msg}"
             )
+            self._deps_status_msg = status_msg
             if is_ready:
                 ok = ensure_venv_packages_available()
                 log_info(
@@ -235,6 +411,13 @@ class AerialLidarClassifierPlugin:
                 f"Dependency check raised an exception: {exc}. "
                 "Falling back to the Setup dock."
             )
+        return False
+
+    def _ensure_dependencies(self) -> bool:
+        """True iff the environment is ready; opens the Setup dock otherwise."""
+        if self._deps_ready():
+            return True
+        status_msg = self._deps_status_msg
 
         log_info("Dependency check: opening the Setup dock.")
         self._show_deps_dock()
@@ -246,8 +429,6 @@ class AerialLidarClassifierPlugin:
                 self._deps_dock.show_completion_ui(status_msg)
         except Exception as exc:
             log_warning(f"Could not check for a pending completion: {exc}")
-        if self.toggle_action:
-            self.toggle_action.setChecked(False)
         return False
 
     def _close_deps_dock(self) -> None:
@@ -341,13 +522,14 @@ class AerialLidarClassifierPlugin:
             log_warning(f"Could not load venv packages: {exc}")
             return
 
-        # Success path: dispose of the setup dock and open the main dock.
+        # Success path: dispose of the setup dock and open what the user
+        # asked for before Setup (the classification panel by default).
         self._close_deps_dock()
-        self._create_dock_if_needed()
-        self.dock.show()
-        self.dock.raise_()
-        if self.toggle_action:
-            self.toggle_action.setChecked(True)
+        _kind, key = self._pending_open or ("classifier", None)
+        self._pending_open = None
+        # Shown, not toggled: a Repair started with the panel in front must
+        # not end with the panel hidden.
+        self._show_classifier(key)
 
     def _on_cancel_install(self) -> None:
         if self._deps_worker and self._deps_worker.isRunning():
@@ -363,12 +545,15 @@ class AerialLidarClassifierPlugin:
         from .gui.main_panel import ClassifierDockWidget
         self.dock = ClassifierDockWidget(self.iface, self.iface.mainWindow())
         self.dock.visibilityChanged.connect(self._on_dock_visibility_changed)
+        self.dock.classifier_changed.connect(self._sync_actions)
         self.iface.addDockWidget(
             Qt.DockWidgetArea.RightDockWidgetArea, self.dock)
+        self._tabify(self.dock)
 
     def _on_dock_visibility_changed(self, visible: bool):
-        if self.toggle_action:
-            self.toggle_action.setChecked(visible)
+        # Also emitted when another tab of the dock area comes in front.
+        self._dock_in_front = bool(visible)
+        self._sync_actions()
 
     # ------------------------------------------------------------------
     # Secondary actions
@@ -411,6 +596,16 @@ class AerialLidarClassifierPlugin:
     # Helpers
     # ------------------------------------------------------------------
 
+    def _add_separator(self, toolbar: bool = False) -> QAction:
+        """A separator in the plugin menu (and in the toolbar on request)."""
+        separator = QAction(self.iface.mainWindow())
+        separator.setSeparator(True)
+        self.iface.addPluginToMenu(MENU_LABEL, separator)
+        if toolbar and self.toolbar:
+            self.toolbar.addAction(separator)
+        self.actions.append(separator)
+        return separator
+
     def _add_action(
         self,
         icon: QIcon,
@@ -425,7 +620,9 @@ class AerialLidarClassifierPlugin:
         action.setCheckable(checkable)
         action.triggered.connect(callback)
         if tooltip:
-            action.setToolTip(tooltip)
+            # Name in bold, then the sentence: rich text wraps in the tooltip.
+            import html as _html
+            action.setToolTip(f"<b>{_html.escape(text)}</b><br>{_html.escape(tooltip)}")
             action.setStatusTip(tooltip)
         # macOS: keep the action under the plugin menu (do not auto-route
         # to the application menu).

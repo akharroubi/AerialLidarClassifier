@@ -545,11 +545,11 @@ class RailChecks(unittest.TestCase):
             stack.enter_context(patch.object(manager_module.ModelManager, 'is_model_available', return_value=True))
             panel = panel_module.ClassifierDockWidget(None)
             try:
-                self.assertEqual(panel.model_combo.currentData(), 'railway')
+                self.assertEqual(panel.classifier_id, 'railway')
                 self.assertFalse(panel.access_card.isHidden())
                 self.assertEqual(panel.field_edit.text(), 'my_raw_ids')
                 self.assertTrue(panel.field_edit.isEnabled())
-                panel.model_combo.setCurrentIndex(0)
+                panel.set_classifier('airborne')
                 self.assertEqual(panel.field_edit.text(), 'my_raw_ids')
                 panel._save_settings()
                 self.assertEqual(settings[f'{prefix}/airborne_field_name'], 'my_raw_ids')
@@ -591,20 +591,20 @@ class RailChecks(unittest.TestCase):
             try:
                 self.assertEqual(panel.field_edit.text(), 'my_raw_ids')
                 self.assertTrue(panel.mms_codes_row.isHidden())
-                self.assertEqual([panel.model_combo.itemText(i) for i in range(panel.model_combo.count())],
+                self.assertEqual([c.list_label for c in registry.CLASSIFIERS],
                                  ['Airborne classifier', 'Mobile mapping classifier',
                                   'Railway classifier (members only)', 'Power lines classifier (members only)'])
                 # 1.2 saved the LitePT-L Airborne model id: Airborne classifier, which
                 # runs its SegFormer 3D engine on this GPU-less test machine.
-                self.assertEqual(panel.model_combo.currentData(), 'airborne')
+                self.assertEqual(panel.classifier_id, 'airborne')
                 self.assertEqual(panel._current_spec(), registry.SEGFORMER3D_URBANFILTERING)
                 self.assertTrue(panel.model_gate_ok)
                 self.assertIn('SegFormer 3D engine', panel.model_label.text())
                 self.assertTrue(panel.access_card.isHidden())
                 # Airborne -> Mobile mapping keeps the user's raw-ID field name
                 # for later (1.2 replaced it by 'classification').
-                panel.model_combo.setCurrentIndex(1)
-                self.assertEqual(panel.model_combo.currentData(), 'mobile_mapping')
+                panel.set_classifier('mobile_mapping')
+                self.assertEqual(panel.classifier_id, 'mobile_mapping')
                 self.assertEqual(panel._current_spec(), MLS)
                 self.assertFalse(panel.mms_codes_row.isHidden())
                 self.assertEqual(panel.field_edit.text(), 'classification')
@@ -616,8 +616,8 @@ class RailChecks(unittest.TestCase):
                 # but nothing is editable, importable or runnable, and the card
                 # says where access is granted.
                 access_module = module('widgets.access_card')
-                panel.model_combo.setCurrentIndex(2)
-                self.assertEqual(panel.model_combo.currentData(), 'railway')
+                panel.set_classifier('railway')
+                self.assertEqual(panel.classifier_id, 'railway')
                 self.assertEqual(panel._current_spec(), RAIL)
                 self.assertTrue(panel.mms_codes_row.isHidden())
                 self.assertTrue(panel.field_edit.isEnabled())
@@ -643,8 +643,8 @@ class RailChecks(unittest.TestCase):
                 panel._import_model_file()
                 self.assertIsNone(app.activeModalWidget())
                 # Power lines: no engine at all, the same notice.
-                panel.model_combo.setCurrentIndex(3)
-                self.assertEqual(panel.model_combo.currentData(), 'power_lines')
+                panel.set_classifier('power_lines')
+                self.assertEqual(panel.classifier_id, 'power_lines')
                 self.assertIsNone(panel._current_spec())
                 self.assertTrue(panel.mms_codes_row.isHidden())
                 self.assertEqual(panel.field_edit.text(), 'my_raw_ids')
@@ -671,7 +671,7 @@ class RailChecks(unittest.TestCase):
                 self.assertEqual(panel._output_codes_by_model[MLS.id][5], 99)
                 # Class lists: every selector item, the selector and the status line.
                 from qgis.PyQt.QtCore import Qt
-                tips = [panel.model_combo.itemData(i, Qt.ItemDataRole.ToolTipRole) for i in range(4)]
+                tips = list(panel.classifier_tooltips().values())
                 self.assertIn('On this computer: SegFormer 3D Airborne (30 cm), 7 classes', tips[0])
                 self.assertIn('Building</td><td align=\'right\'>&nbsp;&nbsp;6<', tips[0])
                 self.assertIn('Pole like</td><td align=\'right\'>&nbsp;&nbsp;99<', tips[1])
@@ -686,24 +686,24 @@ class RailChecks(unittest.TestCase):
                 self.assertIn('<b>Power lines classifier</b>', tips[3])
                 self.assertIn('<i>The Power lines model is available to the members', tips[3])
                 self.assertNotIn('<table', tips[3])
-                self.assertEqual(panel.model_combo.toolTip(), tips[3])
+                self.assertEqual(panel.classifier_label.toolTip(), tips[3])
                 self.assertTrue(panel.model_label.toolTip().startswith('The Power lines model is available'))
                 self.assertTrue(panel.model_label.toolTip().endswith(tips[3]))
-                panel.model_combo.setCurrentIndex(0)
+                panel.set_classifier('airborne')
                 self.assertTrue(panel.mms_codes_row.isHidden())
                 self.assertTrue(panel.field_edit.isEnabled())
                 self.assertEqual(panel.field_edit.text(), 'my_raw_ids')
                 self.assertTrue(panel.access_card.isHidden())
                 self.assertTrue(panel.import_btn.isEnabled())
                 self.assertTrue(panel.model_gate_ok)
-                panel.model_combo.setCurrentIndex(2)
+                panel.set_classifier('railway')
                 panel._save_settings()
                 self.assertEqual(settings[f'{prefix}/classifier_id'], 'railway')
             finally:
                 panel.close()
             restored = panel_module.ClassifierDockWidget(None)
             try:
-                self.assertEqual(restored.model_combo.currentData(), 'railway')
+                self.assertEqual(restored.classifier_id, 'railway')
                 self.assertEqual(restored._output_codes_by_model[RAIL.id][6], 65)
                 self.assertEqual(restored._output_codes_by_model[MLS.id][5], 99)
                 dialog = dialog_module.ClassMappingDialog(RAIL, restored._output_codes_by_model[RAIL.id])

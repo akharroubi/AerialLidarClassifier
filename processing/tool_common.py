@@ -1,0 +1,234 @@
+"""Shared parts of the tool algorithms (class from polygons, footprints).
+
+What both need from QGIS: the file behind a point-cloud parameter, the
+coordinate reference system of that file, and the loading of a result
+once the algorithm has finished.
+"""
+import logging
+import os
+import re
+from pathlib import Path
+
+from qgis.core import (
+    QgsCoordinateReferenceSystem,
+    QgsProcessingContext,
+    QgsProcessingException,
+    QgsProcessingUtils,
+)
+
+from ..utils.pointcloud_view import VIEW_SUFFIX, is_view_file
+
+_LOG = logging.getLogger(__name__)
+
+POINT_CLOUD_FILTER = "Point clouds (*.las *.laz *.LAS *.LAZ)"
+_VIEW_NAME = re.compile(r"\.[0-9a-f]{12}" + re.escape(VIEW_SUFFIX) + "$", re.IGNORECASE)
+_POINT_CLOUD_HINT = getattr(
+    QgsProcessingUtils.LayerHint, "PointCloud",
+    QgsProcessingUtils.LayerHint.UnknownType,
+)
+
+
+TOOLS_DIR = Path(__file__).resolve().parent.parent / "tools"
+
+
+def prepare_tools(feedback, packages=None, label="the tools' packages", requirements=None):
+    """Make the tools environment ready (created at first use) with
+    ``packages`` (default: the base set). Returns its Python. Raises
+    QgsProcessingException with what to do when it cannot be prepared."""
+    from ..utils import tools_env
+    try:
+        tools_env.ensure(packages or tools_env.BASE_PACKAGES, label,
+                         feedback.pushInfo, feedback.isCanceled, requirements)
+    except tools_env.ToolSetupError as exc:
+        raise QgsProcessingException(str(exc)) from exc
+    return tools_env.tools_python()
+
+
+def las_info(path, feedback, classes=False) -> dict:
+    """Header facts of a LAS / LAZ file (tools/las_info.py), read in the
+    tools environment. With ``classes``: the exact number of points of
+    every class (a full read of the file)."""
+    import json
+    from ..utils import tools_env
+    from ..utils.tool_process import ToolCancelled, run_tool
+
+    lines = []
+    cmd = [tools_env.tools_python(), str(TOOLS_DIR / "las_info.py"), str(path)]
+    if classes:
+        cmd.append("--classes")
+    try:
+        code = run_tool(cmd, lines.append, feedback.isCanceled)
+    except ToolCancelled:
+        raise QgsProcessingException("Cancelled.") from None
+    except FileNotFoundError as exc:
+        raise QgsProcessingException(f"The tools environment could not be started: {exc}") from exc
+    info = None
+    for line in reversed(lines):
+        try:
+            candidate = json.loads(line)
+        except ValueError:
+            candidate = None
+        if isinstance(candidate, dict):
+            info = candidate
+            break
+    if info is None or code != 0 or "error" in info:
+        reason = (info or {}).get("error") or " | ".join(lines[-5:]) or f"exit code {code}"
+        raise QgsProcessingException(f"'{Path(path).name}' could not be read: {reason}")
+    return info
+
+
+def primary_of_view(path) -> Path:
+    """The LAS / LAZ a viewing copy (``*.qgis-view.copc.laz``) was made from.
+
+    The plugin loads such a copy when QGIS cannot display the classified
+    file itself; the copy may be reordered, so tools read the original.
+    Raises FileNotFoundError when the original is no longer next to it.
+    """
+    path = Path(path)
+    stem = _VIEW_NAME.sub("", path.name)
+    for suffix in (".laz", ".las", ".LAZ", ".LAS"):
+        candidate = path.with_name(stem + suffix)
+        if candidate.is_file():
+            return candidate
+    raise FileNotFoundError(
+        f"'{path.name}' is a display copy made by the plugin, and the classified file it "
+        f"was made from ({stem}.laz) is no longer in the same folder. Choose the "
+        "classified LAS / LAZ file itself.")
+
+
+def point_cloud_file(algorithm, parameters, name, context):
+    """(file, None) behind the point-cloud parameter ``name``.
+
+    The parameter is a file, not a layer: QGIS cannot open every valid
+    LAS file as a layer (some builds refuse LAS 1.4 files with extra
+    fields, and some have no point-cloud reader at all), and the tools
+    must work on those too. A display copy made by the plugin is replaced
+    by the file it was made from.
+    """
+    text = algorithm.parameterAsFile(parameters, name, context)
+    if not text:
+        text = algorithm.parameterAsString(parameters, name, context)
+    text = (text or "").split("|")[0]
+    if not text or not os.path.isfile(text):
+        raise QgsProcessingException(
+            f"The point cloud '{text}' is not a file on this computer. Choose a LAS / LAZ "
+            "file. Remote and EPT sources are not supported: export them to LAZ first.")
+    path = Path(text)
+    if is_view_file(path):
+        try:
+            path = primary_of_view(path)
+        except FileNotFoundError as exc:
+            raise QgsProcessingException(str(exc)) from exc
+    if path.suffix.lower() not in (".las", ".laz"):
+        raise QgsProcessingException(
+            f"'{path.name}' is not a LAS / LAZ file. Export the point cloud to LAZ first.")
+    return path, None
+
+
+def las_header_crs(info) -> QgsCoordinateReferenceSystem:
+    """CRS written in the header of a LAS / LAZ file, from ``las_info``
+    (invalid when the file has none): the WKT record first, then the EPSG
+    code of the GeoTIFF keys (LAS 1.0 to 1.3)."""
+    if info.get("wkt"):
+        crs = QgsCoordinateReferenceSystem.fromWkt(str(info["wkt"]))
+        if crs.isValid():
+            return crs
+    if info.get("epsg"):
+        crs = QgsCoordinateReferenceSystem.fromEpsgId(int(info["epsg"]))
+        if crs.isValid():
+            return crs
+    return QgsCoordinateReferenceSystem()
+
+
+def point_cloud_crs(path, layer, declared, info, label="point cloud"):
+    """The CRS the coordinates of ``path`` are in, and where it comes from.
+
+    The CRS in the file header (``info`` from ``las_info``); ``layer``,
+    when a caller has one, comes first. ``declared`` (the
+    algorithm's CRS parameter) is only for a point cloud with no CRS at
+    all: one that contradicts the file or the layer is refused, never
+    silently preferred.
+    """
+    crs = QgsCoordinateReferenceSystem()
+    origin = ""
+    if layer is not None and layer.crs().isValid():
+        crs, origin = layer.crs(), "layer"
+    if not crs.isValid():
+        crs = las_header_crs(info)
+        origin = "file header"
+    declared_valid = declared is not None and declared.isValid()
+    if crs.isValid():
+        if declared_valid and declared != crs:
+            raise QgsProcessingException(
+                f"The {label} is in {crs.authid() or crs.description()} (from its {origin}), "
+                f"but the CRS parameter says {declared.authid() or declared.description()}. "
+                "Leave the CRS parameter empty: it is only for a point cloud that has no "
+                "CRS. If the file's CRS is wrong, write the right one into the file first "
+                "(Processing > Point cloud data management > Assign projection).")
+        return crs, origin
+    if declared_valid:
+        return declared, "CRS parameter"
+    return QgsCoordinateReferenceSystem(), ""
+
+
+def force_layer_name(details) -> None:
+    """Keep the name given to a result layer even when the Processing option
+    "Use filename as layer name" is on (four layers of one GeoPackage would
+    otherwise all carry the name of the file)."""
+    try:
+        details.forceName = True
+    except AttributeError:
+        _LOG.debug("Ignored non-fatal error", exc_info=True)
+
+
+def register_point_cloud_output(algorithm, output_path, output_name, context, feedback,
+                                info=None, layer_name=None):
+    """Ask Processing to load ``output_path`` when the algorithm finishes.
+
+    Runs in the Processing worker thread, so nothing is added to the
+    project here. ``info`` (``las_info`` of a file with the same layout,
+    the input of a tool that copies it) says whether QGIS may be unable
+    to show the file itself: a LAS 1.4 file with extra fields. Only then
+    is a display copy prepared, which needs laspy inside QGIS, that is the
+    classifiers' environment; without it the file itself is loaded. The
+    result is always the file returned by the algorithm.
+    """
+    from .classify_algorithm import _PointCloud3DPostProcessor
+
+    project = context.project()
+    if project is None:
+        feedback.pushInfo("No project in this context: the result is not loaded as a layer.")
+        return
+    output_path = Path(output_path)
+    view_path = output_path
+    version = str((info or {}).get("version") or "")
+    needs_view = bool((info or {}).get("extra_dimensions")) and version >= "1.4"
+    if needs_view:
+        prepared = False
+        try:
+            from ..utils.venv_manager import ensure_venv_packages_available, get_venv_status
+            ready, _status = get_venv_status()
+            if ready and ensure_venv_packages_available():
+                from ..utils.pointcloud_view import prepare_qgis_view
+                view_path = prepare_qgis_view(
+                    output_path, cancel_callback=feedback.isCanceled,
+                    info_callback=feedback.pushInfo, warning_callback=feedback.pushWarning,
+                )
+                prepared = True
+        except Exception:
+            _LOG.debug("Ignored non-fatal error", exc_info=True)
+        if not prepared:
+            feedback.pushInfo(
+                "The file has extra fields (LAS 1.4). If QGIS does not display it, open it "
+                "after the classifiers' Setup has run once: the plugin then prepares a copy "
+                "QGIS can show. The file itself is complete either way.")
+    if feedback.isCanceled():
+        return
+    details = QgsProcessingContext.LayerDetails(
+        layer_name or output_path.stem, project, output_name, _POINT_CLOUD_HINT)
+    # Processing keeps a weak reference to the post-processor: the
+    # algorithm instance holds it until the layer is loaded.
+    algorithm._post_processor = _PointCloud3DPostProcessor(primary_output=output_path)
+    details.setPostProcessor(algorithm._post_processor)
+    force_layer_name(details)
+    context.addLayerToLoadOnCompletion(str(view_path), details)

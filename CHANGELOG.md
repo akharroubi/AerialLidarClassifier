@@ -4,6 +4,45 @@ All notable changes to **LiDAR AI Classifier** will be documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project follows [Semantic Versioning](https://semver.org/).
 
+## [1.3.5] - 2026-11-27
+
+### Added
+- **One toolbar button per classifier.** Airborne, Mobile mapping, Railway and
+  Power lines each have a button (and a menu entry). A click opens the
+  classification panel on that classifier; a second click hides it. The
+  selector that was at the top of the panel is replaced by the name of the
+  classifier. The Railway and Power lines buttons carry a padlock and show the
+  access notice, as their list entries did. The classifier last used is
+  remembered, as before.
+- **Building footprints** tool (`aeriallidar:buildingfootprints`, toolbar
+  button and Processing): wall footprint, roof outline, rejected groups and an
+  ordered review worklist from an airborne LAS / LAZ file classified with the
+  ASPRS standard codes. A file without
+  classification is classified first with the
+  Airborne classifier. The coverage audit and the worklist are run after the
+  extraction. The result is a draft for expert review.
+- **Class from polygons** tool (`aeriallidar:classfrompolygons`, toolbar
+  button and Processing): gives a class to the points inside (or outside) the
+  polygons of a vector layer, with a class per polygon from a field, a filter
+  on the classes that may change, a buffer, reprojection of the polygons to
+  the point cloud, and a report of what changed.
+- In the tool panels the point cloud is chosen in one row: a list of the point
+  clouds loaded in the project and of the files browsed for, a browse button,
+  and drag and drop of a file.
+- New toolbar icons, drawn as one set.
+- The tools run in their own small Python environment, created at their first
+  run. They need neither PyTorch nor a GPU, and they do not touch the
+  classifiers' environment.
+
+### Unchanged for existing installations
+- The classifiers' Python environment is not rebuilt or modified by this
+  update: no new download for classification.
+- `aeriallidar:classify_point_cloud` and `aeriallidar:classify_lidar`, their
+  parameters and their index orders are unchanged; saved models, scripts and
+  `qgis_process` calls keep working.
+- Saved settings (classifier, output codes, tiling, GPU choices) are read as
+  before.
+
 ## [1.3.4] - 2026-11-02
 
 ### Changed

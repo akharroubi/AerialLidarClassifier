@@ -141,6 +141,9 @@ class ClassifierDockWidget(QDockWidget):
     """Right-side dock panel hosting the entire plugin UI."""
 
     closed = pyqtSignal()
+    # Emitted with the classifier id when another classifier is shown (a
+    # toolbar button of the plugin; there is no selector in the panel).
+    classifier_changed = pyqtSignal(str)
 
     def __init__(self, iface, parent=None):
         super().__init__(PLUGIN_NAME, parent)
@@ -168,6 +171,8 @@ class ClassifierDockWidget(QDockWidget):
         self.model_gate_message = ""
         # Set when the selected classifier runs a fallback engine here.
         self.engine_note = ""
+        # The classifier the panel shows; chosen with the toolbar buttons.
+        self._classifier_id = DEFAULT_CLASSIFIER_ID
 
         # Settings (load BEFORE building UI so defaults populate widgets)
         self._load_settings()
@@ -177,7 +182,6 @@ class ClassifierDockWidget(QDockWidget):
         self._check_gpu()
         self._select_initial_model()
         self._check_model()
-        self.model_combo.currentIndexChanged.connect(self._on_model_changed)
         self.gpu_check.toggled.connect(self._on_gpu_toggled)
 
         # Listen for plugin log messages
@@ -380,7 +384,7 @@ class ClassifierDockWidget(QDockWidget):
             f"{SETTINGS_PREFIX}/tile_buffer_m", self.tile_buffer_spin.value()
         )
         s.setValue(
-            f"{SETTINGS_PREFIX}/classifier_id", self.model_combo.currentData() or "",
+            f"{SETTINGS_PREFIX}/classifier_id", self._classifier_id,
         )
 
     # ------------------------------------------------------------------
@@ -452,7 +456,7 @@ class ClassifierDockWidget(QDockWidget):
 
     # ---- Status strip ----------------------------------------------------
     def _build_status_strip(self) -> QWidget:
-        """Two rows: the classifier selector with its weights action, then a
+        """Two rows: the classifier's name with its weights action, then a
         one-line status (weights, device gate, engine used here)."""
         strip = QFrame()
         strip.setFrameShape(QFrame.Shape.StyledPanel)
@@ -461,20 +465,21 @@ class ClassifierDockWidget(QDockWidget):
         outer.setContentsMargins(8, 6, 8, 6)
         outer.setSpacing(4)
 
-        # Row 1: classifier selector, one per acquisition type (the combo
-        # takes the width).
+        # Row 1: the classifier this panel runs. It is chosen with the
+        # plugin's toolbar buttons (one per classifier), not here.
         row = QHBoxLayout()
         row.setSpacing(6)
-        row.addWidget(QLabel("Classifier:"))
-        self.model_combo = QComboBox()
-        for classifier in CLASSIFIERS:
-            self.model_combo.addItem(classifier.list_label, classifier.id)
-        self.model_combo.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.model_combo.setMinimumContentsLength(10)
-        self.model_combo.setSizeAdjustPolicy(
-            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        row.addWidget(self.model_combo, 1)
+        self.classifier_icon_label = QLabel()
+        self.classifier_icon_label.setFixedSize(22, 22)
+        row.addWidget(self.classifier_icon_label)
+        self.classifier_label = QLabel("")
+        title_font = self.classifier_label.font()
+        title_font.setBold(True)
+        title_font.setPointSizeF(title_font.pointSizeF() + 1.0)
+        self.classifier_label.setFont(title_font)
+        self.classifier_label.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        row.addWidget(self.classifier_label, 1)
 
         # Weights download by themselves (Setup, then the first run of a
         # model). Importing a file is only for machines without internet.
@@ -1041,7 +1046,7 @@ class ClassifierDockWidget(QDockWidget):
 
     def _current_classifier(self):
         try:
-            return get_classifier(self.model_combo.currentData())
+            return get_classifier(self._classifier_id)
         except KeyError:
             return get_classifier(DEFAULT_CLASSIFIER_ID)
 
@@ -1066,13 +1071,48 @@ class ClassifierDockWidget(QDockWidget):
                 except KeyError:
                     chosen = None
         chosen = chosen or get_classifier(DEFAULT_CLASSIFIER_ID)
-        index = self.model_combo.findData(chosen.id)
-        self.model_combo.blockSignals(True)
-        self.model_combo.setCurrentIndex(max(index, 0))
-        self.model_combo.blockSignals(False)
+        self._classifier_id = chosen.id
+        self._show_classifier_header()
 
-    def _on_model_changed(self, _index=None):
+    @property
+    def classifier_id(self) -> str:
+        """Id of the classifier the panel shows (core.registry.CLASSIFIERS)."""
+        return self._classifier_id
+
+    def set_classifier(self, classifier_id: str) -> bool:
+        """Show another classifier (a toolbar button of the plugin).
+
+        Returns False, and changes nothing, for an unknown id or while a
+        classification is running: the run was started with the classifier
+        on screen, and its progress and result belong to that one.
+        """
+        try:
+            classifier = get_classifier(classifier_id)
+        except KeyError:
+            return False
+        if classifier.id == self._classifier_id:
+            return True
+        if self._running:
+            self.message_bar.pushMessage(
+                f"A classification is running with the {self._current_classifier().display_name}. "
+                f"Wait for it to finish, or cancel it, before opening the {classifier.display_name}.",
+                Qgis.MessageLevel.Warning, duration=8,
+            )
+            return False
+        self._classifier_id = classifier.id
+        self._show_classifier_header()
         self._check_model()
+        QgsSettings().setValue(f"{SETTINGS_PREFIX}/classifier_id", classifier.id)
+        self.classifier_changed.emit(classifier.id)
+        return True
+
+    def _show_classifier_header(self):
+        """Name and icon of the current classifier, in the panel and its title."""
+        from .icons import classifier_icon
+        classifier = self._current_classifier()
+        self.classifier_label.setText(classifier.list_label)
+        self.classifier_icon_label.setPixmap(classifier_icon(classifier).pixmap(22, 22))
+        self.setWindowTitle(classifier.display_name)
 
     def _update_output_codes_button(self, _text=None):
         spec = self._current_spec()
@@ -1211,20 +1251,22 @@ class ClassifierDockWidget(QDockWidget):
         self._update_run_button()
 
     def _refresh_classifier_tooltips(self, device):
-        """Class list of every classifier in the selector's item tooltips.
+        """Class list of the current classifier, as the tooltip of its name.
 
-        Returns the selected classifier's tooltip (also the selector's own).
-        Each list follows the engine that runs on this computer and the
-        output codes currently saved for the editable models.
+        Returns that tooltip. The list follows the engine that runs on this
+        computer and the output codes currently saved for the editable models.
         """
-        current = ""
-        for index, classifier in enumerate(CLASSIFIERS):
-            text = self._classifier_tooltip(classifier, device)
-            self.model_combo.setItemData(index, text, Qt.ItemDataRole.ToolTipRole)
-            if classifier.id == self.model_combo.currentData():
-                current = text
-        self.model_combo.setToolTip(current)
+        current = self._classifier_tooltip(self._current_classifier(), device)
+        self.classifier_label.setToolTip(current)
+        self.classifier_icon_label.setToolTip(current)
         return current
+
+    def classifier_tooltips(self, device=None) -> dict:
+        """{classifier id: class list (HTML)} of every classifier, as this
+        computer would run them now (the toolbar buttons show them)."""
+        device = device or self._current_device()
+        return {classifier.id: self._classifier_tooltip(classifier, device)
+                for classifier in CLASSIFIERS}
 
     def _classifier_tooltip(self, classifier, device):
         spec = select_engine(classifier, device, self._model_runs_here)

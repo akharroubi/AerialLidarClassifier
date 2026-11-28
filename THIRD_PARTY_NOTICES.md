@@ -59,3 +59,11 @@ SHA-256: starts with `cddb791041d4` (full value in `core/registry.py`).
 Python, PyTorch, torchvision, laspy, lazrs, scipy, NumPy, timm, numpy_indexed,
 spconv and their dependencies retain their own licences. They are installed
 separately into a per-user environment; they are not relicensed by this file.
+
+## Tools (since 1.3.5)
+
+The two tools run in a separate per-user environment, which receives NumPy,
+laspy, lazrs and Shapely and, for the Building footprints tool, SciPy,
+GeoPandas, pandas, pyogrio, pyproj, NetworkX, scikit-image and Numba with
+their dependencies. They retain their own licences and are not relicensed by
+this file.
