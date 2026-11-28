@@ -31,7 +31,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 PACKAGE = "Aerial_LiDAR_Classifier"
-DIRS = ("core", "dialogs", "gui", "processing", "utils", "widgets",
+DIRS = ("core", "dialogs", "gui", "processing", "tools", "utils", "widgets",
         "workers", "assets", "i18n")
 FILES = ("__init__.py", "plugin.py", "config.py", "metadata.txt", "icon.png",
          "LICENSE", "README.md", "CHANGELOG.md", "THIRD_PARTY_NOTICES.md")

@@ -2,8 +2,8 @@
 name=LiDAR AI Classifier
 qgisMinimumVersion=3.34
 qgisMaximumVersion=4.99
-description=Classify airborne and mobile mapping LiDAR point clouds with deep learning (LitePT-L); railway and power line models through the author's Cohort.
-version=1.3.4
+description=Classify airborne and mobile mapping LiDAR point clouds with deep learning (LitePT-L), extract building footprints and set classes from polygons; railway and power line models through the author's Cohort.
+version=1.3.5
 author=Abderrazzaq Kharroubi (GeoScITY Lab, University of Liege)
 email=akharroubi2@gmail.com
 license=GPL-3.0-or-later
@@ -19,6 +19,12 @@ about=Classifies airborne and mobile mapping LiDAR point clouds
     fences) and the Power lines classifier (power line corridors) are
     reserved for the participants of the author's live Cohort; the plugin
     shows where to get access.
+    Two tools work on point clouds without a GPU: Building footprints
+    (wall footprint, roof outline and an ordered review worklist from an
+    airborne point cloud; an unclassified file is classified first) and Class from polygons (water or any class from
+    a polygon layer, with a class field, a filter on the classes that may
+    change and a buffer). Each classifier and each tool has its own
+    toolbar button.
     External dependencies: PyTorch, laspy, lazrs, timm, scipy and, on
     NVIDIA GPUs, spconv. A one-click setup installs them into a separate
     per-user folder on first use (no admin rights, nothing to
@@ -34,7 +40,7 @@ tracker=https://github.com/akharroubi/AerialLidarClassifier/issues
 repository=https://github.com/akharroubi/AerialLidarClassifier
 homepage=https://github.com/akharroubi/AerialLidarClassifier
 
-tags=lidar,point cloud,classification,semantic segmentation,deep learning,litept,point transformer,segformer,machine learning,pytorch,asprs,las,laz,copc,aerial,treeaibox,mobile mapping,mls,mms,railway,rail,catenary,power lines,powerline,transmission line
+tags=lidar,point cloud,classification,semantic segmentation,deep learning,litept,point transformer,segformer,machine learning,pytorch,asprs,las,laz,copc,aerial,treeaibox,mobile mapping,mls,mms,railway,rail,catenary,power lines,powerline,transmission line,building footprints,vectorization,water,polygons,clip,classify by polygon
 
 category=Analysis
 icon=icon.png
@@ -45,6 +51,22 @@ hasProcessingProvider=yes
 server=False
 
 changelog=
+    1.3.5
+        - One toolbar button per classifier (Airborne, Mobile mapping,
+          Railway, Power lines) replaces the selector of the panel.
+        - New tool Building footprints: wall footprint, roof outline and
+          an ordered review worklist from an airborne point cloud. An
+          unclassified file is classified first. The result is a draft
+          for expert review.
+        - New tool Class from polygons: gives a class (water, for example)
+          to the points inside the polygons of a vector layer, with a
+          class field, a filter on the classes that may change, a buffer
+          and reprojection of the polygons.
+        - Both tools are Processing algorithms too, and run in their own
+          small Python environment (no PyTorch, no GPU).
+        - Existing installations: the classifiers' environment is not
+          rebuilt, and the classification algorithms, their parameters
+          and saved settings are unchanged.
     1.3.4
         - The Railway classifier is reserved for the participants of the
           author's live Cohort. It stays in the list; selecting it

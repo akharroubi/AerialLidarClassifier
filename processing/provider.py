@@ -12,6 +12,8 @@ from qgis.PyQt.QtGui import QIcon
 
 from ..config import PLUGIN_NAME, PLUGIN_VERSION
 from .classify_algorithm import ClassifyLidarAlgorithm, ClassifyPointCloudAlgorithm
+from .footprints_algorithm import BuildingFootprintsAlgorithm
+from .polygon_class_algorithm import ClassFromPolygonsAlgorithm
 
 
 class AerialLidarProvider(QgsProcessingProvider):
@@ -24,6 +26,8 @@ class AerialLidarProvider(QgsProcessingProvider):
 
     def loadAlgorithms(self):  # noqa: N802 - QGIS API
         self.addAlgorithm(ClassifyPointCloudAlgorithm())
+        self.addAlgorithm(BuildingFootprintsAlgorithm())
+        self.addAlgorithm(ClassFromPolygonsAlgorithm())
         # 1.0 to 1.2 interface (deprecated: hidden from the Toolbox, still runs).
         self.addAlgorithm(ClassifyLidarAlgorithm())
 

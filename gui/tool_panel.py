@@ -1,0 +1,627 @@
+"""Dock panel of a tool, built from the parameters of its Processing algorithm.
+
+One class serves every tool of the toolbar (building footprints, class
+from polygons). The form is made of QGIS's own Processing widgets for the
+algorithm's parameters, and Run starts that same algorithm as a background
+task. The panel and the Processing Toolbox therefore offer the same
+options and run the same code; a parameter added to an algorithm appears
+in its panel without a line changed here.
+
+What the panel adds to the Toolbox dialog: it stays docked next to the
+map, proposes an output next to the input file, and reports warnings where
+they cannot be missed (status line, log opened, QGIS message bar).
+"""
+import html
+import logging
+import os
+import time
+from pathlib import Path
+
+from qgis.core import (
+    Qgis,
+    QgsApplication,
+    QgsProcessingAlgRunnerTask,
+    QgsProcessingContext,
+    QgsProcessingFeedback,
+    QgsProcessingOutputLayerDefinition,
+    QgsProcessingParameterDefinition,
+    QgsProcessingParameterFile,
+    QgsProcessingParameterFileDestination,
+    QgsProcessingParameterFolderDestination,
+    QgsProject,
+)
+from qgis.gui import (
+    QgsCollapsibleGroupBox,
+    QgsGui,
+    QgsProcessingContextGenerator,
+    QgsProcessingGui,
+    QgsProcessingParameterWidgetContext,
+)
+from qgis.PyQt.QtCore import Qt, QUrl, pyqtSignal
+from qgis.PyQt.QtGui import QDesktopServices
+from qgis.PyQt.QtWidgets import (
+    QDockWidget,
+    QFrame,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QCheckBox,
+    QComboBox,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QStyle,
+    QTextBrowser,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ..utils.compat import scoped_enum
+from .point_cloud_input import PointCloudInput
+
+_LOG = logging.getLogger(__name__)
+
+try:
+    _FLAG_ADVANCED = Qgis.ProcessingParameterFlag.Advanced
+    _FLAG_HIDDEN = Qgis.ProcessingParameterFlag.Hidden
+except AttributeError:
+    _FLAG_ADVANCED = scoped_enum(QgsProcessingParameterDefinition, "Flag", "FlagAdvanced")
+    _FLAG_HIDDEN = scoped_enum(QgsProcessingParameterDefinition, "Flag", "FlagHidden")
+_WIDGET_STANDARD = scoped_enum(QgsProcessingGui, "WidgetType", "Standard")
+
+# Output proposed when the user leaves the destination empty: next to the
+# input file instead of a temporary folder that QGIS deletes on exit.
+# algorithm id -> {destination parameter: (input parameter, name pattern)}.
+# A run in progress keeps its task, context, feedback and algorithm alive
+# here until the task has ended, also when its panel is deleted meanwhile
+# (plugin reloaded or upgraded during a run): the worker thread uses them.
+_RUNNING = set()
+
+
+class _Run:
+    def __init__(self, task, context, feedback, algorithm):
+        self.task, self.context, self.feedback, self.algorithm = (
+            task, context, feedback, algorithm)
+        _RUNNING.add(self)
+        task.taskCompleted.connect(self.release)
+        task.taskTerminated.connect(self.release)
+
+    def release(self, *_args):
+        _RUNNING.discard(self)
+
+
+DEFAULT_OUTPUTS = {
+    "aeriallidar:classfrompolygons": {"OUTPUT": ("INPUT", "{stem}_classes.laz")},
+    "aeriallidar:buildingfootprints": {"OUTPUT": ("INPUT", "{stem}_footprints")},
+}
+
+
+class _Feedback(QgsProcessingFeedback):
+    """Passes the algorithm's messages to the panel. The algorithm runs in
+    a worker thread; Qt delivers these signals in the panel's thread."""
+
+    message = pyqtSignal(str, str)          # kind (info, warning, error, console), text
+
+    def pushInfo(self, info):  # noqa: N802
+        self.message.emit("info", str(info))
+        super().pushInfo(info)
+
+    def pushWarning(self, warning):  # noqa: N802
+        self.message.emit("warning", str(warning))
+        super().pushWarning(warning)
+
+    def reportError(self, error, fatalError=False):  # noqa: N802,N803
+        self.message.emit("error", str(error))
+        super().reportError(error, fatalError)
+
+    def pushConsoleInfo(self, info):  # noqa: N802
+        self.message.emit("console", str(info))
+        super().pushConsoleInfo(info)
+
+    def pushCommandInfo(self, info):  # noqa: N802
+        self.message.emit("console", str(info))
+        super().pushCommandInfo(info)
+
+    def pushDebugInfo(self, info):  # noqa: N802
+        self.message.emit("console", str(info))
+        super().pushDebugInfo(info)
+
+
+class _ContextGenerator(QgsProcessingContextGenerator):
+    """Gives the parameter widgets a context of the current project."""
+
+    def __init__(self):
+        super().__init__()
+        self._context = None
+
+    def processingContext(self):  # noqa: N802
+        if self._context is None:
+            self._context = QgsProcessingContext()
+            self._context.setProject(QgsProject.instance())
+        return self._context
+
+
+def _strip_file(value) -> str:
+    """The file behind a layer parameter value (layer, layer id or path)."""
+    if value is None:
+        return ""
+    layer = value if hasattr(value, "source") else QgsProject.instance().mapLayer(str(value))
+    text = layer.source() if layer is not None else str(value)
+    text = text.split("|")[0]
+    return text if os.path.isfile(text) else ""
+
+
+class ToolDock(QDockWidget):
+    """Panel of the Processing algorithm ``algorithm_id``."""
+
+    def __init__(self, iface, algorithm_id, title, summary, icon, parent=None):
+        super().__init__(title, parent or iface.mainWindow())
+        self.iface = iface
+        self.algorithm_id = algorithm_id
+        self.title = title
+        self.setObjectName("AerialLidarTool_" + algorithm_id.split(":")[-1])
+        self.setAllowedAreas(Qt.DockWidgetArea.LeftDockWidgetArea
+                             | Qt.DockWidgetArea.RightDockWidgetArea)
+        self.algorithm = QgsApplication.processingRegistry().createAlgorithmById(algorithm_id)
+        if self.algorithm is None:
+            raise RuntimeError(
+                f"The Processing algorithm '{algorithm_id}' is not registered. Enable the "
+                "Processing plugin (Plugins > Manage and Install Plugins) and restart QGIS.")
+        self.wrappers = {}
+        self.inputs = {}                # file parameters shown as a point-cloud row
+        self._generator = _ContextGenerator()
+        self._task = None
+        self._context = None
+        self._feedback = None
+        self._parameters = {}
+        self._warnings = []
+        self._errors = []
+        self._proposed = {}
+        self._started = 0.0
+        self._output_folder = ""
+        self._build(summary, icon)
+
+    # ------------------------------------------------------------------
+    # Form
+    # ------------------------------------------------------------------
+    def _secondary(self, widget) -> str:
+        from .main_panel import _secondary_text
+        return _secondary_text(widget)
+
+    def _build(self, summary, icon):
+        from .main_panel import _qgis_icon
+        content = QWidget()
+        box = QVBoxLayout(content)
+        box.setContentsMargins(8, 8, 8, 8)
+        box.setSpacing(8)
+
+        head = QHBoxLayout()
+        head.setSpacing(6)
+        picture = QLabel()
+        picture.setPixmap(icon.pixmap(22, 22))
+        picture.setFixedSize(22, 22)
+        head.addWidget(picture, 0, Qt.AlignmentFlag.AlignTop)
+        text = QVBoxLayout()
+        text.setSpacing(1)
+        name = QLabel(self.title)
+        font = name.font()
+        font.setBold(True)
+        font.setPointSizeF(font.pointSizeF() + 1.0)
+        name.setFont(font)
+        text.addWidget(name)
+        line = QLabel(summary)
+        line.setWordWrap(True)
+        line.setStyleSheet(self._secondary(line))
+        line.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        text.addWidget(line)
+        head.addLayout(text, 1)
+        self.help_button = QToolButton()
+        self.help_button.setIcon(_qgis_icon("mActionHelpContents.svg",
+                                            QStyle.StandardPixmap.SP_MessageBoxInformation))
+        self.help_button.setAutoRaise(True)
+        self.help_button.setCheckable(True)
+        self.help_button.setToolTip("Show or hide the description of the tool")
+        head.addWidget(self.help_button, 0, Qt.AlignmentFlag.AlignTop)
+        box.addLayout(head)
+
+        self.help_text = QTextBrowser()
+        self.help_text.setOpenExternalLinks(True)
+        self.help_text.setHtml(self.algorithm.shortHelpString())
+        self.help_text.setMinimumHeight(220)
+        self.help_text.setVisible(False)
+        self.help_button.toggled.connect(self.help_text.setVisible)
+        box.addWidget(self.help_text)
+
+        widget_context = QgsProcessingParameterWidgetContext()
+        widget_context.setProject(QgsProject.instance())
+        try:
+            widget_context.setMapCanvas(self.iface.mapCanvas())
+            widget_context.setMessageBar(self.iface.messageBar())
+            widget_context.setBrowserModel(self.iface.browserModel())
+        except Exception:
+            _LOG.debug("Ignored non-fatal error", exc_info=True)
+
+        main_group = QGroupBox("Parameters")
+        main_layout = QVBoxLayout(main_group)
+        advanced_group = QgsCollapsibleGroupBox("Advanced parameters")
+        advanced_group.setCollapsed(True)
+        advanced_layout = QVBoxLayout(advanced_group)
+        has_advanced = False
+        context = self._generator.processingContext()
+        for definition in self.algorithm.parameterDefinitions():
+            if definition.flags() & _FLAG_HIDDEN:
+                continue
+            if (isinstance(definition, QgsProcessingParameterFile)
+                    and ".las" in (definition.fileFilter() or "").lower()):
+                # A point cloud: one row with the loaded layers and a browse button.
+                chooser = PointCloudInput(definition.fileFilter())
+                layout = advanced_layout if definition.flags() & _FLAG_ADVANCED else main_layout
+                title = QLabel(definition.description())
+                title.setWordWrap(True)
+                layout.addWidget(title)
+                layout.addWidget(chooser)
+                chooser.changed.connect(self._prefill_outputs)
+                self.inputs[definition.name()] = chooser
+                continue
+            wrapper = QgsGui.processingGuiRegistry().createParameterWidgetWrapper(
+                definition, _WIDGET_STANDARD)
+            if wrapper is None:
+                raise RuntimeError(
+                    f"QGIS has no widget for the parameter '{definition.name()}' "
+                    f"({definition.type()}) of {self.algorithm_id}.")
+            wrapper.setWidgetContext(widget_context)
+            wrapper.registerProcessingContextGenerator(self._generator)
+            widget = wrapper.createWrappedWidget(context)
+            label = wrapper.createWrappedLabel()
+            advanced = bool(definition.flags() & _FLAG_ADVANCED)
+            layout = advanced_layout if advanced else main_layout
+            has_advanced = has_advanced or advanced
+            if label is not None:
+                if isinstance(label, QLabel):
+                    label.setWordWrap(True)
+                layout.addWidget(label)
+            if widget is not None:
+                widget.setToolTip(definition.toolTip() if hasattr(definition, "toolTip") else "")
+                layout.addWidget(widget)
+            self.wrappers[definition.name()] = wrapper
+        every = list(self.wrappers.values())
+        for wrapper in every:
+            wrapper.postInitialize(every)
+        box.addWidget(main_group)
+        if has_advanced:
+            box.addWidget(advanced_group)
+        box.addStretch(1)
+        # A long list entry or checkbox text must not widen the panel
+        # beyond the dock (the right part would be cut off).
+        for combo in content.findChildren(QComboBox):
+            combo.setSizeAdjustPolicy(
+                QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            combo.setMinimumContentsLength(8)
+            combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        for check in content.findChildren(QCheckBox):
+            check.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+            if not check.toolTip():
+                check.setToolTip(check.text())
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setWidget(content)
+
+        foot = QFrame()
+        foot.setFrameShape(QFrame.Shape.StyledPanel)
+        bottom = QVBoxLayout(foot)
+        bottom.setContentsMargins(8, 6, 8, 8)
+        bottom.setSpacing(4)
+        self.status = QLabel("Ready")
+        self.status.setWordWrap(True)
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
+        self.status.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.status.setStyleSheet(self._secondary(self.status))
+        bottom.addWidget(self.status)
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 100)
+        self.progress.hide()
+        bottom.addWidget(self.progress)
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        self.cancel_button = QPushButton("Cancel")
+        self.cancel_button.setEnabled(False)
+        self.cancel_button.clicked.connect(self._cancel)
+        row.addWidget(self.cancel_button)
+        row.addStretch(1)
+        self.log_button = QToolButton()
+        self.log_button.setText("Log")
+        self.log_button.setCheckable(True)
+        self.log_button.setAutoRaise(True)
+        self.log_button.setToolTip("Show or hide the messages of the run")
+        row.addWidget(self.log_button)
+        self.folder_button = QToolButton()
+        self.folder_button.setIcon(_qgis_icon("mActionFileOpen.svg",
+                                              QStyle.StandardPixmap.SP_DirOpenIcon))
+        self.folder_button.setAutoRaise(True)
+        self.folder_button.setToolTip("Open the output folder")
+        self.folder_button.setEnabled(False)
+        self.folder_button.clicked.connect(self._open_folder)
+        row.addWidget(self.folder_button)
+        self.run_button = QPushButton(
+            _qgis_icon("mActionStart.svg", QStyle.StandardPixmap.SP_MediaPlay), "Run")
+        self.run_button.setDefault(True)
+        self.run_button.clicked.connect(self._run)
+        row.addWidget(self.run_button)
+        bottom.addLayout(row)
+        self.log = QPlainTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setPlaceholderText("The messages of the run appear here.")
+        self.log.setMinimumHeight(130)
+        self.log.setMaximumHeight(260)
+        self.log.setVisible(False)
+        self.log_button.toggled.connect(self.log.setVisible)
+        bottom.addWidget(self.log)
+
+        frame = QWidget()
+        stack = QVBoxLayout(frame)
+        stack.setContentsMargins(0, 0, 0, 0)
+        stack.setSpacing(0)
+        stack.addWidget(scroll, 1)
+        stack.addWidget(foot)
+        self.setWidget(frame)
+        self.setMinimumWidth(360)
+
+    # ------------------------------------------------------------------
+    # Run
+    # ------------------------------------------------------------------
+    def _set_status(self, text, colour=None):
+        self.status.setText(text)
+        self.status.setStyleSheet(f"color: {colour};" if colour else self._secondary(self.status))
+
+    def parameter_values(self) -> dict:
+        """What the form holds, as the algorithm's parameter dictionary."""
+        values = {name: chooser.path() for name, chooser in self.inputs.items()}
+        for name, wrapper in self.wrappers.items():
+            value = wrapper.parameterValue()
+            if isinstance(value, QgsProcessingOutputLayerDefinition):
+                value = value.sink.staticValue() or value
+            values[name] = value
+        return values
+
+    def parameter_names(self) -> list:
+        return list(self.inputs) + list(self.wrappers)
+
+    def set_value(self, name: str, value) -> None:
+        """Fill the field of parameter ``name`` (tests, scripts)."""
+        if name in self.inputs:
+            self.inputs[name].set_path(value)
+        else:
+            self.wrappers[name].setParameterValue(value, self._generator.processingContext())
+
+    def _propose_outputs(self, values: dict) -> list:
+        """Fill empty destinations next to the input file. Returns the
+        messages to show (which path was chosen)."""
+        notes = []
+        for name, (source, pattern) in DEFAULT_OUTPUTS.get(self.algorithm_id, {}).items():
+            definition = self.algorithm.parameterDefinition(name)
+            if not isinstance(definition, (QgsProcessingParameterFileDestination,
+                                           QgsProcessingParameterFolderDestination)):
+                continue
+            current = values.get(name)
+            text = "" if current is None else str(current).strip()
+            # A value the panel proposed itself is not the user's choice: it
+            # is proposed again (for the current input, and never over a file
+            # that exists).
+            if text and text != "TEMPORARY_OUTPUT" and text != self._proposed.get(name):
+                continue
+            origin = _strip_file(values.get(source))
+            if not origin:
+                continue
+            origin = Path(origin)
+            stem = origin.name
+            for ending in (".copc.laz", ".laz", ".las"):
+                if stem.lower().endswith(ending):
+                    stem = stem[: -len(ending)]
+                    break
+            if ".qgis-view" in stem:
+                stem = stem.split(".")[0]
+            target = origin.parent / pattern.format(stem=stem)
+            number = 2
+            while target.exists() and isinstance(definition, QgsProcessingParameterFileDestination):
+                # Never replace a file the user did not name.
+                target = origin.parent / pattern.format(stem=f"{stem}_{number}")
+                number += 1
+            values[name] = str(target)
+            self._proposed[name] = str(target)
+            if str(target) == text:
+                continue
+            try:
+                self.set_value(name, str(target))
+            except Exception:
+                _LOG.debug("Ignored non-fatal error", exc_info=True)
+            notes.append(f"Output not set: using {target}")
+        return notes
+
+    def _prefill_outputs(self):
+        if self._task is None:
+            try:
+                self._propose_outputs(self.parameter_values())
+            except Exception:
+                _LOG.debug("Ignored non-fatal error", exc_info=True)
+
+    def _run(self):
+        if self._task is not None:
+            return
+        values = self.parameter_values()
+        notes = self._propose_outputs(values)
+        algorithm = self.algorithm.create()
+        context = QgsProcessingContext()
+        context.setProject(QgsProject.instance())
+        try:
+            from processing.tools import dataobjects
+            context = dataobjects.createContext()
+        except Exception:
+            _LOG.debug("Ignored non-fatal error", exc_info=True)
+        ok, message = algorithm.checkParameterValues(values, context)
+        if not ok:
+            self._set_status(self._parameter_problem(algorithm, values, context, message),
+                             "#c62828")
+            return
+        feedback = _Feedback()
+        feedback.message.connect(self._on_message)
+        feedback.progressChanged.connect(lambda value: self.progress.setValue(int(value)))
+        self._context, self._feedback, self._parameters = context, feedback, values
+        self._algorithm_run = algorithm
+        self._warnings = []
+        self._errors = []
+        self._output_folder = ""
+        for name, value in values.items():
+            definition = algorithm.parameterDefinition(name)
+            if isinstance(definition, QgsProcessingParameterFolderDestination) and value:
+                self._output_folder = str(value)
+            elif isinstance(definition, QgsProcessingParameterFileDestination) and value:
+                self._output_folder = os.path.dirname(str(value))
+        self.log.clear()
+        for note in notes:
+            self._append("info", note)
+        self.progress.setValue(0)
+        self.progress.show()
+        self.run_button.setEnabled(False)
+        self.cancel_button.setEnabled(True)
+        self._set_status("Running...")
+        self._started = time.monotonic()
+        task = QgsProcessingAlgRunnerTask(algorithm, values, context, feedback)
+        task.executed.connect(self._on_executed)
+        _Run(task, context, feedback, algorithm)
+        self._task = task
+        QgsApplication.taskManager().addTask(task)
+
+    @staticmethod
+    def _parameter_problem(algorithm, values, context, message) -> str:
+        """Which field is empty or wrong, in the words of the form."""
+        for definition in algorithm.parameterDefinitions():
+            if definition.checkValueIsAcceptable(values.get(definition.name()), context):
+                continue
+            value = values.get(definition.name())
+            label = definition.description()
+            if value in (None, "") or str(value).strip() == "":
+                return f"Fill in '{label}'."
+            return f"'{label}': this value cannot be used ({value})."
+        return message or "A parameter is missing or wrong."
+
+    def _result_summary(self, results) -> str:
+        """The numbers the algorithm returns, in the words of its outputs."""
+        from qgis.core import QgsProcessingOutputNumber
+        parts = []
+        for output in self.algorithm.outputDefinitions():
+            if not isinstance(output, QgsProcessingOutputNumber):
+                continue
+            value = (results or {}).get(output.name())
+            if isinstance(value, (int, float)):
+                parts.append(f"{output.description()}: {int(value):,}")
+        return ". ".join(parts) + ("." if parts else "")
+
+    def _cancel(self):
+        if self._feedback is not None:
+            self._append("info", "Cancel requested...")
+            self._feedback.cancel()
+        if self._task is not None:
+            try:
+                self._task.cancel()
+            except Exception:
+                _LOG.debug("Ignored non-fatal error", exc_info=True)
+
+    def _append(self, kind, text):
+        if kind == "warning":
+            self.log.appendHtml(f"<span style='color:#b26a00;'>Warning: "
+                                f"{html.escape(text)}</span>")
+        elif kind == "error":
+            self.log.appendHtml(f"<span style='color:#c62828;'>{html.escape(text)}</span>")
+        else:
+            self.log.appendPlainText(text)
+
+    def _on_message(self, kind, text):
+        self._append(kind, text)
+        if kind == "warning":
+            self._warnings.append(text)
+        elif kind == "error":
+            self._errors.append(text)
+        if self._task is None or kind == "console":
+            return
+        line = next((part.strip() for part in reversed(text.splitlines()) if part.strip()), "")
+        if line:
+            self._set_status(line if len(line) <= 140 else line[:137] + "...")
+
+    def _on_executed(self, successful, results):
+        algorithm, context, feedback = self._algorithm_run, self._context, self._feedback
+        parameters = self._parameters
+        self._task = None
+        self.run_button.setEnabled(True)
+        self.cancel_button.setEnabled(False)
+        self.progress.hide()
+        self.folder_button.setEnabled(bool(self._output_folder)
+                                      and os.path.isdir(self._output_folder))
+        seconds = int(round(time.monotonic() - self._started))
+        if not successful:
+            cancelled = feedback is not None and feedback.isCanceled()
+            reason = next((line.strip() for error in self._errors
+                           for line in error.splitlines() if line.strip()), "")
+            if len(reason) > 220:
+                reason = reason[:217] + "..."
+            text = "Cancelled." if cancelled else (reason or "The run failed: see the log.")
+            self._set_status(text, None if cancelled else "#c62828")
+            if not cancelled:
+                self.log_button.setChecked(True)
+                self.iface.messageBar().pushMessage(
+                    self.title, reason or "The run failed. The reason is in the log "
+                                          "of the panel.",
+                    level=Qgis.MessageLevel.Critical, duration=0)
+            return
+        summary = self._result_summary(results)
+        self._errors = []
+        try:
+            from processing.gui.Postprocessing import handleAlgorithmResults
+            loaded = handleAlgorithmResults(algorithm, context, feedback, parameters=parameters)
+        except Exception as exc:
+            _LOG.exception("Loading the results failed")
+            loaded = False
+            self._errors.append(str(exc))
+        if loaded is False or self._errors:
+            reason = self._errors[0] if self._errors else "see the QGIS log"
+            text = ("The result was written, but a layer could not be loaded into the "
+                    f"project: {reason}")
+            self._append("warning", text)
+            self._warnings.append(text)
+        if self._warnings:
+            count = len(self._warnings)
+            self._set_status(f"Finished in {seconds} s with {count} warning(s): read the "
+                             f"log. {summary}".strip(), "#b26a00")
+            self.log_button.setChecked(True)
+            self.iface.messageBar().pushMessage(
+                self.title, f"Finished with {count} warning(s). First: {self._warnings[0]}",
+                level=Qgis.MessageLevel.Warning, duration=0)
+        else:
+            self._set_status(f"Finished in {seconds} s. {summary}".strip(), "#2e7d32")
+            self.iface.messageBar().pushMessage(
+                self.title, "Finished.", level=Qgis.MessageLevel.Success, duration=6)
+
+    def _open_folder(self):
+        if self._output_folder and os.path.isdir(self._output_folder):
+            QDesktopServices.openUrl(QUrl.fromLocalFile(self._output_folder))
+
+    # ------------------------------------------------------------------
+    def shutdown(self):
+        """Stop a running task (the plugin is being unloaded)."""
+        self._cancel()
+        if self._feedback is not None:
+            try:
+                self._feedback.message.disconnect(self._on_message)
+            except (TypeError, RuntimeError):
+                _LOG.debug("Ignored non-fatal error", exc_info=True)
+        if self._task is not None:
+            try:
+                self._task.executed.disconnect(self._on_executed)
+            except (TypeError, RuntimeError):
+                _LOG.debug("Ignored non-fatal error", exc_info=True)
+        self._task = None

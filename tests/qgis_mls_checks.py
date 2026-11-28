@@ -476,7 +476,7 @@ class MlsChecks(unittest.TestCase):
             panel = panel_module.ClassifierDockWidget(None)
             try:
                 # 1.2 saved the model id; it selects the Mobile mapping classifier.
-                self.assertEqual(panel.model_combo.currentData(), 'mobile_mapping')
+                self.assertEqual(panel.classifier_id, 'mobile_mapping')
                 self.assertEqual(panel._current_spec(), MLS)
                 self.assertFalse(panel.model_gate_ok)
                 self.assertFalse(panel.mms_codes_row.isHidden())
@@ -507,15 +507,15 @@ class MlsChecks(unittest.TestCase):
                 saved = json.loads(settings[f'{config.SETTINGS_PREFIX}/output_codes/{MLS.id}'])
                 self.assertEqual(saved['5'], 255)
                 self.assertEqual(saved['6'], 17)
-                panel.model_combo.setCurrentIndex(0)
+                panel.set_classifier('airborne')
                 self.assertTrue(panel.mms_codes_row.isHidden())
-                panel.model_combo.setCurrentIndex(1)
+                panel.set_classifier('mobile_mapping')
                 self.assertEqual(panel._output_codes_by_model[MLS.id][5], 255)
             finally:
                 panel.close()
             restored = panel_module.ClassifierDockWidget(None)
             try:
-                self.assertEqual(restored.model_combo.currentData(), 'mobile_mapping')
+                self.assertEqual(restored.classifier_id, 'mobile_mapping')
                 self.assertEqual(settings[f'{config.SETTINGS_PREFIX}/classifier_id'], 'mobile_mapping')
                 self.assertEqual(restored._output_codes_by_model[MLS.id][5], 255)
                 dialog = dialog_module.ClassMappingDialog(MLS, restored._output_codes_by_model[MLS.id])

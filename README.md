@@ -25,6 +25,11 @@ the author's live Cohort (see *Classifiers reserved for the Cohort* below):
 - **Power lines classifier** (1.3.4): the power line corridor model is not
   distributed with the plugin. The entry shows where access is granted.
 
+Since 1.3.5 each classifier has its own toolbar button, and two tools work on
+the classified result: **Building footprints** (wall footprint, roof outline
+and a review worklist from an airborne point cloud) and **Class from
+polygons** (water or any other class from a polygon layer). See [Tools](#tools).
+
 ### Classifiers reserved for the Cohort
 
 Since 1.3.4 the Railway and Power lines classifiers are reserved for the
@@ -71,6 +76,7 @@ viewing copy when loading the result.
 - [Installation](#installation)
 - [Quick start](#quick-start)
 - [Usage](#usage)
+- [Tools](#tools)
 - [Hardware and platform support](#hardware-and-platform-support)
 - [Classification output](#classification-output)
 - [Coordinate units](#coordinate-units)
@@ -87,11 +93,17 @@ viewing copy when loading the result.
 
 ## Features
 
-- **One interface for every classifier.** Pick Airborne or Mobile mapping in
-  the dock or with the `CLASSIFIER` parameter in Processing. If the selected
-  classifier cannot run on the computer, the dock says why; the Airborne
-  classifier then runs its SegFormer 3D engine and says so. Railway and Power
-  lines are listed too and show where access is granted.
+- **One toolbar button per classifier.** Click Airborne or Mobile mapping in
+  the plugin toolbar (or use the `CLASSIFIER` parameter in Processing): the
+  panel opens on that classifier. If it cannot run on the computer, the panel
+  says why; the Airborne classifier then runs its SegFormer 3D engine and says
+  so. The Railway and Power lines buttons carry a padlock and show where
+  access is granted.
+- **Building footprints.** Wall footprint, roof outline and an ordered review
+  worklist from an airborne point cloud. A file that is not classified is
+  classified first. See [Tools](#building-footprints).
+- **Class from polygons.** Gives a class (water, for example) to the points
+  inside the polygons of a vector layer. See [Tools](#class-from-polygons).
 - **Your class codes for mobile mapping (and railway).** Each class gets the
   code you choose (0 to 255), saved per classifier, or merged with another
   class by giving both the same code. The editor shows the ASPRS meaning of
@@ -175,14 +187,15 @@ never switches from GPU to CPU by itself.
 
 ## Quick start
 
-1. Click the plugin's toolbar icon (or *Plugins > LiDAR AI Classifier*).
+1. In the plugin toolbar (or *Plugins > LiDAR AI Classifier*), click the
+   button of the classifier for the acquisition: **Airborne** for aerial
+   LiDAR, **Mobile mapping** for street mobile mapping (vehicle, backpack)
+   data. **Railway** and **Power lines** show an access notice instead (see
+   *Classifiers reserved for the Cohort*).
 2. Drag `.las` / `.laz` / `.copc.laz` files into the input list, or pick point
    cloud layers already loaded in the project.
-3. Choose the classifier for the acquisition: **Airborne** for aerial LiDAR,
-   **Mobile mapping** for street mobile mapping (vehicle, backpack) data. For
-   mobile mapping, *Class codes: Edit output codes...* sets the code of each
-   class. **Railway** and **Power lines** show an access notice instead (see
-   *Classifiers reserved for the Cohort*).
+3. For mobile mapping, *Class codes: Edit output codes...* sets the code of
+   each class.
 4. Choose an output folder (it defaults to the folder of the first file).
 5. Click **Run classification**.
 
@@ -196,7 +209,9 @@ time and an *Open folder* button.
 
 ### Dock panel
 
-- **Classifier strip** (top): the classifier selector, its status (ready,
+- **Classifier strip** (top): the name of the classifier chosen with the
+  toolbar button (click another button to change it; the buttons are inactive
+  for that while a classification runs), its status (ready,
   weights download on first run, needs an NVIDIA GPU, LitePT dependencies
   missing, or the engine in use when the Airborne classifier runs SegFormer 3D),
   the compute device, and a folder icon to import a weights file on offline
@@ -270,6 +285,131 @@ Mobile Mapping, `3` LitePT-L Railway) and runs exactly that model; since 1.3.4,
 `3` stops with the access notice. It is
 hidden from the Toolbox but still runs from saved models, Python and
 `qgis_process`, and a saved model step keeps its model when edited.
+
+---
+
+## Tools
+
+Since 1.3.5 the toolbar has two tools next to the classifiers. Each opens a
+panel, and each is also a Processing algorithm (Toolbox, Graphical Modeler,
+batch mode, `qgis_process`) with the same parameters, because the panel is
+built from the algorithm. Neither tool needs PyTorch or a GPU.
+
+### Class from polygons
+
+`aeriallidar:classfrompolygons` writes a copy of a LAS / LAZ file in which the
+points inside the polygons of a vector layer have the class you choose: water
+(9) from a hydrography layer, buildings (6) from footprints, or the classes of
+a land-cover layer read from one of its fields.
+
+| Parameter | Meaning |
+|---|---|
+| `INPUT` | The LAS / LAZ file. In the panel, one row lists the point clouds loaded in the project and the files browsed for; the button next to it opens a file, and a file can be dropped on the row. |
+| `POLYGONS` | The polygon layer. Tick *Selected features only* to use the selection. |
+| `TARGET_CLASS` | The class to give (0 to 255; 9 by default). |
+| `CLASS_FIELD` | Optional: a field holding the class of each polygon. Polygons with an empty value change nothing. |
+| `SOURCE_CLASSES` | The classes that may change, for example `2` or `1, 2`. Empty means every class. |
+| `MODE` | Points inside the polygons (default) or outside them. |
+| `BUFFER` | Distance added around every polygon, in the units of the point cloud's CRS. A negative value shrinks them. |
+| `CRS` | Only for a point cloud that has no CRS. |
+| `OUTPUT` | The file to write. The panel proposes `<name>_classes.laz` next to the input. |
+
+How it decides:
+
+- The test is in plan (X, Y), as in LAStools `lasclip`, TerraScan *By polygons*
+  and PDAL `filters.overlay`. Heights are not used. For water, set
+  `SOURCE_CLASSES` to `2` (ground) or `1, 2`: with every class, the points of a
+  bridge or of trees over the water also become water.
+- A point exactly on an edge is inside. Holes are respected, so an island drawn
+  as a hole in a lake keeps its classes.
+- Where polygons with different classes overlap, a point takes the class of
+  the first of them in the layer order. The log lists such overlaps.
+- Polygons in another CRS are reprojected to the CRS of the point cloud; the
+  points are never moved. A point cloud without a CRS is refused unless you
+  give its CRS.
+- Invalid polygons are repaired and reported.
+
+What is guaranteed: the output has exactly the points of the input, in the
+same order, with every field unchanged except the class of the selected
+points. It is written under a temporary name and published only when complete.
+The input is never modified, and the output cannot be the input. A class above
+31 needs a LAS 1.4 file (point format 6 or later); the tool says so instead of
+truncating the value.
+
+Speed: the file is read and written once, in blocks, and most points need no
+geometric test (a grid over the polygons says at once which cells are entirely
+inside or outside one). On a 25.9 million point LAZ tile with 676 polygons the
+run takes about 7 s, of which 4.3 s is reading and writing the LAZ file
+itself.
+
+The log gives the number of points inside the polygons and the number that
+changed class, by former class. A run in which no point changed ends with a
+warning: it usually means the polygons do not cover the file.
+
+### Building footprints
+
+`aeriallidar:buildingfootprints` vectorises buildings from an airborne point
+cloud. The result is a **draft for expert review with an ordered worklist**,
+not a finished product.
+
+It writes one GeoPackage, `<name>_delivery.gpkg`, in the CRS of the point
+cloud:
+
+| Layer | Content |
+|---|---|
+| `wall_footprint` | The estimated facade line: the main product. |
+| `roof_outline` | The roof edge, eaves included. |
+| `rejected_groups` | Building points that gave no building, each with its reason. |
+| `review_queue` | One row per task, in the order to review them. |
+
+Objects with `review = 1` are drawn in orange; `review_why` and `review_hint`
+say why and what to check. The other objects have **no automatic flag; they are
+not verified**.
+
+| Parameter | Meaning |
+|---|---|
+| `INPUT` | The LAS / LAZ file (airborne). |
+| `CLASSIFICATION` | *Automatic* uses the classes of the file and classifies it first with the Airborne classifier only when it has none (every point in class 0 or 1). *Use the classes of the file* never classifies. *Classify first* always does: choose it for a file with partial classes (ground only, for example). |
+| `OUTPUT` | The output folder. The panel proposes `<name>_footprints` next to the input. |
+| `AUDIT` | Checks that no building points were left without output and adds what it finds to the worklist as possible misses (on by default). |
+| `WORKERS` | Worker processes. 0 (default) chooses from the free memory: one per 5 GB, at most 8. The result does not depend on it. |
+| `CORE`, `CRS`, `CRS_OVERRIDE`, `PARAMS`, `SHAPEFILES` | Advanced: the core extent of a mosaic tile (in any CRS; it is brought into the CRS of the point cloud), the CRS of a file that has none, parameter overrides of the extraction, and Shapefile copies of the two building layers. |
+
+Things to know before relying on the result:
+
+- **The classification decides the result.** The tool reads the ASPRS standard
+  codes: it outlines the points of the building class (6) and uses the ground
+  class (2) for heights. A roof classified as something else is not extracted, and
+  a bridge deck in the building class becomes a footprint. The tool cannot
+  correct the classification.
+- **What was checked.** The method was checked against official building
+  registries on a limited number of areas. Your data may behave differently.
+  On one airborne tile, the footprints obtained from the plugin's own
+  classification were compared with those from the classification delivered
+  with the data; the figures are in the release notes of 1.3.5.
+- **The file must be in a projected CRS in metres.** The CRS is read from the
+  file; nothing is reprojected. A CRS that contradicts the file is refused.
+- **One file per run.** For a tile of a mosaic, give the tile with about 30 m
+  of neighbouring points and set `CORE` to the tile without that margin, so a
+  building on a tile edge is exported once.
+- **Time and memory.** A dense 1 km tile takes minutes to more than an hour.
+  Each worker can use several GB. On the tile measured for 1.3.5 (25.9 million
+  points, 650 buildings) the whole run takes 81 s with 8 workers, and 12 or 16
+  workers bring nothing more, which is why the automatic choice stops at 8.
+- Terraced houses under one roof come out as one block. Structures lower than
+  1 m are listed, not outlined.
+- The tool needs Python 3.10 or later in QGIS.
+
+### The tools' own Python environment
+
+The tools run in a small Python environment of their own, in the plugin's
+per-user folder next to the classifiers' one (`~/.qgis_aerial_lidar_classifier`,
+folder `tools_py<version>`). It is created by the first run of a tool, with the
+installer the classifiers' Setup uses (prebuilt wheels only, QGIS's proxy
+settings, no admin rights). *Class from polygons* needs about 100 MB there;
+*Building footprints* adds its own packages (about 400 MB more). The
+classifiers' environment is not touched, and nothing of the tools is loaded
+into QGIS itself.
 
 ---
 
@@ -831,6 +971,13 @@ The LitePT-L Airborne, Mobile Mapping and Railway model weights are
 Service, Natural Resources Canada, as part of the
 [TreeAIBox](https://github.com/NRCan/TreeAIBox) project. Crown Copyright,
 Government of Canada.
+
+**Tools.** The Building footprints tool relies on
+[Shapely](https://shapely.readthedocs.io), [GeoPandas](https://geopandas.org),
+[Numba](https://numba.pydata.org), [scikit-image](https://scikit-image.org),
+[NetworkX](https://networkx.org), [pyproj](https://pyproj4.github.io/pyproj/)
+and [pyogrio](https://pyogrio.readthedocs.io). The Class from polygons tool
+uses Shapely (GEOS) for the point-in-polygon tests.
 
 **Dependencies.** [PyTorch](https://pytorch.org), [laspy](https://github.com/laspy/laspy),
 [spconv](https://github.com/traveller59/spconv), [uv](https://github.com/astral-sh/uv),

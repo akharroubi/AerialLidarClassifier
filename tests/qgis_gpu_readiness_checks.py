@@ -308,7 +308,7 @@ class GpuReadiness(unittest.TestCase):
             try:
                 # GPU off: the Airborne classifier runs its CPU engine and
                 # names the one-click way back to LitePT-L.
-                self.assertEqual(panel.model_combo.currentData(), "airborne")
+                self.assertEqual(panel.classifier_id, "airborne")
                 self.assertEqual(panel._current_spec(), registry.SEGFORMER3D_URBANFILTERING)
                 self.assertTrue(panel.model_gate_ok)
                 self.assertIn("SegFormer 3D engine (30 cm)", panel.model_label.text())
@@ -325,7 +325,7 @@ class GpuReadiness(unittest.TestCase):
                 self.assertEqual(panel._current_spec(), registry.LITEPT_L_DALES)
                 self.assertEqual(panel.engine_note, "")
                 self.assertNotIn("engine", panel.model_label.text())
-                self.assertEqual(panel.model_combo.currentData(), "airborne")
+                self.assertEqual(panel.classifier_id, "airborne")
             finally:
                 panel.close()
 
@@ -346,7 +346,7 @@ class GpuReadiness(unittest.TestCase):
                 self.assertIn("PyTorch is CPU-only", panel.engine_note)
                 self.assertIn("GPU installation", panel.engine_note)
                 self.assertIn("SegFormer 3D engine", panel.model_label.text())
-                self.assertEqual(panel.model_combo.currentData(), "airborne")
+                self.assertEqual(panel.classifier_id, "airborne")
                 self.assertTrue(panel.run_btn.isEnabled() or "Add LAS" in panel.run_btn.toolTip())
             finally:
                 panel.close()
@@ -511,7 +511,7 @@ class GpuReadiness(unittest.TestCase):
                 self.assertIn(advice, panel.model_gate_message)
                 self.assertNotIn("Tick 'Use GPU'", panel.model_gate_message)
                 # The mobile mapping classifier is kept, never swapped for airborne.
-                self.assertEqual(panel.model_combo.currentData(), "mobile_mapping")
+                self.assertEqual(panel.classifier_id, "mobile_mapping")
                 self.assertFalse(panel.run_btn.isEnabled())
 
     def test_closing_the_dock_during_a_run_lets_the_reopened_dock_run(self):
