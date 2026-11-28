@@ -286,13 +286,15 @@ class Classifier:
     # for a classifier whose model is not distributed with the plugin.
     engines: Tuple[ModelSpec, ...] = ()
     # Set when the classifier is not part of the free plugin: one or two
-    # sentences saying where access is granted. The dock shows them with a
-    # button to ``access_url``; Processing refuses the run with them. The
-    # engines (if any) stay declared so their weights, codes and settings
-    # keep their meaning, but nothing runs them.
+    # sentences saying where access is granted. Processing refuses the run
+    # with them and they are the tooltips of the panel. The panel itself
+    # shows a lock screen: ``access_line`` and a button to ``access_url``.
+    # The engines (if any) stay declared so their weights, codes and
+    # settings keep their meaning, but nothing runs them.
     access: str = ""
     access_url: str = COURSE_URL
-    access_button: str = "Join the Cohort"
+    access_button: str = "Enrol to unlock"
+    access_line: str = f"For members of the live Cohort {COURSE_TITLE}"
 
     @property
     def primary(self) -> Optional[ModelSpec]:
@@ -341,7 +343,6 @@ RAILWAY = Classifier(
         "The Railway model is available to the members of the live Cohort "
         f"{COURSE_TITLE}, taught by the plugin author."
     ),
-    access_button="Join the Cohort",
 )
 POWER_LINES = Classifier(
     id="power_lines",
@@ -355,7 +356,6 @@ POWER_LINES = Classifier(
         "The Power lines model is available to the members of the live Cohort "
         f"{COURSE_TITLE}, taught by the plugin author."
     ),
-    access_button="Join the Cohort",
 )
 
 # Processing saves CLASSIFIER as an index: append only.

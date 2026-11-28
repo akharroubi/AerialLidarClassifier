@@ -400,6 +400,8 @@ class ClassifierDockWidget(QDockWidget):
         # ---- Status strip --------------------------------------------------
         root_layout.addWidget(self._build_status_strip())
 
+        strip = root_layout.itemAt(0).widget()
+
         # ---- Local message bar --------------------------------------------
         self.message_bar = QgsMessageBar()
         self.message_bar.setSizePolicy(
@@ -445,7 +447,15 @@ class ClassifierDockWidget(QDockWidget):
         root_layout.addWidget(splitter, 1)
 
         # ---- Sticky footer (progress + run/cancel) -------------------------
-        root_layout.addWidget(self._build_footer())
+        footer = self._build_footer()
+        root_layout.addWidget(footer)
+
+        # ---- Lock screen of a classifier the free plugin does not run:
+        # everything under the classifier's name is greyed out and veiled,
+        # with the padlock and the button to the access page on top.
+        from ..widgets.lock_overlay import LockOverlay
+        self._lockable = (self.message_bar, splitter, footer)
+        self.lock_overlay = LockOverlay(root, below=strip)
 
         self.setWidget(root)
         # Default size: tall enough that every collapsible group title
@@ -499,8 +509,10 @@ class ClassifierDockWidget(QDockWidget):
         row.addWidget(self.import_btn)
         outer.addLayout(row)
 
-        # Row 2: status, device.
-        status_row = QHBoxLayout()
+        # Row 2: status, device. Hidden for a locked classifier.
+        self.status_row = QWidget()
+        status_row = QHBoxLayout(self.status_row)
+        status_row.setContentsMargins(0, 0, 0, 0)
         status_row.setSpacing(6)
         self.model_label = QLabel("")
         self.model_label.setTextFormat(Qt.TextFormat.RichText)
@@ -510,13 +522,7 @@ class ClassifierDockWidget(QDockWidget):
         self.device_label = QLabel("Device: detecting...")
         self.device_label.setStyleSheet(_secondary_text(self.device_label))
         status_row.addWidget(self.device_label)
-        outer.addLayout(status_row)
-
-        # Row 3, only for a classifier the free plugin does not run: where
-        # access is granted, with the button to that page.
-        from ..widgets.access_card import AccessCard
-        self.access_card = AccessCard(parent=strip)
-        outer.addWidget(self.access_card)
+        outer.addWidget(self.status_row)
 
         return strip
 
@@ -1175,30 +1181,36 @@ class ClassifierDockWidget(QDockWidget):
         # The device gate of the selected model depends on the checkbox.
         self._check_model()
 
+    def _show_lock(self, classifier):
+        """Lock screen on for a locked classifier, off for the others."""
+        locked = classifier.locked
+        self.status_row.setVisible(not locked)
+        self.import_btn.setVisible(not locked)
+        for widget in self._lockable:
+            widget.setEnabled(not locked)
+        self.lock_overlay.set_classifier(classifier)
+
     def _check_model(self):
         classifier = self._current_classifier()
         device = self._current_device()
         spec = select_engine(classifier, device, self._model_runs_here)
         self._update_output_codes_button()
-        self.access_card.set_classifier(classifier)
+        self._show_lock(classifier)
         self.import_btn.setEnabled(not classifier.locked)
         if classifier.locked:
-            # Not part of the free plugin: the card says where access is
-            # granted; nothing is downloaded, checked or run.
+            # Not part of the free plugin: the lock screen says where access
+            # is granted; nothing is downloaded, checked or run.
             self.model_ready = False
             self.model_gate_ok = False
             self.engine_note = ""
             self.model_gate_message = classifier.access_message()
             self.import_btn.setToolTip(
-                f"{classifier.display_name}: no weights to import; see the notice below.")
+                f"{classifier.display_name}: no weights to import.")
             self.model_label.setText(
                 f"<span style='color:{_WARN};'>●</span> Members only")
             classes = self._refresh_classifier_tooltips(device)
             self.model_label.setToolTip(
                 f"{html.escape(classifier.access, quote=False)}<hr>{classes}")
-            if self.model_gate_message != getattr(self, "_last_model_gate_message", ""):
-                self._log(f"{classifier.display_name}: {self.model_gate_message}")
-            self._last_model_gate_message = self.model_gate_message
             self._update_run_button()
             return
         manager = ModelManager(spec)
@@ -1608,9 +1620,8 @@ class ClassifierDockWidget(QDockWidget):
         classifier = self._current_classifier()
         if classifier.locked:
             # Before the file and folder advice: nothing runs this classifier.
-            # The full text is in the card at the top and in the log.
             return (f"{classifier.display_name}: members only. "
-                    "Use the Cohort button in the classifier strip above.")
+                    f"Use the {classifier.access_button} button.")
         if not self.files:
             return "Add LAS / LAZ / COPC files to the list above."
         if not self.output_widget.filePath():
