@@ -296,18 +296,21 @@ class AerialLidarClassifierPlugin:
     def _show_access_dialog(self, classifier):
         """The access notice of a members-only classifier, without the panel."""
         from qgis.PyQt.QtWidgets import QDialog, QDialogButtonBox, QVBoxLayout
-        from .widgets.access_card import AccessCard
+        from qgis.PyQt.QtCore import Qt
+        from .widgets.lock_overlay import LockNotice
         dialog = QDialog(self.iface.mainWindow())
         dialog.setWindowTitle(classifier.display_name)
         layout = QVBoxLayout(dialog)
-        card = AccessCard(parent=dialog)
-        card.set_classifier(classifier)
-        layout.addWidget(card)
+        layout.setContentsMargins(24, 20, 24, 16)
+        layout.setSpacing(16)
+        notice = LockNotice(parent=dialog)
+        notice.set_classifier(classifier)
+        layout.addWidget(notice, 0, Qt.AlignmentFlag.AlignHCenter)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         buttons.rejected.connect(dialog.reject)
         buttons.accepted.connect(dialog.accept)
         layout.addWidget(buttons)
-        dialog.setMinimumWidth(420)
+        dialog.setMinimumWidth(360)
         dialog.exec()
 
     # ------------------------------------------------------------------

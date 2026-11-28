@@ -35,8 +35,9 @@ polygons** (water or any other class from a polygon layer). See [Tools](#tools).
 Since 1.3.4 the Railway and Power lines classifiers are reserved for the
 participants of the author's live Cohort,
 [LiDAR Point Clouds Processing in QGIS](https://maven.com/geomatics/qgis3d?utm_source=github&utm_medium=readme&utm_campaign=qgis3d)
-Selecting one of them in the dock shows an access notice with a
-button to the Cohort page and keeps *Run classification* disabled; in
+Their toolbar button opens the panel behind a lock screen: the controls are
+greyed out under a veil, with a padlock and an *Enrol to unlock* button that
+opens the Cohort page; in
 Processing, `CLASSIFIER=2` or `3` (and `MODEL=3` in the 1.0 to 1.2 algorithm)
 stop with the same message. Nothing else changes: the railway weights
 published with release v1.3 stay where they are, saved output codes keep
@@ -190,7 +191,7 @@ never switches from GPU to CPU by itself.
 1. In the plugin toolbar (or *Plugins > LiDAR AI Classifier*), click the
    button of the classifier for the acquisition: **Airborne** for aerial
    LiDAR, **Mobile mapping** for street mobile mapping (vehicle, backpack)
-   data. **Railway** and **Power lines** show an access notice instead (see
+   data. **Railway** and **Power lines** show a lock screen instead (see
    *Classifiers reserved for the Cohort*).
 2. Drag `.las` / `.laz` / `.copc.laz` files into the input list, or pick point
    cloud layers already loaded in the project.

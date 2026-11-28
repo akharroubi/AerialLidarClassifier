@@ -154,7 +154,8 @@ def test_locked_classifiers_point_to_the_course_and_keep_their_models():
         assert "Cohort" in classifier.access and "course" not in classifier.access
         assert "Maven" not in classifier.access and "Maven" not in classifier.access_button
         assert classifier.access_message().endswith(" https://maven.com/geomatics/qgis3d")
-        assert classifier.access_button == "Join the Cohort"
+        assert classifier.access_button == "Enrol to unlock"
+        assert classifier.access_line == "For members of the live Cohort LiDAR Point Clouds Processing in QGIS"
     assert "not distributed with the plugin" in registry.POWER_LINES.description
     assert registry.model_locked(registry.LITEPT_L_RAIL.id)
     for spec in (registry.LITEPT_L_DALES, registry.SEGFORMER3D_URBANFILTERING, registry.LITEPT_L_MLS):

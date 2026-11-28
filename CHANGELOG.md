@@ -11,8 +11,8 @@ and the project follows [Semantic Versioning](https://semver.org/).
   Power lines each have a button (and a menu entry). A click opens the
   classification panel on that classifier; a second click hides it. The
   selector that was at the top of the panel is replaced by the name of the
-  classifier. The Railway and Power lines buttons carry a padlock and show the
-  access notice, as their list entries did. The classifier last used is
+  classifier. The Railway and Power lines buttons carry a padlock and open the
+  lock screen described below. The classifier last used is
   remembered, as before.
 - **Building footprints** tool (`aeriallidar:buildingfootprints`, toolbar
   button and Processing): wall footprint, roof outline, rejected groups and an
@@ -26,10 +26,17 @@ and the project follows [Semantic Versioning](https://semver.org/).
   polygons of a vector layer, with a class per polygon from a field, a filter
   on the classes that may change, a buffer, reprojection of the polygons to
   the point cloud, and a report of what changed.
+- **Lock screen for the Railway and Power lines classifiers.** Their panel
+  no longer lists the controls with an access notice above them: the controls
+  are greyed out under a veil, with a padlock, the classifier's name, one line
+  and an "Enrol to unlock" button that opens the Cohort page. Processing
+  refuses these classifiers with the same text as before.
 - In the tool panels the point cloud is chosen in one row: a list of the point
   clouds loaded in the project and of the files browsed for, a browse button,
   and drag and drop of a file.
-- New toolbar icons, drawn as one set.
+- New toolbar icons, drawn as one set of thin outlines in one colour. They
+  take a light ink on a dark QGIS theme. A locked classifier is dimmed, with
+  a small padlock in its corner.
 - The tools run in their own small Python environment, created at their first
   run. They need neither PyTorch nor a GPU, and they do not touch the
   classifiers' environment.

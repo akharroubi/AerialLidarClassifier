@@ -546,10 +546,13 @@ class RailChecks(unittest.TestCase):
             panel = panel_module.ClassifierDockWidget(None)
             try:
                 self.assertEqual(panel.classifier_id, 'railway')
-                self.assertFalse(panel.access_card.isHidden())
+                self.assertFalse(panel.lock_overlay.isHidden())
                 self.assertEqual(panel.field_edit.text(), 'my_raw_ids')
-                self.assertTrue(panel.field_edit.isEnabled())
+                # Under the lock screen every control is greyed out.
+                self.assertFalse(panel.field_edit.isEnabled())
                 panel.set_classifier('airborne')
+                self.assertTrue(panel.lock_overlay.isHidden())
+                self.assertTrue(panel.field_edit.isEnabled())
                 self.assertEqual(panel.field_edit.text(), 'my_raw_ids')
                 panel._save_settings()
                 self.assertEqual(settings[f'{prefix}/airborne_field_name'], 'my_raw_ids')
@@ -600,7 +603,8 @@ class RailChecks(unittest.TestCase):
                 self.assertEqual(panel._current_spec(), registry.SEGFORMER3D_URBANFILTERING)
                 self.assertTrue(panel.model_gate_ok)
                 self.assertIn('SegFormer 3D engine', panel.model_label.text())
-                self.assertTrue(panel.access_card.isHidden())
+                self.assertTrue(panel.lock_overlay.isHidden())
+                self.assertFalse(panel.status_row.isHidden())
                 # Airborne -> Mobile mapping keeps the user's raw-ID field name
                 # for later (1.2 replaced it by 'classification').
                 panel.set_classifier('mobile_mapping')
@@ -610,31 +614,41 @@ class RailChecks(unittest.TestCase):
                 self.assertEqual(panel.field_edit.text(), 'classification')
                 self.assertFalse(panel.field_edit.isEnabled())
                 self.assertIn('Pole like: 99', panel.mms_codes_btn.toolTip())
-                self.assertTrue(panel.access_card.isHidden())
+                self.assertTrue(panel.lock_overlay.isHidden())
                 self.assertTrue(panel.import_btn.isEnabled())
                 # 1.3.4: Railway is locked. The classifier still names its engine,
-                # but nothing is editable, importable or runnable, and the card
-                # says where access is granted.
-                access_module = module('widgets.access_card')
+                # but nothing is editable, importable or runnable. Since 1.3.5 the
+                # panel shows a lock screen: the controls are greyed out under a
+                # veil, with the padlock, one line and the button to the access page.
+                access_module = module('widgets.lock_overlay')
                 panel.set_classifier('railway')
                 self.assertEqual(panel.classifier_id, 'railway')
                 self.assertEqual(panel._current_spec(), RAIL)
                 self.assertTrue(panel.mms_codes_row.isHidden())
-                self.assertTrue(panel.field_edit.isEnabled())
+                self.assertFalse(panel.field_edit.isEnabled())
                 self.assertEqual(panel.field_edit.text(), 'my_raw_ids')
                 self.assertFalse(panel.model_gate_ok)
                 self.assertEqual(panel.model_gate_message, registry.RAILWAY.access_message())
                 self.assertIn(ACCESS_URL, panel.model_gate_message)
                 self.assertIn('Members only', panel.model_label.text())
-                self.assertFalse(panel.access_card.isHidden())
-                self.assertEqual(panel.access_card.text.text(), 'The Railway model is available to the members of the live Cohort LiDAR Point Clouds Processing in QGIS, taught by the plugin author.')
-                self.assertEqual(panel.access_card.text.text(), registry.RAILWAY.access)
-                self.assertEqual(panel.access_card.button.text(), 'Join the Cohort \u2197')
+                self.assertFalse(panel.lock_overlay.isHidden())
+                self.assertEqual(panel.lock_overlay.title.text(), 'Railway classifier')
+                self.assertEqual(panel.lock_overlay.text.text(), 'For members of the live Cohort LiDAR Point Clouds Processing in QGIS')
+                self.assertEqual(panel.lock_overlay.text.toolTip(), registry.RAILWAY.access)
+                self.assertEqual(registry.RAILWAY.access, 'The Railway model is available to the members of the live Cohort LiDAR Point Clouds Processing in QGIS, taught by the plugin author.')
+                self.assertEqual(panel.lock_overlay.button.text(), 'Enrol to unlock \u2197')
+                # Only the classifier's name stays above the veil; the status row,
+                # the import button and every control under it are off.
+                self.assertTrue(panel.status_row.isHidden())
+                self.assertTrue(panel.import_btn.isHidden())
+                for widget in panel._lockable:
+                    self.assertFalse(widget.isEnabled())
+                self.assertNotIn('model is available', panel.log_text.toPlainText())
                 self.assertFalse(panel.import_btn.isEnabled())
                 self.assertFalse(panel.run_btn.isEnabled())
                 self.assertIn('members only', panel.run_btn.toolTip())
                 with patch.object(access_module.QDesktopServices, 'openUrl', return_value=True) as browser:
-                    panel.access_card.button.click()
+                    panel.lock_overlay.button.click()
                     url = browser.call_args.args[0].toString()
                 self.assertTrue(url.startswith(ACCESS_URL + '?'), url)
                 self.assertIn('utm_content=access_railway', url)
@@ -649,8 +663,9 @@ class RailChecks(unittest.TestCase):
                 self.assertTrue(panel.mms_codes_row.isHidden())
                 self.assertEqual(panel.field_edit.text(), 'my_raw_ids')
                 self.assertFalse(panel.model_gate_ok)
-                self.assertFalse(panel.access_card.isHidden())
-                self.assertTrue(panel.access_card.text.text().startswith('The Power lines model is available to the members'))
+                self.assertFalse(panel.lock_overlay.isHidden())
+                self.assertEqual(panel.lock_overlay.title.text(), 'Power lines classifier')
+                self.assertTrue(panel.lock_overlay.text.toolTip().startswith('The Power lines model is available to the members'))
                 self.assertFalse(panel.run_btn.isEnabled())
                 panel._edit_output_codes()
                 panel._import_model_file()
@@ -693,7 +708,11 @@ class RailChecks(unittest.TestCase):
                 self.assertTrue(panel.mms_codes_row.isHidden())
                 self.assertTrue(panel.field_edit.isEnabled())
                 self.assertEqual(panel.field_edit.text(), 'my_raw_ids')
-                self.assertTrue(panel.access_card.isHidden())
+                self.assertTrue(panel.lock_overlay.isHidden())
+                self.assertFalse(panel.status_row.isHidden())
+                self.assertFalse(panel.import_btn.isHidden())
+                for widget in panel._lockable:
+                    self.assertTrue(widget.isEnabled())
                 self.assertTrue(panel.import_btn.isEnabled())
                 self.assertTrue(panel.model_gate_ok)
                 panel.set_classifier('railway')
