@@ -6,7 +6,7 @@ The plugin contributes:
     They all drive the same classification panel, docked on the right,
     which shows the classifier of the button last clicked,
   - one button per tool (``TOOLS``: building footprints, class from
-    polygons), each with its own panel stacked as a tab on the first,
+    polygons, 3D buildings), each with its own panel stacked as a tab on the first,
   - a Processing provider registered with the QGIS Processing registry,
   - menu actions for opening the documentation, the About dialog and
     for clearing GPU memory.
@@ -47,6 +47,9 @@ TOOLS = (
     ("polygon_class", "Class from polygons", "polygon_class", "aeriallidar:classfrompolygons",
      "Give a class (water, for example) to the points inside the polygons of a "
      "vector layer."),
+    ("buildings3d", "3D buildings (LoD2)", "buildings3d", "aeriallidar:buildings3d",
+     "Reconstruct a 3D model of every building from a classified point cloud and "
+     "building footprints, as CityJSON and GeoPackage."),
 )
 
 

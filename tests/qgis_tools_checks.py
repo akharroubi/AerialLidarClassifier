@@ -197,7 +197,7 @@ class ToolChecks(unittest.TestCase):
     def test_01_provider_lists_the_algorithms(self):
         names = {algorithm.name() for algorithm in PROVIDER.algorithms()}
         self.assertTrue({"classify_point_cloud", "classify_lidar", "classfrompolygons",
-                         "buildingfootprints"} <= names, names)
+                         "buildingfootprints", "buildings3d"} <= names, names)
         # ids of the earlier releases are unchanged (saved models, scripts)
         registry = QgsApplication.processingRegistry()
         for old in ("aeriallidar:classify_point_cloud", "aeriallidar:classify_lidar"):
@@ -493,6 +493,161 @@ class ToolChecks(unittest.TestCase):
                 polygons.feature_class(bad)
 
     # ---- panels ----------------------------------------------------------
+    # ---- 3D buildings ----------------------------------------------------
+    def test_40_roofer_is_pinned_checked_and_unpacked_safely(self):
+        """The program is one published version per system; a file that is not
+        the published one, or an archive with a path leaving its folder, installs
+        nothing."""
+        import zipfile
+        from unittest.mock import patch
+        roofer_config = module("core.roofer_config")
+        program = module("utils.roofer_program")
+        self.assertEqual(program.platform_key("win32", "AMD64"), ("windows", "x86_64"))
+        self.assertEqual(program.platform_key("darwin", "arm64"), ("macos", "arm64"))
+        self.assertEqual(program.platform_key("linux", "aarch64"), ("linux", "arm64"))
+        for key, (name, size, digest) in roofer_config.ASSETS.items():
+            self.assertIn(roofer_config.VERSION, name)
+            self.assertEqual(len(digest), 64)
+            self.assertGreater(size, 5_000_000)
+        with self.assertRaisesRegex(program.RooferUnavailable, "not published for this computer"):
+            program.asset("linux", "aarch64")
+        with self.assertRaisesRegex(program.RooferUnavailable, "not published for this computer"):
+            program.asset("darwin", "x86_64")
+        scratch = self.out / "roofer_unit"
+        scratch.mkdir()
+        evil = scratch / "evil.zip"
+        with zipfile.ZipFile(evil, "w") as archive:
+            archive.writestr("bin/roofer.exe", b"x")
+            archive.writestr("../outside.txt", b"x")
+        with self.assertRaisesRegex(program.RooferUnavailable, "unsafe path"):
+            program.unpack(evil, scratch / "unpacked")
+        self.assertFalse((scratch / "outside.txt").exists())
+        # A download that is not the published file: refused, nothing left behind.
+        root = scratch / "root"
+
+        def fake_download(url, target, report, cancelled):
+            self.assertTrue(url.startswith(roofer_config.RELEASE_URL))
+            Path(target).write_bytes(b"not the release")
+
+        with patch.object(program, "root_dir", return_value=root):
+            self.assertFalse(program.is_installed())
+            with self.assertRaisesRegex(program.RooferUnavailable, "not the published one"):
+                program.ensure(download=fake_download)
+            self.assertFalse(program.is_installed())
+            self.assertEqual([entry.name for entry in root.iterdir()], [])
+
+    def test_41_buildings3d_models_a_roof(self):
+        """A flat roof 6 m above flat ground and its outline: one 3D model of the
+        right height, in CityJSON and GeoPackage; a footprint elsewhere is counted."""
+        footprints = polygon_layer(
+            self.out / "roofs.gpkg",
+            [box_wkt(*self.roof), box_wkt(X0 + 900, Y0, X0 + 920, Y0 + 20)], name="roofs")
+        folder = self.out / "buildings3d"
+        result, feedback = run("aeriallidar:buildings3d", {
+            "INPUT": str(SOURCE), "FOOTPRINTS": footprints, "OUTPUT": str(folder),
+            "LOAD_AS_LAYER": False})
+        text = feedback.text()
+        self.assertEqual(result["MODELLED"], 1, text)
+        self.assertEqual(result["NOT_MODELLED"], 0, text)
+        self.assertIn("1 footprint(s) lie outside the point cloud", text)
+        self.assertIn("roofer 1.0.0", text)
+        city = json.loads(Path(result["CITYJSON"]).read_text(encoding="utf-8"))
+        self.assertEqual(city["type"], "CityJSON")
+        self.assertEqual(city["version"], "2.0")
+        kinds = sorted({city_object["type"] for city_object in city["CityObjects"].values()})
+        self.assertEqual(kinds, ["Building", "BuildingPart"])
+        buildings = QgsVectorLayer(result["BUILDINGS"], "buildings", "ogr")
+        surfaces = QgsVectorLayer(result["SURFACES"], "surfaces", "ogr")
+        self.assertTrue(buildings.isValid() and surfaces.isValid())
+        self.assertEqual(buildings.crs().authid(), "EPSG:32631")
+        self.assertEqual(buildings.featureCount(), 1)
+        feature = next(buildings.getFeatures())
+        self.assertEqual(feature["modelled"], 1)
+        self.assertAlmostEqual(float(feature["height"]), 6.0, delta=0.3)
+        self.assertEqual(feature["roof_type"], "horizontal")
+        truth = QgsGeometry.fromRect(QgsRectangle(*self.roof))
+        outline = feature.geometry()
+        self.assertGreater(outline.intersection(truth).area() / outline.combine(truth).area(), 0.9)
+        for field in ("review", "review_why", "review_hint", "rmse", "volume", "nodata_frac"):
+            self.assertGreaterEqual(buildings.fields().lookupField(field), 0, field)
+        types = {f["type"] for f in surfaces.getFeatures()}
+        self.assertTrue({"RoofSurface", "WallSurface"} <= types, types)
+        roof = [f for f in surfaces.getFeatures() if f["type"] == "RoofSurface"]
+        self.assertAlmostEqual(sum(float(f["area"]) for f in roof), 24.0 * 8.0, delta=12.0)
+        self.assertAlmostEqual(float(roof[0]["z_max"]), 6.0, delta=0.3)
+        record = json.loads((folder / "t_buildings_run.json").read_text(encoding="utf-8"))
+        self.assertEqual(record["modelled"], 1)
+        self.assertIn("roofer 1.0.0", record["roofer"])
+        # Nothing but the three files of the delivery is left in the folder.
+        self.assertEqual(sorted(entry.name for entry in folder.iterdir()),
+                         ["t_buildings.city.json", "t_buildings.gpkg", "t_buildings_run.json"])
+        # While the result is open (its layers in QGIS), Windows cannot replace
+        # it: the tool says so before running anything.
+        if sys.platform == "win32":
+            with self.assertRaisesRegex(QgsProcessingException, "is in use"):
+                run("aeriallidar:buildings3d", {
+                    "INPUT": str(SOURCE), "FOOTPRINTS": footprints, "OUTPUT": str(folder),
+                    "LOAD_AS_LAYER": False})
+        del feature, roof, buildings, surfaces
+        # A second run replaces its own files.
+        again, _feedback = run("aeriallidar:buildings3d", {
+            "INPUT": str(SOURCE), "FOOTPRINTS": footprints, "OUTPUT": str(folder), "LOD": 3,
+            "LOAD_AS_LAYER": False})
+        self.assertEqual(again["MODELLED"], 1)
+        city = json.loads(Path(again["CITYJSON"]).read_text(encoding="utf-8"))
+        lods = {str(geometry.get("lod")) for city_object in city["CityObjects"].values()
+                for geometry in city_object.get("geometry") or []}
+        self.assertTrue({"1.2", "1.3", "2.2"} <= lods, lods)
+
+    def test_42_buildings3d_refusals_write_nothing(self):
+        footprints = polygon_layer(self.out / "roof_only.gpkg", [box_wkt(*self.roof)], name="roof")
+        # 1. Footprints that do not lie on the point cloud.
+        far = polygon_layer(self.out / "far_roofs.gpkg",
+                            [box_wkt(X0 + 900, Y0, X0 + 920, Y0 + 20)], name="far")
+        folder = self.out / "buildings3d_far"
+        with self.assertRaisesRegex(QgsProcessingException, "No footprint lies on the point cloud"):
+            run("aeriallidar:buildings3d", {"INPUT": str(SOURCE), "FOOTPRINTS": far,
+                                            "OUTPUT": str(folder), "LOAD_AS_LAYER": False})
+        self.assertEqual(list(folder.iterdir()), [])
+        # 2. A file without building points.
+        everything = polygon_layer(self.out / "all.gpkg",
+                                   [box_wkt(X0 - 5, Y0 - 5, X0 + 45, Y0 + 45)], name="all")
+        no_buildings = self.out / "no_buildings.laz"
+        run("aeriallidar:classfrompolygons", {
+            "INPUT": str(SOURCE), "POLYGONS": everything, "TARGET_CLASS": 1,
+            "SOURCE_CLASSES": "6", "OUTPUT": str(no_buildings), "LOAD_AS_LAYER": False})
+        folder = self.out / "buildings3d_none"
+        with self.assertRaisesRegex(QgsProcessingException, "no point in class 6"):
+            run("aeriallidar:buildings3d", {"INPUT": str(no_buildings), "FOOTPRINTS": footprints,
+                                            "OUTPUT": str(folder), "LOAD_AS_LAYER": False})
+        self.assertEqual(list(folder.iterdir()), [])
+        # 3. A result file in the folder that this tool did not write.
+        folder = self.out / "buildings3d_foreign"
+        folder.mkdir()
+        (folder / "t_buildings.gpkg").write_bytes(b"mine")
+        with self.assertRaisesRegex(QgsProcessingException, "this tool did not"):
+            run("aeriallidar:buildings3d", {"INPUT": str(SOURCE), "FOOTPRINTS": footprints,
+                                            "OUTPUT": str(folder), "LOAD_AS_LAYER": False})
+        self.assertEqual((folder / "t_buildings.gpkg").read_bytes(), b"mine")
+        # 4. A roofer program that does not exist.
+        with self.assertRaisesRegex(QgsProcessingException, "is not a file"):
+            run("aeriallidar:buildings3d", {
+                "INPUT": str(SOURCE), "FOOTPRINTS": footprints, "ROOFER": str(self.out / "none.exe"),
+                "OUTPUT": str(self.out / "buildings3d_custom"), "LOAD_AS_LAYER": False})
+        # 5. The command line always names every level of detail and the pinned classes.
+        algorithm = module("processing.buildings3d_algorithm")
+        command = algorithm.roofer_command(
+            "roofer", "cloud.laz", "fp.gpkg", "out", ("2.2",), 4,
+            {"complexity": 0.888, "plane_epsilon": 0.3, "plane_min_points": 15,
+             "density_cap": 20.0, "clip_terrain": True, "srs": ""})
+        for expected in ("--no-lod12", "--no-lod13", "--lod22", "--bld-class", "--grnd-class",
+                         "--no-tiling", "--clip-terrain"):
+            self.assertIn(expected, command)
+        self.assertNotIn("--srs", command)
+        self.assertEqual(command[-3:], ["cloud.laz", "fp.gpkg", "out"])
+        self.assertEqual(algorithm.default_jobs(36), 8)
+        self.assertEqual(algorithm.default_jobs(1), 2)
+
     def test_30_tool_panels_build_from_the_algorithms(self):
         from qgis.gui import QgsMapCanvas, QgsMessageBar
         from qgis.PyQt.QtWidgets import QMainWindow
@@ -519,7 +674,8 @@ class ToolChecks(unittest.TestCase):
 
         iface = Interface()
         for algorithm_id, icon in (("aeriallidar:classfrompolygons", "polygon_class"),
-                                   ("aeriallidar:buildingfootprints", "footprints")):
+                                   ("aeriallidar:buildingfootprints", "footprints"),
+                                   ("aeriallidar:buildings3d", "buildings3d")):
             dock = panel_module.ToolDock(iface, algorithm_id, "Title", "Summary",
                                          icons.tool_icon(icon), iface.window)
             names = [d.name() for d in dock.algorithm.parameterDefinitions()]
@@ -555,7 +711,7 @@ class ToolChecks(unittest.TestCase):
             dock.shutdown()
             dock.deleteLater()
         for name in ("airborne", "mobile_mapping", "railway", "power_lines", "footprints",
-                     "polygon_class", "lock"):
+                     "polygon_class", "buildings3d", "lock"):
             self.assertFalse(icons.tool_icon(name).isNull(), name)
         self.assertFalse(icons.tool_icon("railway", locked=True).pixmap(24, 24).isNull())
 
