@@ -559,6 +559,64 @@ class RailChecks(unittest.TestCase):
             finally:
                 panel.close()
 
+    def test_leaving_a_locked_classifier_keeps_the_gpu_engine(self):
+        """1.3.5 greyed the controls out under the lock screen; the panel then
+        read the greyed 'Use GPU' box as 'no GPU' and showed the CPU engine of
+        the Airborne classifier on a computer with an NVIDIA GPU."""
+        panel_module = module('gui.main_panel')
+        readiness = module('utils.backend_readiness')
+        prefix = config.SETTINGS_PREFIX
+        settings = {f'{prefix}/settings_version': 3, f'{prefix}/classifier_id': 'power_lines',
+                    f'{prefix}/use_gpu': True}
+
+        class Settings:
+            def value(self, key, default=None, **kwargs):
+                return settings.get(key, default)
+
+            def setValue(self, key, value):
+                settings[key] = value
+
+        gpu = {'available': True, 'backend': 'cuda', 'name': 'NVIDIA GeForce RTX 3090', 'mem': 24.0}
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(panel_module, 'QgsSettings', Settings))
+            stack.enter_context(patch.object(panel_module, 'get_gpu_info', return_value=gpu))
+            stack.enter_context(patch.object(readiness, 'litept_dependency_status', return_value=(True, '')))
+            stack.enter_context(patch.object(manager_module.ModelManager, 'is_model_available', return_value=True))
+            panel = panel_module.ClassifierDockWidget(None)
+            try:
+                self.assertEqual(panel.classifier_id, 'power_lines')
+                self.assertFalse(panel.lock_overlay.isHidden())
+                self.assertTrue(panel.gpu_check.isChecked())
+                # Greyed out with everything else, but still the user's choice.
+                self.assertFalse(panel.gpu_check.isEnabled())
+                self.assertEqual(panel._current_device(), 'cuda')
+                for locked_first in ('power_lines', 'railway'):
+                    panel.set_classifier(locked_first)
+                    panel.set_classifier('airborne')
+                    self.assertEqual(panel._current_device(), 'cuda')
+                    self.assertIs(panel._current_spec(), registry.AIRBORNE.primary)
+                    self.assertTrue(panel.model_gate_ok)
+                    self.assertEqual(panel.engine_note, '')
+                    self.assertNotIn('SegFormer', panel.model_label.text())
+                    panel.set_classifier(locked_first)
+                    panel.set_classifier('mobile_mapping')
+                    self.assertIs(panel._current_spec(), MLS)
+                    self.assertTrue(panel.model_gate_ok)
+                # The log stays out of the way until its button is clicked.
+                self.assertTrue(panel.log_panel.isHidden())
+                self.assertFalse(panel.log_btn.isChecked())
+                panel.log_btn.click()
+                self.assertFalse(panel.log_panel.isHidden())
+                panel.log_btn.click()
+                self.assertTrue(panel.log_panel.isHidden())
+                # The choice is saved while a lock screen is up, too.
+                panel.set_classifier('railway')
+                panel.gpu_check.setChecked(False)
+                panel._save_settings()
+                self.assertIs(settings[f'{prefix}/use_gpu'], False)
+            finally:
+                panel.close()
+
     def test_rail_weights_are_published_not_bundled(self):
         self.assertEqual(RAIL.weights_urls, (
             'https://github.com/akharroubi/AerialLidarClassifier/releases/download/v1.3/'

@@ -363,7 +363,7 @@ class ClassifierDockWidget(QDockWidget):
         # Saving that False here would stick across sessions and leave
         # the next launch with GPU silently off even after a successful
         # CUDA install. Preserve the previously stored preference instead.
-        if self.gpu_check.isEnabled():
+        if getattr(self, "gpu_info", {}).get("available"):
             s.setValue(f"{SETTINGS_PREFIX}/use_gpu", self.gpu_check.isChecked())
         s.setValue(f"{SETTINGS_PREFIX}/{ALLOCATOR_SETTING}",
                    str(self.allocator_combo.currentData() or ALLOCATOR_AUTO))
@@ -409,10 +409,11 @@ class ClassifierDockWidget(QDockWidget):
         )
         root_layout.addWidget(self.message_bar)
 
-        # ---- Vertical splitter: parameters on top, log always visible
-        # below. The user can drag the splitter handle to give more or
-        # less room to the running log.
+        # ---- Vertical splitter: parameters on top, the log below. The log
+        # is hidden until the Log button of the footer is clicked (or a run
+        # fails); the user can then drag the handle to give it more room.
         splitter = QSplitter(Qt.Orientation.Vertical)
+        self._splitter = splitter
         splitter.setChildrenCollapsible(False)
         splitter.setHandleWidth(6)
 
@@ -436,14 +437,14 @@ class ClassifierDockWidget(QDockWidget):
         scroll.setWidget(body)
         splitter.addWidget(scroll)
 
-        # Bottom: always-visible log panel
-        log_panel = self._build_log_panel()
-        splitter.addWidget(log_panel)
+        # Bottom: the log, shown on demand
+        self.log_panel = self._build_log_panel()
+        splitter.addWidget(self.log_panel)
+        self.log_panel.setVisible(False)
 
-        # Default split: parameters get ~75% of the splitter, log ~25%.
+        # When shown, parameters keep ~75% of the splitter, the log ~25%.
         splitter.setStretchFactor(0, 3)
         splitter.setStretchFactor(1, 1)
-        splitter.setSizes([640, 90])
         root_layout.addWidget(splitter, 1)
 
         # ---- Sticky footer (progress + run/cancel) -------------------------
@@ -525,6 +526,16 @@ class ClassifierDockWidget(QDockWidget):
         outer.addWidget(self.status_row)
 
         return strip
+
+    def _show_log(self, visible: bool):
+        """Show or hide the log under the parameters (the Log button)."""
+        self.log_panel.setVisible(visible)
+        if visible:
+            total = max(self._splitter.height(), 200)
+            log_height = min(170, total // 3)
+            self._splitter.setSizes([total - log_height, log_height])
+            bar = self.log_text.verticalScrollBar()
+            bar.setValue(bar.maximum())
 
     def _vline(self) -> QFrame:
         line = QFrame()
@@ -908,10 +919,10 @@ class ClassifierDockWidget(QDockWidget):
         self.tile_size_spin.setEnabled(
             on and not self.tile_auto_check.isChecked())
 
-    # ---- Log (always visible) -------------------------------------------
+    # ---- Log (shown with the Log button) -------------------------------
     def _build_log_panel(self) -> QWidget:
-        """Build the always-visible log panel that sits below the
-        parameters splitter pane."""
+        """Build the log panel that sits below the parameters in the
+        splitter. It is hidden until the Log button is clicked."""
         panel = QFrame()
         panel.setFrameShape(QFrame.Shape.StyledPanel)
 
@@ -983,6 +994,15 @@ class ClassifierDockWidget(QDockWidget):
 
         btn_row.addStretch()
 
+        # The messages of the run stay out of the way until asked for.
+        self.log_btn = QToolButton()
+        self.log_btn.setText("Log")
+        self.log_btn.setCheckable(True)
+        self.log_btn.setAutoRaise(True)
+        self.log_btn.setToolTip("Show or hide the messages of the plugin and of the run")
+        self.log_btn.toggled.connect(self._show_log)
+        btn_row.addWidget(self.log_btn)
+
         self.run_btn = QPushButton(
             _qgis_icon("mActionStart.svg", QStyle.StandardPixmap.SP_MediaPlay),
             "Run classification",
@@ -1043,10 +1063,10 @@ class ClassifierDockWidget(QDockWidget):
 
     def _current_device(self) -> str:
         """"cuda", "mps" or "cpu" as the run would use it right now."""
-        if (
-            self.gpu_check.isEnabled() and self.gpu_check.isChecked()
-            and self.gpu_info.get("available")
-        ):
+        # Not gpu_check.isEnabled(): under the lock screen of a members-only
+        # classifier every control is greyed out, and the box would read as
+        # "no GPU" although the user's choice has not changed.
+        if self.gpu_check.isChecked() and self.gpu_info.get("available"):
             return str(self.gpu_info.get("backend", "cuda"))
         return "cpu"
 
@@ -1192,10 +1212,10 @@ class ClassifierDockWidget(QDockWidget):
 
     def _check_model(self):
         classifier = self._current_classifier()
+        self._show_lock(classifier)
         device = self._current_device()
         spec = select_engine(classifier, device, self._model_runs_here)
         self._update_output_codes_button()
-        self._show_lock(classifier)
         self.import_btn.setEnabled(not classifier.locked)
         if classifier.locked:
             # Not part of the free plugin: the lock screen says where access
@@ -1825,8 +1845,9 @@ class ClassifierDockWidget(QDockWidget):
         self._push_unit_warnings()
 
         if self.task and self.task.error_message:
-            self.current_file_label.setText("Error - see the Log below.")
+            self.current_file_label.setText("Error: see the Log.")
             self._log(f"ERROR: {self.task.error_message}")
+            self.log_btn.setChecked(True)      # a failed run opens its log
             self.iface.messageBar().pushMessage(
                 PLUGIN_NAME,
                 f"Classification failed: {self.task.error_message[:200]}",

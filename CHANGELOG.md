@@ -31,6 +31,8 @@ and the project follows [Semantic Versioning](https://semver.org/).
   are greyed out under a veil, with a padlock, the classifier's name, one line
   and an "Enrol to unlock" button that opens the Cohort page. Processing
   refuses these classifiers with the same text as before.
+- The log of the classification panel is hidden until its *Log* button is
+  clicked, as in the tool panels. A run that fails opens it.
 - In the tool panels the point cloud is chosen in one row: a list of the point
   clouds loaded in the project and of the files browsed for, a browse button,
   and drag and drop of a file.

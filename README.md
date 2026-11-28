@@ -228,7 +228,8 @@ time and an *Open folder* button.
   large files* (auto size or tile size in metres, buffer in metres; files
   larger than the free memory are streamed from disk automatically), and
   *Input units*.
-- **Log** (always visible) and the footer with progress, *Cancel* and *Run*.
+- The footer with progress, *Cancel*, *Log* and *Run*. The log is hidden until
+  you click *Log*; a run that fails opens it.
 
 ### Processing algorithm
 
