@@ -132,7 +132,9 @@ class LicenceChecks(unittest.TestCase):
         kind, sentence = licence.describe()
         self.assertEqual(kind, 'active')
         self.assertIn('Test Holder', sentence)
-        self.assertEqual(licence.covered_names(), ['Railway classifier', 'Power lines classifier'])
+        self.assertEqual(licence.covered_names(), [
+            'Railway classifier',
+            'Power lines classifier (its model arrives with a coming version)'])
         self.assertEqual(licence.mask('ABCDEFGHIJKLMNOP'), 'ABCD...MNOP')
         # A key that covers only the other model leaves this one locked.
         self.use_state('second.json')

@@ -277,7 +277,13 @@ def model_download(model_id: str) -> dict:
 
 
 def covered_names() -> List[str]:
-    """Display names of the classifiers the stored key covers."""
+    """Display names of the classifiers the stored key covers; one whose model
+    is not in this version of the plugin says so."""
     from ..core.registry import CLASSIFIERS
     covered = set(load_state().get("entitlements") or [])
-    return [classifier.display_name for classifier in CLASSIFIERS if classifier.id in covered]
+    names = []
+    for classifier in CLASSIFIERS:
+        if classifier.id in covered:
+            names.append(classifier.display_name if classifier.engines else
+                         f"{classifier.display_name} (its model arrives with a coming version)")
+    return names
