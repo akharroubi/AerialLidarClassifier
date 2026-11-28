@@ -543,10 +543,14 @@ class ToolChecks(unittest.TestCase):
             self.out / "roofs.gpkg",
             [box_wkt(*self.roof), box_wkt(X0 + 900, Y0, X0 + 920, Y0 + 20)], name="roofs")
         folder = self.out / "buildings3d"
+        stray = Path.cwd() / "roofer.log.json"      # roofer logs into its working folder
+        if stray.exists():
+            stray.unlink()
         result, feedback = run("aeriallidar:buildings3d", {
             "INPUT": str(SOURCE), "FOOTPRINTS": footprints, "OUTPUT": str(folder),
             "LOAD_AS_LAYER": False})
         text = feedback.text()
+        self.assertFalse(stray.exists(), "roofer left a log file in the current folder")
         self.assertEqual(result["MODELLED"], 1, text)
         self.assertEqual(result["NOT_MODELLED"], 0, text)
         self.assertIn("1 footprint(s) lie outside the point cloud", text)

@@ -28,6 +28,7 @@ import shutil
 import stat
 import sys
 import tarfile
+import tempfile
 import threading
 import uuid
 import zipfile
@@ -269,8 +270,11 @@ def reported_version(program: Path, cancelled: Callable[[], bool] = lambda: Fals
     from .tool_process import ToolCancelled, run_tool
     lines = []
     try:
-        code = run_tool([str(program), "--version"], lines.append, cancelled,
-                        env=program_environment(program))
+        # roofer creates a log file in its working folder, even for this
+        # question: give it a folder of its own, removed afterwards.
+        with tempfile.TemporaryDirectory(prefix="alc_roofer_") as scratch:
+            code = run_tool([str(program), "--version"], lines.append, cancelled,
+                            env=program_environment(program), cwd=scratch)
     except ToolCancelled:
         raise RooferUnavailable("Cancelled.") from None
     except FileNotFoundError as exc:
