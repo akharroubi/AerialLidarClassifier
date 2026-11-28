@@ -18,6 +18,17 @@ and the project follows [Semantic Versioning](https://semver.org/).
   and it runs as a separate program. One version is pinned; a newer one comes
   with a new version of the plugin.
 
+### Prepared, not active in this build
+- **Licence key for the members' models.** The Railway and Power lines
+  classifiers can be unlocked by a licence key instead of the notice alone:
+  "I have a licence key" on the lock screen, a Licence entry in the plugin
+  menu, and the automatic, checksum-verified download of a members' model
+  once the key is accepted. The key is checked by a licence service of the
+  plugin author; the plugin sends it the key, a random label for the
+  installation and the name of the model to download, nothing else. A key
+  keeps working for 14 days without internet. This build knows no licence
+  service (`core/licence_config.py`), so nothing of this is shown yet.
+
 ## [1.3.5] - 2026-11-27
 
 ### Added
