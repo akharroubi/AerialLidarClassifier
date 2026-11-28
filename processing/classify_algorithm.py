@@ -983,6 +983,11 @@ class ClassifyPointCloudAlgorithm(_ClassifyAlgorithmBase):
         index = self._enum_index(parameters, self.CLASSIFIER, context, len(CLASSIFIERS),
                                  "0 Airborne, 1 Mobile mapping, 2 Railway, 3 Power lines")
         classifier = CLASSIFIERS[index]
+        if classifier.access:
+            # A members' classifier: the daily check of the licence, if one is due
+            # (qgis_process and models never open the panel that does it).
+            from ..utils import licence
+            licence.refresh_quietly()
         if classifier.locked:
             raise QgsProcessingException(self.tr(
                 f"{classifier.display_name}: not run by the plugin. {classifier.access_message()}"))
@@ -1053,6 +1058,12 @@ class ClassifyLidarAlgorithm(_ClassifyAlgorithmBase):
             parameters, self.MODEL, context, len(MODELS),
             "0 LitePT-L Airborne, 1 SegFormer 3D, 2 LitePT-L Mobile Mapping, 3 LitePT-L Railway")
         spec = MODELS[index]
+        try:
+            if classifier_for_model(spec.id).access:
+                from ..utils import licence
+                licence.refresh_quietly()
+        except KeyError:
+            pass
         if model_locked(spec.id):
             classifier = classifier_for_model(spec.id)
             raise QgsProcessingException(self.tr(

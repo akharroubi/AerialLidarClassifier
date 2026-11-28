@@ -119,6 +119,18 @@ class ModelManager:
     def set_model_url(self, url: str) -> None:
         QgsSettings().setValue(self._url_setting_key(), url)
 
+    def _licensed_source(self) -> bool:
+        """True when this model comes through the licence service and there is
+        a licence on this computer to ask it with."""
+        if not getattr(self.spec, "licensed", False):
+            return False
+        try:
+            from ..core import licence_config
+            from . import licence
+            return licence_config.available() and bool(licence.load_state())
+        except Exception:
+            return False
+
     def get_candidate_urls(self, override: Optional[str] = None) -> list:
         """Ordered URLs to try: the override, else the setting then the registry."""
         seen: set = set()
@@ -181,7 +193,7 @@ class ModelManager:
         """
         if self.is_model_available():
             return True, ""
-        if not self.get_candidate_urls():
+        if not self.get_candidate_urls() and not self._licensed_source():
             return False, (
                 f"The {self.spec.display_name} weights are missing or failed "
                 "their SHA-256 check, and no download URL is configured. "
@@ -233,8 +245,19 @@ class ModelManager:
         Returns ``(success, error_message)``.
         """
         urls = self.get_candidate_urls(url)
+        relay_error = ""
+        if not url and self._licensed_source():
+            # A members' model: the licence service gives a short-lived
+            # address for this computer's key. It is tried first.
+            try:
+                from . import licence
+                urls.insert(0, licence.model_download(self.spec.id)["url"])
+            except Exception as exc:
+                relay_error = str(exc)
+                log_warning(f"{self.spec.short_name}: the licence service gave no download "
+                            f"address ({exc}).")
         if not urls:
-            return False, "No model URL configured."
+            return False, relay_error or "No model URL configured."
 
         final_path = self._cache_path()
         fd, name = tempfile.mkstemp(prefix="weights-", suffix=".part", dir=str(final_path.parent))
@@ -247,9 +270,10 @@ class ModelManager:
             for idx, current_url in enumerate(urls, start=1):
                 if cancel_callback is not None and cancel_callback():
                     return False, "Download cancelled."
+                # The address may carry a download token: it is not logged.
                 log_info(
                     f"Downloading {self.spec.short_name} weights, candidate "
-                    f"{idx}/{len(urls)}: {current_url}"
+                    f"{idx}/{len(urls)}: {current_url.split('?')[0]}"
                 )
                 ok, msg = self._download_one(
                     current_url, tmp_path, progress_callback, cancel_callback)
@@ -257,7 +281,7 @@ class ModelManager:
                     last_error = msg
                     log_warning(f"Candidate {idx} failed: {msg}")
                     continue
-                ok, msg = self._verify_and_promote(tmp_path, current_url)
+                ok, msg = self._verify_and_promote(tmp_path, current_url.split("?")[0])
                 if ok:
                     return True, ""
                 last_error = msg
