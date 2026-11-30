@@ -15,6 +15,13 @@ Algorithm
   3. provisional DEM = inpainted minimum of the ground cells; a point is ground when
      |z - DEM| <= threshold + scalar * DEM slope at the point;
   4. final DEM = inpainted mean z of the ground points per cell; height = z - final DEM.
+
+The filter is not local: in rare places (wide flat roofs, embankments, water)
+what it calls ground depends on how much of the scene it sees, far beyond the
+size of its window. A file processed in tiles therefore gets ONE ground,
+computed on the whole file, and every tile reads its heights from it:
+``smrf`` on the whole array when the file is in memory, ``GroundBuilder`` fed
+in parts (two rounds over the points) when it is not.
 """
 from __future__ import annotations
 
@@ -124,6 +131,18 @@ def smrf(xyz, cell=DEFAULTS["cell"], slope=DEFAULTS["slope"], window=DEFAULTS["w
     if shape[0] * shape[1] > 400_000_000:
         raise ValueError("Raster too large; tile the cloud before running SMRF")
     zmin = _raster_min(ix, iy, xyz[:, 2], shape)
+    rule = _ground_rule(zmin, origin, cell, slope, window, threshold, scalar, low_outlier)
+    is_ground = rule.is_ground(xyz)
+    mean, valid = _raster_mean(ix[is_ground], iy[is_ground], xyz[is_ground, 2], shape)
+    final = GroundModel(_inpaint(mean, valid), origin, cell)
+    if return_rule:
+        return is_ground, final.hag(xyz), final, rule
+    return is_ground, final.hag(xyz), final
+
+
+def _ground_rule(zmin, origin, cell, slope, window, threshold, scalar, low_outlier) -> GroundRule:
+    """Steps 1 (after the minimum raster) to 3: the ground test of a scene from its minimum-z raster."""
+    shape = zmin.shape
     empty = ~np.isfinite(zmin)
     surface = _fill_nearest(np.where(empty, 0.0, zmin), ~empty)
     if low_outlier:
@@ -142,13 +161,87 @@ def smrf(xyz, cell=DEFAULTS["cell"], slope=DEFAULTS["slope"], window=DEFAULTS["w
     if not ground_cells.any():
         raise ValueError("SMRF found no ground cell")
     provisional = GroundModel(_inpaint(np.where(ground_cells, zmin, 0.0), ground_cells), origin, cell)
-    rule = GroundRule(provisional, threshold, scalar)
-    is_ground = rule.is_ground(xyz)
-    mean, valid = _raster_mean(ix[is_ground], iy[is_ground], xyz[is_ground, 2], shape)
-    final = GroundModel(_inpaint(mean, valid), origin, cell)
-    if return_rule:
-        return is_ground, final.hag(xyz), final, rule
-    return is_ground, final.hag(xyz), final
+    return GroundRule(provisional, threshold, scalar)
+
+
+class GroundBuilder:
+    """The ground of a whole file, fed in parts: the same steps as ``smrf``.
+
+    ``lows`` and ``highs`` are the true bounds of the file in metres. The
+    points are given in the file's own coordinates (metres); they are moved
+    to ``origin`` (the floor of ``lows``) as float32, exactly as the model
+    backend does, so the result is the ground ``smrf`` computes on the whole
+    cloud (the mean heights are summed in another order: differences are of
+    the order of float64 rounding).
+
+    Two rounds over every point: ``add_lowest`` for each part, then
+    ``close_lowest()``; ``add_ground`` for each part, then ``finish()``,
+    which returns the :class:`GroundModel`.
+    """
+
+    def __init__(self, lows, highs, cell=DEFAULTS["cell"], slope=DEFAULTS["slope"], window=DEFAULTS["window"],
+                 threshold=DEFAULTS["threshold"], scalar=DEFAULTS["scalar"], low_outlier=DEFAULTS["low_outlier"]):
+        if cell <= 0 or slope <= 0 or window < cell or threshold <= 0 or scalar < 0:
+            raise ValueError("Invalid SMRF parameters")
+        lows = np.asarray(lows, dtype=np.float64).reshape(3)
+        highs = np.asarray(highs, dtype=np.float64).reshape(3)
+        if not (np.isfinite(lows).all() and np.isfinite(highs).all()) or (highs < lows).any():
+            raise ValueError("The bounds of the cloud are not usable")
+        self.origin = np.floor(lows)
+        self._parameters = (float(cell), float(slope), float(window), float(threshold), float(scalar), low_outlier)
+        self.cell = float(cell)
+        top = (highs - self.origin).astype(np.float32).astype(np.float64)
+        self.shape = (int(np.floor(top[1] / cell)) + 1, int(np.floor(top[0] / cell)) + 1)
+        if self.shape[0] * self.shape[1] > 400_000_000:
+            raise ValueError("Raster too large; tile the cloud before running SMRF")
+        self._lowest = np.full(self.shape[0] * self.shape[1], np.inf, dtype=np.float64)
+        self._rule = None
+        self._sums = None
+        self._counts = None
+
+    def _local(self, xyz):
+        """float32 metres from the origin, with the raster cell of each point."""
+        local = (np.asarray(xyz, dtype=np.float64) - self.origin).astype(np.float32)
+        ix = np.floor(local[:, 0].astype(np.float64) / self.cell).astype(np.int64)
+        iy = np.floor(local[:, 1].astype(np.float64) / self.cell).astype(np.int64)
+        np.clip(ix, 0, self.shape[1] - 1, out=ix)
+        np.clip(iy, 0, self.shape[0] - 1, out=iy)
+        return local, iy * self.shape[1] + ix
+
+    def add_lowest(self, xyz) -> None:
+        if not len(xyz):
+            return
+        local, flat = self._local(xyz)
+        np.minimum.at(self._lowest, flat, local[:, 2].astype(np.float64))
+
+    def close_lowest(self) -> None:
+        cell, slope, window, threshold, scalar, low_outlier = self._parameters
+        if not np.isfinite(self._lowest).any():
+            raise ValueError("No point was given to the ground filter")
+        self._rule = _ground_rule(self._lowest.reshape(self.shape), np.zeros(2), cell, slope, window,
+                                  threshold, scalar, low_outlier)
+        self._lowest = None
+        self._sums = np.zeros(self.shape[0] * self.shape[1], dtype=np.float64)
+        self._counts = np.zeros(self.shape[0] * self.shape[1], dtype=np.int64)
+
+    def add_ground(self, xyz) -> None:
+        if self._rule is None:
+            raise RuntimeError("close_lowest() first")
+        if not len(xyz):
+            return
+        local, flat = self._local(xyz)
+        ground = self._rule.is_ground(local)
+        if ground.any():
+            size = len(self._sums)
+            self._sums += np.bincount(flat[ground], weights=local[ground, 2].astype(np.float64), minlength=size)
+            self._counts += np.bincount(flat[ground], minlength=size)
+
+    def finish(self) -> GroundModel:
+        if self._sums is None:
+            raise RuntimeError("close_lowest() first")
+        valid = self._counts > 0
+        mean = np.divide(self._sums, self._counts, out=np.zeros_like(self._sums), where=valid)
+        return GroundModel(_inpaint(mean.reshape(self.shape), valid.reshape(self.shape)), np.zeros(2), self.cell)
 
 
 def height_above_ground(xyz, **params) -> np.ndarray:
