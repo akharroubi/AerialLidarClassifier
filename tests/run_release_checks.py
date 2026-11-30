@@ -29,7 +29,7 @@ QGIS_SCRIPTS = ("qgis_release_checks.py", "qgis_mls_checks.py", "qgis_rail_check
                 "qgis_tools_checks.py",
                 # licence of the members' models, against a stand-in service on this computer
                 "qgis_licence_checks.py")
-GPU_SCRIPTS = ("qgis_mls_gpu.py", "qgis_rail_gpu.py")
+GPU_SCRIPTS = ("qgis_mls_gpu.py", "qgis_rail_gpu.py", "qgis_power_gpu.py")
 DEFAULTS = {
     "venv": os.environ.get("ALC_VENV_PYTHON", str(
         Path.home() / ".qgis_aerial_lidar_classifier/venv_py3.12/Scripts/python.exe")),
