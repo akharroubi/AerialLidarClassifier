@@ -95,7 +95,8 @@ class RailChecks(unittest.TestCase):
     def test_registry_order_processing_enum_and_flags(self):
         # The legacy MODEL parameter stores an engine index: the first three never move.
         self.assertEqual([s.id for s in registry.MODELS],
-                         ['litept_l_dales_10cm', 'segformer3d_urbanfiltering', MLS.id, RAIL.id])
+                         ['litept_l_dales_10cm', 'segformer3d_urbanfiltering', MLS.id, RAIL.id,
+                          'litept_l_power_20cm'])
         self.assertEqual([c.id for c in registry.CLASSIFIERS],
                          ['airborne', 'mobile_mapping', 'railway', 'power_lines'])
         self.assertEqual([c.display_name for c in registry.CLASSIFIERS],
@@ -119,7 +120,7 @@ class RailChecks(unittest.TestCase):
         self.assertIsNone(algorithm.parameterDefinition('MODEL'))
         self.assertFalse(algorithm.flags() & processing._ALG_DEPRECATED)
         self.assertEqual([mapping.supports_output_codes(s) for s in registry.MODELS],
-                         [False, False, True, True])
+                         [False, False, True, True, True])
         self.assertIn('Railway classifier', algorithm.shortHelpString())
         self.assertIn('Power lines classifier', algorithm.shortHelpString())
         self.assertIn(ACCESS_URL, algorithm.shortHelpString())
@@ -437,10 +438,15 @@ class RailChecks(unittest.TestCase):
                 with self.subTest(classifier=value), \
                         self.assertRaisesRegex(QgsProcessingException, 'CLASSIFIER must be an integer from 0 to 3'):
                     self.run_processing(dict(params, CLASSIFIER=value))
-            for value in (4, '7', -1, QgsProperty.fromExpression('4'),
-                          QgsProperty.fromExpression('1 + 3')) + expression_blanks:
+            for value in (5, '7', -1, QgsProperty.fromExpression('5'),
+                          QgsProperty.fromExpression('2 + 3')) + expression_blanks:
                 with self.subTest(model=value), \
-                        self.assertRaisesRegex(QgsProcessingException, 'MODEL must be an integer from 0 to 3'):
+                        self.assertRaisesRegex(QgsProcessingException, 'MODEL must be an integer from 0 to 4'):
+                    self.run_processing(dict(legacy, MODEL=value), legacy=True)
+            # 4 is the Power lines model: a valid choice, refused for lack of access.
+            for value in (4, QgsProperty.fromExpression('1 + 3')):
+                with self.subTest(locked_model=value), self.assertRaisesRegex(
+                        QgsProcessingException, r'LitePT-L Power lines \(20 cm\) is not run by the plugin'):
                     self.run_processing(dict(legacy, MODEL=value), legacy=True)
             from qgis.PyQt.QtCore import QVariant
             inactive = QgsProperty.fromExpression('2')
@@ -714,11 +720,12 @@ class RailChecks(unittest.TestCase):
                 panel._edit_output_codes()
                 panel._import_model_file()
                 self.assertIsNone(app.activeModalWidget())
-                # Power lines: no engine at all, the same notice.
+                # Power lines: a members' classifier like Railway, the same notice.
                 panel.set_classifier('power_lines')
                 self.assertEqual(panel.classifier_id, 'power_lines')
-                self.assertIsNone(panel._current_spec())
+                self.assertIs(panel._current_spec(), registry.LITEPT_L_POWER)
                 self.assertTrue(panel.mms_codes_row.isHidden())
+                self.assertEqual(panel.model_gate_message, registry.POWER_LINES.access_message())
                 self.assertEqual(panel.field_edit.text(), 'my_raw_ids')
                 self.assertFalse(panel.model_gate_ok)
                 self.assertFalse(panel.lock_overlay.isHidden())
@@ -758,7 +765,10 @@ class RailChecks(unittest.TestCase):
                 self.assertIn('<i>The Railway model is available to the members of the live Cohort', tips[2])
                 self.assertIn('<b>Power lines classifier</b>', tips[3])
                 self.assertIn('<i>The Power lines model is available to the members', tips[3])
-                self.assertNotIn('<table', tips[3])
+                # Power lines has a model now: its six classes are listed like the others.
+                self.assertIn('LitePT-L Power lines (20 cm), 6 classes', tips[3])
+                self.assertIn("Wire</td><td align='right'>&nbsp;&nbsp;14<", tips[3])
+                self.assertIn("Pole</td><td align='right'>&nbsp;&nbsp;15<", tips[3])
                 self.assertEqual(panel.classifier_label.toolTip(), tips[3])
                 self.assertTrue(panel.model_label.toolTip().startswith('The Power lines model is available'))
                 self.assertTrue(panel.model_label.toolTip().endswith(tips[3]))

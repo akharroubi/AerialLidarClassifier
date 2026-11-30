@@ -19,8 +19,12 @@ def test_hashes_and_urls_look_right():
     for spec in registry.MODELS:
         assert re.fullmatch(r"[0-9a-f]{64}", spec.weights_sha256), spec.id
         # Every model downloads on first use: nothing is bundled in the ZIP.
-        assert spec.weights_urls and all(u.startswith("https://") for u in spec.weights_urls)
-        assert spec.weights_filename == spec.weights_urls[0].rsplit("/", 1)[-1]
+        if spec.licensed and not spec.weights_urls:
+            # A members' model that was never public: the licence service is its only source.
+            assert spec.weights_filename.endswith("_fp16.pth")
+        else:
+            assert spec.weights_urls and all(u.startswith("https://") for u in spec.weights_urls)
+            assert spec.weights_filename == spec.weights_urls[0].rsplit("/", 1)[-1]
         assert 0 < spec.weights_size_mb < 400
 
 
@@ -93,7 +97,8 @@ def test_railway_card_codes_and_enum_compatibility():
     spec = registry.LITEPT_L_RAIL
     # Append-only: the 1.1 / 1.2 MODEL indexes 0-2 keep their models.
     assert [s.id for s in registry.MODELS] == [
-        "litept_l_dales_10cm", "segformer3d_urbanfiltering", "litept_l_mls_5cm", "litept_l_rail_5cm"]
+        "litept_l_dales_10cm", "segformer3d_urbanfiltering", "litept_l_mls_5cm", "litept_l_rail_5cm",
+        "litept_l_power_20cm"]
     card = json.loads(spec.config_path.read_text(encoding="utf-8"))
     assert card["id"] == spec.id
     assert card["num_classes"] == len(spec.class_mapping) == 7
@@ -118,6 +123,33 @@ def test_railway_card_codes_and_enum_compatibility():
     assert "CC BY-NC 4.0" in registry.LITEPT_L_MLS.licence
 
 
+def test_power_lines_card_codes_and_source():
+    import json
+    spec = registry.LITEPT_L_POWER
+    assert registry.MODELS[4] is spec                      # appended: the older indexes keep their models
+    card = json.loads(spec.config_path.read_text(encoding="utf-8"))
+    assert card["id"] == spec.id == "litept_l_power_20cm"
+    assert card["num_classes"] == len(spec.class_mapping) == 6
+    assert card["grid_size"] == .2
+    assert card["weights_file"] == spec.weights_filename
+    assert round(card["weights_bytes"] / 1e6, 1) == spec.weights_size_mb
+    assert "weights_sha256" not in card
+    assert card["class_names"] == [c.name.lower() for c in spec.class_mapping.values()]
+    # The second input of this model is the height above ground, from the ground filter.
+    assert card["smrf"] == {"cell": 1.0, "slope": 0.15, "window": 18.0, "threshold": 0.5,
+                            "scalar": 1.25, "low_outlier": 5.0}
+    assert card["height_range"] == [-5.0, 150.0]
+    # ASPRS codes: Ground 2, High vegetation 5, Building 6, Wire 14, Tower 15, Unclassified 1.
+    assert {i: c.asprs_code for i, c in spec.class_mapping.items()} == {1: 2, 2: 5, 3: 6, 4: 14, 5: 15, 6: 1}
+    assert spec.editable_codes and spec.licensed
+    # Never public: no address in the plugin, the licence service is its only source.
+    assert spec.weights_urls == ()
+    assert spec.supported_devices == ("cuda",)
+    assert spec.extra_packages == ("spconv", "scipy")
+    # The known limit of the model is said where the user reads about it.
+    assert "60 m" in spec.description and "wire" in spec.description
+
+
 def test_user_defined_default_codes_start_at_64_without_gaps():
     for spec in registry.MODELS:
         user = sorted({c.asprs_code for c in spec.class_mapping.values() if c.asprs_code >= 64})
@@ -138,8 +170,8 @@ def test_classifiers_cover_every_model_once():
 
 
 def test_locked_classifiers_point_to_the_course_and_keep_their_models():
-    # 1.3.4: Railway and Power lines are not run by the plugin; access is
-    # granted on the author's Cohort page. The free classifiers are untouched.
+    # Railway and Power lines are members' classifiers: without a licence on
+    # this computer they are locked. The free classifiers are untouched.
     assert not registry.AIRBORNE.locked and not registry.MOBILE_MAPPING.locked
     assert registry.RAILWAY.locked and registry.POWER_LINES.locked
     # The railway model stays declared (legacy MODEL index 3, saved codes,
@@ -148,7 +180,8 @@ def test_locked_classifiers_point_to_the_course_and_keep_their_models():
     assert registry.RAILWAY.primary is registry.LITEPT_L_RAIL
     assert registry.MODELS[3] is registry.LITEPT_L_RAIL
     assert registry.LITEPT_L_RAIL.weights_urls[0].endswith("/v1.3/litept_l_rail_5cm_fp16.pth")
-    assert registry.POWER_LINES.engines == () and registry.POWER_LINES.primary is None
+    assert registry.POWER_LINES.engines == (registry.LITEPT_L_POWER,)
+    assert registry.POWER_LINES.primary is registry.LITEPT_L_POWER
     for classifier in (registry.RAILWAY, registry.POWER_LINES):
         assert classifier.access_url == "https://maven.com/geomatics/qgis3d"
         assert "Cohort" in classifier.access and "course" not in classifier.access
@@ -156,15 +189,17 @@ def test_locked_classifiers_point_to_the_course_and_keep_their_models():
         assert classifier.access_message().endswith(" https://maven.com/geomatics/qgis3d")
         assert classifier.access_button == "Enrol to unlock"
         assert classifier.access_line == "For members of the live Cohort LiDAR Point Clouds Processing in QGIS"
-    assert "not distributed with the plugin" in registry.POWER_LINES.description
+    assert "20 cm" in registry.POWER_LINES.description
     assert registry.model_locked(registry.LITEPT_L_RAIL.id)
+    assert registry.model_locked(registry.LITEPT_L_POWER.id)
     for spec in (registry.LITEPT_L_DALES, registry.SEGFORMER3D_URBANFILTERING, registry.LITEPT_L_MLS):
         assert not registry.model_locked(spec.id)
     assert not registry.model_locked("unknown") and not registry.model_locked(None)
     assert [c.list_label for c in registry.CLASSIFIERS] == [
         "Airborne classifier", "Mobile mapping classifier",
         "Railway classifier (members only)", "Power lines classifier (members only)"]
-    assert registry.select_engine(registry.POWER_LINES, "cuda", lambda spec, device: True) is None
+    assert registry.select_engine(registry.POWER_LINES, "cuda",
+                                  lambda spec, device: True) is registry.LITEPT_L_POWER
     for bad in (None, "", "unknown"):
         for lookup in (registry.get_classifier, registry.classifier_for_model):
             try:
