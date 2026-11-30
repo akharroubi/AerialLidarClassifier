@@ -65,6 +65,7 @@ class StandInRelay:
         self.requests = []          # (method, path) of everything received
         self.ranges = []            # the Range header of every GET ("" when none)
         self.downloads = []         # the body of every POST /v1/download
+        self.checks = []            # the body of every POST /v1/validate
         self.cuts = []              # bytes to send before dropping the next GETs
         self.failures = 0           # GETs to answer with a 500
         self.ignore_range = False   # answer a part request with the whole file
@@ -132,11 +133,13 @@ class StandInRelay:
                 return self.refuse("limit_reached")
             instance = uuid.uuid4().hex
             record["instances"][instance] = str(body.get("instance_name") or "")
-            return dict(self._granted(record), instance_id=instance)
+            return dict(self._granted(record), instance_id=instance, proof=f"proof-of-{key}-{instance}")
         if instance not in record["instances"]:
             return self.refuse("instance_unknown")
         if path == "/v1/validate":
-            return self._granted(record)
+            self.checks.append(dict(body))
+            # As the relay does: the holder's name comes with the first activation only.
+            return dict(self._granted(record), holder="", proof=f"proof-of-{key}-{instance}")
         if path == "/v1/deactivate":
             del record["instances"][instance]
             return {"ok": True}
