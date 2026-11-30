@@ -310,6 +310,17 @@ def streaming_tiled_classify(
         if set_origin is not None:
             set_origin(lows.copy())
 
+        # A model that takes the height above ground gets the ground of the
+        # whole file, computed once (two more reads of the file): every tile
+        # reads its heights from it.
+        make_builder = getattr(predict_fn, "ground_builder", None)
+        builder = make_builder(lows, highs) if make_builder is not None else None
+        if builder is not None:
+            if not _ground_passes(input_path, builder, chunk_size, laspy_module,
+                                  cancel_callback, units, emit_info):
+                return None
+            predict_fn.set_ground(builder.finish(), builder.origin)
+
         tiles, tile_dirs, counts = _split_dense_tiles(
             tiles, tile_dirs, counts, grid, buffer_m, workdir,
             cancel_callback, emit_info, emit_warning,
@@ -354,6 +365,9 @@ def streaming_tiled_classify(
         return output_path
 
     finally:
+        clear_ground = getattr(predict_fn, "clear_ground", None)
+        if clear_ground is not None:
+            clear_ground()
         set_origin = getattr(predict_fn, "set_reference_origin", None)
         if set_origin is not None:
             set_origin(None)
@@ -386,6 +400,28 @@ def streaming_tiled_classify(
 # ---------------------------------------------------------------------------
 # Pass 2: stream-partition input into per-tile sidecars
 # ---------------------------------------------------------------------------
+
+def _ground_passes(input_path: Path, builder, chunk_size: int, laspy_module,
+                   cancel_callback, units, emit_info) -> bool:
+    """Feed every point of the file to the ground builder, twice (the lowest
+    return of each cell, then the ground returns). False when cancelled."""
+    emit_info("Streaming: computing the ground of the whole file for the height above "
+              "ground (two more reads of the file)")
+    for add, close in ((builder.add_lowest, builder.close_lowest), (builder.add_ground, None)):
+        with laspy_module.open(str(input_path)) as reader:
+            n_points = int(reader.header.point_count)
+            for chunk in _safe_chunk_iterator(reader, chunk_size, n_points):
+                if cancel_callback():
+                    return False
+                add(np.column_stack([
+                    np.asarray(chunk.x, dtype=np.float64) * units.xy_to_m,
+                    np.asarray(chunk.y, dtype=np.float64) * units.xy_to_m,
+                    np.asarray(chunk.z, dtype=np.float64) * units.z_to_m,
+                ]))
+        if close is not None:
+            close()
+    return True
+
 
 def _pass2_partition(
     input_path: Path,

@@ -206,11 +206,19 @@ def _classify_tiled(
     set_origin = getattr(predict_fn, "set_reference_origin", None)
     if set_origin is not None:
         set_origin(pcd.min(axis=0))
+    # A model that takes the height above ground gets the ground of the whole
+    # file, computed once: every tile reads its heights from it.
+    prepare_ground = getattr(predict_fn, "prepare_ground", None)
+    clear_ground = getattr(predict_fn, "clear_ground", None)
     try:
+        if prepare_ground is not None:
+            prepare_ground(pcd)
         result = _classify_tiles(tiles, pcd, xy, predict_fn, progress_callback,
                                  cancel_callback, buffer_m, predictions, assigned,
                                  budget=budget, bytes_per_point=bytes_per_point)
     finally:
+        if clear_ground is not None:
+            clear_ground()
         if set_origin is not None:
             set_origin(None)
     return result
@@ -425,6 +433,12 @@ class ClassificationTask(QgsTask):
             # buffer (see LitePTBackend.set_reference_origin, resolve_buffer).
             predict_fn.set_reference_origin = getattr(backend, "set_reference_origin", None)
             predict_fn.context_buffer = lambda: getattr(backend, "context_buffer_m", None)
+            # One ground for a file processed in tiles (models that take the
+            # height above ground; see LitePTBackend.prepare_ground).
+            predict_fn.prepare_ground = getattr(backend, "prepare_ground", None)
+            predict_fn.ground_builder = getattr(backend, "ground_builder", None)
+            predict_fn.set_ground = getattr(backend, "set_ground", None)
+            predict_fn.clear_ground = getattr(backend, "clear_ground", None)
             predict_fn.bytes_per_point = bytes_per_tile_point(self.spec.family)
 
             for i, fp in enumerate(self.files):

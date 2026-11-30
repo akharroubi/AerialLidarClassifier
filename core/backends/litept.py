@@ -82,6 +82,10 @@ class LitePTBackend:
         self.smrf = dict(self.card["smrf"]) if self.card.get("smrf") else None
         low, high = self.card.get("height_range", (-5.0, 150.0))
         self.height_range = (float(low), float(high))
+        # The ground of the whole file, when the file is processed in tiles
+        # (see prepare_ground); None: each predict() computes its own.
+        self.ground = None
+        self._ground_origin = None
         self.model = None
         self.device = None
         # Integer origin (metres) of the whole file when it is processed in
@@ -124,6 +128,70 @@ class LitePTBackend:
         """
         self.reference_origin = None if origin is None else np.floor(
             np.asarray(origin, dtype=np.float64))
+
+    # ------------------------------------------------------------------
+    # One ground for a file processed in tiles
+    # ------------------------------------------------------------------
+    # The ground filter is not local: what it calls ground can depend on
+    # parts of the scene hundreds of metres away (measured: heights changed
+    # by more than 20 cm up to 210 m from a cut). So the tiles of a file do
+    # not each compute their own ground: the ground is computed once on the
+    # whole file and every tile reads its heights from it. Tiled results are
+    # then those of an untiled run of the same file.
+
+    @property
+    def needs_ground(self) -> bool:
+        """True for a model whose second input is the height above ground."""
+        return self.smrf is not None
+
+    def prepare_ground(self, xyz_m) -> None:
+        """The whole file is in memory: compute its ground now. The following
+        predict() calls (its tiles) take their heights from it. Does nothing
+        for a model that does not use the height above ground."""
+        if self.smrf is None:
+            return
+        from ..ground import smrf
+        xyz = np.asarray(xyz_m, dtype=np.float64)
+        origin = np.floor(xyz.min(axis=0))
+        local = np.empty(xyz.shape, dtype=np.float32)
+        for start in range(0, len(xyz), _CHUNK):
+            local[start:start + _CHUNK] = xyz[start:start + _CHUNK] - origin
+        try:
+            model = smrf(local, **self.smrf)[2]
+        except ValueError as exc:
+            raise self._ground_failure(exc) from exc
+        self.set_ground(model, origin)
+
+    def ground_builder(self, lows, highs):
+        """For a file that is not in memory: an object to feed with every
+        point of the file, twice (``core.ground.GroundBuilder``), whose
+        ``finish()`` result goes to ``set_ground`` with its ``origin``.
+        ``None`` for a model that does not use the height above ground."""
+        if self.smrf is None:
+            return None
+        from ..ground import GroundBuilder
+        try:
+            return GroundBuilder(lows, highs, **self.smrf)
+        except ValueError as exc:
+            raise self._ground_failure(exc) from exc
+
+    def set_ground(self, model, origin) -> None:
+        """``model``: the ground of the whole file, in metres from ``origin``
+        (an integer origin, which also becomes the reference origin)."""
+        self.ground = model
+        self._ground_origin = np.floor(np.asarray(origin, dtype=np.float64))
+        self.reference_origin = self._ground_origin.copy()
+
+    def clear_ground(self) -> None:
+        self.ground = None
+        self._ground_origin = None
+
+    def _ground_failure(self, exc) -> RuntimeError:
+        return RuntimeError(
+            f"{self.card.get('display_name', 'LitePT-L')}: the height above ground could not "
+            f"be computed ({exc}). The model needs ground returns, and a cloud whose extent "
+            "fits one 1 m raster (cut a very large area into several files)."
+        )
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -328,17 +396,18 @@ class LitePTBackend:
 
         # Height above ground of every point, for the models that take it.
         heights = None
-        if self.smrf is not None:
+        if self.smrf is not None and self.ground is not None:
+            # A tile of a file whose ground was computed on the whole file.
+            if not np.array_equal(origin, self._ground_origin):
+                raise RuntimeError("The ground of the file and its tiles do not share one origin.")
+            heights = self.ground.hag(local)
+        elif self.smrf is not None:
             from ..ground import smrf
             try:
                 heights = smrf(local, **self.smrf)[1]
             except ValueError as exc:
                 # No ground cell at all, or an extent too large for one raster.
-                raise RuntimeError(
-                    f"{self.card.get('display_name', 'LitePT-L')}: the height above ground "
-                    f"could not be computed for this part of the cloud ({exc}). The model "
-                    "needs ground returns in every tile it classifies."
-                ) from exc
+                raise self._ground_failure(exc) from exc
 
         keep, projection = _voxel_partition(local, self.grid_size)
         cloud = np.ascontiguousarray(local[keep])
