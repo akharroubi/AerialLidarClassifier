@@ -276,6 +276,7 @@ class AerialLidarClassifierPlugin:
             licence.refresh_quietly()
             if classifier.locked != before:
                 self.refresh_locks()
+            self._tell_model_updates(classifier.id)
         if not self._deps_ready():
             if classifier is not None and classifier.locked:
                 # Nothing of a members-only classifier runs here: installing
@@ -289,6 +290,22 @@ class AerialLidarClassifierPlugin:
             return
 
         self._show_classifier(classifier_id)
+
+    def _tell_model_updates(self, classifier_id):
+        """Say, once per session, that the licence service holds a newer model
+        of this classifier than this version of the plugin carries."""
+        try:
+            from .utils import licence
+            told = self.__dict__.setdefault("_told_model_updates", set())
+            for update in licence.model_updates():
+                if update["classifier"] != classifier_id or update["model"] in told:
+                    continue
+                told.add(update["model"])
+                self.iface.messageBar().pushMessage(
+                    PLUGIN_NAME, update["text"], level=Qgis.MessageLevel.Info, duration=15)
+        except Exception:
+            import logging
+            logging.getLogger(__name__).debug("Ignored non-fatal error", exc_info=True)
 
     def _show_classifier(self, classifier_id=None):
         """Bring the classification panel in front (the environment is ready)."""

@@ -7,12 +7,20 @@ service, from a table of keys held in memory:
     POST /v1/activate    {"key", "instance_name"}
     POST /v1/validate    {"key", "instance_id"}
     POST /v1/deactivate  {"key", "instance_id"}
-    POST /v1/download    {"key", "instance_id", "model"}
-    GET  /v1/models/<model>?token=...
+    POST /v1/download    {"key", "instance_id", "model", "sha256"?}
+    GET  /v1/models/<model>?token=...     (whole, or a part with a Range header)
 
 Refusals carry ``{"ok": false, "code", "message"}`` with the codes
 invalid_key, wrong_product, disabled, expired, limit_reached,
-instance_unknown, unknown_model, not_entitled, bad_request, bad_token.
+instance_unknown, unknown_model, unknown_version, not_entitled, bad_request,
+bad_token.
+
+A model may have several versions (``add_model`` again puts a newer one
+in front); a download names the wanted one by its SHA-256. Bad networks
+are played with ``cuts`` (send only so many bytes of the next answers,
+then drop the connection), ``failures`` (answer 500 to the next GETs),
+``ignore_range`` and ``after_get`` (called after each GET, for example to
+end the download addresses).
 
     relay = StandInRelay()
     relay.add_key("KEY-1", limit=1, entitlements=["railway"])
@@ -23,6 +31,7 @@ instance_unknown, unknown_model, not_entitled, bad_request, bad_token.
 """
 import hashlib
 import json
+import socket
 import threading
 import time
 import uuid
@@ -38,6 +47,8 @@ MESSAGES = {
                      "from one of them first (Licence > Remove from this computer).",
     "instance_unknown": "This computer is no longer registered for this key. Activate the key again.",
     "unknown_model": "This model is not distributed by the licence service.",
+    "unknown_version": "This version of the model is not distributed by the licence service. "
+                       "Update the plugin (Plugins > Manage and Install Plugins).",
     "not_entitled": "This licence does not cover this model.",
     "bad_request": "The request is incomplete.",
     "bad_token": "The download link is no longer valid.",
@@ -52,6 +63,12 @@ class StandInRelay:
         self.models = {}
         self.tokens = {}
         self.requests = []          # (method, path) of everything received
+        self.ranges = []            # the Range header of every GET ("" when none)
+        self.downloads = []         # the body of every POST /v1/download
+        self.cuts = []              # bytes to send before dropping the next GETs
+        self.failures = 0           # GETs to answer with a 500
+        self.ignore_range = False   # answer a part request with the whole file
+        self.after_get = None       # called with this relay after each GET
         self._server = None
         self._thread = None
         self.base = ""
@@ -63,8 +80,17 @@ class StandInRelay:
                           "expires_at": expires_at, "status": status, "product_ok": product_ok,
                           "instances": {}}
 
-    def add_model(self, model_id, content: bytes, entitlement):
-        self.models[model_id] = {"content": content, "entitlement": entitlement}
+    def add_model(self, model_id, content: bytes, entitlement, plugin=""):
+        """A model, or a newer version of one already here (``plugin``: the
+        first plugin version that carries it)."""
+        version = {"content": content, "sha256": hashlib.sha256(content).hexdigest(), "plugin": plugin}
+        model = self.models.setdefault(model_id, {"entitlement": entitlement, "versions": []})
+        model["versions"].insert(0, version)
+        model["content"] = content          # the newest, as before
+
+    def expire_addresses(self):
+        for token, (model_id, content, _end) in list(self.tokens.items()):
+            self.tokens[token] = (model_id, content, time.time() - 1)
 
     # ---- the contract --------------------------------------------------
     @staticmethod
@@ -85,8 +111,13 @@ class StandInRelay:
         return record, None
 
     def _granted(self, record):
+        newest = {model_id: {"sha256": model["versions"][0]["sha256"],
+                             "plugin": model["versions"][0]["plugin"] or None}
+                  for model_id, model in self.models.items()
+                  if model["entitlement"] in record["entitlements"]}
         return {"ok": True, "expires_at": record["expires_at"],
-                "entitlements": list(record["entitlements"]), "holder": record["holder"]}
+                "entitlements": list(record["entitlements"]), "holder": record["holder"],
+                "models": newest}
 
     def handle(self, path, body):
         key = str(body.get("key") or "")
@@ -115,18 +146,28 @@ class StandInRelay:
                 return self.refuse("unknown_model")
             if model["entitlement"] not in record["entitlements"]:
                 return self.refuse("not_entitled")
+            self.downloads.append(dict(body))
+            wanted = str(body.get("sha256") or "").lower()
+            versions = model["versions"]
+            # The newest version carries the current content of the model entry
+            # (a test may alter it to play a corrupted file).
+            contents = [model["content"]] + [version["content"] for version in versions[1:]]
+            index = next((i for i, version in enumerate(versions) if version["sha256"] == wanted),
+                         None) if wanted else 0
+            if index is None:
+                return self.refuse("unknown_version")
             token = uuid.uuid4().hex
-            self.tokens[token] = (str(body["model"]), time.time() + self.TOKEN_SECONDS)
+            self.tokens[token] = (str(body["model"]), contents[index], time.time() + self.TOKEN_SECONDS)
             return {"ok": True, "url": f"{self.base}/v1/models/{body['model']}?token={token}",
-                    "sha256": hashlib.sha256(model["content"]).hexdigest(),
-                    "size": len(model["content"])}
+                    "sha256": versions[index]["sha256"], "size": len(contents[index]),
+                    "newest": index == 0}
         return self.refuse("bad_request")
 
     def content_for(self, model_id, token):
         granted = self.tokens.get(token)
-        if granted is None or granted[0] != model_id or time.time() >= granted[1]:
+        if granted is None or granted[0] != model_id or time.time() >= granted[2]:
             return None
-        return self.models[model_id]["content"]
+        return granted[1]
 
     # ---- the server ----------------------------------------------------
     def start(self) -> str:
@@ -160,10 +201,49 @@ class StandInRelay:
                 token = (parse_qs(parsed.query).get("token") or [""])[0]
                 model_id = parsed.path.rsplit("/", 1)[-1]
                 content = relay.content_for(model_id, token) if parsed.path.startswith("/v1/models/") else None
-                if content is None:
-                    self._send(403, relay.refuse("bad_token"))
-                else:
-                    self._send(200, content, "application/octet-stream")
+                wanted = self.headers.get("Range") or ""
+                relay.ranges.append(wanted)
+                try:
+                    if content is None:
+                        self._send(403, relay.refuse("bad_token"))
+                    elif relay.failures > 0:
+                        relay.failures -= 1
+                        self._send(500, {"ok": False, "code": "upstream_unavailable", "message": "down"})
+                    else:
+                        self._send_content(content, wanted)
+                finally:
+                    if relay.after_get is not None:
+                        relay.after_get(relay)
+
+            def _send_content(self, content, wanted):
+                status, body, headers = 200, content, {}
+                if wanted.startswith("bytes=") and not relay.ignore_range:
+                    first, _dash, last = wanted[len("bytes="):].partition("-")
+                    start = int(first or 0)
+                    end = min(int(last) if last else len(content) - 1, len(content) - 1)
+                    if start >= len(content):
+                        self.send_response(416)
+                        self.send_header("Content-Range", f"bytes */{len(content)}")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    status, body = 206, content[start:end + 1]
+                    headers["Content-Range"] = f"bytes {start}-{end}/{len(content)}"
+                self.send_response(status)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Length", str(len(body)))
+                for name, value in headers.items():
+                    self.send_header(name, value)
+                self.end_headers()
+                if relay.cuts:
+                    # A connection that drops: fewer bytes than announced, then closed.
+                    self.wfile.write(body[:relay.cuts.pop(0)])
+                    self.wfile.flush()
+                    self.close_connection = True
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                    return
+                self.wfile.write(body)
 
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.base = f"http://127.0.0.1:{self._server.server_address[1]}"
