@@ -138,6 +138,17 @@ class LicenceChecks(unittest.TestCase):
             'Railway classifier',
             'Power lines classifier (its model arrives with a coming version)'])
         self.assertEqual(licence.mask('ABCDEFGHIJKLMNOP'), 'ABCD...MNOP')
+        # The proof of activation is kept and goes back with every request; the
+        # holder's name, given once, stays.
+        proof = f"proof-of-GOOD-KEY-{state['instance_id']}"
+        self.assertEqual(licence.licences()[0]['proof'], proof)
+        licence.refresh(force=True)
+        self.assertEqual(self.relay.checks[-1], {'key': 'GOOD-KEY', 'instance_id': state['instance_id'],
+                                                 'proof': proof})
+        self.assertIn('Test Holder', licence.describe()[1])
+        self.relay.add_model(RAIL.id, b'x', entitlement='railway')
+        licence.model_download(RAIL.id)
+        self.assertEqual(self.relay.downloads[-1]['proof'], proof)
         # A key that covers only the other model leaves this one locked.
         self.use_state('second.json')
         licence.activate('POWER-ONLY')
@@ -208,7 +219,7 @@ class LicenceChecks(unittest.TestCase):
         self.assertTrue(registry.RAILWAY.locked)
         kind, sentence = licence.describe()
         self.assertEqual(kind, 'ended')
-        self.assertIn('renewed', sentence)
+        self.assertIn('new licence key', sentence)
         # This computer was removed at the issuer's side.
         self.use_state('removed.json')
         licence.activate('TWO-SEATS')

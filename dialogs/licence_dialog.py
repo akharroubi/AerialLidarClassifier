@@ -122,8 +122,8 @@ class LicenceDialog(QDialog):
 
         note = QLabel(
             "After the key is activated, the licence works for a year without internet. Sent "
-            "to the licence service: the key, a random label for this installation and "
-            "the name of the model to download. Nothing else.")
+            "to the licence service: the key (with the proof of its activation), a random "
+            "label for this installation and the name of the model to download. Nothing else.")
         note.setWordWrap(True)
         small = note.font()
         small.setPointSizeF(max(7.0, small.pointSizeF() * 0.9))

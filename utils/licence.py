@@ -28,10 +28,12 @@ The relay's answers are JSON objects: ``{"ok": true, ...}`` or
 
 The file: ``{"version": 2, "instance_name": "QGIS a1b2c3d4", "licences":
 [{"key", "instance_id", "status", "expires_at", "entitlements", "holder",
-"validated_at", "activated_at", "asked_at"?, "models"?, "reason"?}, ...]}``.
-``asked_at`` is the time of the last attempt to reach the relay, answered
-or not; ``models`` what the relay said about the newest version of each
-model the key covers. The first layout (one key at the top level) is read
+"validated_at", "activated_at", "asked_at"?, "models"?, "proof"?, "reason"?},
+...]}``. ``asked_at`` is the time of the last attempt to reach the relay,
+answered or not; ``models`` what the relay said about the newest version
+of each model the key covers; ``proof`` the proof of activation the relay
+signed for this computer, sent back with each request (the relay can
+rebuild its record of the key from it). The first layout (one key at the top level) is read
 as a list of one.
 """
 import json
@@ -49,7 +51,7 @@ _LOG = logging.getLogger(__name__)
 _LOCK = threading.RLock()
 _STATE_FILE = "licence.json"
 _ENTRY_FIELDS = ("key", "instance_id", "status", "expires_at", "entitlements", "holder",
-                 "validated_at", "activated_at", "asked_at", "models", "reason")
+                 "validated_at", "activated_at", "asked_at", "models", "proof", "reason")
 
 # Refusals that end a licence on this computer (the others, such as a
 # network failure or a busy relay, change nothing).
@@ -158,8 +160,9 @@ def describe_entry(entry: dict, now: Optional[float] = None) -> Tuple[str, str]:
     if kind == "ended":
         if entry.get("status") != "active":
             return kind, entry.get("reason") or "The licence is no longer active."
-        return kind, ("The licence has reached its end date. If the subscription was renewed, "
-                      "connect this computer to the internet and press 'Check now'.")
+        return kind, ("The licence has reached its end date. If it was extended, connect this "
+                      "computer to the internet and press 'Check now'; a new licence key can "
+                      "also be entered below.")
     if kind == "check_needed":
         days = int(licence_config.OFFLINE_GRACE_S // 86400)
         span = "a year" if days >= 365 else f"{days} days"
@@ -237,13 +240,24 @@ def _apply(entry: dict, answer: dict, now: float) -> dict:
         "status": "active",
         "expires_at": answer.get("expires_at"),
         "entitlements": [str(item) for item in (answer.get("entitlements") or [])],
-        "holder": str(answer.get("holder") or ""),
+        # The holder's name comes with the first activation only.
+        "holder": str(answer.get("holder") or entry.get("holder") or ""),
         "validated_at": now,
         "asked_at": now,
         "models": _newest_models(answer.get("models")),
     })
+    if answer.get("proof"):
+        entry["proof"] = str(answer["proof"])
     entry.pop("reason", None)
     return entry
+
+
+def _seat(entry: dict) -> dict:
+    """What names this computer's activation of a key to the relay."""
+    seat = {"key": entry["key"], "instance_id": entry.get("instance_id", "")}
+    if entry.get("proof"):
+        seat["proof"] = entry["proof"]
+    return seat
 
 
 def _newest_models(value) -> dict:
@@ -315,8 +329,7 @@ def refresh(force: bool = False) -> List[dict]:
             changed = True
             try:
                 # The quiet check must not hold the panel for long on a bad network.
-                answer = _post("/v1/validate", {"key": entry["key"],
-                                                "instance_id": entry.get("instance_id", "")},
+                answer = _post("/v1/validate", _seat(entry),
                                None if force else licence_config.BACKGROUND_TIMEOUT_MS)
             except LicenceUnreachable as error:
                 failure = error
@@ -394,8 +407,7 @@ def model_download(model_id: str, sha256: str = "") -> dict:
     entries.sort(key=lambda entry: not wanted.intersection(entry.get("entitlements") or []))
     refusal = None
     for entry in entries:
-        payload = {"key": entry["key"], "instance_id": entry.get("instance_id", ""),
-                   "model": str(model_id)}
+        payload = dict(_seat(entry), model=str(model_id))
         if sha256:
             payload["sha256"] = str(sha256).lower()
         answer = _post("/v1/download", payload)
