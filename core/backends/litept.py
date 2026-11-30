@@ -330,7 +330,15 @@ class LitePTBackend:
         heights = None
         if self.smrf is not None:
             from ..ground import smrf
-            heights = smrf(local, **self.smrf)[1]
+            try:
+                heights = smrf(local, **self.smrf)[1]
+            except ValueError as exc:
+                # No ground cell at all, or an extent too large for one raster.
+                raise RuntimeError(
+                    f"{self.card.get('display_name', 'LitePT-L')}: the height above ground "
+                    f"could not be computed for this part of the cloud ({exc}). The model "
+                    "needs ground returns in every tile it classifies."
+                ) from exc
 
         keep, projection = _voxel_partition(local, self.grid_size)
         cloud = np.ascontiguousarray(local[keep])

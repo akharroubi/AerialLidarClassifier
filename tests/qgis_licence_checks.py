@@ -128,15 +128,25 @@ class LicenceChecks(unittest.TestCase):
         self.assertFalse(registry.RAILWAY.locked)
         self.assertEqual(registry.RAILWAY.list_label, 'Railway classifier')
         self.assertFalse(registry.model_locked(RAIL.id))
-        # Power lines has no model in this version: covered, and still locked.
-        self.assertTrue(registry.POWER_LINES.locked)
-        self.assertTrue(registry.POWER_LINES.licensed_without_model)
+        # The key covers both models: both classifiers are unlocked.
+        self.assertFalse(registry.POWER_LINES.locked)
+        self.assertFalse(registry.POWER_LINES.licensed_without_model)
+        self.assertFalse(registry.model_locked(registry.LITEPT_L_POWER.id))
         kind, sentence = licence.describe()
         self.assertEqual(kind, 'active')
         self.assertIn('Test Holder', sentence)
-        self.assertEqual(licence.covered_names(), [
-            'Railway classifier',
-            'Power lines classifier (its model arrives with a coming version)'])
+        self.assertEqual(licence.covered_names(), ['Railway classifier', 'Power lines classifier'])
+        # A classifier a key covers but whose model this version does not carry
+        # says so (a model sold before the plugin version that runs it).
+        without_model = tuple(replace(c, engines=()) if c.id == 'power_lines' else c
+                              for c in registry.CLASSIFIERS)
+        with patch.object(registry, 'CLASSIFIERS', without_model):
+            waiting = without_model[3]
+            self.assertTrue(waiting.locked)
+            self.assertTrue(waiting.licensed_without_model)
+            self.assertEqual(licence.covered_names(), [
+                'Railway classifier',
+                'Power lines classifier (its model arrives with a coming version)'])
         self.assertEqual(licence.mask('ABCDEFGHIJKLMNOP'), 'ABCD...MNOP')
         # The proof of activation is kept and goes back with every request; the
         # holder's name, given once, stays.
@@ -153,7 +163,7 @@ class LicenceChecks(unittest.TestCase):
         self.use_state('second.json')
         licence.activate('POWER-ONLY')
         self.assertTrue(registry.RAILWAY.locked)
-        self.assertTrue(registry.POWER_LINES.licensed_without_model)
+        self.assertFalse(registry.POWER_LINES.locked)
 
     def test_04_seat_limit_and_removal(self):
         licence.activate('GOOD-KEY')                       # one seat
@@ -322,9 +332,10 @@ class LicenceChecks(unittest.TestCase):
         classifier, engines = algorithm._requested_engines(*arguments)
         self.assertEqual(classifier.id, 'railway')
         self.assertEqual(engines, registry.RAILWAY.engines)
-        # Power lines: covered, but no model in this version.
-        with self.assertRaisesRegex(QgsProcessingException, 'not run by the plugin'):
-            algorithm._requested_engines({'CLASSIFIER': 3}, *arguments[1:])
+        # Power lines: the same key covers it.
+        classifier, engines = algorithm._requested_engines({'CLASSIFIER': 3}, *arguments[1:])
+        self.assertEqual(classifier.id, 'power_lines')
+        self.assertEqual(engines, (registry.LITEPT_L_POWER,))
         # A key disabled since the last check is found by the next quiet check.
         self.relay.keys['GOOD-KEY']['status'] = 'disabled'
         self.age_state(31)
@@ -365,11 +376,11 @@ class LicenceChecks(unittest.TestCase):
                 for widget in panel._lockable:
                     self.assertTrue(widget.isEnabled())
                 self.assertNotIn('Members only', panel.model_label.text())
-                # Power lines: the key covers it, the model is not in this version.
+                # Power lines: the key covers it too.
                 panel.set_classifier('power_lines')
-                self.assertFalse(panel.lock_overlay.isHidden())
-                self.assertIn('Included in your licence', panel.lock_overlay.text.text())
-                self.assertTrue(panel.lock_overlay.button.isHidden())
+                self.assertTrue(panel.lock_overlay.isHidden())
+                self.assertEqual(panel.classifier_label.text(), 'Power lines classifier')
+                self.assertIs(panel._current_spec(), registry.LITEPT_L_POWER)
                 panel.set_classifier('railway')
                 self.assertTrue(panel.lock_overlay.isHidden())
                 licence.deactivate()
@@ -449,15 +460,14 @@ class LicenceChecks(unittest.TestCase):
         self.relay.add_model(RAIL.id, content, entitlement='railway')
         power = licence.activate('POWER-ONLY')
         self.assertTrue(registry.RAILWAY.locked)
-        self.assertTrue(registry.POWER_LINES.licensed_without_model)
+        self.assertFalse(registry.POWER_LINES.locked)
         rail = licence.activate('RAIL-ONLY')
         self.assertFalse(registry.RAILWAY.locked)
-        self.assertTrue(registry.POWER_LINES.licensed_without_model)
+        self.assertFalse(registry.POWER_LINES.locked)
         # One label for this installation, whatever the number of keys.
         self.assertEqual(power['instance_name'], rail['instance_name'])
         self.assertEqual([entry['key'] for entry in licence.licences()], ['POWER-ONLY', 'RAIL-ONLY'])
-        self.assertEqual(licence.covered_names(), [
-            'Railway classifier', 'Power lines classifier (its model arrives with a coming version)'])
+        self.assertEqual(licence.covered_names(), ['Railway classifier', 'Power lines classifier'])
         self.assertEqual(licence.covered_names(licence.licences()[1]), ['Railway classifier'])
         with self.assertRaises(licence.LicenceError) as caught:
             licence.activate('RAIL-ONLY')
@@ -473,7 +483,7 @@ class LicenceChecks(unittest.TestCase):
         states = licence.refresh(force=True)
         self.assertEqual([entry['status'] for entry in states], ['disabled', 'active'])
         self.assertFalse(registry.RAILWAY.locked)
-        self.assertFalse(registry.POWER_LINES.licensed_without_model)
+        self.assertTrue(registry.POWER_LINES.locked)
         kind, sentence = licence.describe()
         self.assertEqual(kind, 'active')
         self.assertIn('1 of the 2', sentence)

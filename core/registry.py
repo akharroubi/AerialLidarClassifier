@@ -251,10 +251,59 @@ LITEPT_L_RAIL = ModelSpec(
     licensed=True,
 )
 
+# Power lines logits 0..5 become plugin model IDs 1..6. Default codes follow
+# the ASPRS LAS 1.4 table: ground 2, high vegetation 5 (as in the airborne
+# models), building 6, wire 14 (conductor), pole 15 (transmission tower, the
+# structure that carries the conductors). Other objects (vehicles, fences,
+# small objects) are 1 (unclassified), as in the Airborne model. All codes
+# are editable.
+_POWER_MAPPING: Dict[int, ClassInfo] = {
+    1: ClassInfo(1, "Ground", 2, "#A87E55"),
+    2: ClassInfo(2, "Vegetation", 5, "#228B22"),
+    3: ClassInfo(3, "Building", 6, "#FF0000"),
+    4: ClassInfo(4, "Wire", 14, "#FFA500"),
+    5: ClassInfo(5, "Pole", 15, "#FF00FF"),
+    6: ClassInfo(6, "Other", 1, "#C0C0C0"),
+}
+
+LITEPT_L_POWER = ModelSpec(
+    id="litept_l_power_20cm",
+    display_name="LitePT-L Power lines (20 cm)",
+    family="litept",
+    short_name="LitePT-L Power lines",
+    description=(
+        "Point transformer for airborne and drone LiDAR of power line corridors at "
+        "20 cm, using XYZ only (the height above ground is computed by the plugin). "
+        "Six classes: ground, vegetation, buildings, wires (conductors and guy "
+        "wires), poles (utility poles, towers and masts) and other objects. Not "
+        "meant for city centres: the upper parts of towers higher than about 60 m "
+        "can be labelled as wire. Output codes are editable."
+    ),
+    resolution="20 cm",
+    weights_filename="litept_l_power_20cm_fp16.pth",
+    # A members' model: it comes through the licence service only.
+    weights_urls=(),
+    weights_sha256="e63bf9c8af8efcdfb0f1b507578fff8127d8829e118484e5a63b5585526e472b",  # noqa: E501  # pragma: allowlist secret
+    weights_size_mb=171.8,
+    config_filename="litept_l_power_20cm.json",
+    class_mapping=_POWER_MAPPING,
+    class_summary=(
+        "Ground 2, Vegetation 5, Building 6, Wire 14, Pole 15, Other 1; "
+        "every code is editable"
+    ),
+    supported_devices=("cuda",),
+    extra_packages=("spconv", "scipy"),
+    licence="Code MIT (prs-eth/LitePT); weights for the holders of a Supporter licence (maintainer model)",
+    attribution="LitePT architecture: Photogrammetry and Remote Sensing Lab, ETH Zurich. Model weights © 2026 Abderrazzaq Kharroubi, GeoScITY Lab, University of Liège.",
+    homepage="https://github.com/prs-eth/LitePT",
+    editable_codes=True,
+    licensed=True,
+)
+
 # Every model (engine). Append only: the legacy Processing MODEL parameter
 # of 1.1 and 1.2 stores an index into this tuple.
 MODELS: Tuple[ModelSpec, ...] = (
-    LITEPT_L_DALES, SEGFORMER3D_URBANFILTERING, LITEPT_L_MLS, LITEPT_L_RAIL,
+    LITEPT_L_DALES, SEGFORMER3D_URBANFILTERING, LITEPT_L_MLS, LITEPT_L_RAIL, LITEPT_L_POWER,
 )
 DEFAULT_MODEL_ID = LITEPT_L_DALES.id
 FALLBACK_MODEL_ID = SEGFORMER3D_URBANFILTERING.id
@@ -370,11 +419,8 @@ RAILWAY = Classifier(
 POWER_LINES = Classifier(
     id="power_lines",
     display_name="Power lines classifier",
-    description=(
-        "Power line corridor LiDAR. The model is not distributed with the "
-        "plugin: it is available to the participants of the author's Cohort."
-    ),
-    engines=(),
+    description="Power line corridor LiDAR, airborne or drone. LitePT-L at 20 cm, NVIDIA CUDA GPU.",
+    engines=(LITEPT_L_POWER,),
     access=(
         "The Power lines model is available to the members of the live Cohort "
         f"{COURSE_TITLE}, taught by the plugin author."

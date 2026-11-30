@@ -1034,10 +1034,11 @@ class ClassifyLidarAlgorithm(_ClassifyAlgorithmBase):
     def _choice_help(self) -> str:
         return (
             "<li><b>Model</b> - 0 LitePT-L Airborne, 1 SegFormer 3D Airborne, "
-            "2 LitePT-L Mobile Mapping, 3 LitePT-L Railway. Since 1.3.4 the Railway "
-            "model (3) is not run by the plugin: access is granted through the "
-            "author's live Cohort (https://maven.com/geomatics/qgis3d) and choosing it "
-            "stops the algorithm with that message. The LitePT-L models need an "
+            "2 LitePT-L Mobile Mapping, 3 LitePT-L Railway, 4 LitePT-L Power lines. "
+            "The Railway (3) and Power lines (4) models are members' models: without "
+            "access they are not run by the plugin (access is granted through the "
+            "author's live Cohort, https://maven.com/geomatics/qgis3d) and choosing "
+            "them stops the algorithm with that message. The LitePT-L models need an "
             "NVIDIA CUDA GPU. The weights download automatically the first time a model "
             "is used (SHA-256 verified).</li>"
         )
@@ -1056,7 +1057,8 @@ class ClassifyLidarAlgorithm(_ClassifyAlgorithmBase):
     def _requested_engines(self, parameters, context, feedback):
         index = self._enum_index(
             parameters, self.MODEL, context, len(MODELS),
-            "0 LitePT-L Airborne, 1 SegFormer 3D, 2 LitePT-L Mobile Mapping, 3 LitePT-L Railway")
+            "0 LitePT-L Airborne, 1 SegFormer 3D, 2 LitePT-L Mobile Mapping, 3 LitePT-L Railway, "
+            "4 LitePT-L Power lines")
         spec = MODELS[index]
         try:
             if classifier_for_model(spec.id).access:
