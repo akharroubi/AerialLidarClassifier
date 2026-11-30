@@ -8,12 +8,14 @@ the dialog; nothing is activated, checked or removed without a click.
 """
 import time
 
-from qgis.PyQt.QtCore import Qt, pyqtSignal
+from qgis.PyQt.QtCore import Qt, QUrl, pyqtSignal
+from qgis.PyQt.QtGui import QDesktopServices
 from qgis.PyQt.QtWidgets import (
     QAbstractItemView, QApplication, QDialog, QHBoxLayout, QLabel, QLineEdit, QListWidget,
     QListWidgetItem, QPushButton, QVBoxLayout,
 )
 
+from ..core import licence_config
 from ..utils import licence
 
 _KEY_ROLE = Qt.ItemDataRole.UserRole
@@ -49,6 +51,11 @@ class LicenceDialog(QDialog):
         self.covered_label = QLabel("")
         self.covered_label.setWordWrap(True)
         layout.addWidget(self.covered_label)
+
+        # Said when the licence service holds a newer model than this plugin carries.
+        self.updates_label = QLabel("")
+        self.updates_label.setWordWrap(True)
+        layout.addWidget(self.updates_label)
 
         # One row per key on this computer; shown when there is more than one.
         self.keys_list = QListWidget()
@@ -95,8 +102,27 @@ class LicenceDialog(QDialog):
         row.addWidget(close)
         layout.addLayout(row)
 
+        # Leaving must be as easy as joining: the way to the subscription is
+        # in plain view, with what happens when it is cancelled.
+        manage_row = QHBoxLayout()
+        self.manage_button = QPushButton(licence_config.MANAGE_BUTTON + " ↗")
+        self.manage_button.setAutoDefault(False)
+        self.manage_button.setToolTip(
+            "Opens the customer page of the store in your browser: invoices, payment method, "
+            "and cancelling the subscription.")
+        self.manage_button.clicked.connect(self._manage)
+        manage_row.addWidget(self.manage_button)
+        manage_row.addStretch(1)
+        layout.addLayout(manage_row)
+        self.manage_note = QLabel(
+            "You can cancel at any time. The licence then stays valid until the end of the "
+            "period already paid, and nothing more is charged.")
+        self.manage_note.setWordWrap(True)
+        layout.addWidget(self.manage_note)
+
         note = QLabel(
-            "Sent to the licence service: the key, a random label for this installation and "
+            "After the key is activated, the licence works for a year without internet. Sent "
+            "to the licence service: the key, a random label for this installation and "
             "the name of the model to download. Nothing else.")
         note.setWordWrap(True)
         small = note.font()
@@ -132,6 +158,12 @@ class LicenceDialog(QDialog):
         names = licence.covered_names()
         self.covered_label.setText("Unlocks: " + ", ".join(names) + "." if names else "")
         self.covered_label.setVisible(bool(names))
+        updates = [update["text"] for update in licence.model_updates()]
+        self.updates_label.setText("\n".join(updates))
+        self.updates_label.setVisible(bool(updates))
+        manageable = bool(entries) and bool(licence_config.manage_url())
+        self.manage_button.setVisible(manageable)
+        self.manage_note.setVisible(manageable)
 
         keep = select or self.selected_key()
         self.keys_list.blockSignals(True)
@@ -156,6 +188,11 @@ class LicenceDialog(QDialog):
         self.check_button.setVisible(bool(entries))
         self.remove_button.setVisible(bool(entries))
         self._selection_changed()
+
+    def _manage(self):
+        url = licence_config.manage_url()
+        if url:
+            QDesktopServices.openUrl(QUrl(url))
 
     def _selection_changed(self, *_args):
         self.remove_button.setEnabled(self.selected_key() is not None)

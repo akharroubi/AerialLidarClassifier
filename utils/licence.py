@@ -8,14 +8,17 @@ relay last said about each key. From it, and from nothing else,
 ``entitled`` answers whether a classifier is unlocked now. It never
 touches the network, so it can be asked at every refresh of a panel.
 
-The rules, for each key:
+The rules, for each key (generous on purpose: the internet is needed once):
 
-- it unlocks a classifier when the relay said "active", the key has not
-  passed its end date, the classifier is among those the key covers, and
-  the last answer of the relay is less than ``OFFLINE_GRACE_S`` old;
-- ``refresh`` asks the relay again at most once per ``VALIDATE_EVERY_S``.
+- it unlocks a classifier when the relay said "active", the classifier is
+  among those the key covers, the last answer of the relay is less than
+  ``OFFLINE_GRACE_S`` (a year) old, and the key is not more than
+  ``RENEWAL_GRACE_S`` past its end date;
+- ``refresh`` asks the relay again about once per ``VALIDATE_EVERY_S`` (a
+  month), sooner for a key that ended or passed its end date (a renewal
+  is then seen by itself), and never twice within ``RETRY_AFTER_S``.
   An answer changes the state; no answer (no internet, relay down) changes
-  nothing, so work goes on offline until the grace period ends;
+  nothing, so work goes on offline until the year ends;
 - a refusal by the relay (key disabled, ended, removed from this
   computer) locks at once and keeps the reason, to show it;
 - a key is never written to a log (``mask``).
@@ -25,8 +28,11 @@ The relay's answers are JSON objects: ``{"ok": true, ...}`` or
 
 The file: ``{"version": 2, "instance_name": "QGIS a1b2c3d4", "licences":
 [{"key", "instance_id", "status", "expires_at", "entitlements", "holder",
-"validated_at", "activated_at", "reason"?}, ...]}``. The first layout (one
-key at the top level) is read as a list of one.
+"validated_at", "activated_at", "asked_at"?, "models"?, "reason"?}, ...]}``.
+``asked_at`` is the time of the last attempt to reach the relay, answered
+or not; ``models`` what the relay said about the newest version of each
+model the key covers. The first layout (one key at the top level) is read
+as a list of one.
 """
 import json
 import logging
@@ -43,7 +49,7 @@ _LOG = logging.getLogger(__name__)
 _LOCK = threading.RLock()
 _STATE_FILE = "licence.json"
 _ENTRY_FIELDS = ("key", "instance_id", "status", "expires_at", "entitlements", "holder",
-                 "validated_at", "activated_at", "reason")
+                 "validated_at", "activated_at", "asked_at", "models", "reason")
 
 # Refusals that end a licence on this computer (the others, such as a
 # network failure or a busy relay, change nothing).
@@ -118,14 +124,17 @@ def _forget_state() -> None:
         _LOG.debug("Ignored non-fatal error", exc_info=True)
 
 
-def _expired(entry: dict, now: float) -> bool:
+def _expired(entry: dict, now: float, grace: float = 0.0) -> bool:
+    """Past its end date by more than ``grace`` seconds."""
     end = entry.get("expires_at")
-    return end is not None and now >= float(end)
+    return end is not None and now >= float(end) + grace
 
 
 def _kind(entry: dict, now: float) -> str:
-    """"active", "check_needed" (too long without an answer) or "ended"."""
-    if entry.get("status") != "active" or _expired(entry, now):
+    """"active", "check_needed" (too long without an answer) or "ended".
+    A key just past its end date stays active for ``RENEWAL_GRACE_S``: a
+    renewed subscription has a new end date, which the next answer brings."""
+    if entry.get("status") != "active" or _expired(entry, now, licence_config.RENEWAL_GRACE_S):
         return "ended"
     if now - float(entry.get("validated_at") or 0) > licence_config.OFFLINE_GRACE_S:
         return "check_needed"
@@ -149,11 +158,13 @@ def describe_entry(entry: dict, now: Optional[float] = None) -> Tuple[str, str]:
     if kind == "ended":
         if entry.get("status") != "active":
             return kind, entry.get("reason") or "The licence is no longer active."
-        return kind, "The licence has reached its end date."
+        return kind, ("The licence has reached its end date. If the subscription was renewed, "
+                      "connect this computer to the internet and press 'Check now'.")
     if kind == "check_needed":
         days = int(licence_config.OFFLINE_GRACE_S // 86400)
+        span = "a year" if days >= 365 else f"{days} days"
         return kind, (
-            f"The licence could not be checked for more than {days} days. Connect this "
+            f"The licence could not be checked for more than {span}. Connect this "
             "computer to the internet and press 'Check now'.")
     holder = f" Holder: {entry['holder']}." if entry.get("holder") else ""
     end = entry.get("expires_at")
@@ -228,9 +239,32 @@ def _apply(entry: dict, answer: dict, now: float) -> dict:
         "entitlements": [str(item) for item in (answer.get("entitlements") or [])],
         "holder": str(answer.get("holder") or ""),
         "validated_at": now,
+        "asked_at": now,
+        "models": _newest_models(answer.get("models")),
     })
     entry.pop("reason", None)
     return entry
+
+
+def _newest_models(value) -> dict:
+    """``{model id: {"sha256", "plugin"}}`` from the relay's answer, texts only."""
+    newest = {}
+    if isinstance(value, dict):
+        for model_id, info in value.items():
+            if isinstance(info, dict):
+                newest[str(model_id)] = {"sha256": str(info.get("sha256") or "").lower(),
+                                         "plugin": str(info.get("plugin") or "")}
+    return newest
+
+
+def _due(entry: dict, now: float) -> bool:
+    """Is it time to ask the relay about this key again (the quiet check)?"""
+    asked = max(float(entry.get("asked_at") or 0), float(entry.get("validated_at") or 0))
+    if now - asked < licence_config.RETRY_AFTER_S:
+        return False                     # asked a short while ago, answered or not
+    if entry.get("status") != "active" or _expired(entry, now):
+        return True                      # ended or past its end date: a renewal is seen by itself
+    return now - float(entry.get("validated_at") or 0) >= licence_config.VALIDATE_EVERY_S
 
 
 def activate(key: str) -> dict:
@@ -274,17 +308,24 @@ def refresh(force: bool = False) -> List[dict]:
         changed = False
         for entry in state["licences"]:
             now = time.time()
-            if not force and now - float(entry.get("validated_at") or 0) < licence_config.VALIDATE_EVERY_S:
+            if not force and not _due(entry, now):
                 continue
             # An ended key is asked again too: a renewed subscription unlocks by itself.
+            entry["asked_at"] = now          # answered or not, not again before a day
+            changed = True
             try:
-                # The daily check must not hold the panel for long on a bad network.
+                # The quiet check must not hold the panel for long on a bad network.
                 answer = _post("/v1/validate", {"key": entry["key"],
                                                 "instance_id": entry.get("instance_id", "")},
                                None if force else licence_config.BACKGROUND_TIMEOUT_MS)
             except LicenceUnreachable as error:
                 failure = error
-                break                    # no answer for one key: none for the others either
+                # No answer for one key: none for the others either, and no
+                # second attempt for any of them before a day.
+                for other in state["licences"]:
+                    if force or _due(other, now):
+                        other["asked_at"] = now
+                break
             if answer.get("ok"):
                 _apply(entry, answer, now)
                 changed = True
@@ -338,10 +379,12 @@ def _classifiers_of(model_id: str) -> List[str]:
             if any(getattr(engine, "id", None) == model_id for engine in classifier.engines)]
 
 
-def model_download(model_id: str) -> dict:
+def model_download(model_id: str, sha256: str = "") -> dict:
     """{"url", "sha256", "size"} of a model a licence on this computer covers.
-    The address is short-lived: ask for it just before downloading. With
-    several keys, the one that covers the model answers."""
+    ``sha256`` names the version wanted: the one this plugin carries, so
+    that a newer model at the service never reaches a plugin that does not
+    know it. The address is short-lived: ask for it just before
+    downloading. With several keys, the one that covers the model answers."""
     now = time.time()
     entries = [entry for entry in licences() if _kind(entry, now) != "ended"]
     if not entries:
@@ -351,9 +394,11 @@ def model_download(model_id: str) -> dict:
     entries.sort(key=lambda entry: not wanted.intersection(entry.get("entitlements") or []))
     refusal = None
     for entry in entries:
-        answer = _post("/v1/download", {"key": entry["key"],
-                                        "instance_id": entry.get("instance_id", ""),
-                                        "model": str(model_id)})
+        payload = {"key": entry["key"], "instance_id": entry.get("instance_id", ""),
+                   "model": str(model_id)}
+        if sha256:
+            payload["sha256"] = str(sha256).lower()
+        answer = _post("/v1/download", payload)
         if answer.get("ok") and answer.get("url"):
             return answer
         if refusal is None or refusal.code == "not_entitled":
@@ -378,3 +423,46 @@ def covered_names(entry: Optional[dict] = None, short: bool = False) -> List[str
             names.append(classifier.display_name if classifier.engines or short else
                          f"{classifier.display_name} (its model arrives with a coming version)")
     return names
+
+
+def _version_tuple(text: str):
+    """(1, 4, 0) from "1.4.0"; None when ``text`` is not a plain version."""
+    parts = str(text or "").strip().split(".")
+    if not 2 <= len(parts) <= 4 or not all(part.isdigit() and len(part) <= 6 for part in parts):
+        return None
+    return tuple(int(part) for part in parts)
+
+
+def model_updates() -> List[dict]:
+    """The members' models of which the licence service holds a newer version
+    than this plugin carries, when a newer plugin brings it:
+    ``[{"classifier", "model", "plugin", "text"}]``. Read from what the relay
+    last said; it never touches the network. The model in use is not
+    changed: a model changes only with the plugin version that carries it,
+    so results stay the same until the user updates."""
+    from ..config import PLUGIN_VERSION
+    from ..core.registry import CLASSIFIERS
+    now = time.time()
+    newest = {}
+    for entry in licences():
+        if _kind(entry, now) == "active":
+            newest.update(entry.get("models") or {})
+    mine = _version_tuple(PLUGIN_VERSION)
+    updates = []
+    for classifier in CLASSIFIERS:
+        for engine in classifier.engines:
+            info = newest.get(engine.id)
+            if not info or not getattr(engine, "licensed", False):
+                continue
+            theirs = _version_tuple(info.get("plugin"))
+            if (not info.get("sha256") or info["sha256"] == str(engine.weights_sha256).lower()
+                    or theirs is None or mine is None or theirs <= mine):
+                continue
+            version = ".".join(str(part) for part in theirs)
+            updates.append({
+                "classifier": classifier.id, "model": engine.id, "plugin": version,
+                "text": (f"A newer {engine.short_name} model is available. Update the plugin to "
+                         f"version {version} or later (Plugins > Manage and Install Plugins): "
+                         "the new model then downloads by itself."),
+            })
+    return updates

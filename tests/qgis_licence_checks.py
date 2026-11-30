@@ -71,7 +71,7 @@ class LicenceChecks(unittest.TestCase):
     def age_state(self, days):
         state = json.loads(licence.state_path().read_text(encoding='utf-8'))
         for entry in state['licences']:
-            entry['validated_at'] = time.time() - days * DAY
+            entry['validated_at'] = entry['asked_at'] = time.time() - days * DAY
         licence.state_path().write_text(json.dumps(state), encoding='utf-8')
 
     def posts(self, path):
@@ -161,12 +161,15 @@ class LicenceChecks(unittest.TestCase):
         licence.activate('GOOD-KEY')                       # the seat is free again
         self.assertFalse(registry.RAILWAY.locked)
 
-    def test_05_the_key_is_checked_once_a_day_and_a_refusal_locks(self):
+    def test_05_the_key_is_checked_about_once_a_month_and_a_refusal_locks(self):
         licence.activate('GOOD-KEY')
         licence.refresh()
         licence.refresh()
         self.assertEqual(self.posts('/v1/validate'), 0)     # checked a moment ago
-        self.age_state(1.5)
+        self.age_state(29)
+        licence.refresh()
+        self.assertEqual(self.posts('/v1/validate'), 0)     # a month has not passed
+        self.age_state(31)
         licence.refresh()
         self.assertEqual(self.posts('/v1/validate'), 1)
         self.assertFalse(registry.RAILWAY.locked)
@@ -180,46 +183,73 @@ class LicenceChecks(unittest.TestCase):
         kind, sentence = licence.describe()
         self.assertEqual(kind, 'ended')
         self.assertIn('disabled', sentence)
-        # The key reaches its end date between two checks: locked without asking.
+
+        def set_end(seconds_from_now, asked_days_ago=2):
+            state = json.loads(licence.state_path().read_text(encoding='utf-8'))
+            state['licences'][0]['expires_at'] = time.time() + seconds_from_now
+            state['licences'][0]['asked_at'] = time.time() - asked_days_ago * DAY
+            state['licences'][0]['validated_at'] = time.time() - max(asked_days_ago, 0.5) * DAY
+            licence.state_path().write_text(json.dumps(state), encoding='utf-8')
+
+        # A key just past its end date keeps working while the renewal is looked for...
         self.use_state('ending.json')
         licence.activate('TWO-SEATS')
-        state = json.loads(licence.state_path().read_text(encoding='utf-8'))
-        state['licences'][0]['expires_at'] = time.time() - 1
-        licence.state_path().write_text(json.dumps(state), encoding='utf-8')
+        set_end(-DAY)
+        self.assertFalse(registry.RAILWAY.locked)
+        self.assertEqual(licence.describe()[0], 'active')
+        # ...and the renewal is seen by itself: the relay gives the new end date.
+        self.relay.keys['TWO-SEATS']['expires_at'] = time.time() + 365 * DAY
+        before = self.posts('/v1/validate')
+        licence.refresh()
+        self.assertEqual(self.posts('/v1/validate'), before + 1)
+        self.assertGreater(licence.licences()[0]['expires_at'], time.time() + 300 * DAY)
+        # Long past its end date and not renewed: locked, and it says what to do.
+        set_end(-15 * DAY, asked_days_ago=0)
         self.assertTrue(registry.RAILWAY.locked)
-        self.assertEqual(licence.describe()[0], 'ended')
+        kind, sentence = licence.describe()
+        self.assertEqual(kind, 'ended')
+        self.assertIn('renewed', sentence)
         # This computer was removed at the issuer's side.
         self.use_state('removed.json')
         licence.activate('TWO-SEATS')
         self.relay.keys['TWO-SEATS']['instances'].clear()
         self.assertEqual(licence.refresh(force=True)[0]['status'], 'instance_unknown')
         self.assertTrue(registry.RAILWAY.locked)
-        # A subscription renewed after it ended unlocks again at the daily check, by itself.
+        # A subscription renewed after it ended unlocks again a day later, by itself.
         self.use_state('licence.json')
         self.relay.keys['GOOD-KEY']['status'] = 'active'
         self.assertTrue(registry.RAILWAY.locked)
+        licence.refresh()
+        self.assertTrue(registry.RAILWAY.locked)           # asked a moment ago: not again yet
         self.age_state(1.5)
         licence.refresh()
         self.assertFalse(registry.RAILWAY.locked)
         self.assertEqual(licence.describe()[0], 'active')
 
-    def test_06_without_internet_the_licence_holds_for_the_grace_period(self):
+    def test_06_without_internet_the_licence_holds_for_a_year(self):
         licence.activate('GOOD-KEY')
         self.relay.stop()
-        self.age_state(2)
+        self.age_state(40)
         licence.refresh()                                  # no answer: nothing changes
-        licence.refresh_quietly()
+        self.assertFalse(registry.RAILWAY.locked)
+        # The attempt is remembered: a computer without internet is not made
+        # to wait again at every panel that opens.
+        with patch.object(licence, '_post', side_effect=AssertionError('asked again')):
+            licence.refresh()
+            licence.refresh_quietly()
         self.assertFalse(registry.RAILWAY.locked)
         with self.assertRaises(licence.LicenceUnreachable):
-            licence.refresh(force=True)
+            licence.refresh(force=True)                    # 'Check now' always asks
         self.assertFalse(registry.RAILWAY.locked)
-        self.age_state(13.9)
+        self.age_state(364)
         self.assertFalse(registry.RAILWAY.locked)
-        self.age_state(14.1)
+        self.assertEqual(licence.describe()[0], 'active')
+        self.age_state(366)
         self.assertTrue(registry.RAILWAY.locked)
         kind, sentence = licence.describe()
         self.assertEqual(kind, 'check_needed')
         self.assertIn('internet', sentence)
+        self.assertIn('a year', sentence)
         # Removing it offline still clears this computer.
         licence.deactivate()
         self.assertFalse(licence.state_path().exists())
@@ -258,8 +288,11 @@ class LicenceChecks(unittest.TestCase):
             self.assertEqual(len(gets), 1)
             # A download address works for a few minutes only.
             token = gets[0].split('token=')[1]
-            self.relay.tokens[token] = (RAIL.id, time.time() - 1)
+            self.assertEqual(self.relay.content_for(RAIL.id, token), content)
+            self.relay.expire_addresses()
             self.assertIsNone(self.relay.content_for(RAIL.id, token))
+            # The plugin names the version it carries, by its SHA-256.
+            self.assertEqual(self.relay.downloads[-1]['sha256'], spec.weights_sha256)
             # What the service sends is checked: altered content is discarded.
             manager.get_model_path().unlink()
             self.relay.models[RAIL.id]['content'] = b'x' * len(content)
@@ -281,9 +314,9 @@ class LicenceChecks(unittest.TestCase):
         # Power lines: covered, but no model in this version.
         with self.assertRaisesRegex(QgsProcessingException, 'not run by the plugin'):
             algorithm._requested_engines({'CLASSIFIER': 3}, *arguments[1:])
-        # A key disabled since the last check is found by the daily check.
+        # A key disabled since the last check is found by the next quiet check.
         self.relay.keys['GOOD-KEY']['status'] = 'disabled'
-        self.age_state(1.5)
+        self.age_state(31)
         with self.assertRaisesRegex(QgsProcessingException, 'not run by the plugin'):
             algorithm._requested_engines(*arguments)
 
@@ -495,6 +528,161 @@ class LicenceChecks(unittest.TestCase):
         with patch.object(licence_config, 'PURCHASE_URLS', {'railway': 'http://shop.example.org/x'}):
             os.environ['ALC_LICENCE_RELAY'] = self.base
             self.assertEqual(licence_config.purchase_url('railway'), '')     # HTTPS only
+
+    # ------------------------------------------------------------------
+    def _model_manager(self, stack, content, part=64 * 1024):
+        """A manager of the Railway model whose released file is ``content``,
+        with small parts and no pause between tries."""
+        spec = replace(RAIL, weights_sha256=hashlib.sha256(content).hexdigest(), weights_urls=(),
+                       weights_size_mb=len(content) / 1e6)
+        models = self.folder / 'models'
+        stack.enter_context(patch.object(manager_module.ModelManager, 'models_root',
+                                         staticmethod(lambda: models)))
+        stack.enter_context(patch.object(manager_module.QgsSettings, 'value',
+                                         lambda self, key, default=None, **kw: default))
+        stack.enter_context(patch.object(manager_module.ModelManager, 'PART_BYTES', part))
+        stack.enter_context(patch.object(manager_module.ModelManager, 'PART_WAITS_S', (0.0, 0.0, 0.0)))
+        return manager_module.ModelManager(spec), spec, models
+
+    def test_14_a_download_survives_a_bad_connection(self):
+        content = os.urandom(300_000)
+        self.relay.add_model(RAIL.id, content, entitlement='railway')
+        licence.activate('GOOD-KEY')
+
+        def trouble(relay):
+            served = len(relay.ranges)
+            if served == 1:
+                relay.cuts.append(10_000)        # the 2nd part stops after 10 000 bytes
+            elif served == 2:
+                relay.failures = 1               # then the service answers an error once
+            elif served == 4:
+                relay.expire_addresses()         # and the download address ends
+
+        self.relay.after_get = trouble
+        with ExitStack() as stack:
+            manager, spec, models = self._model_manager(stack, content)
+            seen = []
+            ok, message = manager.ensure_available(progress_callback=lambda got, total: seen.append((got, total)))
+            self.assertTrue(ok, message)
+            self.assertEqual(manager.get_model_path().read_bytes(), content)
+            self.assertTrue(manager.is_model_available())
+            starts = [int(wanted[len('bytes='):].split('-')[0]) for wanted in self.relay.ranges]
+            print('    part requests started at', starts)
+            self.assertEqual(self.relay.ranges[0], 'bytes=0-65535')
+            self.assertEqual(starts, sorted(starts))            # never started over
+            self.assertIn(starts[2], (65536, 75536))            # went on where the file stopped
+            self.assertGreater(len(starts), 6)                  # the troubles did happen
+            self.assertEqual(seen[-1], (len(content), len(content)))
+            self.assertTrue(all(got <= len(content) for got, _total in seen))
+            self.assertGreaterEqual(len(self.relay.downloads), 3)   # addresses were renewed
+            self.assertTrue(all(body['sha256'] == spec.weights_sha256 for body in self.relay.downloads))
+            self.assertEqual(list(models.rglob('*.part')), [])
+
+    def test_15_a_download_that_cannot_finish_says_so_and_leaves_nothing(self):
+        content = os.urandom(200_000)
+        self.relay.add_model(RAIL.id, content, entitlement='railway')
+        licence.activate('GOOD-KEY')
+        with ExitStack() as stack:
+            manager, spec, models = self._model_manager(stack, content)
+            self.relay.failures = 99
+            ok, message = manager.ensure_available()
+            self.assertFalse(ok)
+            self.assertIn('after 4 tries', message)
+            self.assertIn('0 MB', message)
+            self.assertFalse(manager.get_model_path().exists())
+            self.assertEqual(list(models.rglob('*.part')), [])
+            self.assertEqual(len(self.relay.ranges), 4)
+            # A service that sends the whole file whatever is asked still delivers.
+            self.relay.failures = 0
+            self.relay.ignore_range = True
+            ok, message = manager.ensure_available()
+            self.assertTrue(ok, message)
+            self.assertEqual(manager.get_model_path().read_bytes(), content)
+            # Cancel stops between two parts and leaves nothing behind.
+            manager.delete_model()
+            self.relay.ignore_range = False
+            served = len(self.relay.ranges)
+            with self.assertRaises(InterruptedError):
+                manager.ensure_available(cancel_callback=lambda: len(self.relay.ranges) > served)
+            self.assertFalse(manager.get_model_path().exists())
+            self.assertEqual(list(models.rglob('*.part')), [])
+            self.assertLess(len(self.relay.ranges), served + 3)
+            # The service is not reachable at all: said in plain words.
+            self.relay.stop()
+            ok, message = manager.ensure_available()
+            self.assertFalse(ok)
+            self.assertIn('could not be reached', message)
+
+    def test_16_a_newer_model_never_reaches_a_plugin_that_does_not_carry_it(self):
+        carried = b'the model this plugin carries ' * 3000
+        newer = b'a newer model of the same classifier ' * 3000
+        self.relay.add_model(RAIL.id, carried, entitlement='railway', plugin='1.3.0')
+        self.relay.add_model(RAIL.id, newer, entitlement='railway', plugin='99.0.0')
+        licence.activate('GOOD-KEY')
+        with ExitStack() as stack:
+            manager, spec, _models = self._model_manager(stack, carried)
+            ok, message = manager.ensure_available()
+            self.assertTrue(ok, message)
+            self.assertEqual(manager.get_model_path().read_bytes(), carried)
+            # A version the service does not hold: said, with what to do.
+            gone = manager_module.ModelManager(replace(spec, weights_sha256='f' * 64))
+            gone.delete_model()
+            ok, message = gone.ensure_available()
+            self.assertFalse(ok)
+            self.assertIn('Update the plugin', message)
+        # The newer model is announced, with the plugin version that brings it.
+        updates = licence.model_updates()
+        self.assertEqual([(update['classifier'], update['model'], update['plugin']) for update in updates],
+                         [('railway', RAIL.id, '99.0.0')])
+        self.assertIn('99.0.0', updates[0]['text'])
+        dialog = module('dialogs.licence_dialog').LicenceDialog()
+        try:
+            self.assertFalse(dialog.updates_label.isHidden())
+            self.assertIn('version 99.0.0', dialog.updates_label.text())
+        finally:
+            dialog.close()
+        # Nothing is announced for a version this plugin is not older than, or a
+        # version text that is not a version.
+        for said in ('0.0.1', config.PLUGIN_VERSION, 'latest', '<b>9</b>', ''):
+            self.relay.models[RAIL.id]['versions'][0]['plugin'] = said
+            licence.refresh(force=True)
+            self.assertEqual(licence.model_updates(), [], said)
+        # Nor when the newest model is the one this plugin carries.
+        self.relay.models[RAIL.id]['versions'][0].update(plugin='99.0.0', sha256=RAIL.weights_sha256)
+        licence.refresh(force=True)
+        self.assertEqual(licence.model_updates(), [])
+        dialog = module('dialogs.licence_dialog').LicenceDialog()
+        try:
+            self.assertTrue(dialog.updates_label.isHidden())
+        finally:
+            dialog.close()
+
+    def test_17_the_way_to_cancel_is_in_plain_view(self):
+        dialog_module = module('dialogs.licence_dialog')
+        licence.activate('GOOD-KEY')
+        dialog = dialog_module.LicenceDialog()
+        try:
+            self.assertTrue(dialog.manage_button.isHidden())     # this build names no such page
+        finally:
+            dialog.close()
+        with patch.object(licence_config, 'MANAGE_URL', 'https://store.example.org/billing'):
+            dialog = dialog_module.LicenceDialog()
+            try:
+                self.assertFalse(dialog.manage_button.isHidden())
+                self.assertIn('cancel', dialog.manage_button.text())
+                self.assertFalse(dialog.manage_note.isHidden())
+                self.assertIn('cancel at any time', dialog.manage_note.text())
+                with patch.object(dialog_module.QDesktopServices, 'openUrl') as opened:
+                    dialog.manage_button.click()
+                self.assertEqual(opened.call_args[0][0].toString(), 'https://store.example.org/billing')
+                # Without a key on this computer there is nothing to manage from here.
+                dialog.remove_button.click()
+                self.assertTrue(dialog.manage_button.isHidden())
+                self.assertTrue(dialog.manage_note.isHidden())
+            finally:
+                dialog.close()
+        with patch.object(licence_config, 'MANAGE_URL', 'http://store.example.org/billing'):
+            self.assertEqual(licence_config.manage_url(), '')    # HTTPS only
 
 
 if __name__ == '__main__':

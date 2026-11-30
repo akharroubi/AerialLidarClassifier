@@ -247,15 +247,15 @@ class ModelManager:
         urls = self.get_candidate_urls(url)
         relay_error = ""
         if not url and self._licensed_source():
-            # A members' model: the licence service gives a short-lived
-            # address for this computer's key. It is tried first.
-            try:
-                from . import licence
-                urls.insert(0, licence.model_download(self.spec.id)["url"])
-            except Exception as exc:
-                relay_error = str(exc)
-                log_warning(f"{self.spec.short_name}: the licence service gave no download "
-                            f"address ({exc}).")
+            # A members' model: it comes through the licence service, for
+            # this computer's key. That source is tried first.
+            ok, relay_error = self._download_from_licence_service(progress_callback, cancel_callback)
+            if ok:
+                return True, ""
+            if cancel_callback is not None and cancel_callback():
+                return False, "Download cancelled."
+            log_warning(f"{self.spec.short_name}: not received through the licence service "
+                        f"({relay_error}).")
         if not urls:
             return False, relay_error or "No model URL configured."
 
@@ -289,7 +289,218 @@ class ModelManager:
         finally:
             tmp_path.unlink(missing_ok=True)
 
-        return False, last_error or "All download URLs failed."
+        # For a members' model the answer of the licence service says more
+        # than the failure of the other addresses.
+        return False, relay_error or last_error or "All download URLs failed."
+
+    # ------------------------------------------------------------------
+    # Members' models: through the licence service, in parts
+    # ------------------------------------------------------------------
+
+    # A model is fetched in parts of this size. A part that fails is asked
+    # again from the byte where the file stopped, so a connection that drops
+    # does not start a 170 MB download over, and the download address (valid
+    # a few minutes) is renewed by itself when it ends.
+    PART_BYTES = 16 * 1024 * 1024
+    PART_TRIES = 4                    # failures in a row before giving up
+    PART_WAITS_S = (1.0, 3.0, 6.0)    # pause before the 2nd, 3rd and 4th try
+
+    def _download_from_licence_service(self, progress_callback=None, cancel_callback=None):
+        """Fetch this members' model through the licence service, verify it
+        and put it in place. Returns ``(success, message)``."""
+        final_path = self._cache_path()
+        fd, name = tempfile.mkstemp(prefix="weights-", suffix=".part", dir=str(final_path.parent))
+        import os
+        os.close(fd)
+        tmp_path = Path(name)
+        try:
+            log_info(f"Downloading {self.spec.short_name} weights through the licence service.")
+            ok, message = self._fetch_in_parts(tmp_path, progress_callback, cancel_callback)
+            if not ok:
+                return False, message
+            return self._verify_and_promote(tmp_path, "the licence service")
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+    def _fetch_in_parts(self, tmp_path: Path, progress_callback=None, cancel_callback=None):
+        """Write the model to ``tmp_path``, part by part. ``(success, message)``."""
+        import time
+
+        from . import licence
+
+        def cancelled() -> bool:
+            return cancel_callback is not None and cancel_callback()
+
+        def address():
+            # The version this plugin carries, named by its SHA-256.
+            return licence.model_download(self.spec.id, self.spec.weights_sha256)
+
+        try:
+            grant = address()
+        except licence.LicenceError as exc:
+            return False, str(exc)
+        total = int(grant.get("size") or 0) or None
+        offset = 0
+        failures = 0
+        last = ""
+        plain = False
+        # Bounds the work whatever the network does (parts cut short, addresses renewed).
+        budget = 6 * ((total or self.PART_BYTES) // self.PART_BYTES + 1) + 40
+        with open(str(tmp_path), "wb") as handle:
+            while total is None or offset < total:
+                if cancelled():
+                    return False, "Download cancelled."
+                budget -= 1
+                if budget < 0:
+                    return False, f"the download kept being interrupted ({last or 'no detail'})"
+
+                def on_bytes(received, start=offset):
+                    if progress_callback and received >= 0:
+                        progress_callback(int(start + received), int(total or 0))
+
+                kind, data, whole, detail = self._get_part(
+                    grant["url"], offset, self.PART_BYTES, on_bytes, cancel_callback)
+                if kind == "cancelled":
+                    return False, "Download cancelled."
+                if kind == "norange":
+                    # Something on the way (a proxy) does not pass part
+                    # requests: the file is fetched in one piece instead.
+                    plain = True
+                    break
+                if kind == "whole":            # the server sent the whole file at once
+                    handle.seek(0)
+                    handle.truncate()
+                    handle.write(data)
+                    offset = total = len(data)
+                    break
+                if kind == "part" and data:
+                    handle.write(data)
+                    offset += len(data)
+                    total = whole or total
+                    if not detail:             # a complete part: the line is fine again
+                        failures = 0
+                        continue
+                if kind == "expired":          # the address ended: a new one, not a failure
+                    try:
+                        grant = address()
+                    except licence.LicenceError as exc:
+                        return False, str(exc)
+                    continue
+                # A part that failed or came short: wait a little, then go on
+                # from the byte where the file stopped, with a new address.
+                failures += 1
+                last = detail or "no data received"
+                if failures >= self.PART_TRIES:
+                    done = f"{offset / 1e6:.0f} MB" + (f" of {total / 1e6:.0f} MB" if total else "")
+                    return False, (f"the download stopped at {done} after {failures} tries "
+                                   f"({last})")
+                log_warning(f"{self.spec.short_name}: download interrupted at "
+                            f"{offset / 1e6:.0f} MB ({last}); trying again.")
+                wait_until = time.monotonic() + self.PART_WAITS_S[
+                    min(failures, len(self.PART_WAITS_S)) - 1]
+                while time.monotonic() < wait_until:
+                    if cancelled():
+                        return False, "Download cancelled."
+                    time.sleep(0.1)
+                try:
+                    grant = address()
+                except licence.LicenceUnreachable as exc:
+                    last = str(exc)            # counted with the next part's failure
+                except licence.LicenceError as exc:
+                    return False, str(exc)
+        if plain:
+            log_info(f"{self.spec.short_name}: part requests are not passed on this network; "
+                     "downloading in one piece.")
+            try:
+                grant = address()
+            except licence.LicenceError as exc:
+                return False, str(exc)
+            return self._download_one(grant["url"], tmp_path, progress_callback, cancel_callback)
+        if progress_callback and total:
+            progress_callback(int(total), int(total))
+        return True, ""
+
+    @staticmethod
+    def _get_part(url: str, start: int, length: int, on_bytes=None, cancel_callback=None):
+        """One part of a file, ``length`` bytes from ``start``.
+
+        Returns ``(kind, data, whole size or None, detail)``: ``"part"``
+        (``detail`` is not empty when the part came short), ``"whole"``
+        (the server sent the entire file), ``"norange"`` (part requests
+        are not honoured on this network), ``"expired"`` (the download
+        address is no longer valid), ``"cancelled"`` or ``"failed"``.
+        """
+        import json
+        import re
+
+        request = None
+        handler = None
+        active = True
+        try:
+            network = QNetworkRequest(QUrl(url))
+            network.setRawHeader(b"Range", f"bytes={start}-{start + length - 1}".encode("ascii"))
+            request = QgsBlockingNetworkRequest()
+            feedback = QgsFeedback()
+
+            def handler(received, _total):
+                if not active:
+                    return
+                if cancel_callback is not None and cancel_callback():
+                    feedback.cancel()
+                if on_bytes is not None:
+                    on_bytes(received)
+
+            try:
+                request.downloadProgress.connect(handler)
+            except Exception:
+                _LOG.debug("Ignored non-fatal error", exc_info=True)
+            # forceRefresh: a part never comes from, or goes to, the network cache.
+            err = request.get(network, True, feedback)
+            if feedback.isCanceled():
+                return "cancelled", b"", None, ""
+            reply = request.reply()
+            data = bytes(reply.content())
+            status = reply.attribute(scoped_enum(QNetworkRequest, "Attribute", "HttpStatusCodeAttribute"))
+            try:
+                status = int(status)
+            except (TypeError, ValueError):
+                status = 0
+            failed = err != scoped_enum(QgsBlockingNetworkRequest, "ErrorCode", "NoError")
+            problem = (request.errorMessage() or f"HTTP {status}") if failed else ""
+            if status == 206:
+                header = bytes(reply.rawHeader(b"Content-Range")).decode("ascii", "replace")
+                match = re.match(r"\s*bytes\s+(\d+)-(\d+)/(\d+)", header)
+                if match and int(match.group(1)) == start:
+                    expected = int(match.group(2)) - start + 1
+                    if len(data) == expected and not failed:
+                        return "part", data, int(match.group(3)), ""
+                    if 0 < len(data) < expected:
+                        # Cut short: what arrived is kept, the rest is asked again.
+                        return "part", data, int(match.group(3)), problem or "the part came short"
+                return "failed", b"", None, problem or "unexpected answer to a part request"
+            if status == 200:
+                # The whole file instead of the part asked for.
+                if not failed and data and start == 0:
+                    return "whole", data, len(data), ""
+                return "norange", b"", None, problem
+            if status == 403:
+                try:
+                    code = json.loads(data.decode("utf-8")).get("code")
+                except (ValueError, AttributeError):
+                    code = ""
+                if code == "bad_token":
+                    return "expired", b"", None, ""
+            return "failed", b"", None, problem or f"HTTP {status}"
+        except Exception as exc:  # pragma: no cover - surfaced to user
+            log_error(f"Unexpected error downloading a model part: {exc}")
+            return "failed", b"", None, f"Error: {exc}"
+        finally:
+            active = False
+            if request is not None and handler is not None:
+                try:
+                    request.downloadProgress.disconnect(handler)
+                except (TypeError, RuntimeError):
+                    _LOG.debug("Download progress signal already disconnected", exc_info=True)
 
     @staticmethod
     def _download_one(
