@@ -46,6 +46,7 @@ class LicenceChecks(unittest.TestCase):
         self.relay.add_key('GOOD-KEY', limit=1)
         self.relay.add_key('TWO-SEATS', limit=2)
         self.relay.add_key('POWER-ONLY', entitlements=['power_lines'])
+        self.relay.add_key('RAIL-ONLY', entitlements=['railway'], holder='Rail Holder')
         self.relay.add_key('OTHER-PRODUCT', product_ok=False)
         self.relay.add_key('DISABLED', status='disabled')
         self.relay.add_key('ENDED', expires_at=time.time() - 10)
@@ -69,7 +70,8 @@ class LicenceChecks(unittest.TestCase):
 
     def age_state(self, days):
         state = json.loads(licence.state_path().read_text(encoding='utf-8'))
-        state['validated_at'] = time.time() - days * DAY
+        for entry in state['licences']:
+            entry['validated_at'] = time.time() - days * DAY
         licence.state_path().write_text(json.dumps(state), encoding='utf-8')
 
     def posts(self, path):
@@ -173,7 +175,7 @@ class LicenceChecks(unittest.TestCase):
         # The issuer disables the key: the next check locks, with the reason.
         self.relay.keys['GOOD-KEY']['status'] = 'disabled'
         state = licence.refresh(force=True)
-        self.assertEqual(state['status'], 'disabled')
+        self.assertEqual([entry['status'] for entry in state], ['disabled'])
         self.assertTrue(registry.RAILWAY.locked)
         kind, sentence = licence.describe()
         self.assertEqual(kind, 'ended')
@@ -182,7 +184,7 @@ class LicenceChecks(unittest.TestCase):
         self.use_state('ending.json')
         licence.activate('TWO-SEATS')
         state = json.loads(licence.state_path().read_text(encoding='utf-8'))
-        state['expires_at'] = time.time() - 1
+        state['licences'][0]['expires_at'] = time.time() - 1
         licence.state_path().write_text(json.dumps(state), encoding='utf-8')
         self.assertTrue(registry.RAILWAY.locked)
         self.assertEqual(licence.describe()[0], 'ended')
@@ -190,8 +192,16 @@ class LicenceChecks(unittest.TestCase):
         self.use_state('removed.json')
         licence.activate('TWO-SEATS')
         self.relay.keys['TWO-SEATS']['instances'].clear()
-        self.assertEqual(licence.refresh(force=True)['status'], 'instance_unknown')
+        self.assertEqual(licence.refresh(force=True)[0]['status'], 'instance_unknown')
         self.assertTrue(registry.RAILWAY.locked)
+        # A subscription renewed after it ended unlocks again at the daily check, by itself.
+        self.use_state('licence.json')
+        self.relay.keys['GOOD-KEY']['status'] = 'active'
+        self.assertTrue(registry.RAILWAY.locked)
+        self.age_state(1.5)
+        licence.refresh()
+        self.assertFalse(registry.RAILWAY.locked)
+        self.assertEqual(licence.describe()[0], 'active')
 
     def test_06_without_internet_the_licence_holds_for_the_grace_period(self):
         licence.activate('GOOD-KEY')
@@ -346,9 +356,17 @@ class LicenceChecks(unittest.TestCase):
             self.assertEqual(changes, [1])
             self.assertIn('active', dialog.state_label.text())
             self.assertIn('Railway classifier', dialog.covered_label.text())
-            self.assertTrue(dialog.key_edit.isHidden())
+            # Another key can always be added: each model has its own.
+            self.assertFalse(dialog.key_edit.isHidden())
+            self.assertIn('Another licence key', dialog.key_edit.placeholderText())
+            self.assertTrue(dialog.keys_list.isHidden())       # one key: no list needed
             self.assertFalse(dialog.remove_button.isHidden())
             self.assertEqual(dialog.key_edit.text(), '')
+            dialog.key_edit.setText('GOOD-KEY')
+            dialog.activate_button.click()
+            self.assertIn('already on this computer', dialog.message.text())
+            self.assertEqual(len(licence.licences()), 1)
+            dialog.key_edit.clear()
             dialog.check_button.click()
             self.assertIn('Checked', dialog.message.text())
             self.relay.keys['GOOD-KEY']['status'] = 'disabled'
@@ -358,8 +376,125 @@ class LicenceChecks(unittest.TestCase):
             dialog.remove_button.click()
             self.assertIn('No licence', dialog.state_label.text())
             self.assertFalse(licence.state_path().exists())
+            # Two keys, one per model: both are listed and each can be removed on its own.
+            for key in ('RAIL-ONLY', 'POWER-ONLY'):
+                dialog.key_edit.setText(key)
+                dialog.activate_button.click()
+                self.assertIn('activated', dialog.message.text())
+            self.assertFalse(dialog.keys_list.isHidden())
+            self.assertEqual(dialog.keys_list.count(), 2)
+            rows = [dialog.keys_list.item(row).text() for row in range(2)]
+            self.assertIn('Railway classifier', rows[0])
+            self.assertNotIn('Power lines', rows[0])
+            self.assertIn('Power lines classifier', rows[1])
+            self.assertNotIn('RAIL-ONLY', rows[0])              # keys are shown shortened
+            self.assertIn('2 licences active', dialog.state_label.text())
+            self.assertEqual(dialog.selected_key(), 'POWER-ONLY')   # the key just added
+            dialog.keys_list.setCurrentRow(0)
+            dialog.remove_button.click()
+            self.assertEqual([entry['key'] for entry in licence.licences()], ['POWER-ONLY'])
+            self.assertEqual(self.relay.keys['RAIL-ONLY']['instances'], {})
+            self.assertEqual(len(self.relay.keys['POWER-ONLY']['instances']), 1)
+            self.assertTrue(dialog.keys_list.isHidden())
+            self.assertTrue(registry.RAILWAY.locked)
         finally:
             dialog.close()
+
+    def test_11_one_key_per_model_on_the_same_computer(self):
+        content = b'railway weights for the test ' * 2048
+        self.relay.add_model(RAIL.id, content, entitlement='railway')
+        power = licence.activate('POWER-ONLY')
+        self.assertTrue(registry.RAILWAY.locked)
+        self.assertTrue(registry.POWER_LINES.licensed_without_model)
+        rail = licence.activate('RAIL-ONLY')
+        self.assertFalse(registry.RAILWAY.locked)
+        self.assertTrue(registry.POWER_LINES.licensed_without_model)
+        # One label for this installation, whatever the number of keys.
+        self.assertEqual(power['instance_name'], rail['instance_name'])
+        self.assertEqual([entry['key'] for entry in licence.licences()], ['POWER-ONLY', 'RAIL-ONLY'])
+        self.assertEqual(licence.covered_names(), [
+            'Railway classifier', 'Power lines classifier (its model arrives with a coming version)'])
+        self.assertEqual(licence.covered_names(licence.licences()[1]), ['Railway classifier'])
+        with self.assertRaises(licence.LicenceError) as caught:
+            licence.activate('RAIL-ONLY')
+        self.assertEqual(caught.exception.code, 'already_here')
+        self.assertEqual(len(self.relay.keys['RAIL-ONLY']['instances']), 1)   # no second seat taken
+        # The download is asked with the key that covers the model, first.
+        before = self.posts('/v1/download')
+        grant = licence.model_download(RAIL.id)
+        self.assertEqual(grant['sha256'], hashlib.sha256(content).hexdigest())
+        self.assertEqual(self.posts('/v1/download'), before + 1)
+        # One key is disabled by the issuer: the other model stays unlocked.
+        self.relay.keys['POWER-ONLY']['status'] = 'disabled'
+        states = licence.refresh(force=True)
+        self.assertEqual([entry['status'] for entry in states], ['disabled', 'active'])
+        self.assertFalse(registry.RAILWAY.locked)
+        self.assertFalse(registry.POWER_LINES.licensed_without_model)
+        kind, sentence = licence.describe()
+        self.assertEqual(kind, 'active')
+        self.assertIn('1 of the 2', sentence)
+        self.assertTrue(licence.model_download(RAIL.id)['url'])
+        # A key that ended here can be entered again once it works again.
+        self.relay.keys['POWER-ONLY']['status'] = 'active'
+        self.relay.keys['POWER-ONLY']['instances'].clear()
+        licence.activate('POWER-ONLY')
+        self.assertEqual([entry['key'] for entry in licence.licences()], ['RAIL-ONLY', 'POWER-ONLY'])
+        self.assertTrue(all(entry['status'] == 'active' for entry in licence.licences()))
+        # Removing one key leaves the other; removing the last one removes the file.
+        licence.deactivate('RAIL-ONLY')
+        self.assertTrue(registry.RAILWAY.locked)
+        self.assertEqual([entry['key'] for entry in licence.licences()], ['POWER-ONLY'])
+        with self.assertRaises(licence.LicenceError) as caught:
+            licence.model_download(RAIL.id)
+        self.assertEqual(caught.exception.code, 'not_entitled')
+        licence.deactivate('POWER-ONLY')
+        self.assertFalse(licence.state_path().exists())
+        with self.assertRaises(licence.LicenceError) as caught:
+            licence.model_download(RAIL.id)
+        self.assertEqual(caught.exception.code, 'no_licence')
+
+    def test_12_the_first_file_layout_is_still_read(self):
+        licence.state_path().write_text(json.dumps({
+            'key': 'GOOD-KEY', 'instance_id': 'abc', 'instance_name': 'QGIS 0a1b2c3d',
+            'status': 'active', 'entitlements': ['railway'], 'holder': 'Test Holder',
+            'validated_at': time.time(), 'activated_at': time.time(), 'expires_at': None}),
+            encoding='utf-8')
+        self.assertFalse(registry.RAILWAY.locked)
+        self.assertEqual(licence.load_state()['instance_name'], 'QGIS 0a1b2c3d')
+        self.assertEqual([entry['key'] for entry in licence.licences()], ['GOOD-KEY'])
+        # Adding a key rewrites the file in the current layout and keeps the label.
+        added = licence.activate('POWER-ONLY')
+        self.assertEqual(added['instance_name'], 'QGIS 0a1b2c3d')
+        stored = json.loads(licence.state_path().read_text(encoding='utf-8'))
+        self.assertEqual(stored['version'], 2)
+        self.assertEqual([entry['key'] for entry in stored['licences']], ['GOOD-KEY', 'POWER-ONLY'])
+        # A file that is not a licence file is no licence.
+        for junk in ('', '[]', '{"licences": "x"}', '{"licences": [{"status": "active"}]}', 'not json'):
+            licence.state_path().write_text(junk, encoding='utf-8')
+            self.assertEqual(licence.licences(), [], junk)
+            self.assertTrue(registry.RAILWAY.locked)
+
+    def test_13_each_model_has_its_own_purchase_page(self):
+        notice_module = module('widgets.lock_overlay')
+        pages = {'railway': 'https://shop.example.org/buy/rail',
+                 'power_lines': 'https://shop.example.org/buy/power'}
+        with patch.object(licence_config, 'PURCHASE_URLS', pages):
+            self.assertEqual(licence_config.purchase_url('railway'), pages['railway'])
+            self.assertEqual(licence_config.purchase_url('power_lines'), pages['power_lines'])
+            self.assertEqual(licence_config.purchase_url('airborne'), '')
+            notice = notice_module.LockNotice()
+            notice.set_classifier(registry.RAILWAY)
+            self.assertEqual(notice.button.text(), 'Get a licence ↗')
+            self.assertIn(pages['railway'], notice.button.toolTip())
+            notice.set_classifier(registry.POWER_LINES)
+            self.assertIn(pages['power_lines'], notice.button.toolTip())
+            with patch.object(licence_config, 'PURCHASE_URL', 'https://shop.example.org'):
+                self.assertEqual(licence_config.purchase_url('airborne'), 'https://shop.example.org')
+            os.environ.pop('ALC_LICENCE_RELAY')         # no service: no purchase page either
+            self.assertEqual(licence_config.purchase_url('railway'), '')
+        with patch.object(licence_config, 'PURCHASE_URLS', {'railway': 'http://shop.example.org/x'}):
+            os.environ['ALC_LICENCE_RELAY'] = self.base
+            self.assertEqual(licence_config.purchase_url('railway'), '')     # HTTPS only
 
 
 if __name__ == '__main__':

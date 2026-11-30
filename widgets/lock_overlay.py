@@ -148,9 +148,10 @@ class LockNotice(QWidget):
         self.button.show()
         self.text.setText(classifier.access_line)
         self.text.setToolTip(classifier.access)
-        if licence_config.available() and licence_config.PURCHASE_URL:
+        purchase = licence_config.purchase_url(classifier.id)
+        if purchase:
             self.button.setText(licence_config.PURCHASE_BUTTON + " ↗")
-            self.button.setToolTip(f"Opens {licence_config.PURCHASE_URL} in your browser.")
+            self.button.setToolTip(f"Opens {purchase} in your browser.")
         else:
             self.button.setText(classifier.access_button + " ↗")
             self.button.setToolTip(f"Opens {classifier.access_url} in your browser.")
@@ -159,8 +160,9 @@ class LockNotice(QWidget):
         from ..core import licence_config
         if self._classifier is None:
             return
-        if licence_config.available() and licence_config.PURCHASE_URL:
-            QDesktopServices.openUrl(QUrl(licence_config.PURCHASE_URL))
+        purchase = licence_config.purchase_url(self._classifier.id)
+        if purchase:
+            QDesktopServices.openUrl(QUrl(purchase))
         else:
             open_access_page(self._classifier)
 

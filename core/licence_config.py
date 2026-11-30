@@ -21,9 +21,13 @@ import os
 from urllib.parse import urlparse
 
 RELAY_URL = ""
-# Page where a licence is bought; empty = the lock screen keeps its
-# current button (core/registry.py, ``access_url``).
+# Pages where a licence is bought. Each members' model is sold on its own:
+# ``PURCHASE_URLS`` maps a classifier id ("railway", "power_lines") to the
+# page of its product, and ``PURCHASE_URL`` is the page used for a
+# classifier that has none (the store). All empty = the lock screen keeps
+# its current button (core/registry.py, ``access_url``).
 PURCHASE_URL = ""
+PURCHASE_URLS = {}
 PURCHASE_BUTTON = "Get a licence"
 
 VALIDATE_EVERY_S = 24 * 3600          # the key is checked again at most once a day
@@ -50,3 +54,12 @@ def relay_url() -> str:
 def available() -> bool:
     """True when this build knows a licence service."""
     return bool(relay_url())
+
+
+def purchase_url(classifier_id: str = "") -> str:
+    """Where the licence of ``classifier_id`` is bought ("" when this build
+    knows no licence service or no page). Only HTTPS pages are accepted."""
+    if not available():
+        return ""
+    url = str(PURCHASE_URLS.get(str(classifier_id)) or PURCHASE_URL or "").strip()
+    return url if urlparse(url).scheme == "https" and urlparse(url).hostname else ""
