@@ -1,0 +1,156 @@
+"""Ground filter (SMRF, Pingel, Clarke and McBride 2013) and height above ground.
+
+Numpy and scipy only. Some models take the height of each point above the
+ground as an input: this module computes it, with the same code and the
+same settings as when those models were trained, so the input a model sees
+in the plugin is the one it learned from. The settings are in the card of
+the model (``smrf``): cell 1 m, slope 0.15, window 18 m, threshold 0.5 m,
+scalar 1.25.
+
+Algorithm
+  1. minimum-z raster at ``cell``; empty cells are filled from their nearest neighbour;
+     cells more than ``low_outlier`` m below the local median are treated as empty;
+  2. progressive morphological opening with square windows of radius 1..window/cell;
+     a cell is an object when it drops by more than slope * radius * cell in one step;
+  3. provisional DEM = inpainted minimum of the ground cells; a point is ground when
+     |z - DEM| <= threshold + scalar * DEM slope at the point;
+  4. final DEM = inpainted mean z of the ground points per cell; height = z - final DEM.
+"""
+from __future__ import annotations
+
+import numpy as np
+from scipy import ndimage
+
+DEFAULTS = dict(cell=1.0, slope=0.15, window=18.0, threshold=0.5, scalar=1.25, low_outlier=5.0)
+_CHUNK = 20_000_000
+
+
+def _fill_nearest(values: np.ndarray, valid: np.ndarray) -> np.ndarray:
+    if valid.all():
+        return values.copy()
+    if not valid.any():
+        raise ValueError("No valid raster cell to fill from")
+    index = ndimage.distance_transform_edt(~valid, return_distances=False, return_indices=True)
+    return values[index[0], index[1]]
+
+
+def _inpaint(values: np.ndarray, valid: np.ndarray, iterations: int = 25) -> np.ndarray:
+    """Nearest fill, then relax the filled cells towards their neighbours' mean."""
+    filled = _fill_nearest(values, valid)
+    for _ in range(iterations):
+        smooth = ndimage.uniform_filter(filled, size=3, mode="nearest")
+        filled = np.where(valid, filled, smooth)
+    return filled
+
+
+def _raster_min(ix, iy, z, shape):
+    raster = np.full(shape[0] * shape[1], np.inf, dtype=np.float64)
+    np.minimum.at(raster, iy.astype(np.int64) * shape[1] + ix, z.astype(np.float64))
+    return raster.reshape(shape)
+
+
+def _raster_mean(ix, iy, z, shape):
+    flat = iy.astype(np.int64) * shape[1] + ix
+    sums = np.bincount(flat, weights=z.astype(np.float64), minlength=shape[0] * shape[1])
+    counts = np.bincount(flat, minlength=shape[0] * shape[1])
+    valid = counts > 0
+    mean = np.divide(sums, counts, out=np.zeros_like(sums), where=valid)
+    return mean.reshape(shape), valid.reshape(shape)
+
+
+class GroundModel:
+    """A DEM on a regular grid plus bilinear sampling of height above ground."""
+
+    def __init__(self, dem: np.ndarray, origin, cell: float):
+        self.dem = np.asarray(dem, dtype=np.float64)
+        self.origin = np.asarray(origin, dtype=np.float64).reshape(2)
+        self.cell = float(cell)
+        gy, gx = np.gradient(self.dem, self.cell)
+        self.slope = np.hypot(gx, gy)
+
+    def _fractional(self, xy):
+        xy = np.asarray(xy, dtype=np.float64)
+        fx = (xy[:, 0] - self.origin[0]) / self.cell - 0.5
+        fy = (xy[:, 1] - self.origin[1]) / self.cell - 0.5
+        return fy, fx
+
+    def sample(self, raster, xy):
+        fy, fx = self._fractional(xy)
+        return ndimage.map_coordinates(raster, [fy, fx], order=1, mode="nearest")
+
+    def hag(self, xyz) -> np.ndarray:
+        xyz = np.asarray(xyz)
+        out = np.empty(len(xyz), dtype=np.float32)
+        for start in range(0, len(xyz), _CHUNK):
+            block = xyz[start:start + _CHUNK]
+            out[start:start + _CHUNK] = block[:, 2] - self.sample(self.dem, block[:, :2])
+        return out
+
+
+class GroundRule:
+    """SMRF's ground test (step 3) for any point of the cloud: |z - provisional DEM| <= threshold + scalar *
+    DEM slope. ``smrf`` applies it to its own input; a writer applies it to every point of the file."""
+
+    def __init__(self, provisional: GroundModel, threshold: float, scalar: float):
+        self.model = provisional
+        self.threshold = float(threshold)
+        self.scalar = float(scalar)
+
+    def is_ground(self, xyz) -> np.ndarray:
+        xyz = np.asarray(xyz)
+        out = np.empty(len(xyz), dtype=bool)
+        for start in range(0, len(xyz), _CHUNK):
+            block = xyz[start:start + _CHUNK]
+            dz = block[:, 2] - self.model.sample(self.model.dem, block[:, :2])
+            limit = self.threshold + self.scalar * self.model.sample(self.model.slope, block[:, :2])
+            out[start:start + _CHUNK] = np.abs(dz) <= limit
+        return out
+
+
+def smrf(xyz, cell=DEFAULTS["cell"], slope=DEFAULTS["slope"], window=DEFAULTS["window"],
+         threshold=DEFAULTS["threshold"], scalar=DEFAULTS["scalar"], low_outlier=DEFAULTS["low_outlier"],
+         return_rule: bool = False):
+    """Return (is_ground bool[N], hag float32[N], GroundModel) for an Nx3 cloud in metres; with
+    ``return_rule`` also the :class:`GroundRule` that gives the same ground test for any other point."""
+    xyz = np.asarray(xyz)
+    if xyz.ndim != 2 or xyz.shape[1] != 3 or not len(xyz):
+        raise ValueError("xyz must be a nonempty Nx3 array")
+    if cell <= 0 or slope <= 0 or window < cell or threshold <= 0 or scalar < 0:
+        raise ValueError("Invalid SMRF parameters")
+    origin = np.floor(xyz[:, :2].min(axis=0).astype(np.float64))
+    ix = np.floor((xyz[:, 0].astype(np.float64) - origin[0]) / cell).astype(np.int64)
+    iy = np.floor((xyz[:, 1].astype(np.float64) - origin[1]) / cell).astype(np.int64)
+    shape = (int(iy.max()) + 1, int(ix.max()) + 1)
+    if shape[0] * shape[1] > 400_000_000:
+        raise ValueError("Raster too large; tile the cloud before running SMRF")
+    zmin = _raster_min(ix, iy, xyz[:, 2], shape)
+    empty = ~np.isfinite(zmin)
+    surface = _fill_nearest(np.where(empty, 0.0, zmin), ~empty)
+    if low_outlier:
+        median = ndimage.median_filter(surface, size=5, mode="nearest")
+        low = surface < median - float(low_outlier)
+        if low.any():
+            empty |= low
+            surface = _fill_nearest(np.where(empty, 0.0, zmin), ~empty)
+    last = surface
+    objects = np.zeros(shape, dtype=bool)
+    for radius in range(1, int(np.ceil(window / cell)) + 1):
+        opened = ndimage.grey_opening(last, size=(2 * radius + 1, 2 * radius + 1), mode="nearest")
+        objects |= (last - opened) > slope * radius * cell
+        last = opened
+    ground_cells = ~objects & ~empty
+    if not ground_cells.any():
+        raise ValueError("SMRF found no ground cell")
+    provisional = GroundModel(_inpaint(np.where(ground_cells, zmin, 0.0), ground_cells), origin, cell)
+    rule = GroundRule(provisional, threshold, scalar)
+    is_ground = rule.is_ground(xyz)
+    mean, valid = _raster_mean(ix[is_ground], iy[is_ground], xyz[is_ground, 2], shape)
+    final = GroundModel(_inpaint(mean, valid), origin, cell)
+    if return_rule:
+        return is_ground, final.hag(xyz), final, rule
+    return is_ground, final.hag(xyz), final
+
+
+def height_above_ground(xyz, **params) -> np.ndarray:
+    """HAG only (float32, metres), with the default SMRF parameters unless overridden."""
+    return smrf(xyz, **{**DEFAULTS, **params})[1]

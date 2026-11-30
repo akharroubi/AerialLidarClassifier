@@ -12,8 +12,14 @@ Runs spatial inference on one tile at a time:
 4. average the softmax probabilities of every visit per representative,
    argmax, and project to the raw points.
 
+The second input of the network is a height. For most models it is the
+height above the lowest point of the crop. A model whose card has a
+``smrf`` section (Power lines) takes the height above the ground instead:
+the ground filter of ``core/ground.py`` runs once on the tile, before the
+crops, with the settings of the card.
+
 Returns plugin model class ids 1..num_classes. Airborne has 8 classes, Mobile
-Mapping 9 and Railway 7. These are always the zero-based network output
+Mapping 9, Railway 7 and Power lines 6. These are always the zero-based network output
 indices plus one, including Mobile Mapping's ground and unknown classes. Zero
 remains reserved for no prediction; coverage is complete or an error is raised.
 
@@ -71,6 +77,11 @@ class LitePTBackend:
             "center_spacing", 2 * self.max_radius / (math.sqrt(3) * 1.1)
         ), "center_spacing"))
         self.amp = bool(evaluation.get("amp", False))
+        # Settings of the ground filter for a model that takes the height
+        # above ground as its second input; None for the other models.
+        self.smrf = dict(self.card["smrf"]) if self.card.get("smrf") else None
+        low, high = self.card.get("height_range", (-5.0, 150.0))
+        self.height_range = (float(low), float(high))
         self.model = None
         self.device = None
         # Integer origin (metres) of the whole file when it is processed in
@@ -315,9 +326,16 @@ class LitePTBackend:
             local[start:start + _CHUNK] = xyz[start:start + _CHUNK] - origin
         del xyz
 
+        # Height above ground of every point, for the models that take it.
+        heights = None
+        if self.smrf is not None:
+            from ..ground import smrf
+            heights = smrf(local, **self.smrf)[1]
+
         keep, projection = _voxel_partition(local, self.grid_size)
         cloud = np.ascontiguousarray(local[keep])
-        del local
+        cloud_heights = None if heights is None else np.ascontiguousarray(heights[keep])
+        del local, heights
         n_cloud = len(cloud)
         tree = cKDTree(cloud)
 
@@ -343,7 +361,8 @@ class LitePTBackend:
 
         def forward_crop(selected: np.ndarray, center: np.ndarray) -> np.ndarray:
             coord = cloud[selected] - center.astype(np.float32)
-            return self._forward_crop(coord)
+            return self._forward_crop(
+                coord, None if cloud_heights is None else cloud_heights[selected])
 
         def run_crop(index: int) -> None:
             nonlocal k, recovered
@@ -357,6 +376,11 @@ class LitePTBackend:
                 selected = indices[distances <= self.max_radius]
                 if not len(selected):
                     selected = np.array([index], dtype=np.int64)
+                if cloud_heights is not None:
+                    # These models were trained and released with each crop
+                    # in cloud order (the other models keep the order of the
+                    # search, as in the published versions).
+                    selected = np.sort(selected)
                 try:
                     probabilities = forward_crop(selected, center)
                     break
@@ -419,14 +443,16 @@ class LitePTBackend:
             progress_callback(100.0)
         return cloud_class[projection]
 
-    def _forward_crop(self, coord: np.ndarray) -> np.ndarray:
+    def _forward_crop(self, coord: np.ndarray, heights: Optional[np.ndarray] = None) -> np.ndarray:
         """Class probabilities for one crop (float32 metres relative to its
-        centre), one row per input point, through the loaded model."""
+        centre), one row per input point, through the loaded model.
+        ``heights``: the height above ground of each point, for the models
+        that take it."""
         import torch
 
         backbone, head = self.model
         device = torch.device(self.device)
-        packed = _prepare_crop(coord, self.grid_size)
+        packed = _prepare_crop(coord, self.grid_size, heights, self.height_range)
         batch = {
             "coord": torch.from_numpy(packed["coord"]).to(device),
             "feat": torch.from_numpy(packed["feat"]).to(device),
@@ -618,17 +644,25 @@ def _voxel_partition(local: np.ndarray, grid_size: float):
     return first[renumber], projection
 
 
-def _prepare_crop(coord: np.ndarray, grid_size: float) -> dict:
+def _prepare_crop(coord: np.ndarray, grid_size: float, heights: Optional[np.ndarray] = None,
+                  height_range=(-5.0, 150.0)) -> dict:
     """Centre, floor-reference and voxelise one inference crop.
 
     ``coord`` is float32 and already relative to the crop centre. Returns
     the unique-voxel ``coord`` / ``feat`` / ``grid_coord`` arrays and the
-    ``inverse`` that maps every input point to its voxel row.
+    ``inverse`` that maps every input point to its voxel row. The features
+    are a constant and a height: above the lowest point of the crop, or
+    ``heights`` (above ground, clipped to ``height_range``) when given.
     """
     coord = np.array(coord, dtype=np.float32, copy=True)
     coord -= coord.mean(axis=0, keepdims=True, dtype=np.float64).astype(np.float32)
     coord[:, 2] -= coord[:, 2].min()
-    feat = np.column_stack([np.ones(len(coord), dtype=np.float32), coord[:, 2]]).astype(np.float32)
+    if heights is None:
+        height = coord[:, 2]
+    else:
+        height = np.clip(np.asarray(heights, dtype=np.float32).reshape(-1),
+                         float(height_range[0]), float(height_range[1]))
+    feat = np.column_stack([np.ones(len(coord), dtype=np.float32), height]).astype(np.float32)
 
     grid = np.floor(coord.astype(np.float64) / float(grid_size)).astype(np.int64)
     grid -= grid.min(axis=0)
