@@ -4,8 +4,8 @@
 
 Deep-learning semantic segmentation of airborne, mobile mapping and railway
 LiDAR (LAS / LAZ / COPC) inside QGIS 3.34+ and QGIS 4. Two classifiers are
-free; the railway and power line models are reserved for the participants of
-the author's live Cohort (see *Classifiers reserved for the Cohort* below):
+free; the railway and power line models are members' models, each unlocked by
+a licence key (see *Members' models* below):
 
 - **Airborne classifier**: LitePT-L Airborne, a point transformer from
   [prs-eth/LitePT](https://github.com/prs-eth/LitePT) using 10 cm voxels and
@@ -18,31 +18,54 @@ the author's live Cohort (see *Classifiers reserved for the Cohort* below):
   architecture with 5 cm voxels. Nine classes (ground, low vegetation,
   high vegetation, building, pole-like, vehicle, fence/barrier, wire, unknown),
   XYZ only, with editable output codes. NVIDIA GPU required.
-- **Railway classifier** (since 1.3, reserved for the Cohort since 1.3.4):
+- **Railway classifier** (since 1.3, a members' model since 1.3.4):
   LitePT-L Railway, 5 cm voxels. Seven classes (ground and track bed, rail,
   pole, wire, vegetation, fence, other), XYZ only, editable output codes,
-  NVIDIA GPU required. The plugin lists it and shows where access is granted.
-- **Power lines classifier** (1.3.4): the power line corridor model is not
-  distributed with the plugin. The entry shows where access is granted.
+  NVIDIA GPU required. Unlocked by a licence key.
+- **Power lines classifier** (a members' model, run by the plugin since 1.4):
+  LitePT-L Power lines, 20 cm voxels, for airborne or drone LiDAR of power
+  line corridors. Six classes (ground, vegetation, building, wire, pole,
+  other), XYZ only, editable output codes, NVIDIA GPU required. Not meant for
+  city centres: the upper parts of towers higher than about 60 m can be
+  labelled as wire. Unlocked by a licence key.
 
 Since 1.3.5 each classifier has its own toolbar button, and two tools work on
 the classified result: **Building footprints** (wall footprint, roof outline
 and a review worklist from an airborne point cloud) and **Class from
 polygons** (water or any other class from a polygon layer). See [Tools](#tools).
 
-### Classifiers reserved for the Cohort
+### Members' models
 
-Since 1.3.4 the Railway and Power lines classifiers are reserved for the
-participants of the author's live Cohort,
-[LiDAR Point Clouds Processing in QGIS](https://maven.com/geomatics/qgis3d?utm_source=github&utm_medium=readme&utm_campaign=qgis3d)
-Their toolbar button opens the panel behind a lock screen: the controls are
-greyed out under a veil, with a padlock and an *Enrol to unlock* button that
-opens the Cohort page; in
-Processing, `CLASSIFIER=2` or `3` (and `MODEL=3` in the 1.0 to 1.2 algorithm)
-stop with the same message. Nothing else changes: the railway weights
-published with release v1.3 stay where they are, saved output codes keep
-their meaning and the parameter indexes do not move. The Airborne and Mobile
-mapping classifiers are free and unaffected.
+The Railway and Power lines classifiers are members' models: they are not
+part of the free plugin, and each is unlocked by its own licence key. Without
+a key, their toolbar button opens the panel behind a lock screen: the
+controls are greyed out under a veil, with a padlock, an *About the licence*
+button that opens the page of that licence in the browser (what it includes,
+its terms and its price) and an *I have a licence key* link.
+
+- A licence is one payment for one year and for two computers. Nothing renews
+  by itself and nothing more is charged.
+- The key is entered once, in *Plugins > LiDAR AI Classifier > Licence of the
+  members' models* (or from the lock screen). The model then downloads by
+  itself at the first run, and its SHA-256 is verified.
+- Internet is needed once, for the activation and the download. After that
+  the licence works for a year without any contact. When the internet is
+  there, the plugin asks the licence service about once a month, quietly.
+- The licence window lists the keys of the computer with what each unlocks.
+  *Remove this key from this computer* frees the computer's place for the
+  selected key, after a confirmation, so that the key can be activated on
+  another computer.
+- Sent to the licence service of the plugin author: the key (with the proof
+  of its activation), a random label for the installation (for example
+  "QGIS a1b2c3d4") and the name of the model to download. The plugin does not
+  send the user name, the computer name, file names or usage data. The
+  payment is handled by the store that issues the key, which is the merchant
+  of record; the plugin takes no part in it.
+
+Without a key, in Processing, `CLASSIFIER=2` or `3` (and `MODEL=3` or `4` in
+the 1.0 to 1.2 algorithm) stop with a message that names the page of the
+licence. Saved output codes keep their meaning and the parameter indexes do
+not move. The Airborne and Mobile mapping classifiers are free and unaffected.
 
 Until version 1.1 the plugin was called **Aerial LiDAR Classifier**. The
 installation folder is still `Aerial_LiDAR_Classifier`, so an update keeps
@@ -98,8 +121,8 @@ viewing copy when loading the result.
   the plugin toolbar (or use the `CLASSIFIER` parameter in Processing): the
   panel opens on that classifier. If it cannot run on the computer, the panel
   says why; the Airborne classifier then runs its SegFormer 3D engine and says
-  so. The Railway and Power lines buttons carry a padlock and show where
-  access is granted.
+  so. The Railway and Power lines buttons carry a padlock until a licence
+  key unlocks them (see *Members' models*).
 - **Building footprints.** Wall footprint, roof outline and an ordered review
   worklist from an airborne point cloud. A file that is not classified is
   classified first. See [Tools](#building-footprints).
@@ -194,8 +217,8 @@ never switches from GPU to CPU by itself.
 1. In the plugin toolbar (or *Plugins > LiDAR AI Classifier*), click the
    button of the classifier for the acquisition: **Airborne** for aerial
    LiDAR, **Mobile mapping** for street mobile mapping (vehicle, backpack)
-   data. **Railway** and **Power lines** show a lock screen instead (see
-   *Classifiers reserved for the Cohort*).
+   data. **Railway** and **Power lines** show a lock screen until a licence
+   key unlocks them (see *Members' models*).
 2. Drag `.las` / `.laz` / `.copc.laz` files into the input list, or pick point
    cloud layers already loaded in the project.
 3. For mobile mapping, *Class codes: Edit output codes...* sets the code of
@@ -250,7 +273,7 @@ qgis_process run aeriallidar:classify_point_cloud -- \
 | Parameter | Values |
 |-----------|--------|
 | `INPUT` | LAS, LAZ or COPC file |
-| `CLASSIFIER` | `0` Airborne, `1` Mobile mapping. `2` Railway and `3` Power lines stop with the access notice (see *Classifiers reserved for the Cohort*) |
+| `CLASSIFIER` | `0` Airborne, `1` Mobile mapping. `2` Railway and `3` Power lines need a licence key and stop without one (see *Members' models*) |
 | `OUTPUT_FOLDER`, `SUFFIX` | output location, default suffix `_classified` |
 | `DEVICE` | `0` Auto, `1` GPU (CUDA), `2` CPU, `3` GPU (Apple MPS) |
 | `FIELD_NAME` | `classification` (default). The Airborne classifier also accepts a new name (raw model classes in an extra field) |
@@ -286,8 +309,8 @@ panel.
 **Scripts and models from versions 1.0 to 1.2** keep working: they use the
 algorithm `aeriallidar:classify_lidar`, whose `MODEL` parameter selects one
 model by index (`0` LitePT-L Airborne, `1` SegFormer 3D Airborne, `2` LitePT-L
-Mobile Mapping, `3` LitePT-L Railway) and runs exactly that model; since 1.3.4,
-`3` stops with the access notice. It is
+Mobile Mapping, `3` LitePT-L Railway, `4` LitePT-L Power lines) and runs exactly
+that model; `3` and `4` need a licence key and stop without one. It is
 hidden from the Toolbox but still runs from saved models, Python and
 `qgis_process`, and a saved model step keeps its model when edited.
 
@@ -789,9 +812,8 @@ All models run inside a QGIS background task, so QGIS stays responsive.
 
 ### Railway classifier: scope and limits
 
-Since 1.3.4 the plugin itself does not run this classifier (see *Classifiers
-reserved for the Cohort*); these notes describe the model for the Cohort
-participants.
+This classifier is a members' model, unlocked by a licence key (see *Members'
+models*).
 
 - Made for railway corridors scanned by mobile mapping systems (train-mounted
   or similar). Dense helicopter LiDAR and static terrestrial scans of tracks
@@ -952,7 +974,7 @@ The weights download automatically. The URLs below are for offline machines.
 | File          | `litept_l_rail_5cm_fp16.pth` (stored as float16, run in float32) |
 | Size          | ~172 MB |
 | SHA-256       | starts with `bd3356898bcf`; the full value is in `core/registry.py` and the plugin checks it automatically |
-| URL           | [release v1.3 of this repository](https://github.com/akharroubi/AerialLidarClassifier/releases/tag/v1.3) |
+| URL           | Not public: delivered by the plugin's licence service to the holders of a licence key (see *Members' models*) |
 | License       | [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/) |
 | Copyright     | © 2026 Abderrazzaq Kharroubi, GeoScITY Lab, University of Liège |
 
