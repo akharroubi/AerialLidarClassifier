@@ -123,9 +123,10 @@ class _ClassifyAlgorithmBase(QgsProcessingAlgorithm):
             parts.append(f"<p><b>{index} - {classifier.display_name}</b>: {classifier.description}</p>")
             if classifier.locked:
                 parts.append(
-                    f"<p><i>Not run by the plugin.</i> {classifier.access} "
-                    f"<a href=\"{classifier.access_url}\">{classifier.access_url}</a>. "
-                    "Choosing it stops the algorithm with this message.</p>")
+                    f"<p><i>Locked on this computer.</i> {classifier.access} "
+                    f"About the licence: <a href=\"{classifier.access_url}\">"
+                    f"{classifier.access_url}</a>. "
+                    "Without a key, choosing it stops the algorithm with this message.</p>")
             for spec in classifier.engines:
                 if len(classifier.engines) == 1:
                     role = "Model"
@@ -184,7 +185,7 @@ class _ClassifyAlgorithmBase(QgsProcessingAlgorithm):
             "Mapping, 1-7 for Railway). Values must be "
             "integers 0-255; omitted classes use model defaults. Repeated values "
             "merge classes. This parameter applies only to the Mobile Mapping and Railway "
-            "models (Railway: Cohort members) and the existing classification field. "
+            "models (Railway: with its licence key) and the existing classification field. "
             "Model IDs identify mapping rows; "
             "no extra label field is added. "
             "Processing uses this explicit parameter, independently of dock settings.</li>"
@@ -944,9 +945,9 @@ class ClassifyPointCloudAlgorithm(_ClassifyAlgorithmBase):
             "<p>Deep-learning semantic segmentation of airborne and Mobile Mapping "
             "point clouds (LAS / LAZ / COPC). Choose the classifier for the "
             "acquisition type: Airborne or Mobile mapping (nine classes, editable "
-            "output codes). The Railway and Power lines classifiers are listed but "
-            "not run by the plugin: access is granted through the author's live "
-            "Cohort, and choosing them stops the algorithm with that message.</p>"
+            "output codes). The Railway and Power lines classifiers are members' "
+            "models: each is unlocked by a licence key entered in the plugin, and "
+            "without a key choosing them stops the algorithm with that message.</p>"
         )
 
     def _models_help(self) -> str:
@@ -955,10 +956,10 @@ class ClassifyPointCloudAlgorithm(_ClassifyAlgorithmBase):
     def _choice_help(self) -> str:
         return (
             "<li><b>Classifier</b> - Airborne (0), Mobile mapping (1), Railway (2) "
-            "or Power lines (3). Railway and Power lines are not run by the plugin: "
-            "access is granted through the author's live Cohort "
-            "(https://maven.com/geomatics/qgis3d) and choosing them stops the "
-            "algorithm with that message. Mobile mapping needs an NVIDIA CUDA GPU. "
+            "or Power lines (3). Railway and Power lines are members' models: each "
+            "is unlocked by a licence key entered in the plugin, and without a key "
+            "choosing them stops the algorithm with that message. Mobile mapping, "
+            "Railway and Power lines need an NVIDIA CUDA GPU. "
             "Airborne uses LitePT-L on NVIDIA CUDA GPUs and the SegFormer 3D engine "
             "elsewhere; the log says which engine ran and why. "
             "The weights download automatically the first time a model is used "
@@ -990,7 +991,7 @@ class ClassifyPointCloudAlgorithm(_ClassifyAlgorithmBase):
             licence.refresh_quietly()
         if classifier.locked:
             raise QgsProcessingException(self.tr(
-                f"{classifier.display_name}: not run by the plugin. {classifier.access_message()}"))
+                f"{classifier.display_name}: locked on this computer. {classifier.access_message()}"))
         return classifier, classifier.engines
 
 
@@ -1035,10 +1036,9 @@ class ClassifyLidarAlgorithm(_ClassifyAlgorithmBase):
         return (
             "<li><b>Model</b> - 0 LitePT-L Airborne, 1 SegFormer 3D Airborne, "
             "2 LitePT-L Mobile Mapping, 3 LitePT-L Railway, 4 LitePT-L Power lines. "
-            "The Railway (3) and Power lines (4) models are members' models: without "
-            "access they are not run by the plugin (access is granted through the "
-            "author's live Cohort, https://maven.com/geomatics/qgis3d) and choosing "
-            "them stops the algorithm with that message. The LitePT-L models need an "
+            "The Railway (3) and Power lines (4) models are members' models: each is "
+            "unlocked by a licence key entered in the plugin, and without a key "
+            "choosing them stops the algorithm with that message. The LitePT-L models need an "
             "NVIDIA CUDA GPU. The weights download automatically the first time a model "
             "is used (SHA-256 verified).</li>"
         )
@@ -1069,5 +1069,5 @@ class ClassifyLidarAlgorithm(_ClassifyAlgorithmBase):
         if model_locked(spec.id):
             classifier = classifier_for_model(spec.id)
             raise QgsProcessingException(self.tr(
-                f"{spec.display_name} is not run by the plugin. {classifier.access_message()}"))
+                f"{spec.display_name} is locked on this computer. {classifier.access_message()}"))
         return None, (spec,)

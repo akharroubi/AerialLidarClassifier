@@ -6,8 +6,8 @@ the plugin author (not by code in this plugin alone), and the same relay
 hands out the download of the models, so that they arrive by themselves
 once the key is accepted.
 
-``RELAY_URL`` is empty in a build made before the service exists: the
-plugin then shows the lock screen exactly as before and never asks for a
+``RELAY_URL`` is the address of that service. With an empty value the
+plugin shows the lock screen without the key entry and never asks for a
 key. The environment variable ``ALC_LICENCE_RELAY`` replaces it (tests
 and development); only HTTPS is accepted, except for this computer
 itself (``127.0.0.1`` / ``localhost``).
@@ -27,20 +27,23 @@ same day.
 import os
 from urllib.parse import urlparse
 
-RELAY_URL = ""
-# Pages where a licence is bought. Each members' model is sold on its own:
-# ``PURCHASE_URLS`` maps a classifier id ("railway", "power_lines") to the
-# page of its product, and ``PURCHASE_URL`` is the page used for a
-# classifier that has none (the store). All empty = the lock screen keeps
-# its current button (core/registry.py, ``access_url``).
+RELAY_URL = "https://lidar-licence-relay.lidar-licence-relay.workers.dev"
+# Pages that present a licence (what it is, its terms, its price) and where
+# it is obtained. Each members' model has its own: ``PURCHASE_URLS`` maps a
+# classifier id ("railway", "power_lines") to the page of its licence, and
+# ``PURCHASE_URL`` is the page used for a classifier that has none.
 PURCHASE_URL = ""
-PURCHASE_URLS = {}
-PURCHASE_BUTTON = "Get a licence"
+PURCHASE_URLS = {
+    "railway": "https://buy.polar.sh/polar_cl_536ExruPHFBspoLAKRjmromNQqGbiGlek51Hm2Carrw",
+    "power_lines": "https://buy.polar.sh/polar_cl_hWvuHSF4ridoXgMQoCGjekXdDLfRgkKWOWuD103XebR",
+}
+PURCHASE_BUTTON = "About the licence"
 
-# Where the holder of a licence manages or cancels the subscription (the
-# customer portal of the store). Shown in the licence window.
-MANAGE_URL = ""
-MANAGE_BUTTON = "Manage or cancel subscription"
+# The customer page of the store: the holder's key, order and invoice. A
+# licence is one payment for one year: nothing renews, so there is nothing
+# to cancel. Shown in the licence window.
+MANAGE_URL = "https://polar.sh/geomatic/portal"
+MANAGE_BUTTON = "Your purchase and invoice"
 
 VALIDATE_EVERY_S = 30 * 24 * 3600     # the key is checked again about once a month
 OFFLINE_GRACE_S = 365 * 24 * 3600     # and stays valid a year without an answer
@@ -80,8 +83,8 @@ def purchase_url(classifier_id: str = "") -> str:
 
 
 def manage_url() -> str:
-    """Where a subscription is managed or cancelled ("" when this build knows
-    no licence service or no such page). Only HTTPS pages are accepted."""
+    """The customer page of the store ("" when this build knows no licence
+    service or no such page). Only HTTPS pages are accepted."""
     if not available():
         return ""
     url = str(MANAGE_URL or "").strip()

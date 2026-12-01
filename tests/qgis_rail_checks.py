@@ -36,12 +36,13 @@ config = base.config
 RAIL = registry.get_model('litept_l_rail_5cm')
 MLS = base.MLS
 DEFAULT_CODES = [2, 10, 15, 14, 5, 64, 1]
-ACCESS_URL = 'https://maven.com/geomatics/qgis3d'
+# What the pages of the two licences start with (each model has its own page).
+ACCESS_URL = 'https://buy.polar.sh/polar_cl_'
 
 
 def unlock_railway(stack):
-    """Lift the 1.3.4 lock for one test: the railway path itself must keep working
-    (Cohort participants' access, a later release), independently of the gate."""
+    """Lift the lock for one test: the railway path itself must keep working
+    (for the holders of a licence), independently of the gate."""
     unlocked = tuple(replace(c, access='') if c.id == 'railway' else c for c in registry.CLASSIFIERS)
     stack.enter_context(patch.object(registry, 'CLASSIFIERS', unlocked))
     stack.enter_context(patch.object(processing, 'CLASSIFIERS', unlocked))
@@ -124,7 +125,10 @@ class RailChecks(unittest.TestCase):
         self.assertIn('Railway classifier', algorithm.shortHelpString())
         self.assertIn('Power lines classifier', algorithm.shortHelpString())
         self.assertIn(ACCESS_URL, algorithm.shortHelpString())
-        self.assertIn('Not run by the plugin', algorithm.shortHelpString())
+        self.assertIn('Locked on this computer', algorithm.shortHelpString())
+        self.assertIn(registry.RAILWAY.access_url, algorithm.shortHelpString())
+        self.assertIn(registry.POWER_LINES.access_url, algorithm.shortHelpString())
+        self.assertNotIn('Cohort', algorithm.shortHelpString())
         self.assertIn('Rail 10', algorithm.shortHelpString())
         self.assertIn('SegFormer 3D engine', algorithm.shortHelpString())
         self.assertIn('aeriallidar:classify_lidar', algorithm.shortHelpString())
@@ -380,9 +384,9 @@ class RailChecks(unittest.TestCase):
                     with self.subTest(classifier=index, device=device), \
                             self.assertRaisesRegex(QgsProcessingException, ACCESS_URL):
                         self.run_processing(dict(airborne, **{'CLASSIFIER': index, algorithm.DEVICE: device}))
-            with self.assertRaisesRegex(QgsProcessingException, 'Railway classifier: not run by the plugin'):
+            with self.assertRaisesRegex(QgsProcessingException, 'Railway classifier: locked on this computer'):
                 self.run_processing(dict(airborne, **{'CLASSIFIER': 2}))
-            with self.assertRaisesRegex(QgsProcessingException, 'Power lines classifier: not run by the plugin'):
+            with self.assertRaisesRegex(QgsProcessingException, 'Power lines classifier: locked on this computer'):
                 self.run_processing(dict(airborne, **{'CLASSIFIER': 3}))
             # With the lock lifted (course build) Railway runs its own model, never another.
             with ExitStack() as unlocked:
@@ -398,7 +402,7 @@ class RailChecks(unittest.TestCase):
             # 1.0 - 1.2 algorithm: MODEL selects that exact engine, never another.
             legacy = {k: v for k, v in airborne.items() if k != 'CLASSIFIER'}
             # MODEL=3 (LitePT-L Railway) is refused with the access page since 1.3.4.
-            with self.assertRaisesRegex(QgsProcessingException, 'LitePT-L Railway \\(5 cm\\) is not run by the plugin'):
+            with self.assertRaisesRegex(QgsProcessingException, 'LitePT-L Railway \\(5 cm\\) is locked on this computer'):
                 self.run_processing(dict(legacy, MODEL=3), legacy=True)
             with self.assertRaisesRegex(QgsProcessingException, ACCESS_URL):
                 self.run_processing(dict(legacy, MODEL='3'), legacy=True)
@@ -446,7 +450,7 @@ class RailChecks(unittest.TestCase):
             # 4 is the Power lines model: a valid choice, refused for lack of access.
             for value in (4, QgsProperty.fromExpression('1 + 3')):
                 with self.subTest(locked_model=value), self.assertRaisesRegex(
-                        QgsProcessingException, r'LitePT-L Power lines \(20 cm\) is not run by the plugin'):
+                        QgsProcessingException, r'LitePT-L Power lines \(20 cm\) is locked on this computer'):
                     self.run_processing(dict(legacy, MODEL=value), legacy=True)
             from qgis.PyQt.QtCore import QVariant
             inactive = QgsProperty.fromExpression('2')
@@ -624,9 +628,9 @@ class RailChecks(unittest.TestCase):
                 panel.close()
 
     def test_rail_weights_are_published_not_bundled(self):
-        self.assertEqual(RAIL.weights_urls, (
-            'https://github.com/akharroubi/AerialLidarClassifier/releases/download/v1.3/'
-            'litept_l_rail_5cm_fp16.pth',))
+        # A members' model: no public address, the licence service is its only source.
+        self.assertEqual(RAIL.weights_urls, ())
+        self.assertTrue(RAIL.licensed)
         card = json.loads(RAIL.config_path.read_text(encoding='utf-8'))
         self.assertEqual(card['weights_file'], RAIL.weights_filename)
         self.assertAlmostEqual(card['weights_bytes'] / 1e6, RAIL.weights_size_mb, delta=0.1)
@@ -693,14 +697,18 @@ class RailChecks(unittest.TestCase):
                 self.assertEqual(panel.field_edit.text(), 'my_raw_ids')
                 self.assertFalse(panel.model_gate_ok)
                 self.assertEqual(panel.model_gate_message, registry.RAILWAY.access_message())
-                self.assertIn(ACCESS_URL, panel.model_gate_message)
+                self.assertIn(registry.RAILWAY.access_url, panel.model_gate_message)
+                self.assertIn('Licence of the members', panel.model_gate_message)
                 self.assertIn('Members only', panel.model_label.text())
                 self.assertFalse(panel.lock_overlay.isHidden())
                 self.assertEqual(panel.lock_overlay.title.text(), 'Railway classifier')
-                self.assertEqual(panel.lock_overlay.text.text(), 'For members of the live Cohort LiDAR Point Clouds Processing in QGIS')
+                self.assertEqual(panel.lock_overlay.text.text(), 'A licence key unlocks this model for one year.')
                 self.assertEqual(panel.lock_overlay.text.toolTip(), registry.RAILWAY.access)
-                self.assertEqual(registry.RAILWAY.access, 'The Railway model is available to the members of the live Cohort LiDAR Point Clouds Processing in QGIS, taught by the plugin author.')
-                self.assertEqual(panel.lock_overlay.button.text(), 'Enrol to unlock \u2197')
+                self.assertEqual(registry.RAILWAY.access, 'The Railway model is unlocked by a licence key, valid for one year.')
+                self.assertEqual(panel.lock_overlay.button.text(), 'About the licence \u2197')
+                self.assertIn(registry.RAILWAY.access_url, panel.lock_overlay.button.toolTip())
+                self.assertFalse(panel.lock_overlay.key_button.isHidden())
+                self.assertEqual(panel.lock_overlay.key_button.text(), 'I have a licence key')
                 # Only the classifier's name stays above the veil; the status row,
                 # the import button and every control under it are off.
                 self.assertTrue(panel.status_row.isHidden())
@@ -714,8 +722,8 @@ class RailChecks(unittest.TestCase):
                 with patch.object(access_module.QDesktopServices, 'openUrl', return_value=True) as browser:
                     panel.lock_overlay.button.click()
                     url = browser.call_args.args[0].toString()
-                self.assertTrue(url.startswith(ACCESS_URL + '?'), url)
-                self.assertIn('utm_content=access_railway', url)
+                self.assertEqual(url, registry.RAILWAY.access_url)      # the plain address, no tag
+                self.assertNotIn('?', url)
                 # Neither the editor nor the import dialog opens for a locked classifier.
                 panel._edit_output_codes()
                 panel._import_model_file()
@@ -730,12 +738,13 @@ class RailChecks(unittest.TestCase):
                 self.assertFalse(panel.model_gate_ok)
                 self.assertFalse(panel.lock_overlay.isHidden())
                 self.assertEqual(panel.lock_overlay.title.text(), 'Power lines classifier')
-                self.assertTrue(panel.lock_overlay.text.toolTip().startswith('The Power lines model is available to the members'))
+                self.assertTrue(panel.lock_overlay.text.toolTip().startswith('The Power lines model is unlocked by a licence key'))
+                self.assertIn(registry.POWER_LINES.access_url, panel.lock_overlay.button.toolTip())
                 self.assertFalse(panel.run_btn.isEnabled())
                 panel._edit_output_codes()
                 panel._import_model_file()
                 self.assertIsNone(app.activeModalWidget())
-                # The railway code editor itself still works (Cohort participants).
+                # The railway code editor itself still works (holders of a licence).
                 dialog = dialog_module.ClassMappingDialog(RAIL, panel._output_codes_by_model.get(RAIL.id), panel)
                 self.assertEqual(dialog.windowTitle(), 'LitePT-L Railway output class codes')
                 self.assertEqual(len(dialog._spins), 7)
@@ -762,15 +771,15 @@ class RailChecks(unittest.TestCase):
                 # The saved custom fence code (65) shows at once, with its meaning.
                 self.assertIn("Fence</td><td align='right'>&nbsp;&nbsp;65</td><td>&nbsp;&nbsp;User definable", tips[2])
                 self.assertIn('#E31A1C', tips[2])
-                self.assertIn('<i>The Railway model is available to the members of the live Cohort', tips[2])
+                self.assertIn('<i>The Railway model is unlocked by a licence key', tips[2])
                 self.assertIn('<b>Power lines classifier</b>', tips[3])
-                self.assertIn('<i>The Power lines model is available to the members', tips[3])
+                self.assertIn('<i>The Power lines model is unlocked by a licence key', tips[3])
                 # Power lines has a model now: its six classes are listed like the others.
                 self.assertIn('LitePT-L Power lines (20 cm), 6 classes', tips[3])
                 self.assertIn("Wire</td><td align='right'>&nbsp;&nbsp;14<", tips[3])
                 self.assertIn("Pole</td><td align='right'>&nbsp;&nbsp;15<", tips[3])
                 self.assertEqual(panel.classifier_label.toolTip(), tips[3])
-                self.assertTrue(panel.model_label.toolTip().startswith('The Power lines model is available'))
+                self.assertTrue(panel.model_label.toolTip().startswith('The Power lines model is unlocked by a licence key'))
                 self.assertTrue(panel.model_label.toolTip().endswith(tips[3]))
                 panel.set_classifier('airborne')
                 self.assertTrue(panel.mms_codes_row.isHidden())

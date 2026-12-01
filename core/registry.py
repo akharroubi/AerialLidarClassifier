@@ -19,7 +19,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, Optional, Tuple
 
-from ..config import COURSE_TITLE, COURSE_URL, DEFAULT_CLASS_MAPPING, ClassInfo
+from ..config import DEFAULT_CLASS_MAPPING, ClassInfo
+from . import licence_config
 
 _CORE_DIR = Path(__file__).resolve().parent
 _GITHUB_RELEASES = "https://github.com/akharroubi/AerialLidarClassifier/releases/download"
@@ -231,9 +232,8 @@ LITEPT_L_RAIL = ModelSpec(
     ),
     resolution="5 cm",
     weights_filename="litept_l_rail_5cm_fp16.pth",
-    weights_urls=(
-        f"{_GITHUB_RELEASES}/v1.3/litept_l_rail_5cm_fp16.pth",
-    ),
+    # A members' model: it comes through the licence service only (no public address).
+    weights_urls=(),
     weights_sha256="bd3356898bcf79b04996493a89f45393f8c1868a0fd2e712792179d298f27237",  # noqa: E501  # pragma: allowlist secret
     weights_size_mb=171.8,
     config_filename="litept_l_rail_5cm.json",
@@ -348,16 +348,15 @@ class Classifier:
     # (no NVIDIA CUDA GPU, macOS, or no spconv build for the GPU). Empty
     # for a classifier whose model is not distributed with the plugin.
     engines: Tuple[ModelSpec, ...] = ()
-    # Set when the classifier is not part of the free plugin: one or two
-    # sentences saying where access is granted. Processing refuses the run
-    # with them and they are the tooltips of the panel. The panel itself
-    # shows a lock screen: ``access_line`` and a button to ``access_url``.
-    # The engines (if any) stay declared so their weights, codes and
-    # settings keep their meaning, but nothing runs them.
+    # Set when the classifier is not part of the free plugin: one sentence
+    # saying what unlocks it. Processing refuses the run with it while no
+    # licence on this computer covers the classifier, and it is the tooltip
+    # of the panel. The panel itself shows a lock screen: ``access_line``
+    # and a button to ``access_url`` (the page that presents the licence).
     access: str = ""
-    access_url: str = COURSE_URL
-    access_button: str = "Enrol to unlock"
-    access_line: str = f"For members of the live Cohort {COURSE_TITLE}"
+    access_url: str = ""
+    access_button: str = licence_config.PURCHASE_BUTTON
+    access_line: str = "A licence key unlocks this model for one year."
 
     @property
     def primary(self) -> Optional[ModelSpec]:
@@ -383,9 +382,13 @@ class Classifier:
         return f"{self.display_name} (members only)" if self.locked else self.display_name
 
     def access_message(self) -> str:
-        """The access text with the page to visit, for logs and Processing."""
+        """The access text with the page that presents the licence, for logs
+        and Processing."""
         text = self.access or f"{self.display_name}: no model is distributed with the plugin."
-        return f"{text} {self.access_url}"
+        if not self.access_url:
+            return text
+        return (f"{text} The key is entered in the plugin menu, \"Licence of the members' "
+                f"models\". About the licence: {self.access_url}")
 
 
 AIRBORNE = Classifier(
@@ -408,23 +411,18 @@ RAILWAY = Classifier(
     display_name="Railway classifier",
     description="Railway corridor LiDAR. LitePT-L at 5 cm, NVIDIA CUDA GPU.",
     engines=(LITEPT_L_RAIL,),
-    # Since 1.3.4 the railway model is reserved for the participants of the
-    # author's Cohort. Its ModelSpec stays declared: the legacy Processing
-    # MODEL index 3, saved output codes and cached weights keep their meaning.
-    access=(
-        "The Railway model is available to the members of the live Cohort "
-        f"{COURSE_TITLE}, taught by the plugin author."
-    ),
+    # A members' model since 1.3.4: a licence key unlocks it. Its ModelSpec
+    # keeps the legacy Processing MODEL index 3 and the saved output codes.
+    access="The Railway model is unlocked by a licence key, valid for one year.",
+    access_url=licence_config.PURCHASE_URLS["railway"],
 )
 POWER_LINES = Classifier(
     id="power_lines",
     display_name="Power lines classifier",
     description="Power line corridor LiDAR, airborne or drone. LitePT-L at 20 cm, NVIDIA CUDA GPU.",
     engines=(LITEPT_L_POWER,),
-    access=(
-        "The Power lines model is available to the members of the live Cohort "
-        f"{COURSE_TITLE}, taught by the plugin author."
-    ),
+    access="The Power lines model is unlocked by a licence key, valid for one year.",
+    access_url=licence_config.PURCHASE_URLS["power_lines"],
 )
 
 # Processing saves CLASSIFIER as an index: append only.

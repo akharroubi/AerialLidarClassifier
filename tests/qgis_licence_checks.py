@@ -54,8 +54,16 @@ class LicenceChecks(unittest.TestCase):
         self._saved = {name: os.environ.get(name) for name in ('ALC_LICENCE_RELAY', 'ALC_LICENCE_STATE')}
         os.environ['ALC_LICENCE_RELAY'] = self.base
         self.use_state('licence.json')
+        # A removal asks for a confirmation in a window of its own: answered "Remove"
+        # here, and checked for itself in test_18.
+        self.confirmed = []
+        self._confirm = patch.object(
+            module('dialogs.licence_dialog').LicenceDialog, '_confirm_removal',
+            lambda dialog, entry: self.confirmed.append(entry['key']) or True)
+        self._confirm.start()
 
     def tearDown(self):
+        self._confirm.stop()
         self.relay.stop()
         for name, value in self._saved.items():
             if value is None:
@@ -78,25 +86,37 @@ class LicenceChecks(unittest.TestCase):
         return sum(1 for method, seen in self.relay.requests if method == 'POST' and seen == path)
 
     # ------------------------------------------------------------------
-    def test_01_without_a_licence_service_nothing_changes(self):
-        """A build that knows no service behaves as 1.3.5: no key is ever asked,
-        and even a licence file on disk unlocks nothing."""
+    def test_01_the_service_of_this_build_and_a_build_without_one(self):
+        """This build names its licence service and the pages of its licences.
+        Without a service no key is ever asked, and even a licence file on
+        disk unlocks nothing."""
         os.environ.pop('ALC_LICENCE_RELAY')
-        self.assertEqual(licence_config.RELAY_URL, '')
-        self.assertFalse(licence_config.available())
-        licence.state_path().write_text(json.dumps({
-            'key': 'X', 'status': 'active', 'entitlements': ['railway'],
-            'validated_at': time.time(), 'expires_at': None}), encoding='utf-8')
-        self.assertFalse(licence.entitled('railway'))
-        self.assertTrue(registry.RAILWAY.locked)
-        self.assertEqual(registry.RAILWAY.list_label, 'Railway classifier (members only)')
-        with self.assertRaises(licence.LicenceError) as caught:
-            licence.activate('GOOD-KEY')
-        self.assertEqual(caught.exception.code, 'unavailable')
-        notice = module('widgets.lock_overlay').LockNotice()
-        notice.set_classifier(registry.RAILWAY)
-        self.assertTrue(notice.key_button.isHidden())
-        self.assertEqual(notice.button.text(), 'Enrol to unlock ↗')
+        self.assertTrue(licence_config.RELAY_URL.startswith('https://'))
+        self.assertTrue(licence_config.available())
+        self.assertEqual(sorted(licence_config.PURCHASE_URLS), ['power_lines', 'railway'])
+        for page in (*licence_config.PURCHASE_URLS.values(), licence_config.MANAGE_URL):
+            self.assertTrue(page.startswith('https://'), page)
+            self.assertNotIn('?', page)                     # plain addresses, no tag
+        self.assertEqual(licence_config.purchase_url('railway'), registry.RAILWAY.access_url)
+        self.assertEqual(licence_config.purchase_url('power_lines'), registry.POWER_LINES.access_url)
+        self.assertNotEqual(registry.RAILWAY.access_url, registry.POWER_LINES.access_url)
+        self.assertEqual(licence_config.manage_url(), licence_config.MANAGE_URL)
+        with patch.object(licence_config, 'RELAY_URL', ''):
+            self.assertFalse(licence_config.available())
+            licence.state_path().write_text(json.dumps({
+                'key': 'X', 'status': 'active', 'entitlements': ['railway'],
+                'validated_at': time.time(), 'expires_at': None}), encoding='utf-8')
+            self.assertFalse(licence.entitled('railway'))
+            self.assertTrue(registry.RAILWAY.locked)
+            self.assertEqual(registry.RAILWAY.list_label, 'Railway classifier (members only)')
+            with self.assertRaises(licence.LicenceError) as caught:
+                licence.activate('GOOD-KEY')
+            self.assertEqual(caught.exception.code, 'unavailable')
+            notice = module('widgets.lock_overlay').LockNotice()
+            notice.set_classifier(registry.RAILWAY)
+            self.assertTrue(notice.key_button.isHidden())
+            self.assertEqual(notice.button.text(), 'About the licence ↗')
+            self.assertEqual(notice.text.text(), 'A licence key unlocks this model for one year.')
         # Only HTTPS, or this computer itself.
         for url, accepted in (('http://example.org', False), ('ftp://example.org', False),
                               ('https://licence.example.org/', True),
@@ -326,7 +346,7 @@ class LicenceChecks(unittest.TestCase):
         algorithm = processing.ClassifyPointCloudAlgorithm()
         algorithm.initAlgorithm()
         arguments = ({'CLASSIFIER': 2}, QgsProcessingContext(), QgsProcessingFeedback())
-        with self.assertRaisesRegex(QgsProcessingException, 'not run by the plugin'):
+        with self.assertRaisesRegex(QgsProcessingException, 'locked on this computer'):
             algorithm._requested_engines(*arguments)
         licence.activate('GOOD-KEY')
         classifier, engines = algorithm._requested_engines(*arguments)
@@ -339,7 +359,7 @@ class LicenceChecks(unittest.TestCase):
         # A key disabled since the last check is found by the next quiet check.
         self.relay.keys['GOOD-KEY']['status'] = 'disabled'
         self.age_state(31)
-        with self.assertRaisesRegex(QgsProcessingException, 'not run by the plugin'):
+        with self.assertRaisesRegex(QgsProcessingException, 'locked on this computer'):
             algorithm._requested_engines(*arguments)
 
     def test_09_lock_screen_and_panel_follow_the_licence(self):
@@ -414,7 +434,11 @@ class LicenceChecks(unittest.TestCase):
             # Another key can always be added: each model has its own.
             self.assertFalse(dialog.key_edit.isHidden())
             self.assertIn('Another licence key', dialog.key_edit.placeholderText())
-            self.assertTrue(dialog.keys_list.isHidden())       # one key: no list needed
+            # The key is listed with what it unlocks, even alone: "Remove" acts on it.
+            self.assertFalse(dialog.keys_list.isHidden())
+            self.assertEqual(dialog.keys_list.count(), 1)
+            self.assertIn('Railway classifier', dialog.keys_list.item(0).text())
+            self.assertEqual(dialog.selected_key(), 'GOOD-KEY')
             self.assertFalse(dialog.remove_button.isHidden())
             self.assertEqual(dialog.key_edit.text(), '')
             dialog.key_edit.setText('GOOD-KEY')
@@ -429,8 +453,12 @@ class LicenceChecks(unittest.TestCase):
             self.assertIn('disabled', dialog.state_label.text())
             self.assertFalse(dialog.key_edit.isHidden())      # another key can be entered
             dialog.remove_button.click()
+            self.assertEqual(self.confirmed, ['GOOD-KEY'])
             self.assertIn('No licence', dialog.state_label.text())
+            self.assertIn('Railway classifier', dialog.message.text())     # says what left
+            self.assertIn('activated again', dialog.message.text())
             self.assertFalse(licence.state_path().exists())
+            self.assertTrue(dialog.keys_list.isHidden())
             # Two keys, one per model: both are listed and each can be removed on its own.
             for key in ('RAIL-ONLY', 'POWER-ONLY'):
                 dialog.key_edit.setText(key)
@@ -450,8 +478,11 @@ class LicenceChecks(unittest.TestCase):
             self.assertEqual([entry['key'] for entry in licence.licences()], ['POWER-ONLY'])
             self.assertEqual(self.relay.keys['RAIL-ONLY']['instances'], {})
             self.assertEqual(len(self.relay.keys['POWER-ONLY']['instances']), 1)
-            self.assertTrue(dialog.keys_list.isHidden())
+            self.assertEqual(self.confirmed, ['GOOD-KEY', 'RAIL-ONLY'])
+            self.assertEqual(dialog.keys_list.count(), 1)
+            self.assertIn('Power lines classifier', dialog.keys_list.item(0).text())
             self.assertTrue(registry.RAILWAY.locked)
+            self.assertFalse(registry.POWER_LINES.locked)
         finally:
             dialog.close()
 
@@ -538,14 +569,15 @@ class LicenceChecks(unittest.TestCase):
             self.assertEqual(licence_config.purchase_url('airborne'), '')
             notice = notice_module.LockNotice()
             notice.set_classifier(registry.RAILWAY)
-            self.assertEqual(notice.button.text(), 'Get a licence ↗')
+            self.assertEqual(notice.button.text(), 'About the licence ↗')
             self.assertIn(pages['railway'], notice.button.toolTip())
             notice.set_classifier(registry.POWER_LINES)
             self.assertIn(pages['power_lines'], notice.button.toolTip())
             with patch.object(licence_config, 'PURCHASE_URL', 'https://shop.example.org'):
                 self.assertEqual(licence_config.purchase_url('airborne'), 'https://shop.example.org')
-            os.environ.pop('ALC_LICENCE_RELAY')         # no service: no purchase page either
-            self.assertEqual(licence_config.purchase_url('railway'), '')
+            os.environ.pop('ALC_LICENCE_RELAY')
+            with patch.object(licence_config, 'RELAY_URL', ''):     # no service: no page either
+                self.assertEqual(licence_config.purchase_url('railway'), '')
         with patch.object(licence_config, 'PURCHASE_URLS', {'railway': 'http://shop.example.org/x'}):
             os.environ['ALC_LICENCE_RELAY'] = self.base
             self.assertEqual(licence_config.purchase_url('railway'), '')     # HTTPS only
@@ -678,21 +710,24 @@ class LicenceChecks(unittest.TestCase):
         finally:
             dialog.close()
 
-    def test_17_the_way_to_cancel_is_in_plain_view(self):
+    def test_17_the_order_and_what_is_charged_are_in_plain_view(self):
         dialog_module = module('dialogs.licence_dialog')
         licence.activate('GOOD-KEY')
-        dialog = dialog_module.LicenceDialog()
-        try:
-            self.assertTrue(dialog.manage_button.isHidden())     # this build names no such page
-        finally:
-            dialog.close()
+        with patch.object(licence_config, 'MANAGE_URL', ''):
+            dialog = dialog_module.LicenceDialog()
+            try:
+                self.assertTrue(dialog.manage_button.isHidden())     # no such page: no button
+            finally:
+                dialog.close()
         with patch.object(licence_config, 'MANAGE_URL', 'https://store.example.org/billing'):
             dialog = dialog_module.LicenceDialog()
             try:
                 self.assertFalse(dialog.manage_button.isHidden())
-                self.assertIn('cancel', dialog.manage_button.text())
+                self.assertEqual(dialog.manage_button.text(), 'Your purchase and invoice ↗')
                 self.assertFalse(dialog.manage_note.isHidden())
-                self.assertIn('cancel at any time', dialog.manage_note.text())
+                self.assertIn('Nothing renews by itself', dialog.manage_note.text())
+                self.assertNotIn('subscription', dialog.manage_note.text()
+                                 + dialog.manage_button.text() + dialog.manage_button.toolTip())
                 with patch.object(dialog_module.QDesktopServices, 'openUrl') as opened:
                     dialog.manage_button.click()
                 self.assertEqual(opened.call_args[0][0].toString(), 'https://store.example.org/billing')
@@ -704,6 +739,70 @@ class LicenceChecks(unittest.TestCase):
                 dialog.close()
         with patch.object(licence_config, 'MANAGE_URL', 'http://store.example.org/billing'):
             self.assertEqual(licence_config.manage_url(), '')    # HTTPS only
+
+    def test_18_remove_names_its_key_and_is_confirmed(self):
+        """The window is the same from every classifier: "Remove" acts on the key
+        selected in the list, says which one, and does nothing without a yes."""
+        dialog_module = module('dialogs.licence_dialog')
+        licence.activate('RAIL-ONLY')
+        # Opened from the Power lines lock screen while only a Railway key is here.
+        dialog = dialog_module.LicenceDialog(classifier_id='power_lines')
+        try:
+            self.assertFalse(dialog.keys_list.isHidden())
+            self.assertIn('Railway classifier', dialog.keys_list.item(0).text())
+            self.assertIn('No key on this computer unlocks the Power lines classifier',
+                          dialog.message.text())
+            self.assertIn('other models', dialog.message.text())
+            self.assertIn('selected', dialog.remove_button.toolTip())
+            # "Keep" in the confirmation: nothing leaves, nothing is asked to the service.
+            before = self.posts('/v1/deactivate')
+            asked = []
+            with patch.object(dialog_module.LicenceDialog, '_confirm_removal',
+                              lambda dialog, entry: asked.append(entry) or False):
+                dialog.remove_button.click()
+            self.assertEqual([entry['key'] for entry in asked], ['RAIL-ONLY'])
+            self.assertEqual(asked[0]['entitlements'], ['railway'])
+            self.assertEqual(self.posts('/v1/deactivate'), before)
+            self.assertEqual([entry['key'] for entry in licence.licences()], ['RAIL-ONLY'])
+            self.assertFalse(registry.RAILWAY.locked)
+            self.assertIn('Nothing was removed', dialog.message.text())
+        finally:
+            dialog.close()
+        # The real confirmation names the key (shortened) and what it unlocks, and
+        # its default answer keeps the key.
+        self._confirm.stop()
+        try:
+            seen = {}
+
+            def answer(box):
+                seen['text'] = box.text()
+                seen['more'] = box.informativeText()
+                seen['default'] = box.defaultButton().text()
+                seen['buttons'] = sorted(button.text() for button in box.buttons())
+                return 0
+            dialog = dialog_module.LicenceDialog(classifier_id='railway')
+            try:
+                self.assertEqual(dialog.selected_key(), 'RAIL-ONLY')
+                self.assertEqual(dialog.message.text(), '')          # a key here covers Railway
+                with patch.object(dialog_module.QMessageBox, 'exec', answer):
+                    dialog.remove_button.click()
+                self.assertIn('Railway classifier', seen['text'])
+                self.assertIn(licence.mask('RAIL-ONLY'), seen['text'])
+                self.assertIn('stays valid', seen['more'])
+                self.assertEqual(seen['default'], 'Keep')
+                self.assertEqual(seen['buttons'], ['Keep', 'Remove'])
+                self.assertEqual([entry['key'] for entry in licence.licences()], ['RAIL-ONLY'])
+            finally:
+                dialog.close()
+        finally:
+            self._confirm.start()
+        # From the menu (no classifier): no remark, the first key is selected.
+        dialog = dialog_module.LicenceDialog()
+        try:
+            self.assertEqual(dialog.message.text(), '')
+            self.assertEqual(dialog.selected_key(), 'RAIL-ONLY')
+        finally:
+            dialog.close()
 
 
 if __name__ == '__main__':

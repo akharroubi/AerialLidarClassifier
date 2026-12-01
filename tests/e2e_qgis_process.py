@@ -50,8 +50,9 @@ TARGETS = {
     "rail": {"id": "litept_l_rail_5cm", "registry": "LITEPT_L_RAIL",
              "weights": "litept_l_rail_5cm_fp16.pth", "model_index": 3, "classifier_index": 2,
              "default": _RAIL_CODES, "custom": {**_RAIL_CODES, 2: 200, 6: 17, 7: 255},
-             # 1.3.4: the plugin refuses the railway model and names the Cohort page.
-             "locked": True, "access_url": "https://maven.com/geomatics/qgis3d"},
+             # The plugin refuses the railway model without a licence key and names
+             # the page of its licence.
+             "locked": True, "access_url": "https://buy.polar.sh/polar_cl_"},
 }
 TARGET = TARGETS["mls"]
 WEIGHTS = TARGET["weights"]
@@ -93,6 +94,8 @@ def release_weights(zip_path):
             value = ast.literal_eval(fields["weights_sha256"])
             if len(value) != 64 or any(c not in "0123456789abcdef" for c in value):
                 raise ValueError("Invalid SHA-256 in the ZIP")
+            if not fields["weights_urls"].elts:
+                return value, ""          # a members' model: no public address
             first = fields["weights_urls"].elts[0]
             url = "".join(base if isinstance(part, ast.FormattedValue) else part.value
                           for part in first.values) if isinstance(first, ast.JoinedStr) else first.value

@@ -329,7 +329,7 @@ class AerialLidarClassifierPlugin:
     @staticmethod
     def _classifier_tip(classifier) -> str:
         if classifier.locked:
-            return f"{classifier.access} Click to see how to get access."
+            return f"{classifier.access} Click for details."
         return classifier.description
 
     def refresh_locks(self):
@@ -346,10 +346,14 @@ class AerialLidarClassifierPlugin:
         if self.dock is not None:
             self.dock.refresh_lock()
 
-    def open_licence_dialog(self):
-        """Enter, check or remove the licence key of the members' models."""
+    def open_licence_dialog(self, classifier_id=None):
+        """Enter, check or remove the licence keys of the members' models.
+        ``classifier_id`` is the classifier on screen when the window was asked
+        for: the window then says whether a key of this computer covers it."""
         from .dialogs.licence_dialog import LicenceDialog
-        dialog = LicenceDialog(self.iface.mainWindow())
+        if not isinstance(classifier_id, str):        # a menu action passes its "checked" flag
+            classifier_id = None
+        dialog = LicenceDialog(self.iface.mainWindow(), classifier_id=classifier_id)
         dialog.changed.connect(self.refresh_locks)
         dialog.exec()
         self.refresh_locks()
@@ -366,6 +370,8 @@ class AerialLidarClassifierPlugin:
         layout.setSpacing(16)
         notice = LockNotice(parent=dialog)
         notice.set_classifier(classifier)
+        key_wanted = []
+        notice.key_requested.connect(lambda: (key_wanted.append(True), dialog.accept()))
         layout.addWidget(notice, 0, Qt.AlignmentFlag.AlignHCenter)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         buttons.rejected.connect(dialog.reject)
@@ -373,6 +379,8 @@ class AerialLidarClassifierPlugin:
         layout.addWidget(buttons)
         dialog.setMinimumWidth(360)
         dialog.exec()
+        if key_wanted:
+            self.open_licence_dialog(classifier.id)
 
     # ------------------------------------------------------------------
     # Tool buttons (one panel each)
@@ -610,7 +618,8 @@ class AerialLidarClassifierPlugin:
         self.dock = ClassifierDockWidget(self.iface, self.iface.mainWindow())
         self.dock.visibilityChanged.connect(self._on_dock_visibility_changed)
         self.dock.classifier_changed.connect(self._sync_actions)
-        self.dock.licence_requested.connect(self.open_licence_dialog)
+        self.dock.licence_requested.connect(
+            lambda: self.open_licence_dialog(self.dock.classifier_id))
         self.iface.addDockWidget(
             Qt.DockWidgetArea.RightDockWidgetArea, self.dock)
         self._tabify(self.dock)
