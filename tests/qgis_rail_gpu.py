@@ -4,9 +4,19 @@ Run with QGIS's Python (python-qgis-ltr.bat on QGIS 3, python-qgis.bat on
 QGIS 4) on a machine with an NVIDIA GPU and the plugin's environment.
 
 Uses the 267,004-point railway reference sample of the maintainer's
-validation folder (not redistributed) and the released weights: the file
-is imported through the plugin's own import path (SHA-256 checked) into
-the standalone QGIS profile, never into the user's QGIS profile.
+validation folder (not redistributed) and the released weights. The
+Railway model is a members' model: neither is in the repository. The
+check runs when they are found, and says "SKIPPED" otherwise:
+
+    ALC_RAIL_VALIDATION  folder with rail_reference_input.npy and
+                         rail_reference_predictions.npy
+    ALC_RAIL_WEIGHTS     the released weights file of the model
+
+It works with a stand-in licence service on this computer
+(licence_stand_in.py), a licence file and a models folder of its own, so
+that no QGIS profile and no real licence is touched: the classifier is
+locked, a key that covers it unlocks it, and the weights arrive by
+themselves through the licence service, in parts, and are verified.
 
 Checks, for in-memory and streaming modes with custom output codes:
 same point count and order, every source attribute unchanged, the input
@@ -35,42 +45,62 @@ import json
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-ARTIFACTS = ROOT.parent / "validation"
 sys.path.insert(0, str(ROOT.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.append(str(Path.home() / ".qgis_aerial_lidar_classifier/venv_py3.12/Lib/site-packages"))
+
+ARTIFACTS = Path(os.environ.get("ALC_RAIL_VALIDATION", ROOT.parent / "validation"))
+WEIGHTS = Path(os.environ.get("ALC_RAIL_WEIGHTS", ROOT.parent / "model_release" / "litept_l_rail_5cm_fp16.pth"))
+missing = [str(path) for path in (ARTIFACTS / "rail_reference_input.npy",
+                                  ARTIFACTS / "rail_reference_predictions.npy", WEIGHTS)
+           if not path.is_file()]
+if missing:
+    print("SKIPPED: set ALC_RAIL_VALIDATION and ALC_RAIL_WEIGHTS to run the Railway check "
+          f"(a members' model: neither is in the repository); not found: {missing}", flush=True)
+    raise SystemExit(0)
+
 import laspy
 import numpy as np
+from unittest.mock import patch
+from licence_stand_in import StandInRelay
+
+work = Path(tempfile.mkdtemp(prefix="alc_rail_gpu_"))
+relay = StandInRelay()
+relay.add_key("RAIL-KEY", limit=1, entitlements=["railway"])
+os.environ["ALC_LICENCE_RELAY"] = relay.start()
+os.environ["ALC_LICENCE_STATE"] = str(work / "licence.json")
 
 tasks = importlib.import_module(ROOT.name + ".workers.classifier_task")
 registry = importlib.import_module(ROOT.name + ".core.registry")
 manager_module = importlib.import_module(ROOT.name + ".utils.model_manager")
+licence = importlib.import_module(ROOT.name + ".utils.licence")
 RAIL = registry.LITEPT_L_RAIL
-if registry.RAILWAY.locked:
-    # Since 1.3.4 the plugin does not run the railway model (access through
-    # the author's Cohort): the refusal is checked by qgis_rail_checks.py and
-    # e2e_qgis_process.py --model rail; a real inference run is impossible here.
-    print("SKIPPED: the Railway classifier is locked in this version "
-          f"({registry.RAILWAY.access_message()})", flush=True)
-    raise SystemExit(0)
 torch = tasks._get_torch()
 if not torch.cuda.is_available():
     raise SystemExit("This release check requires a real NVIDIA GPU")
-for required in ("rail_reference_input.npy", "rail_reference_predictions.npy"):
-    if not (ARTIFACTS / required).is_file():
-        raise SystemExit(f"Missing validation data: {ARTIFACTS / required}")
-
+content = WEIGHTS.read_bytes()
+if hashlib.sha256(content).hexdigest() != RAIL.weights_sha256:
+    raise SystemExit("ALC_RAIL_WEIGHTS is not the released Railway weights file")
+relay.add_model(RAIL.id, content, entitlement="railway")
+if RAIL.weights_urls:
+    raise SystemExit("the Railway model must have no public address")
+models = work / "models"
+models_patch = patch.object(manager_module.ModelManager, "models_root", staticmethod(lambda: models))
+models_patch.start()
+if not registry.RAILWAY.locked:
+    raise SystemExit("the Railway classifier must be locked without a licence")
 manager = manager_module.ModelManager(RAIL)
-if not manager.is_model_available():
-    source = Path(os.environ.get("ALC_RAIL_WEIGHTS",
-                                 ROOT.parent / "model_release" / RAIL.weights_filename))
-    ok, message = manager.import_file(source)
-    if not ok:
-        raise SystemExit(f"Could not import the released weights: {message}")
-print("weights:", manager.get_model_path(), flush=True)
+ok, message = manager.ensure_available()
+if ok or manager.is_model_available():
+    raise SystemExit("the Railway weights arrived without a licence")
+licence.activate("RAIL-KEY")
+if registry.RAILWAY.locked:
+    raise SystemExit("a key that covers Railway did not unlock it")
+if not registry.POWER_LINES.locked:
+    raise SystemExit("a Railway key must not unlock Power lines")
 
 xyz = np.load(ARTIFACTS / "rail_reference_input.npy")
 reference_predictions = np.load(ARTIFACTS / "rail_reference_predictions.npy")
-work = Path(tempfile.mkdtemp(prefix="alc_rail_gpu_"))
 source_path = work / "rail_input.las"
 header = laspy.LasHeader(point_format=3, version="1.2")
 header.scales = [.00001, .00001, .00001]
@@ -139,6 +169,14 @@ for mode in ("memory", "streaming"):
                      "point_format": result.point_format.id,
                      "classes": np.unique(outputs[mode]).tolist()}
     print("PASS", mode, results[mode], flush=True)
+    if mode == "memory":
+        # The first run fetched the weights through the licence service, in parts.
+        parts = [wanted for wanted in relay.ranges if wanted]
+        if not manager.is_model_available() or len(parts) < 2:
+            raise SystemExit(f"the weights did not arrive in parts through the service: {relay.ranges}")
+        if relay.downloads[-1].get("sha256") != RAIL.weights_sha256:
+            raise SystemExit("the download did not name the version this plugin carries")
+        results["weights"] = {"parts": len(parts), "megabytes": round(len(content) / 1e6, 1)}
 
 np.testing.assert_array_equal(outputs["memory"], outputs["streaming"])
 litept = importlib.import_module(ROOT.name + ".core.backends.litept")
@@ -162,6 +200,11 @@ results["qgis"] = __import__("qgis.core", fromlist=["Qgis"]).Qgis.version()
 print(json.dumps(results, indent=1), flush=True)
 if agreement < 0.999:
     raise SystemExit(f"agreement with the reference predictions is {agreement:.4%}")
-print(f"PASS real QGIS/CUDA classification: memory == streaming, source preserved, "
+licence.deactivate()
+if not registry.RAILWAY.locked:
+    raise SystemExit("removing the key did not lock the classifier again")
+relay.stop()
+print(f"PASS real QGIS/CUDA Railway classification: licence, weights through the service, "
+      f"memory == streaming, source preserved, "
       f"{direct_agreement:.4%} identical to direct inference, "
       f"{agreement:.4%} to the reference predictions", flush=True)

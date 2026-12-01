@@ -59,11 +59,22 @@ def run(label, command, log_dir):
                     or "PASS real" in line), "")
     if code == 0 and "Ran " in text:
         summary = next(line for line in text.splitlines() if line.startswith("Ran ")) + ", OK"
+    skipped = next((line for line in text.splitlines() if line.startswith("SKIPPED")), "")
+    if code == 0 and skipped and "PASS real" not in text:
+        # A check that did not run is not a pass: it is shown as such.
+        summary = skipped
     elapsed = f"{time.monotonic() - start:6.1f}s"
     # Said at once, not only in the table at the end: a failure is known
     # while the following suites still run.
-    print(f"{'PASS' if code == 0 else 'FAIL'}  {label:45} {elapsed:>8}  {summary.strip()}", flush=True)
+    print(f"{verdict(code, summary)}  {label:45} {elapsed:>8}  {summary.strip()}", flush=True)
     return code, elapsed, summary.strip(), log
+
+
+def verdict(code, summary):
+    """PASS, FAIL, or SKIP for a check that said it did not run."""
+    if code != 0:
+        return "FAIL"
+    return "SKIP" if summary.strip().startswith("SKIPPED") else "PASS"
 
 
 def main():
@@ -102,15 +113,19 @@ def main():
                 stopped = True
                 break
 
-    failed = 0
+    failed = skipped = 0
     print(f"\n{'check':45} {'result':6} {'time':>8}  summary")
     for label, code, elapsed, summary, _log in rows:
         failed += code != 0
-        print(f"{label:45} {'PASS' if code == 0 else 'FAIL':6} {elapsed:>8}  {summary}")
+        skipped += verdict(code, summary) == "SKIP"
+        print(f"{label:45} {verdict(code, summary):6} {elapsed:>8}  {summary}")
     print(f"\nLogs: {log_dir}")
     if stopped:
         print("STOPPED at the first failure (--fail-fast): the remaining suites did not run.")
-    print("ALL PASSED" if not failed else f"{failed} CHECK(S) FAILED")
+    if skipped and not failed:
+        print(f"PASSED, BUT {skipped} CHECK(S) DID NOT RUN (SKIP): not a full verification.")
+    else:
+        print("ALL PASSED" if not failed else f"{failed} CHECK(S) FAILED")
     return 1 if failed else 0
 
 
