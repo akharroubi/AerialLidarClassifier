@@ -291,8 +291,21 @@ class LicenceChecks(unittest.TestCase):
         self.assertEqual(kind, 'check_needed')
         self.assertIn('internet', sentence)
         self.assertIn('a year', sentence)
-        # Removing it offline still clears this computer.
-        licence.deactivate()
+        # Removing it offline still clears this computer, and says that the
+        # place at the service is not free yet; it is freed at the next contact.
+        seats = self.relay.keys['GOOD-KEY']['instances']
+        self.assertEqual(len(seats), 1)
+        self.assertIs(licence.deactivate(), False)
+        self.assertEqual(licence.licences(), [])
+        self.assertTrue(registry.RAILWAY.locked)
+        self.assertEqual(licence.pending_removals(), 1)
+        self.assertEqual(licence.describe()[0], 'none')
+        os.environ['ALC_LICENCE_RELAY'] = self.relay.start()          # the internet is back
+        with patch.object(licence, '_post', side_effect=AssertionError('asked again')):
+            licence.refresh()                 # tried a moment ago: not again before a day
+        licence.refresh(force=True)           # 'Check now'
+        self.assertEqual(seats, {})
+        self.assertEqual(licence.pending_removals(), 0)
         self.assertFalse(licence.state_path().exists())
 
     def test_07_a_members_model_downloads_by_itself_and_is_verified(self):
@@ -739,6 +752,275 @@ class LicenceChecks(unittest.TestCase):
                 dialog.close()
         with patch.object(licence_config, 'MANAGE_URL', 'http://store.example.org/billing'):
             self.assertEqual(licence_config.manage_url(), '')    # HTTPS only
+
+    def test_19_a_place_at_the_service_is_never_lost(self):
+        """A lost answer, the same key entered again, a file that cannot be
+        written, a removal without internet: none of them costs a computer."""
+        seats = self.relay.keys['GOOD-KEY']['instances']          # a key for ONE computer
+        real_post = licence._post
+        lost = []
+
+        def answer_lost_once(path, payload, timeout_ms=None):
+            answer = real_post(path, payload, timeout_ms)
+            if path == '/v1/activate' and not lost:
+                lost.append(payload['instance_name'])
+                raise licence.LicenceUnreachable('the answer was lost on the way', 'unreachable')
+            return answer
+        with patch.object(licence, '_post', answer_lost_once):
+            with self.assertRaises(licence.LicenceUnreachable):
+                licence.activate('GOOD-KEY')
+            self.assertEqual(len(seats), 1)                   # the service did take a place
+            self.assertEqual(licence.licences(), [])
+            self.assertTrue(registry.RAILWAY.locked)
+            state = licence.activate('GOOD-KEY')              # the user tries again
+        self.assertEqual(state['instance_name'], lost[0])     # the same label was sent
+        self.assertEqual(list(seats), [state['instance_id']])     # and it got the same place
+        self.assertFalse(registry.RAILWAY.locked)
+        # The same key entered again after it "ended" here: its own place is checked,
+        # no second one is taken (there is none: the key is for one computer).
+        stored = json.loads(licence.state_path().read_text(encoding='utf-8'))
+        stored['licences'][0].update(status='disabled', reason='said by mistake')
+        licence.state_path().write_text(json.dumps(stored), encoding='utf-8')
+        self.assertTrue(registry.RAILWAY.locked)
+        again = licence.activate('GOOD-KEY')
+        self.assertEqual(again['instance_id'], state['instance_id'])
+        self.assertEqual(len(seats), 1)
+        self.assertFalse(registry.RAILWAY.locked)
+        # ...and when the key really ended, entering it again says why and takes nothing.
+        self.relay.keys['GOOD-KEY']['status'] = 'disabled'
+        licence.refresh(force=True)
+        with self.assertRaises(licence.LicenceError) as caught:
+            licence.activate('GOOD-KEY')
+        self.assertEqual(caught.exception.code, 'disabled')
+        self.relay.keys['GOOD-KEY']['status'] = 'active'
+        licence.deactivate()
+        self.assertEqual(seats, {})
+        # Accepted by the service but the file cannot be written: the place is given back.
+        with patch.object(licence.os, 'replace', side_effect=PermissionError(13, 'in use')):
+            with self.assertRaises(licence.LicenceError) as caught:
+                licence.activate('GOOD-KEY')
+        self.assertEqual(caught.exception.code, 'not_saved')
+        self.assertIn('could not be saved', str(caught.exception))
+        self.assertEqual(seats, {})
+        self.assertEqual(list(self.folder.glob('*.part')), [])    # no half-written file with the key
+        # A file that is busy for an instant (another QGIS window) is retried, not failed.
+        real_replace = licence.os.replace
+        busy = [2]
+
+        def replace_after_two(source, target):
+            if busy[0]:
+                busy[0] -= 1
+                raise PermissionError(13, 'in use')
+            return real_replace(source, target)
+        with patch.object(licence.os, 'replace', replace_after_two):
+            licence.activate('GOOD-KEY')
+        self.assertEqual(len(seats), 1)
+        self.assertFalse(registry.RAILWAY.locked)
+        # A refused key leaves nothing behind, not even the label.
+        licence.deactivate()
+        with self.assertRaises(licence.LicenceError):
+            licence.activate('NOT-A-KEY')
+        self.assertFalse(licence.state_path().exists())
+
+    def test_20_the_days_of_grace_hold_online_too(self):
+        self.relay.add_key('ENDS-SOON', limit=1, entitlements=['railway'], expires_at=time.time() + 3600)
+        licence.activate('ENDS-SOON')
+
+        def end_was(days_ago):
+            moment = time.time() - days_ago * DAY
+            self.relay.keys['ENDS-SOON']['expires_at'] = moment
+            stored = json.loads(licence.state_path().read_text(encoding='utf-8'))
+            stored['licences'][0]['expires_at'] = moment
+            stored['licences'][0]['validated_at'] = stored['licences'][0]['asked_at'] = time.time() - 2 * DAY
+            licence.state_path().write_text(json.dumps(stored), encoding='utf-8')
+        end_was(1)
+        before = self.posts('/v1/validate')
+        licence.refresh()                                    # online, the service says "ended"
+        self.assertEqual(self.posts('/v1/validate'), before + 1)
+        self.assertFalse(registry.RAILWAY.locked)            # one day past the end: still usable
+        self.assertEqual(licence.licences()[0]['status'], 'active')
+        licence.refresh(force=True)
+        self.assertFalse(registry.RAILWAY.locked)
+        end_was(13)
+        licence.refresh()
+        self.assertFalse(registry.RAILWAY.locked)
+        end_was(15)                                          # past the 14 days
+        licence.refresh()
+        self.assertTrue(registry.RAILWAY.locked)
+        self.assertEqual(licence.licences()[0]['status'], 'expired')
+        self.assertIn('end date', licence.describe()[1])
+        # Extended by the author meanwhile: the same key works again by itself.
+        self.relay.keys['ENDS-SOON']['expires_at'] = time.time() + 300 * DAY
+        self.age_state(2)
+        licence.refresh()
+        self.assertFalse(registry.RAILWAY.locked)
+
+    def test_21_nothing_unexpected_ends_or_empties_a_licence(self):
+        licence.activate('GOOD-KEY')
+        before = licence.licences()[0]
+        # The service is busy: nothing changes, and it is said as such with 'Check now'.
+        self.relay.busy = 2
+        self.age_state(40)
+        licence.refresh()
+        self.assertFalse(registry.RAILWAY.locked)
+        with self.assertRaises(licence.LicenceError) as caught:
+            licence.refresh(force=True)
+        self.assertEqual(caught.exception.code, 'upstream_unavailable')
+        self.assertFalse(registry.RAILWAY.locked)
+        # "ok" that says nothing of what the key unlocks is not an answer.
+        for answer in ({'ok': True}, {'ok': True, 'entitlements': []}, {'ok': True, 'entitlements': 'railway'}):
+            with patch.object(licence, '_post', return_value=answer):
+                with self.assertRaises(licence.LicenceError):
+                    licence.refresh(force=True)
+            self.assertEqual(licence.licences()[0]['entitlements'], before['entitlements'], answer)
+            self.assertFalse(registry.RAILWAY.locked)
+        # An end date that is not a number, in an answer or in the file: no error, no lock for ever.
+        for odd in ('2027-12-01T00:00:00Z', '', [], {'a': 1}, True, float('nan'), 1.9e15):
+            stored = json.loads(licence.state_path().read_text(encoding='utf-8'))
+            stored['licences'][0]['expires_at'] = odd if odd == odd else 'NaN'
+            licence.state_path().write_text(json.dumps(stored), encoding='utf-8')
+            self.assertFalse(registry.RAILWAY.locked, repr(odd))
+            self.assertEqual(licence.describe()[0], 'active', repr(odd))
+            dialog = module('dialogs.licence_dialog').LicenceDialog()
+            try:
+                self.assertIn('Active', dialog.keys_list.item(0).text(), repr(odd))
+            finally:
+                dialog.close()
+            licence.refresh_quietly()
+        # The clock of the computer went back: the key is asked about, not kept for ever.
+        stored = json.loads(licence.state_path().read_text(encoding='utf-8'))
+        stored['licences'][0]['validated_at'] = stored['licences'][0]['asked_at'] = time.time() + 10 * DAY
+        licence.state_path().write_text(json.dumps(stored), encoding='utf-8')
+        asked = self.posts('/v1/validate')
+        licence.refresh()
+        self.assertEqual(self.posts('/v1/validate'), asked + 1)
+        # A key that ended long ago is not asked about at every panel for ever.
+        self.relay.keys['GOOD-KEY']['status'] = 'disabled'
+        licence.refresh(force=True)
+        self.assertTrue(registry.RAILWAY.locked)
+        self.age_state(3)
+        asked = self.posts('/v1/validate')
+        licence.refresh()
+        self.assertEqual(self.posts('/v1/validate'), asked + 1)       # daily for the first month
+        self.age_state(45)
+        stored = json.loads(licence.state_path().read_text(encoding='utf-8'))
+        stored['licences'][0]['asked_at'] = time.time() - 3 * DAY
+        licence.state_path().write_text(json.dumps(stored), encoding='utf-8')
+        asked = self.posts('/v1/validate')
+        licence.refresh()
+        self.assertEqual(self.posts('/v1/validate'), asked)           # then monthly
+
+    def test_22_the_window_never_says_a_place_is_free_when_it_is_not(self):
+        dialog_module = module('dialogs.licence_dialog')
+        licence.activate('GOOD-KEY')
+        seats = self.relay.keys['GOOD-KEY']['instances']
+        dialog = dialog_module.LicenceDialog()
+        try:
+            self.assertTrue(dialog.waiting_label.isHidden())
+            self.relay.stop()                                 # no internet
+            dialog.remove_button.click()
+            self.assertIn('removed from this computer', dialog.message.text())
+            self.assertIn('not free yet', dialog.message.text())
+            self.assertNotIn('activated again', dialog.message.text())
+            self.assertFalse(dialog.waiting_label.isHidden())
+            self.assertIn('still holds its place', dialog.waiting_label.text())
+            self.assertFalse(dialog.check_button.isHidden())      # the way to free it stays in view
+            self.assertTrue(dialog.keys_list.isHidden())
+            self.assertTrue(registry.RAILWAY.locked)
+            self.assertEqual(len(seats), 1)
+            dialog.check_button.click()                       # still no internet
+            self.assertFalse(dialog.waiting_label.isHidden())
+            os.environ['ALC_LICENCE_RELAY'] = self.relay.start()
+            dialog.check_button.click()
+            self.assertEqual(seats, {})
+            self.assertTrue(dialog.waiting_label.isHidden())
+            self.assertFalse(licence.state_path().exists())
+        finally:
+            dialog.close()
+
+    def test_23_a_download_waits_for_a_busy_service_and_says_a_full_disk(self):
+        content = bytes(range(256)) * 1200
+        self.relay.add_model(RAIL.id, content, entitlement='railway')
+        licence.activate('GOOD-KEY')
+        with ExitStack() as stack:
+            manager, spec, models = self._model_manager(stack, content)
+            # The service says "not just now" when the address is asked: asked again.
+            self.relay.busy = 2
+            ok, message = manager.ensure_available()
+            self.assertTrue(ok, message)
+            self.assertEqual(manager.get_model_path().read_bytes(), content)
+            manager.delete_model()
+            # ...and it gives up, with the service's own words, when it stays busy.
+            self.relay.busy = 50
+            ok, message = manager.ensure_available()
+            self.assertFalse(ok)
+            self.assertIn('could not be checked just now', message)
+            self.assertIn('goes on by itself', message)           # advice for a members' model
+            self.assertNotIn('import the weights', message)
+            self.relay.busy = 0
+            # A disk that is full: said plainly, nothing half-written is left.
+            real_open = open
+
+            def full_disk(path, mode='r', *args, **kwargs):
+                handle = real_open(path, mode, *args, **kwargs)
+                if 'w' in mode and str(path).endswith('.part'):
+                    handle.close()
+                    raise OSError(28, 'No space left on device')
+                return handle
+            with patch('builtins.open', full_disk):
+                ok, message = manager.ensure_available()
+            self.assertFalse(ok)
+            self.assertIn('Cannot write the model file', message)
+            self.assertIn('MB free', message)
+            self.assertEqual(list(manager.model_dir().glob('*.part')), [])
+            # What a QGIS that was killed left behind is cleared at the next download.
+            old = manager.model_dir() / 'weights-old.part'
+            young = manager.model_dir() / 'weights-young.part'
+            old.write_bytes(b'x' * 10)
+            young.write_bytes(b'y' * 10)
+            os.utime(old, (time.time() - 3 * DAY, time.time() - 3 * DAY))
+            ok, message = manager.ensure_available()
+            self.assertTrue(ok, message)
+            self.assertFalse(old.exists())
+            self.assertTrue(young.exists())
+            # No download token in a text shown or logged.
+            self.assertEqual(manager._without_token('error for https://x/v1/models/m?token=abc.def-123 (reset)'),
+                             'error for https://x/v1/models/m?token=... (reset)')
+
+    def test_24_no_key_and_no_token_in_the_log(self):
+        import logging
+        content = b'railway weights for the test ' * 2048
+        self.relay.add_model(RAIL.id, content, entitlement='railway')
+        self.relay.add_key('LIDAR-RAIL-11112222-3333-4444-5555-666677778888', limit=1, entitlements=['railway'])
+        key = 'LIDAR-RAIL-11112222-3333-4444-5555-666677778888'
+        seen = []
+
+        class Keep(logging.Handler):
+            def emit(self, record):
+                seen.append(record.getMessage())
+        handler = Keep()
+        root = logging.getLogger()
+        root.addHandler(handler)
+        previous = root.level
+        root.setLevel(logging.DEBUG)
+        try:
+            with ExitStack() as stack:
+                manager, spec, models = self._model_manager(stack, content)
+                licence.activate(key)
+                self.relay.cuts = [1000]
+                ok, message = manager.ensure_available()
+                self.assertTrue(ok, message)
+                licence.refresh(force=True)
+                licence.deactivate(key)
+        finally:
+            root.setLevel(previous)
+            root.removeHandler(handler)
+        text = '\n'.join(seen)
+        self.assertIn(licence.mask(key), text)                # it was logged, shortened
+        self.assertNotIn(key, text)
+        self.assertNotIn(key[10:30], text)
+        for token in self.relay.tokens:
+            self.assertNotIn(token, text)
 
     def test_18_remove_names_its_key_and_is_confirmed(self):
         """The window is the same from every classifier: "Remove" acts on the key

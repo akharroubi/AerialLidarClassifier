@@ -1016,7 +1016,9 @@ def _verify_venv_python_runs(venv_dir: str) -> Tuple[bool, str]:
             "is missing at {path}. This almost always means an "
             "antivirus / endpoint-security product deleted or quarantined "
             "the file. Add {cache} to your AV's exclusion list, delete "
-            "the folder, and reinstall.".format(path=python_path, cache=CACHE_DIR)
+            "the environment folder {venv} (only that one: {cache} also holds "
+            "the licence file of the members' models), and "
+            "reinstall.".format(path=python_path, cache=CACHE_DIR, venv=venv_dir)
         )
 
     try:
