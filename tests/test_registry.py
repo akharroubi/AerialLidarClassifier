@@ -106,9 +106,8 @@ def test_railway_card_codes_and_enum_compatibility():
     assert card["weights_file"] == spec.weights_filename
     assert round(card["weights_bytes"] / 1e6, 1) == spec.weights_size_mb
     assert "weights_sha256" not in card
-    assert spec.weights_urls == (
-        "https://github.com/akharroubi/AerialLidarClassifier/releases/download/v1.3/"
-        + spec.weights_filename,)
+    # A members' model: no public address, it comes through the licence service.
+    assert spec.weights_urls == () and spec.licensed
     assert card["class_names"] == [c.name.lower() for c in spec.class_mapping.values()]
     # ASPRS where a class exists (Ground 2, Rail 10, Wire 14, Tower 15, High
     # vegetation 5, Unclassified 1); fences take the first user-definable code.
@@ -174,21 +173,28 @@ def test_locked_classifiers_point_to_the_course_and_keep_their_models():
     # this computer they are locked. The free classifiers are untouched.
     assert not registry.AIRBORNE.locked and not registry.MOBILE_MAPPING.locked
     assert registry.RAILWAY.locked and registry.POWER_LINES.locked
-    # The railway model stays declared (legacy MODEL index 3, saved codes,
-    # cached weights keep their meaning) and the public weights URL is unchanged.
+    # The railway model stays declared (legacy MODEL index 3, saved codes keep
+    # their meaning); like Power lines it has no public weights address.
     assert registry.RAILWAY.engines == (registry.LITEPT_L_RAIL,)
     assert registry.RAILWAY.primary is registry.LITEPT_L_RAIL
     assert registry.MODELS[3] is registry.LITEPT_L_RAIL
-    assert registry.LITEPT_L_RAIL.weights_urls[0].endswith("/v1.3/litept_l_rail_5cm_fp16.pth")
+    assert registry.LITEPT_L_RAIL.weights_urls == () and registry.LITEPT_L_RAIL.licensed
+    assert registry.LITEPT_L_POWER.weights_urls == () and registry.LITEPT_L_POWER.licensed
     assert registry.POWER_LINES.engines == (registry.LITEPT_L_POWER,)
     assert registry.POWER_LINES.primary is registry.LITEPT_L_POWER
+    licence_config = load_plugin_module("core.licence_config")
     for classifier in (registry.RAILWAY, registry.POWER_LINES):
-        assert classifier.access_url == "https://maven.com/geomatics/qgis3d"
-        assert "Cohort" in classifier.access and "course" not in classifier.access
-        assert "Maven" not in classifier.access and "Maven" not in classifier.access_button
-        assert classifier.access_message().endswith(" https://maven.com/geomatics/qgis3d")
-        assert classifier.access_button == "Enrol to unlock"
-        assert classifier.access_line == "For members of the live Cohort LiDAR Point Clouds Processing in QGIS"
+        # Each has the page of its own licence: a plain HTTPS address.
+        assert classifier.access_url == licence_config.PURCHASE_URLS[classifier.id]
+        assert classifier.access_url.startswith("https://") and "?" not in classifier.access_url
+        assert "licence key" in classifier.access and "one year" in classifier.access
+        for text in (classifier.access, classifier.access_line, classifier.access_button):
+            assert "Cohort" not in text and "Maven" not in text and "subscription" not in text
+        assert classifier.access_message().endswith(" About the licence: " + classifier.access_url)
+        assert classifier.access_button == "About the licence"
+        assert classifier.access_line == "A licence key unlocks this model for one year."
+    assert registry.RAILWAY.access_url != registry.POWER_LINES.access_url
+    assert licence_config.RELAY_URL.startswith("https://")
     assert "20 cm" in registry.POWER_LINES.description
     assert registry.model_locked(registry.LITEPT_L_RAIL.id)
     assert registry.model_locked(registry.LITEPT_L_POWER.id)

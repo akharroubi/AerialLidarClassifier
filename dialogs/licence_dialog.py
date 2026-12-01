@@ -5,6 +5,11 @@ key") and from the plugin menu. Each members' model has its own key, so
 the dialog lists the keys on this computer with what each unlocks. Every
 button does its requests to the licence service and shows the answer in
 the dialog; nothing is activated, checked or removed without a click.
+
+The window is the same whatever classifier it was opened from: "Remove"
+acts on the key selected in the list, never on "the classifier on screen".
+The list is therefore always shown, and a removal is confirmed with the
+name of the key and of what it unlocks.
 """
 import time
 
@@ -12,7 +17,7 @@ from qgis.PyQt.QtCore import Qt, QUrl, pyqtSignal
 from qgis.PyQt.QtGui import QDesktopServices
 from qgis.PyQt.QtWidgets import (
     QAbstractItemView, QApplication, QDialog, QHBoxLayout, QLabel, QLineEdit, QListWidget,
-    QListWidgetItem, QPushButton, QVBoxLayout,
+    QListWidgetItem, QMessageBox, QPushButton, QVBoxLayout,
 )
 
 from ..core import licence_config
@@ -26,8 +31,9 @@ class LicenceDialog(QDialog):
 
     changed = pyqtSignal()
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, classifier_id=None):
         super().__init__(parent)
+        self._classifier_id = classifier_id
         self.setWindowTitle("Licence of the members' models")
         self.setMinimumWidth(480)
         layout = QVBoxLayout(self)
@@ -57,7 +63,8 @@ class LicenceDialog(QDialog):
         self.updates_label.setWordWrap(True)
         layout.addWidget(self.updates_label)
 
-        # One row per key on this computer; shown when there is more than one.
+        # One row per key on this computer, with what it unlocks: the buttons
+        # below act on the selected row.
         self.keys_list = QListWidget()
         self.keys_list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.keys_list.setWordWrap(True)
@@ -88,11 +95,12 @@ class LicenceDialog(QDialog):
         self.check_button.setToolTip("Ask the licence service about the keys of this computer now.")
         self.check_button.clicked.connect(self._check)
         row.addWidget(self.check_button)
-        self.remove_button = QPushButton("Remove from this computer")
+        self.remove_button = QPushButton("Remove this key from this computer")
         self.remove_button.setAutoDefault(False)
         self.remove_button.setToolTip(
-            "Frees this computer's place for the key, so that the key can be activated on "
-            "another computer. The models already downloaded stay on disk but are locked.")
+            "Removes the key selected in the list above, after a confirmation. It frees this "
+            "computer's place for the key, so that the key can be activated on another "
+            "computer. The models already downloaded stay on disk but are locked.")
         self.remove_button.clicked.connect(self._remove)
         row.addWidget(self.remove_button)
         row.addStretch(1)
@@ -102,21 +110,21 @@ class LicenceDialog(QDialog):
         row.addWidget(close)
         layout.addLayout(row)
 
-        # Leaving must be as easy as joining: the way to the subscription is
-        # in plain view, with what happens when it is cancelled.
+        # Nothing hidden about the payment: the way to the order and its
+        # invoice is in plain view, with what is and is not charged.
         manage_row = QHBoxLayout()
         self.manage_button = QPushButton(licence_config.MANAGE_BUTTON + " ↗")
         self.manage_button.setAutoDefault(False)
         self.manage_button.setToolTip(
-            "Opens the customer page of the store in your browser: invoices, payment method, "
-            "and cancelling the subscription.")
+            "Opens the customer page of the store in your browser: your key, your order "
+            "and your invoice.")
         self.manage_button.clicked.connect(self._manage)
         manage_row.addWidget(self.manage_button)
         manage_row.addStretch(1)
         layout.addLayout(manage_row)
         self.manage_note = QLabel(
-            "You can cancel at any time. The licence then stays valid until the end of the "
-            "period already paid, and nothing more is charged.")
+            "A licence is one payment for one year. Nothing renews by itself and nothing "
+            "more is charged.")
         self.manage_note.setWordWrap(True)
         layout.addWidget(self.manage_note)
 
@@ -129,16 +137,52 @@ class LicenceDialog(QDialog):
         small.setPointSizeF(max(7.0, small.pointSizeF() * 0.9))
         note.setFont(small)
         layout.addWidget(note)
-        self._show_state()
+        self._show_state(select=self._key_covering(classifier_id))
+        self._say_what_covers(classifier_id)
 
     # ------------------------------------------------------------------
     def selected_key(self):
-        """The key the buttons act on: the selected row, or the only key."""
+        """The key the buttons act on: the selected row of the list."""
         item = self.keys_list.currentItem()
-        if item is not None:
-            return item.data(_KEY_ROLE)
-        entries = licence.licences()
-        return entries[0]["key"] if len(entries) == 1 else None
+        return item.data(_KEY_ROLE) if item is not None else None
+
+    @staticmethod
+    def _key_covering(classifier_id):
+        """The key of this computer that unlocks ``classifier_id`` (None when none does)."""
+        if not classifier_id:
+            return None
+        for entry in licence.licences():
+            if classifier_id in (entry.get("entitlements") or []):
+                return entry["key"]
+        return None
+
+    def _say_what_covers(self, classifier_id):
+        """Opened from a locked classifier: say that no key here is for it, so that
+        the keys in the list are not taken for its own."""
+        if not classifier_id or self._key_covering(classifier_id) is not None:
+            return
+        try:
+            from ..core.registry import get_classifier
+            classifier = get_classifier(classifier_id)
+        except KeyError:
+            return
+        if not classifier.access:
+            return
+        others = " The keys listed here are for other models." if licence.licences() else ""
+        self.message.setText(
+            f"No key on this computer unlocks the {classifier.display_name}.{others} "
+            "Enter its key in the field above.")
+
+    @staticmethod
+    def _entry_of(key):
+        for entry in licence.licences():
+            if entry["key"] == key:
+                return entry
+        return None
+
+    @staticmethod
+    def _unlocked_by(entry):
+        return ", ".join(licence.covered_names(entry, short=True)) or "no model of this version"
 
     @staticmethod
     def _row_text(entry):
@@ -181,7 +225,7 @@ class LicenceDialog(QDialog):
         rows = sum(self.keys_list.sizeHintForRow(row) for row in range(self.keys_list.count()))
         gaps = 2 * self.keys_list.spacing() * self.keys_list.count()
         self.keys_list.setFixedHeight(min(rows + gaps + 2 * self.keys_list.frameWidth() + 2, 220))
-        self.keys_list.setVisible(len(entries) > 1)
+        self.keys_list.setVisible(bool(entries))
 
         self.key_edit.setPlaceholderText("Licence key" if not entries else
                                          "Another licence key (one per model)")
@@ -224,11 +268,38 @@ class LicenceDialog(QDialog):
         self._show_state()
         self.changed.emit()
 
+    def _confirm_removal(self, entry) -> bool:
+        """Ask before a key leaves this computer, naming the key and what it unlocks."""
+        unlocked = self._unlocked_by(entry)
+        names = licence.covered_names(entry, short=True)
+        locked = (f"The {' and the '.join(names)} will be locked on this computer. "
+                  if names else "")
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle("Remove a licence key")
+        box.setText(f"Remove the key {licence.mask(entry['key'])} ({unlocked}) from this computer?")
+        box.setInformativeText(
+            f"{locked}The key itself stays valid: it can be activated again here or on "
+            "another computer. Other keys of this computer are not touched.")
+        remove = box.addButton("Remove", QMessageBox.ButtonRole.DestructiveRole)
+        keep = box.addButton("Keep", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(keep)
+        box.setEscapeButton(keep)
+        box.exec()
+        return box.clickedButton() is remove
+
     def _remove(self):
         key = self.selected_key()
-        if key is None:
+        entry = self._entry_of(key) if key is not None else None
+        if entry is None:
             return
+        if not self._confirm_removal(entry):
+            self.message.setText("Nothing was removed.")
+            return
+        unlocked = self._unlocked_by(entry)
         error = self._busy(lambda: licence.deactivate(key))
-        self.message.setText(error or "The key was removed from this computer.")
+        self.message.setText(error or (
+            f"The key {licence.mask(key)} ({unlocked}) was removed from this computer. "
+            "It can be activated again here or on another computer."))
         self._show_state()
         self.changed.emit()

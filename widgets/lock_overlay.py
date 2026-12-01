@@ -3,18 +3,16 @@
 When the classifier on screen has an ``access`` text (core/registry.py) the
 panel keeps its controls where they are, greyed out, and this overlay covers
 them with a translucent veil: a padlock, the classifier's name, one line
-saying who gets the model, and one button that opens the Cohort page in the
-browser. The screen has no colour of its own: the padlock is a thin outline
+saying what unlocks the model, one button that opens the page presenting the
+licence in the browser, and a link to enter a licence key. The screen has no colour of its own: the padlock is a thin outline
 and the button a plain block, both in the text colour of the theme. Nothing opens by itself and the screen cannot be dismissed: it is
 the run gate of that classifier, so the "hide Cohort invitation" setting of
-the cohort card does not apply to it.
+the cohort card has nothing to do with it.
 
 ``LockNotice`` is the content alone (also shown in a dialog when the
 classification environment is not installed yet); ``LockOverlay`` is the
 veil that carries it over a panel.
 """
-from urllib.parse import urlencode
-
 from qgis.PyQt.QtCore import QEvent, QPointF, QRectF, QUrl, Qt, pyqtSignal
 from qgis.PyQt.QtGui import QColor, QDesktopServices, QPainter, QPainterPath, QPen
 from qgis.PyQt.QtWidgets import QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget
@@ -32,15 +30,15 @@ _BUTTON_STYLE = (
 
 
 def access_url(classifier):
-    """The classifier's access page with constant campaign tags (no identifiers)."""
-    return classifier.access_url + "?" + urlencode({
-        "utm_source": "aerial_lidar_classifier", "utm_medium": "plugin",
-        "utm_campaign": "qgis3d", "utm_content": f"access_{classifier.id}",
-    })
+    """The page that presents the licence of ``classifier``, as it is opened:
+    the plain address, without any tag or identifier."""
+    from ..core import licence_config
+    return licence_config.purchase_url(classifier.id) or classifier.access_url
 
 
 def open_access_page(classifier):
-    return QDesktopServices.openUrl(QUrl(access_url(classifier)))
+    url = access_url(classifier)
+    return bool(url) and QDesktopServices.openUrl(QUrl(url))
 
 
 class _Padlock(QWidget):
@@ -145,25 +143,17 @@ class LockNotice(QWidget):
             self.text.setToolTip("")
             self.button.hide()
             return
-        self.button.show()
         self.text.setText(classifier.access_line)
         self.text.setToolTip(classifier.access)
-        purchase = licence_config.purchase_url(classifier.id)
-        if purchase:
-            self.button.setText(licence_config.PURCHASE_BUTTON + " ↗")
-            self.button.setToolTip(f"Opens {purchase} in your browser.")
-        else:
-            self.button.setText(classifier.access_button + " ↗")
-            self.button.setToolTip(f"Opens {classifier.access_url} in your browser.")
+        page = access_url(classifier)
+        self.button.setVisible(bool(page))
+        self.button.setText(classifier.access_button + " ↗")
+        self.button.setToolTip(
+            "Opens the page of this licence in your browser: what it includes, its terms "
+            f"and its price.\n{page}")
 
     def _open(self):
-        from ..core import licence_config
-        if self._classifier is None:
-            return
-        purchase = licence_config.purchase_url(self._classifier.id)
-        if purchase:
-            QDesktopServices.openUrl(QUrl(purchase))
-        else:
+        if self._classifier is not None:
             open_access_page(self._classifier)
 
 

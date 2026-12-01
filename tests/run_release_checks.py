@@ -47,8 +47,12 @@ def run(label, command, log_dir):
         if command[0].lower().endswith(".bat"):
             # OSGeo4W launchers are batch files: run them through cmd.exe.
             command = ["cmd", "/c", *command]
+        # The suites must not see a licence of this computer's own QGIS (a members'
+        # classifier would then be unlocked): they get a licence file that does not exist.
+        env = dict(os.environ)
+        env.setdefault("ALC_LICENCE_STATE", str(log_dir / "no_licence" / "licence.json"))
         code = subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT,  # nosec B603
-                              cwd=str(TESTS.parent), check=False).returncode
+                              cwd=str(TESTS.parent), check=False, env=env).returncode
     text = log.read_text(encoding="utf-8", errors="replace")
     summary = next((line for line in reversed(text.splitlines())
                     if line.startswith(("Ran ", "OK", "FAILED")) or " passed" in line

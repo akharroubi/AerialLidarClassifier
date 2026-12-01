@@ -9,6 +9,9 @@ import sys
 from pathlib import Path
 
 os.environ['QT_QPA_PLATFORM'] = 'offscreen'
+# No licence of this computer's own QGIS is seen by the checks (the members'
+# classifiers are expected locked): the licence file named here does not exist.
+os.environ.setdefault('ALC_LICENCE_STATE', str(Path(__file__).resolve().parent / '_no_licence' / 'licence.json'))
 # QGIS must load its SSL/Qt DLLs before unittest.mock imports Python's SSL.
 from qgis.core import QgsApplication, QgsProcessingContext, QgsProcessingFeedback, QgsProcessingException, QgsPointCloudLayer
 app = QgsApplication([], False)
