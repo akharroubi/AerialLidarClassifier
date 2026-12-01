@@ -48,19 +48,25 @@ its terms and its price) and an *I have a licence key* link.
 - The key is entered once, in *Plugins > LiDAR AI Classifier > Licence of the
   members' models* (or from the lock screen). The model then downloads by
   itself at the first run, and its SHA-256 is verified.
-- Internet is needed once, for the activation and the download. After that
-  the licence works for a year without any contact. When the internet is
-  there, the plugin asks the licence service about once a month, quietly.
+- The internet is needed to activate the key and for the first run of the
+  model (its download, about 172 MB). After that the licence works for a year
+  without any contact. When the internet is there, the plugin asks the
+  licence service about once a month, quietly. A key stays usable for 14 days
+  past its end date.
 - The licence window lists the keys of the computer with what each unlocks.
   *Remove this key from this computer* frees the computer's place for the
   selected key, after a confirmation, so that the key can be activated on
-  another computer.
+  another computer. Without internet the key still leaves the computer, and
+  its place is freed by itself at the next contact with the service; the
+  window says so.
 - Sent to the licence service of the plugin author: the key (with the proof
-  of its activation), a random label for the installation (for example
-  "QGIS a1b2c3d4") and the name of the model to download. The plugin does not
-  send the user name, the computer name, file names or usage data. The
-  payment is handled by the store that issues the key, which is the merchant
-  of record; the plugin takes no part in it.
+  of its activation on this computer), a random label for the installation
+  (for example "QGIS a1b2c3d4"), and the name and version of the model to
+  download. The plugin does not send the user name, the computer name, file
+  names or usage data. As for any request on the internet, the service sees
+  the address the request comes from; it does not record it. The payment is
+  handled by the store that issues the key, which is the merchant of record;
+  the plugin takes no part in it.
 
 Without a key, in Processing, `CLASSIFIER=2` or `3` (and `MODEL=3` or `4` in
 the 1.0 to 1.2 algorithm) stop with a message that names the page of the

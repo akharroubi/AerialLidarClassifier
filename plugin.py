@@ -272,9 +272,10 @@ class AerialLidarClassifierPlugin:
         if classifier is not None and classifier.access:
             # A members' classifier: the daily check of the licence, if one is due.
             from .utils import licence
-            before = classifier.locked
+            before = [item.locked for item in CLASSIFIERS]
             licence.refresh_quietly()
-            if classifier.locked != before:
+            if [item.locked for item in CLASSIFIERS] != before:
+                # The check may have changed another classifier's key too.
                 self.refresh_locks()
             self._tell_model_updates(classifier.id)
         if not self._deps_ready():

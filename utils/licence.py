@@ -19,8 +19,14 @@ The rules, for each key (generous on purpose: the internet is needed once):
   is then seen by itself), and never twice within ``RETRY_AFTER_S``.
   An answer changes the state; no answer (no internet, relay down) changes
   nothing, so work goes on offline until the year ends;
-- a refusal by the relay (key disabled, ended, removed from this
-  computer) locks at once and keeps the reason, to show it;
+- a refusal by the relay (key disabled, removed from this computer) locks
+  at once and keeps the reason, to show it; "ended" locks only once the
+  key is ``RENEWAL_GRACE_S`` past its end date, online as offline;
+- a place taken at the relay is never lost on the way: the label of this
+  installation is saved before the first request (the relay gives the
+  same place to the same label, so a lost answer costs nothing), and a
+  key removed while the relay cannot be reached is kept in ``leaving``
+  until the relay has freed its place;
 - a key is never written to a log (``mask``).
 
 The relay's answers are JSON objects: ``{"ok": true, ...}`` or
@@ -29,7 +35,9 @@ The relay's answers are JSON objects: ``{"ok": true, ...}`` or
 The file: ``{"version": 2, "instance_name": "QGIS a1b2c3d4", "licences":
 [{"key", "instance_id", "status", "expires_at", "entitlements", "holder",
 "validated_at", "activated_at", "asked_at"?, "models"?, "proof"?, "reason"?},
-...]}``. ``asked_at`` is the time of the last attempt to reach the relay,
+...], "leaving"?: [{"key", "instance_id", "since"}]}``. ``leaving`` lists
+the keys removed from this computer whose place the relay has not freed
+yet (it could not be reached); they unlock nothing. ``asked_at`` is the time of the last attempt to reach the relay,
 answered or not; ``models`` what the relay said about the newest version
 of each model the key covers; ``proof`` the proof of activation the relay
 signed for this computer, sent back with each request (the relay can
@@ -56,6 +64,10 @@ _ENTRY_FIELDS = ("key", "instance_id", "status", "expires_at", "entitlements", "
 # Refusals that end a licence on this computer (the others, such as a
 # network failure or a busy relay, change nothing).
 _ENDING_CODES = ("invalid_key", "wrong_product", "expired", "disabled", "instance_unknown")
+# How long a key that ended is asked about daily by the quiet check.
+_ENDED_DAILY_S = 30 * 86400
+# A place to free at the relay is given up after this long (the key's year is over).
+_LEAVING_KEPT_S = 400 * 86400
 
 
 class LicenceError(Exception):
@@ -83,40 +95,116 @@ def state_path() -> Path:
     return Path(tools_env.tools_dir()).parent / _STATE_FILE
 
 
-def load_state() -> dict:
-    """The file as ``{"version", "instance_name", "licences"}``; ``{}`` when
-    there is no key on this computer."""
+def _number(value) -> Optional[float]:
+    """A time in seconds as a float; None for no value or one that is not a
+    plain number (a damaged file, an unexpected answer)."""
+    if value is None or isinstance(value, bool):
+        return None
     try:
-        state = json.loads(state_path().read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number == number and abs(number) < 1e12 else None
+
+
+def _read_text() -> Optional[str]:
+    """The text of the licence file; None when there is none. On Windows a
+    file being replaced by another QGIS window cannot be opened for an
+    instant: that is retried, never taken for "no licence"."""
+    path = state_path()
+    for attempt in range(6):
+        try:
+            return path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None
+        except OSError:
+            time.sleep(0.03 * (attempt + 1))
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+
+
+def _read_file() -> dict:
+    """Everything the file holds: ``{"instance_name", "licences", "leaving"}``
+    (empty values when there is no file)."""
+    try:
+        state = json.loads(_read_text() or "null")
+    except ValueError:
+        state = None
     if not isinstance(state, dict):
-        return {}
+        state = {}
     if state.get("key"):                 # the first layout: one key at the top level
         entry = {name: state[name] for name in _ENTRY_FIELDS if name in state}
         state = {"instance_name": state.get("instance_name") or "", "licences": [entry]}
     entries = [entry for entry in (state.get("licences") or [])
-               if isinstance(entry, dict) and entry.get("key")]
-    if not entries:
-        return {}
+               if isinstance(entry, dict) and entry.get("key") and isinstance(entry.get("key"), str)]
+    for entry in entries:
+        # Times are plain numbers or nothing, whatever the file says.
+        entry["expires_at"] = _number(entry.get("expires_at"))
+        for name in ("validated_at", "asked_at", "activated_at"):
+            if name in entry:
+                entry[name] = _number(entry.get(name)) or 0.0
+        if not isinstance(entry.get("entitlements"), list):
+            entry["entitlements"] = []
+    leaving = [item for item in (state.get("leaving") or [])
+               if isinstance(item, dict) and item.get("key") and item.get("instance_id")]
     return {"version": 2, "instance_name": str(state.get("instance_name") or ""),
-            "licences": entries}
+            "licences": entries, "leaving": leaving}
+
+
+def load_state() -> dict:
+    """The file as ``{"version", "instance_name", "licences"}``; ``{}`` when
+    there is no key on this computer."""
+    state = _read_file()
+    if not state["licences"]:
+        return {}
+    return {"version": 2, "instance_name": state["instance_name"], "licences": state["licences"]}
 
 
 def licences() -> List[dict]:
     """The keys on this computer, in the order they were added."""
-    return list(load_state().get("licences") or [])
+    return list(_read_file()["licences"])
 
 
-def _save_state(state: dict) -> None:
-    if not state.get("licences"):
+def pending_removals() -> int:
+    """How many keys removed from this computer still hold their place at the
+    licence service (it could not be reached when they were removed)."""
+    return len(_read_file()["leaving"])
+
+
+def _save_state(state: dict, keep_label: bool = False) -> None:
+    """Write the file. A file with no key and no place to free is removed,
+    unless ``keep_label`` (an activation is under way: its label must outlive
+    a lost answer)."""
+    if not state.get("licences") and not state.get("leaving") and not (
+            keep_label and state.get("instance_name")):
         _forget_state()
         return
     path = state_path()
     path.parent.mkdir(parents=True, exist_ok=True)
+    content = {"version": 2, "instance_name": str(state.get("instance_name") or ""),
+               "licences": list(state.get("licences") or [])}
+    if state.get("leaving"):
+        content["leaving"] = list(state["leaving"])
     temporary = path.with_name(f"{path.name}.{uuid.uuid4().hex[:8]}.part")
-    temporary.write_text(json.dumps(dict(state, version=2), indent=1), encoding="utf-8")
-    os.replace(temporary, path)
+    try:
+        temporary.write_text(json.dumps(content, indent=1), encoding="utf-8")
+        for attempt in range(8):
+            try:
+                os.replace(temporary, path)
+                return
+            except OSError:
+                # Windows: the file is open in another QGIS window for an instant.
+                if attempt == 7:
+                    raise
+                time.sleep(0.04 * (attempt + 1))
+    finally:
+        try:
+            if temporary.exists():
+                temporary.unlink()
+        except OSError:
+            _LOG.debug("Ignored non-fatal error", exc_info=True)
 
 
 def _forget_state() -> None:
@@ -128,8 +216,8 @@ def _forget_state() -> None:
 
 def _expired(entry: dict, now: float, grace: float = 0.0) -> bool:
     """Past its end date by more than ``grace`` seconds."""
-    end = entry.get("expires_at")
-    return end is not None and now >= float(end) + grace
+    end = _number(entry.get("expires_at"))
+    return end is not None and now >= end + grace
 
 
 def _kind(entry: dict, now: float) -> str:
@@ -138,9 +226,20 @@ def _kind(entry: dict, now: float) -> str:
     renewed subscription has a new end date, which the next answer brings."""
     if entry.get("status") != "active" or _expired(entry, now, licence_config.RENEWAL_GRACE_S):
         return "ended"
-    if now - float(entry.get("validated_at") or 0) > licence_config.OFFLINE_GRACE_S:
+    if now - (_number(entry.get("validated_at")) or 0.0) > licence_config.OFFLINE_GRACE_S:
         return "check_needed"
     return "active"
+
+
+def end_date_text(entry: dict) -> str:
+    """"01 December 2027" for the end date of a key; "" when it has none."""
+    end = _number(entry.get("expires_at"))
+    if end is None:
+        return ""
+    try:
+        return time.strftime("%d %B %Y", time.localtime(end))
+    except (OSError, OverflowError, ValueError):
+        return ""
 
 
 def entitled(classifier_id: str, now: Optional[float] = None) -> bool:
@@ -170,9 +269,7 @@ def describe_entry(entry: dict, now: Optional[float] = None) -> Tuple[str, str]:
             f"The licence could not be checked for more than {span}. Connect this "
             "computer to the internet and press 'Check now'.")
     holder = f" Holder: {entry['holder']}." if entry.get("holder") else ""
-    end = entry.get("expires_at")
-    until = (" Valid until " + time.strftime("%d %B %Y", time.localtime(float(end))) + "."
-             if end is not None else "")
+    until = f" Valid until {end_date_text(entry)}." if end_date_text(entry) else ""
     return kind, f"Licence active on this computer.{holder}{until}"
 
 
@@ -235,10 +332,18 @@ def _refusal(answer: dict) -> LicenceError:
                         str(answer.get("code") or "refused"))
 
 
+def _complete(answer: dict) -> bool:
+    """Is this "ok" answer one of the relay's: it says what the key unlocks.
+    An "ok" without it (a proxy page that happens to be JSON, a relay in
+    disorder) is treated as no answer, so it never empties a licence."""
+    listed = answer.get("entitlements")
+    return bool(answer.get("ok")) and isinstance(listed, list) and bool(listed)
+
+
 def _apply(entry: dict, answer: dict, now: float) -> dict:
     entry.update({
         "status": "active",
-        "expires_at": answer.get("expires_at"),
+        "expires_at": _number(answer.get("expires_at")),
         "entitlements": [str(item) for item in (answer.get("entitlements") or [])],
         # The holder's name comes with the first activation only.
         "holder": str(answer.get("holder") or entry.get("holder") or ""),
@@ -273,12 +378,21 @@ def _newest_models(value) -> dict:
 
 def _due(entry: dict, now: float) -> bool:
     """Is it time to ask the relay about this key again (the quiet check)?"""
-    asked = max(float(entry.get("asked_at") or 0), float(entry.get("validated_at") or 0))
+    validated = _number(entry.get("validated_at")) or 0.0
+    asked = max(_number(entry.get("asked_at")) or 0.0, validated)
+    if now < asked - 2 * 86400:
+        return True                      # the clock of the computer went back: ask
     if now - asked < licence_config.RETRY_AFTER_S:
         return False                     # asked a short while ago, answered or not
-    if entry.get("status") != "active" or _expired(entry, now):
-        return True                      # ended or past its end date: a renewal is seen by itself
-    return now - float(entry.get("validated_at") or 0) >= licence_config.VALIDATE_EVERY_S
+    monthly = now - asked >= licence_config.VALIDATE_EVERY_S
+    if entry.get("status") != "active":
+        # Ended here: asked daily for a month (an extension is then seen by
+        # itself), monthly after that. "Check now" always asks.
+        return now - validated < _ENDED_DAILY_S or monthly
+    if _expired(entry, now):
+        end = _number(entry.get("expires_at")) or 0.0
+        return now - end < _ENDED_DAILY_S or monthly
+    return now - validated >= licence_config.VALIDATE_EVERY_S
 
 
 def activate(key: str) -> dict:
@@ -288,26 +402,114 @@ def activate(key: str) -> dict:
     key = str(key or "").strip()
     if not key:
         raise LicenceError("Enter the licence key.", "bad_request")
+    if not licence_config.available():
+        raise LicenceError("This version of the plugin has no licence service.", "unavailable")
     with _LOCK:
-        state = load_state() or {"instance_name": "", "licences": []}
+        state = _read_file()
         now = time.time()
         same = [entry for entry in state["licences"] if entry.get("key") == key]
         if any(_kind(entry, now) != "ended" for entry in same):
             raise LicenceError("This key is already on this computer.", "already_here")
-        label = state.get("instance_name") or f"QGIS {uuid.uuid4().hex[:8]}"
-        answer = _post("/v1/activate", {"key": key, "instance_name": label})
+        label = state["instance_name"] or f"QGIS {uuid.uuid4().hex[:8]}"
+        if not state["instance_name"]:
+            # Saved before anything is asked: if the answer is lost on the way,
+            # the next attempt carries the same label and the relay gives it the
+            # same place, so no place is ever taken for nothing.
+            state["instance_name"] = label
+            try:
+                _save_state(state, keep_label=True)
+            except OSError as error:
+                # Nothing was asked yet: no place is taken for a key that could
+                # not be kept on this computer.
+                raise LicenceError(
+                    "The key could not be saved on this computer "
+                    f"({error}). Check that the folder {state_path().parent} can be written, "
+                    "then enter the key again.", "not_saved")
+        try:
+            _free_places(state, now, quiet=False)       # a place to give back comes first
+            # The same key ended here and still names a place: that place is
+            # checked first, so that entering the key again never takes a second one.
+            for known in same:
+                if not known.get("instance_id"):
+                    continue
+                answer = _post("/v1/validate", _seat(known))
+                if _complete(answer):
+                    entry = _apply(known, answer, now)
+                    _save_state(state)
+                    _LOG.info("Licence %s active again on this computer.", mask(key))
+                    return dict(entry, instance_name=label)
+                if answer.get("ok") or answer.get("code") != "instance_unknown":
+                    raise _refusal(answer) if not answer.get("ok") else LicenceUnreachable(
+                        "The licence service gave an incomplete answer. Try again in a moment.",
+                        "bad_answer")
+                break
+            answer = _post("/v1/activate", {"key": key, "instance_name": label})
+        except LicenceUnreachable:
+            raise                            # the label stays: the next attempt keeps its place
+        except LicenceError:
+            _save_state(state)               # refused: nothing of this key is kept
+            raise
         if not answer.get("ok"):
+            _save_state(state)
             raise _refusal(answer)
-        entry = _apply({"key": key, "instance_id": str(answer.get("instance_id") or ""),
-                        "activated_at": now}, answer, now)
-        if not entry["instance_id"]:
-            raise LicenceError("The licence service gave an incomplete answer.", "bad_answer")
-        state["instance_name"] = label
+        instance = str(answer.get("instance_id") or "")
+        entry = _apply({"key": key, "instance_id": instance, "activated_at": now}, answer, now)
+        if not instance or not _complete(answer):
+            _give_back(key, instance)
+            _save_state(state)
+            raise LicenceUnreachable(
+                "The licence service gave an incomplete answer. Try again in a moment.", "bad_answer")
         state["licences"] = [other for other in state["licences"] if other.get("key") != key]
         state["licences"].append(entry)
-        _save_state(state)
+        try:
+            _save_state(state)
+        except OSError as error:
+            # Accepted by the relay but not written here: the place is given back,
+            # so that it is not lost, and the user is told why.
+            _give_back(key, instance)
+            raise LicenceError(
+                "The key was accepted, but it could not be saved on this computer "
+                f"({error}). Check that the folder {state_path().parent} can be written, "
+                "then enter the key again.", "not_saved")
         _LOG.info("Licence %s activated on this computer.", mask(key))
         return dict(entry, instance_name=label)
+
+
+def _give_back(key: str, instance: str) -> None:
+    """Free a place just taken at the relay (best effort)."""
+    if not instance:
+        return
+    try:
+        _post("/v1/deactivate", {"key": key, "instance_id": instance})
+    except LicenceError:
+        _LOG.debug("Ignored non-fatal error", exc_info=True)
+
+
+def _free_places(state: dict, now: float, quiet: bool = True) -> bool:
+    """Ask the relay to free the place of each key removed from this computer
+    while it could not be reached. Returns True when ``state`` changed."""
+    leaving = list(state.get("leaving") or [])
+    if not leaving:
+        return False
+    kept = []
+    reachable = True
+    for item in leaving:
+        if now - (_number(item.get("since")) or now) > _LEAVING_KEPT_S:
+            continue                         # the key's year is over: nothing left to free
+        freed = False
+        if reachable:
+            try:
+                answer = _post("/v1/deactivate", {"key": item["key"], "instance_id": item["instance_id"]},
+                               licence_config.BACKGROUND_TIMEOUT_MS if quiet else None)
+                freed = bool(answer.get("ok"))
+            except LicenceUnreachable:
+                reachable = False            # no answer for one: none for the others either
+            except LicenceError:
+                freed = False
+        if not freed:
+            kept.append(item)
+    state["leaving"] = kept
+    return len(kept) != len(leaving)
 
 
 def refresh(force: bool = False) -> List[dict]:
@@ -315,11 +517,19 @@ def refresh(force: bool = False) -> List[dict]:
     (every key with ``force``). Returns the keys after it. A relay that
     cannot be reached raises LicenceUnreachable only with ``force``."""
     with _LOCK:
-        state = load_state()
-        if not state or not licence_config.available():
-            return list(state.get("licences") or [])
+        state = _read_file()
+        if not licence_config.available() or not (state["licences"] or state["leaving"]):
+            return list(state["licences"])
         failure = None
         changed = False
+        _started_leaving = [dict(item) for item in state["leaving"]]
+        if state["leaving"] and (force or time.time() - (_number(state["leaving"][0].get("asked")) or 0.0)
+                                 >= licence_config.RETRY_AFTER_S):
+            # Places still held at the relay by keys removed from this computer.
+            for item in state["leaving"]:
+                item["asked"] = time.time()
+            _free_places(state, time.time(), quiet=not force)
+            changed = True
         for entry in state["licences"]:
             now = time.time()
             if not force and not _due(entry, now):
@@ -339,9 +549,18 @@ def refresh(force: bool = False) -> List[dict]:
                     if force or _due(other, now):
                         other["asked_at"] = now
                 break
-            if answer.get("ok"):
+            if _complete(answer):
                 _apply(entry, answer, now)
                 changed = True
+            elif answer.get("ok"):
+                # "ok" that says nothing of what the key unlocks: not an answer.
+                failure = failure or LicenceUnreachable(
+                    "The licence service gave an incomplete answer. Try again in a moment.", "bad_answer")
+            elif (answer.get("code") == "expired" and entry.get("status") == "active"
+                  and not _expired(entry, now, licence_config.RENEWAL_GRACE_S)):
+                # Just past its end date: the days of grace hold online as they do
+                # offline. The relay is asked again tomorrow; nothing ends today.
+                _LOG.info("Licence %s: past its end date, in its days of grace.", mask(entry["key"]))
             elif answer.get("code") in _ENDING_CODES:
                 entry["status"] = str(answer.get("code"))
                 entry["reason"] = str(answer.get("message") or "The licence is no longer active.")
@@ -351,7 +570,24 @@ def refresh(force: bool = False) -> List[dict]:
             elif failure is None:
                 failure = _refusal(answer)
         if changed:
-            _save_state(state)
+            # Another QGIS window may have added or removed a key meanwhile:
+            # what was learnt here is put on the file as it is now.
+            latest = _read_file()
+            learnt = {(entry.get("key"), entry.get("instance_id")): entry for entry in state["licences"]}
+            latest["licences"] = [learnt.get((entry.get("key"), entry.get("instance_id")), entry)
+                                  for entry in latest["licences"]]
+            asked = {(item.get("key"), item.get("instance_id")): item for item in state["leaving"]}
+            started = {(item.get("key"), item.get("instance_id")) for item in _started_leaving}
+            latest["leaving"] = [asked.get((item.get("key"), item.get("instance_id")), item)
+                                 for item in latest["leaving"]
+                                 if (item.get("key"), item.get("instance_id")) in asked
+                                 or (item.get("key"), item.get("instance_id")) not in started]
+            latest["instance_name"] = latest["instance_name"] or state["instance_name"]
+            try:
+                _save_state(latest)
+            except OSError:
+                _LOG.debug("Ignored non-fatal error", exc_info=True)
+            state = latest
         if force and failure is not None:
             raise failure
         return list(state["licences"])
@@ -365,25 +601,38 @@ def refresh_quietly() -> None:
         _LOG.debug("Ignored non-fatal error", exc_info=True)
 
 
-def deactivate(key: Optional[str] = None) -> None:
+def deactivate(key: Optional[str] = None) -> bool:
     """Remove ``key`` (every key when None) from this computer and free its
-    place at the relay. The key leaves this computer even when the relay
-    cannot be reached."""
+    place at the relay. The key leaves this computer in every case. Returns
+    True when the relay freed every place; False when it could not be reached
+    for some: those are kept in ``leaving`` and freed at the next contact
+    (``refresh``), so that a place is never lost."""
     with _LOCK:
-        state = load_state()
-        if not state:
-            return
+        state = _read_file()
         leaving = [entry for entry in state["licences"] if key is None or entry.get("key") == key]
+        if not leaving:
+            return True
         state["licences"] = [entry for entry in state["licences"] if entry not in leaving]
+        now = time.time()
+        freed_all = True
         try:
             for entry in leaving:
+                if not entry.get("instance_id"):
+                    continue
+                freed = False
                 try:
-                    _post("/v1/deactivate", {"key": entry["key"],
-                                             "instance_id": entry.get("instance_id", "")})
+                    answer = _post("/v1/deactivate", {"key": entry["key"],
+                                                      "instance_id": entry.get("instance_id", "")})
+                    freed = bool(answer.get("ok"))
                 except LicenceError:
                     _LOG.debug("Ignored non-fatal error", exc_info=True)
+                if not freed and licence_config.available():
+                    freed_all = False
+                    state["leaving"].append({"key": entry["key"], "instance_id": entry["instance_id"],
+                                             "since": now, "asked": now})
         finally:
             _save_state(state)
+        return freed_all
 
 
 def _classifiers_of(model_id: str) -> List[str]:

@@ -44,7 +44,9 @@ MESSAGES = {
     "disabled": "This licence was disabled by its issuer.",
     "expired": "This licence has reached its end date.",
     "limit_reached": "This key is already active on its maximum number of computers. Remove it "
-                     "from one of them first (Licence > Remove from this computer).",
+                     "from one of them first (licence window of the plugin, \"Remove this key from "
+                     "this computer\").",
+    "upstream_unavailable": "The licence could not be checked just now. Try again in a moment.",
     "instance_unknown": "This computer is no longer registered for this key. Activate the key again.",
     "unknown_model": "This model is not distributed by the licence service.",
     "unknown_version": "This version of the model is not distributed by the licence service. "
@@ -69,6 +71,7 @@ class StandInRelay:
         self.cuts = []              # bytes to send before dropping the next GETs
         self.failures = 0           # GETs to answer with a 500
         self.ignore_range = False   # answer a part request with the whole file
+        self.busy = 0               # POSTs to answer "not just now" (503), as the relay does
         self.after_get = None       # called with this relay after each GET
         self._server = None
         self._thread = None
@@ -124,11 +127,25 @@ class StandInRelay:
         key = str(body.get("key") or "")
         if not key:
             return self.refuse("bad_request")
+        if self.busy > 0:
+            self.busy -= 1
+            return self.refuse("upstream_unavailable")
+        if path == "/v1/deactivate":
+            # As the relay: whatever the state of the key, and "already removed" is removed.
+            known = self.keys.get(key)
+            if known is not None:
+                known["instances"].pop(str(body.get("instance_id") or ""), None)
+            return {"ok": True}
         record, refusal = self._usable(key)
         if refusal:
             return refusal
         instance = str(body.get("instance_id") or "")
         if path == "/v1/activate":
+            label = str(body.get("instance_name") or "")
+            again = next((seat for seat, name in record["instances"].items() if label and name == label), None)
+            if again is not None:
+                # The same installation asking again keeps its place.
+                return dict(self._granted(record), instance_id=again, proof=f"proof-of-{key}-{again}")
             if len(record["instances"]) >= record["limit"]:
                 return self.refuse("limit_reached")
             instance = uuid.uuid4().hex
@@ -140,9 +157,6 @@ class StandInRelay:
             self.checks.append(dict(body))
             # As the relay does: the holder's name comes with the first activation only.
             return dict(self._granted(record), holder="", proof=f"proof-of-{key}-{instance}")
-        if path == "/v1/deactivate":
-            del record["instances"][instance]
-            return {"ok": True}
         if path == "/v1/download":
             model = self.models.get(str(body.get("model") or ""))
             if model is None:
@@ -196,7 +210,11 @@ class StandInRelay:
                 except ValueError:
                     body = {}
                 answer = relay.handle(urlparse(self.path).path, body if isinstance(body, dict) else {})
-                self._send(200 if answer.get("ok") else 403, answer)
+                # The relay's own status codes.
+                status = 200 if answer.get("ok") else {
+                    "bad_request": 400, "upstream_unavailable": 503, "unknown_model": 404,
+                    "unknown_version": 404}.get(answer.get("code"), 403)
+                self._send(status, answer)
 
             def do_GET(self):  # noqa: N802
                 relay.requests.append(("GET", self.path))

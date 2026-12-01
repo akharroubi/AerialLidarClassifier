@@ -122,6 +122,13 @@ class ReleaseChecks(unittest.TestCase):
             self.assertFalse(ok); self.assertIn('retained', reason)
             self.assertEqual(final.read_bytes(), b'old good model')
             self.assertFalse(temporary.exists())
+            # The same verified file already in place (another window finished the same
+            # download while this one could not replace it): the model is there, no failure.
+            final.write_bytes(b'new good model'); temporary.write_bytes(b'new good model')
+            with patch.object(manager, '_cache_path', return_value=final), patch.object(Path, 'replace', side_effect=PermissionError('locked')):
+                ok, reason = manager._verify_and_promote(temporary, 'test')
+            self.assertTrue(ok, reason)
+            self.assertFalse(temporary.exists())
 
     def test_missing_weights_download_automatically_before_the_run(self):
         seg = module('core.registry').SEGFORMER3D_URBANFILTERING

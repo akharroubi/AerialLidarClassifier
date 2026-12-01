@@ -11,7 +11,6 @@ acts on the key selected in the list, never on "the classifier on screen".
 The list is therefore always shown, and a removal is confirmed with the
 name of the key and of what it unlocks.
 """
-import time
 
 from qgis.PyQt.QtCore import Qt, QUrl, pyqtSignal
 from qgis.PyQt.QtGui import QDesktopServices
@@ -89,6 +88,12 @@ class LicenceDialog(QDialog):
         self.message.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         layout.addWidget(self.message)
 
+        # Said while a removed key still holds its place at the licence service.
+        self.waiting_label = QLabel("")
+        self.waiting_label.setWordWrap(True)
+        layout.addWidget(self.waiting_label)
+        self.waiting_label.hide()
+
         row = QHBoxLayout()
         self.check_button = QPushButton("Check now")
         self.check_button.setAutoDefault(False)
@@ -129,9 +134,11 @@ class LicenceDialog(QDialog):
         layout.addWidget(self.manage_note)
 
         note = QLabel(
-            "After the key is activated, the licence works for a year without internet. Sent "
-            "to the licence service: the key (with the proof of its activation), a random "
-            "label for this installation and the name of the model to download. Nothing else.")
+            "The internet is needed to activate a key and for the first run of its model (the "
+            "download). After that the licence works for a year without internet. Sent to "
+            "the licence service: the key (with the proof of its activation on this computer), "
+            "a random label for this installation, and the name and version of the model to "
+            "download. The plugin sends no name, no file name and no usage data.")
         note.setWordWrap(True)
         small = note.font()
         small.setPointSizeF(max(7.0, small.pointSizeF() * 0.9))
@@ -190,9 +197,8 @@ class LicenceDialog(QDialog):
         covers = ", ".join(licence.covered_names(entry, short=True)) or "nothing in this version"
         kind, sentence = licence.describe_entry(entry)
         if kind == "active":
-            end = entry.get("expires_at")
-            sentence = "Active" + (time.strftime(", valid until %d %B %Y", time.localtime(float(end)))
-                                   if end is not None else "")
+            until = licence.end_date_text(entry)
+            sentence = "Active" + (f", valid until {until}" if until else "")
         return f"{licence.mask(entry['key'])}   {covers}\n{sentence}"
 
     def _show_state(self, select=None):
@@ -229,8 +235,20 @@ class LicenceDialog(QDialog):
 
         self.key_edit.setPlaceholderText("Licence key" if not entries else
                                          "Another licence key (one per model)")
-        self.check_button.setVisible(bool(entries))
+        # "Check now" also frees the place of a key removed while the service
+        # could not be reached, so it stays in view until that is done.
+        waiting = licence.pending_removals()
+        self.check_button.setVisible(bool(entries) or bool(waiting))
         self.remove_button.setVisible(bool(entries))
+        self.waiting_label.setText(
+            "" if not waiting else
+            ("A key removed from this computer still holds its place at the licence service, "
+             "which could not be reached. It is freed by itself at the next contact; "
+             "'Check now' does it at once." if waiting == 1 else
+             f"{waiting} keys removed from this computer still hold their place at the licence "
+             "service, which could not be reached. They are freed by themselves at the next "
+             "contact; 'Check now' does it at once."))
+        self.waiting_label.setVisible(bool(waiting))
         self._selection_changed()
 
     def _manage(self):
@@ -297,9 +315,18 @@ class LicenceDialog(QDialog):
             self.message.setText("Nothing was removed.")
             return
         unlocked = self._unlocked_by(entry)
-        error = self._busy(lambda: licence.deactivate(key))
-        self.message.setText(error or (
-            f"The key {licence.mask(key)} ({unlocked}) was removed from this computer. "
-            "It can be activated again here or on another computer."))
+        freed = []
+        error = self._busy(lambda: freed.append(licence.deactivate(key)))
+        removed = f"The key {licence.mask(key)} ({unlocked}) was removed from this computer."
+        if error:
+            self.message.setText(error)
+        elif freed and freed[0]:
+            self.message.setText(removed + " It can be activated again here or on another computer.")
+        else:
+            # Never said to be free when it is not: the service did not confirm.
+            self.message.setText(
+                removed + " The licence service could not be reached, so this computer's place "
+                "for the key is not free yet: it is freed by itself at the next contact with the "
+                "service ('Check now' with internet does it at once).")
         self._show_state()
         self.changed.emit()

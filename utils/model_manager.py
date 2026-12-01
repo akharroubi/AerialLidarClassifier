@@ -10,6 +10,7 @@ already has (an offline machine, or a release that is not published yet).
 """
 
 import hashlib
+import re
 import shutil
 import tempfile
 from pathlib import Path
@@ -175,6 +176,15 @@ class ModelManager:
             tmp_path.replace(final_path)
         except OSError as exc:
             tmp_path.unlink(missing_ok=True)
+            try:
+                in_place = final_path.exists() and _sha256_of(final_path) == expected
+            except OSError:
+                in_place = False
+            if in_place:
+                # Another run (or another QGIS window) put the same verified
+                # file in place meanwhile: the model is there, nothing failed.
+                log_info(f"{self.spec.short_name}: weights already in place and verified.")
+                return True, ""
             return False, f"Cannot replace the model file; the previous weights were retained: {exc}"
         size_mb = final_path.stat().st_size / 1e6
         log_info(f"{self.spec.short_name}: weights ready ({size_mb:.1f} MB) from {origin}")
@@ -212,12 +222,20 @@ class ModelManager:
         if cancel_callback is not None and cancel_callback():
             raise InterruptedError("Weights download cancelled.")
         if not ok:
-            if msg.startswith("Cannot replace the model file"):
-                # Downloaded and verified, but the file could not be put in
-                # place: a folder problem, not a network one.
+            if msg.startswith(("Cannot replace the model file", "Cannot write the model file")):
+                # The file could not be written or put in place: a folder or
+                # disk problem, not a network one.
                 advice = (
-                    f"Check that {self.model_dir()} is writable and, on "
+                    f"Check that {self.model_dir()} is writable, that the disk has about "
+                    f"{2 * self.spec.weights_size_mb:.0f} MB free and, on "
                     "Windows, that its full path stays under 260 characters."
+                )
+            elif getattr(self.spec, "licensed", False) and not self.spec.weights_urls:
+                # A members' model: it comes through the licence service only.
+                advice = (
+                    "Check the internet connection or the proxy in Settings > "
+                    "Options > Network, then run again: the download goes on by "
+                    "itself. The model needs the internet once, at its first run."
                 )
             else:
                 advice = (
@@ -308,19 +326,48 @@ class ModelManager:
     def _download_from_licence_service(self, progress_callback=None, cancel_callback=None):
         """Fetch this members' model through the licence service, verify it
         and put it in place. Returns ``(success, message)``."""
-        final_path = self._cache_path()
-        fd, name = tempfile.mkstemp(prefix="weights-", suffix=".part", dir=str(final_path.parent))
         import os
-        os.close(fd)
+        final_path = self._cache_path()
+        self._clear_old_parts(final_path.parent)
+        try:
+            fd, name = tempfile.mkstemp(prefix="weights-", suffix=".part", dir=str(final_path.parent))
+            os.close(fd)
+        except OSError as exc:
+            return False, f"Cannot write the model file in {final_path.parent} ({exc})"
         tmp_path = Path(name)
         try:
             log_info(f"Downloading {self.spec.short_name} weights through the licence service.")
-            ok, message = self._fetch_in_parts(tmp_path, progress_callback, cancel_callback)
+            try:
+                ok, message = self._fetch_in_parts(tmp_path, progress_callback, cancel_callback)
+            except OSError as exc:
+                # A full disk, a folder that cannot be written: said plainly.
+                return False, f"Cannot write the model file in {final_path.parent} ({exc})"
             if not ok:
                 return False, message
             return self._verify_and_promote(tmp_path, "the licence service")
         finally:
             tmp_path.unlink(missing_ok=True)
+
+    @staticmethod
+    def _clear_old_parts(folder: Path) -> None:
+        """Remove the partial downloads a QGIS that was killed left behind
+        (older than a day; a download under way in another window is younger)."""
+        import time
+        try:
+            leftovers = list(folder.glob("weights-*.part"))
+        except OSError:
+            return
+        for leftover in leftovers:
+            try:
+                if time.time() - leftover.stat().st_mtime > 86400:
+                    leftover.unlink()
+            except OSError:
+                _LOG.debug("Ignored non-fatal error", exc_info=True)
+
+    @staticmethod
+    def _without_token(text) -> str:
+        """An error text without the download token an address may carry."""
+        return re.sub(r"token=[^&\s\"'<>)]+", "token=...", str(text))
 
     def _fetch_in_parts(self, tmp_path: Path, progress_callback=None, cancel_callback=None):
         """Write the model to ``tmp_path``, part by part. ``(success, message)``."""
@@ -335,10 +382,32 @@ class ModelManager:
             # The version this plugin carries, named by its SHA-256.
             return licence.model_download(self.spec.id, self.spec.weights_sha256)
 
-        try:
-            grant = address()
-        except licence.LicenceError as exc:
-            return False, str(exc)
+        def busy(error) -> bool:
+            """No answer, or a service that says "not just now": worth asking again."""
+            return isinstance(error, licence.LicenceUnreachable) or getattr(error, "code", "") in (
+                "upstream_unavailable", "not_configured")
+
+        def patient_address():
+            """``(grant, "")``, asking again a few times while the service is
+            only busy or out of reach; ``(None, message)`` when it refuses or
+            stays silent."""
+            for attempt in range(self.PART_TRIES):
+                try:
+                    return address(), ""
+                except licence.LicenceError as error:
+                    if not busy(error) or attempt == self.PART_TRIES - 1:
+                        return None, str(error)
+                    wait_until = time.monotonic() + self.PART_WAITS_S[
+                        min(attempt, len(self.PART_WAITS_S) - 1)]
+                    while time.monotonic() < wait_until:
+                        if cancelled():
+                            return None, "Download cancelled."
+                        time.sleep(0.1)
+            return None, "the licence service did not answer"
+
+        grant, message = patient_address()
+        if grant is None:
+            return False, message
         total = int(grant.get("size") or 0) or None
         offset = 0
         failures = 0
@@ -381,15 +450,14 @@ class ModelManager:
                         failures = 0
                         continue
                 if kind == "expired":          # the address ended: a new one, not a failure
-                    try:
-                        grant = address()
-                    except licence.LicenceError as exc:
-                        return False, str(exc)
+                    grant, message = patient_address()
+                    if grant is None:
+                        return False, message
                     continue
                 # A part that failed or came short: wait a little, then go on
                 # from the byte where the file stopped, with a new address.
                 failures += 1
-                last = detail or "no data received"
+                last = self._without_token(detail or "no data received")
                 if failures >= self.PART_TRIES:
                     done = f"{offset / 1e6:.0f} MB" + (f" of {total / 1e6:.0f} MB" if total else "")
                     return False, (f"the download stopped at {done} after {failures} tries "
@@ -404,18 +472,18 @@ class ModelManager:
                     time.sleep(0.1)
                 try:
                     grant = address()
-                except licence.LicenceUnreachable as exc:
-                    last = str(exc)            # counted with the next part's failure
                 except licence.LicenceError as exc:
-                    return False, str(exc)
+                    if not busy(exc):
+                        return False, str(exc)
+                    last = str(exc)            # counted with the next part's failure
         if plain:
             log_info(f"{self.spec.short_name}: part requests are not passed on this network; "
                      "downloading in one piece.")
-            try:
-                grant = address()
-            except licence.LicenceError as exc:
-                return False, str(exc)
-            return self._download_one(grant["url"], tmp_path, progress_callback, cancel_callback)
+            grant, message = patient_address()
+            if grant is None:
+                return False, message
+            ok, message = self._download_one(grant["url"], tmp_path, progress_callback, cancel_callback)
+            return ok, self._without_token(message)
         if progress_callback and total:
             progress_callback(int(total), int(total))
         return True, ""
@@ -536,7 +604,7 @@ class ModelManager:
             if feedback.isCanceled():
                 return False, "Download cancelled."
             if err != scoped_enum(QgsBlockingNetworkRequest, "ErrorCode", "NoError"):
-                return False, f"Network error: {request.errorMessage() or err}"
+                return False, "Network error: " + ModelManager._without_token(request.errorMessage() or err)
 
             reply = request.reply()
             content = reply.content()
@@ -554,8 +622,10 @@ class ModelManager:
             return True, ""
 
         except Exception as exc:  # pragma: no cover - surfaced to user
-            log_error(f"Unexpected error downloading {url}: {exc}")
-            return False, f"Error: {exc}"
+            # The address may carry a download token: neither it nor the token is logged.
+            log_error(f"Unexpected error downloading {str(url).split('?')[0]}: "
+                      f"{ModelManager._without_token(exc)}")
+            return False, f"Error: {ModelManager._without_token(exc)}"
         finally:
             # Disconnect prevents new deliveries; the guard also covers events
             # which Qt queued before the disconnect. Do not retain caller-owned
