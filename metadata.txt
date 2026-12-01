@@ -2,7 +2,7 @@
 name=LiDAR AI Classifier
 qgisMinimumVersion=3.34
 qgisMaximumVersion=4.99
-description=Classify airborne and mobile mapping LiDAR point clouds with deep learning (LitePT-L), extract building footprints and set classes from polygons; railway and power line models through the author's Cohort.
+description=Classify airborne and mobile mapping LiDAR point clouds with deep learning (LitePT-L), extract building footprints and set classes from polygons; railway and power line models with a licence key.
 version=1.4.0
 author=Abderrazzaq Kharroubi (GeoScITY Lab, University of Liege)
 email=akharroubi2@gmail.com
@@ -16,9 +16,9 @@ about=Classifies airborne and mobile mapping LiDAR point clouds
     vegetation, buildings, pole-like objects, vehicles, fences and
     barriers, wires; editable class codes; NVIDIA CUDA GPU required).
     The Railway classifier (rails, masts, wires, ground, vegetation,
-    fences) and the Power lines classifier (power line corridors) are
-    reserved for the participants of the author's live Cohort; the plugin
-    shows where to get access.
+    fences) and the Power lines classifier (power line corridors, airborne
+    or drone) are members' models: each is unlocked by a licence key
+    entered in the plugin, and its model then downloads by itself.
     Two tools work on point clouds without a GPU: Building footprints
     (wall footprint, roof outline and an ordered review worklist from an
     airborne point cloud; an unclassified file is classified first) and Class from polygons (water or any class from
@@ -52,6 +52,16 @@ server=False
 
 changelog=
     1.4.0
+        - Railway and Power lines are unlocked by a licence key (one payment
+          for one year, two computers). The key is entered once in the
+          plugin; the model then downloads by itself. Internet is needed
+          once; after that the licence works for a year without contact.
+          The licence window lists the keys of the computer, and removing
+          one asks for a confirmation.
+        - Power lines classifier: its model now runs in the plugin (LitePT-L
+          at 20 cm, airborne or drone corridors, six classes, editable
+          output codes, NVIDIA CUDA GPU). Tiled and streaming runs give the
+          same labels as a run in one piece.
         - New tool 3D buildings (LoD2): a 3D model of every building from a
           classified airborne point cloud and building footprints, written
           as CityJSON and GeoPackage with a review flag per building. The
