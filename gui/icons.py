@@ -7,13 +7,17 @@ the outlines stay readable on both. And a classifier that the free plugin
 does not run is drawn dimmed with the small padlock of ``lock.svg`` in its
 corner, so the mark follows ``Classifier.locked`` in core/registry.py and
 needs no second file.
+
+The ink is read when an icon is requested, so an icon already handed to a
+button keeps the ink of that moment. ``PaletteWatcher`` says when the theme
+changes the ink while QGIS runs; its owners then ask for their icons again.
 """
 from pathlib import Path
 
-from qgis.PyQt.QtCore import QByteArray, QRectF, Qt
+from qgis.PyQt.QtCore import QByteArray, QEvent, QRectF, Qt, pyqtSignal
 from qgis.PyQt.QtGui import QIcon, QPainter, QPixmap
 from qgis.PyQt.QtSvg import QSvgRenderer
-from qgis.PyQt.QtWidgets import QApplication
+from qgis.PyQt.QtWidgets import QApplication, QWidget
 
 ICON_DIR = Path(__file__).resolve().parent.parent / "assets" / "icons"
 
@@ -89,3 +93,45 @@ def tool_icon(name: str, locked: bool = False) -> QIcon:
 def classifier_icon(classifier) -> QIcon:
     """Icon of a ``core.registry.Classifier`` (file named after its id)."""
     return tool_icon(classifier.id, locked=classifier.locked)
+
+
+# Events that can come with a new application palette. ThemeChange exists
+# from Qt 6 only.
+_PALETTE_EVENTS = tuple(
+    getattr(QEvent.Type, name) for name in
+    ("PaletteChange", "ApplicationPaletteChange", "StyleChange", "ThemeChange")
+    if hasattr(QEvent.Type, name)
+)
+
+
+class PaletteWatcher(QWidget):
+    """Emits ``ink_changed`` with the new ink when the theme changes it.
+
+    A widget that is never shown: Qt sends it the palette events of the
+    application (a window without a parent receives them on Qt 5 and Qt 6;
+    a child receives the palette its parent passes on). It reacts to
+    nothing else, so it costs nothing between theme changes.
+    """
+
+    ink_changed = pyqtSignal(str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        self.hide()
+        self._ink = ink()
+
+    def event(self, event):
+        if event.type() in _PALETTE_EVENTS:
+            self.check()
+        return super().event(event)
+
+    def check(self) -> bool:
+        """Emit ``ink_changed`` if the ink differs from the last one seen."""
+        current = ink()
+        if current == getattr(self, "_ink", current):
+            # Also during construction, before the first ink is stored.
+            return False
+        self._ink = current
+        self.ink_changed.emit(current)
+        return True

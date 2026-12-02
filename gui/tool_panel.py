@@ -205,6 +205,7 @@ class ToolDock(QDockWidget):
         picture.setPixmap(icon.pixmap(22, 22))
         picture.setFixedSize(22, 22)
         head.addWidget(picture, 0, Qt.AlignmentFlag.AlignTop)
+        self.header_picture = picture
         text = QVBoxLayout()
         text.setSpacing(1)
         name = QLabel(self.title)

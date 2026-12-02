@@ -1,6 +1,7 @@
 """Shared, fail-closed LAS output validation and atomic publication."""
 
 from contextlib import contextmanager
+import hashlib
 import os
 from pathlib import Path
 import tempfile
@@ -70,10 +71,76 @@ def output_record_length(point_format, field_name, class_mapping) -> int:
     return 0
 
 
+# Sampled content digest of file_signature: the first and last MiB and 62
+# evenly spaced blocks of 64 KiB, about 6 MiB in all; a smaller file is
+# read whole. Measured on a 2 GB file on a local disk: 0.016 s from the
+# system cache, 0.06 s with the cache bypassed (a full SHA-256 of the same
+# file: 4.6 s and 17.5 s).
+_SAMPLE_EDGE = 1 << 20
+_SAMPLE_BLOCKS = 62
+_SAMPLE_BLOCK = 64 << 10
+_SAMPLE_WHOLE = 2 * _SAMPLE_EDGE + _SAMPLE_BLOCKS * _SAMPLE_BLOCK
+
+
+def _sample_ranges(size):
+    if size <= _SAMPLE_WHOLE:
+        return [(0, size)]
+    span = size - 2 * _SAMPLE_EDGE - _SAMPLE_BLOCK
+    ranges = [(0, _SAMPLE_EDGE)]
+    ranges += [(_SAMPLE_EDGE + span * (i + 1) // (_SAMPLE_BLOCKS + 1), _SAMPLE_BLOCK)
+               for i in range(_SAMPLE_BLOCKS)]
+    ranges.append((size - _SAMPLE_EDGE, _SAMPLE_EDGE))
+    return ranges
+
+
+def _sampled_digest(path, size):
+    digest = hashlib.blake2b(digest_size=16)
+    with open(str(path), "rb", buffering=0) as stream:
+        for start, length in _sample_ranges(size):
+            stream.seek(start)
+            data = bytearray()
+            while len(data) < length:
+                chunk = stream.read(length - len(data))
+                if not chunk:
+                    break
+                data += chunk
+            digest.update(len(data).to_bytes(8, "little"))
+            digest.update(data)
+    return digest.hexdigest()
+
+
 def file_signature(path):
-    """Size and modification time of a file, to detect a change during a run."""
+    """State of a file, to detect a change during a run.
+
+    The tuple holds the size, the modification time, ``st_ctime_ns`` (the
+    metadata change time on Linux and macOS, the creation time on Windows),
+    the file and volume numbers (0 where the platform or a network drive
+    does not give them) and a digest of sampled content (see _sample_ranges).
+    The times alone miss a rewrite of the same size within one tick of the
+    file system clock; the file numbers catch a file replaced by another and
+    the digest a rewrite of the sampled bytes. A rewrite of the same size
+    that only touches bytes outside the samples, within one clock tick, is
+    still missed: this is a guard against another program writing the
+    input, not a full content check."""
     stat = os.stat(str(path))
-    return int(stat.st_size), int(stat.st_mtime_ns)
+    size = int(stat.st_size)
+    return (size, int(stat.st_mtime_ns), int(getattr(stat, "st_ctime_ns", 0) or 0),
+            int(getattr(stat, "st_ino", 0) or 0), int(getattr(stat, "st_dev", 0) or 0),
+            _sampled_digest(path, size))
+
+
+def _signatures_match(current, signature):
+    """Equal size, times and digest. The file and volume numbers are only
+    compared when both signatures have them: some file systems and network
+    drives give 0 for them, and Python falls back to 0 when it cannot open
+    the file for its full information."""
+    signature = tuple(signature)
+    for index, (now, before) in enumerate(zip(current, signature)):
+        if index in (3, 4) and not (now and before):
+            continue
+        if now != before:
+            return False
+    return True
 
 
 def require_unchanged(path, signature):
@@ -84,11 +151,11 @@ def require_unchanged(path, signature):
     except OSError as exc:
         raise RuntimeError(f"The input file {Path(path).name} is no longer readable ({exc}); "
                            "no output published.") from exc
-    if current != tuple(signature):
+    if not _signatures_match(current, signature):
         raise RuntimeError(
-            f"The input file {Path(path).name} changed during the run (size or modification "
-            "time), so the computed labels may not match its points; no output published. "
-            "Run again once the file is no longer being written.")
+            f"The input file {Path(path).name} changed during the run (its size, times, file "
+            "number or sampled content differ), so the computed labels may not match its "
+            "points; no output published. Run again once the file is no longer being written.")
 
 
 def validate_label_field(point_format, name, laspy_module):

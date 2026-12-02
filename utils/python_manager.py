@@ -13,10 +13,11 @@ import shutil
 import sys
 import tarfile
 import tempfile
+import threading
 import zipfile
 from typing import Callable, Optional, Tuple
 
-from qgis.core import Qgis, QgsBlockingNetworkRequest, QgsMessageLog
+from qgis.core import Qgis, QgsBlockingNetworkRequest, QgsFeedback, QgsMessageLog
 from qgis.PyQt.QtCore import QUrl
 from qgis.PyQt.QtNetwork import QNetworkRequest
 
@@ -58,19 +59,25 @@ def _log(message: str, level=Qgis.MessageLevel.Info):
     QgsMessageLog.logMessage(message, PLUGIN_NAME, level=level)
 
 
-def _safe_extract_tar(tar: tarfile.TarFile, dest_dir: str) -> None:
+def _safe_extract_tar(tar: tarfile.TarFile, dest_dir: str,
+                      cancel_check: Optional[Callable[[], bool]] = None) -> None:
     """Safely extract tar archive with path traversal protection.
 
     Args:
         tar: The tarfile object to extract.
         dest_dir: The destination directory for extraction.
+        cancel_check: Checked before each entry; True stops the extraction.
 
     Raises:
         ValueError: If path traversal is detected.
+        InterruptedError: If ``cancel_check`` returned True (the caller
+            removes the partly extracted folder).
     """
     dest_dir = os.path.realpath(dest_dir)
     use_filter = hasattr(tarfile, "data_filter")
     for member in tar.getmembers():
+        if cancel_check and cancel_check():
+            raise InterruptedError("extraction cancelled")
         member_path = os.path.realpath(os.path.join(dest_dir, member.name))
         if not member_path.startswith(
                 dest_dir + os.sep) and member_path != dest_dir:
@@ -107,18 +114,23 @@ def _safe_extract_tar(tar: tarfile.TarFile, dest_dir: str) -> None:
             tar.extract(clean, dest_dir)
 
 
-def _safe_extract_zip(zip_file: zipfile.ZipFile, dest_dir: str) -> None:
+def _safe_extract_zip(zip_file: zipfile.ZipFile, dest_dir: str,
+                      cancel_check: Optional[Callable[[], bool]] = None) -> None:
     """Safely extract zip archive with path traversal protection.
 
     Args:
         zip_file: The zipfile object to extract.
         dest_dir: The destination directory for extraction.
+        cancel_check: Checked before each entry; True stops the extraction.
 
     Raises:
         ValueError: If path traversal is detected.
+        InterruptedError: If ``cancel_check`` returned True.
     """
     dest_dir = os.path.realpath(dest_dir)
     for member in zip_file.namelist():
+        if cancel_check and cancel_check():
+            raise InterruptedError("extraction cancelled")
         member_path = os.path.realpath(os.path.join(dest_dir, member))
         if not member_path.startswith(
                 dest_dir + os.sep) and member_path != dest_dir:
@@ -286,6 +298,47 @@ def _get_clean_env() -> dict:
     return env
 
 
+# How often a download checks whether it was cancelled (seconds).
+_CANCEL_POLL_S = 0.1
+
+
+def cancellable_get(request, url: str,
+                    cancel_check: Optional[Callable[[], bool]] = None):
+    """``request.get`` of ``url`` that ``cancel_check`` can interrupt.
+
+    QgsBlockingNetworkRequest waits until the whole reply has arrived.
+    A watcher thread polls ``cancel_check`` while it waits and cancels the
+    request's QgsFeedback, which aborts the reply: the call then returns
+    within about ``_CANCEL_POLL_S``. The request's error code after an
+    abort is not reliable (QGIS 3.44 and 4.2 report NoError with an empty
+    reply), so callers check ``cancel_check`` again after this returns and
+    never use the reply of a cancelled request.
+    """
+    qrequest = QNetworkRequest(QUrl(url))
+    if cancel_check is None:
+        return request.get(qrequest)
+    feedback = QgsFeedback()
+    finished = threading.Event()
+
+    def watch():
+        while not finished.wait(_CANCEL_POLL_S):
+            try:
+                stop = cancel_check()
+            except Exception:
+                return
+            if stop:
+                feedback.cancel()
+                return
+
+    watcher = threading.Thread(target=watch, name="alc-download-cancel", daemon=True)
+    watcher.start()
+    try:
+        return request.get(qrequest, False, feedback)
+    finally:
+        finished.set()
+        watcher.join(5)
+
+
 def download_python_standalone(
     progress_callback: Optional[Callable[[int, str], None]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
@@ -327,12 +380,15 @@ def download_python_standalone(
             return False, "Download cancelled"
 
         request = QgsBlockingNetworkRequest()
-        qurl = QUrl(url)
 
         if progress_callback:
             progress_callback(2, "Connecting to download server...")
 
-        err = request.get(QNetworkRequest(qurl))
+        err = cancellable_get(request, url, cancel_check)
+
+        # Before the error code: an aborted request reports no error.
+        if cancel_check and cancel_check():
+            return False, "Download cancelled"
 
         if err != scoped_enum(QgsBlockingNetworkRequest, "ErrorCode", "NoError"):
             error_msg = request.errorMessage()
@@ -345,9 +401,6 @@ def download_python_standalone(
                 error_msg = f"Download failed: {error_msg}"
             _log(error_msg, Qgis.MessageLevel.Critical)
             return False, error_msg
-
-        if cancel_check and cancel_check():
-            return False, "Download cancelled"
 
         reply = request.reply()
         content = reply.content()
@@ -378,10 +431,10 @@ def download_python_standalone(
 
         if temp_path.endswith(".tar.gz") or temp_path.endswith(".tgz"):
             with tarfile.open(temp_path, "r:gz") as tar:
-                _safe_extract_tar(tar, staging)
+                _safe_extract_tar(tar, staging, cancel_check)
         else:
             with zipfile.ZipFile(temp_path, "r") as z:
-                _safe_extract_zip(z, staging)
+                _safe_extract_zip(z, staging, cancel_check)
 
         if progress_callback:
             progress_callback(9, "Verifying Python installation...")

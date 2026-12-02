@@ -15,8 +15,10 @@ pieces as the classifiers' Setup (the portable Python, uv, prebuilt
 wheels only, QGIS's proxy settings), and each tool adds the packages it
 needs to it once. No admin rights; nothing changes in QGIS's own Python.
 """
+import json
 import logging
 import os
+import re
 import threading
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -34,7 +36,16 @@ BASE_PACKAGES: Tuple[Tuple[str, str], ...] = (
 )
 
 _LOCK = threading.Lock()
-_VERIFIED: set = set()
+# How often a caller waiting for another one's setup checks for cancellation (s).
+_LOCK_POLL_S = 0.1
+# Import name -> the files its successful import loaded, with their size and
+# modification time, and the interpreter's. A name is trusted without a new
+# check only while all those files are unchanged (a few os.stat calls), so a
+# package removed or replaced after its check is checked again.
+_VERIFIED: Dict[str, Tuple[Tuple[str, int, int], ...]] = {}
+_FILES_MARKER = "FILES="
+_REPAIR_ADVICE = ("Delete that folder and run the tool again; if it fails the same way, "
+                  "report the log on the issue tracker.")
 
 
 class ToolSetupError(Exception):
@@ -112,47 +123,117 @@ def _create(report: Callable[[str], None], cancelled: Callable[[], bool]) -> Non
             f"The tools environment could not be created in {tools_dir()}: {message}")
 
 
+def _stat(path: str) -> Optional[Tuple[str, int, int]]:
+    try:
+        info = os.stat(path)
+    except OSError:
+        return None
+    return path, info.st_size, info.st_mtime_ns
+
+
+def _still_verified(name: str) -> bool:
+    """True when every file the last successful import of ``name`` loaded
+    is still there, unchanged."""
+    fingerprint = _VERIFIED.get(name)
+    if not fingerprint:
+        return False
+    return all(_stat(path) == (path, size, mtime) for path, size, mtime in fingerprint)
+
+
+def _remember(name: str, files: Sequence[str]) -> None:
+    fingerprint = []
+    for path in [tools_python(), *files]:
+        entry = _stat(path)
+        if entry is None:
+            # Gone already, or a module without a file: check it every time.
+            _VERIFIED.pop(name, None)
+            return
+        fingerprint.append(entry)
+    _VERIFIED[name] = tuple(fingerprint)
+
+
+# Imports each name, then lists the files of the modules each successful
+# import loaded (the package and its submodules, compiled ones included).
+_CHECK_CODE = (
+    "import importlib, json, sys\n"
+    "bad = []\n"
+    "for name in sys.argv[1:]:\n"
+    "    try:\n"
+    "        importlib.import_module(name)\n"
+    "    except Exception:\n"
+    "        bad.append(name)\n"
+    "files = {}\n"
+    "for name in sys.argv[1:]:\n"
+    "    if name in bad:\n"
+    "        continue\n"
+    "    found = set()\n"
+    "    for key, module in list(sys.modules.items()):\n"
+    "        if key == name or key.startswith(name + '.'):\n"
+    "            path = getattr(module, '__file__', None)\n"
+    "            if isinstance(path, str):\n"
+    "                found.add(path)\n"
+    "    files[name] = sorted(found)\n"
+    "print('MISSING=' + ','.join(bad))\n"
+    f"print('{_FILES_MARKER}' + json.dumps(files))\n"
+)
+
+
 def missing_imports(imports: Sequence[str]) -> List[str]:
     """The names of ``imports`` the environment cannot import.
 
     One short run of its Python: an import that fails for any reason
     (absent, broken, wrong binary) counts as missing, which is what the
-    tool would hit.
+    tool would hit. A name that imported before is not run again while
+    the files that import loaded are unchanged.
     """
-    names = [name for name in imports if name not in _VERIFIED]
+    names = [name for name in imports if not _still_verified(name)]
     if not names:
         return []
+    for name in names:
+        _VERIFIED.pop(name, None)
     env, kwargs = _process_context()
-    code = (
-        "import importlib, sys\n"
-        "bad = []\n"
-        "for name in sys.argv[1:]:\n"
-        "    try:\n"
-        "        importlib.import_module(name)\n"
-        "    except Exception:\n"
-        "        bad.append(name)\n"
-        "print('MISSING=' + ','.join(bad))\n"
-    )
     try:
-        result = proc.run([tools_python(), "-c", code, *names], timeout=300, env=env, **kwargs)
-    except Exception as exc:
-        raise ToolSetupError(f"The tools environment could not be started: {exc}") from exc
-    marker = [line for line in result.stdout.splitlines() if line.startswith("MISSING=")]
-    if result.returncode != 0 or not marker:
+        result = proc.run([tools_python(), "-c", _CHECK_CODE, *names],
+                          timeout=300, env=env, **kwargs)
+    except proc.TimeoutExpired as exc:
         raise ToolSetupError(
-            "The tools environment did not answer the package check: "
-            f"{(result.stderr or result.stdout or '').strip()[:300]}")
+            f"The Python of the tools environment ({tools_dir()}) did not finish the "
+            "package check within 5 minutes. Run the tool again. If it happens again, "
+            f"{_REPAIR_ADVICE[0].lower()}{_REPAIR_ADVICE[1:]}") from exc
+    except Exception as exc:
+        # Present but unusable (a damaged or half-copied python.exe).
+        raise ToolSetupError(
+            f"The Python of the tools environment ({tools_dir()}) cannot be started: "
+            f"{str(exc)[:300]}\n{_REPAIR_ADVICE}") from exc
+    lines = result.stdout.splitlines()
+    marker = [line for line in lines if line.startswith("MISSING=")]
+    if result.returncode != 0 or not marker:
+        detail = (result.stderr or result.stdout or "").strip()[-300:]
+        raise ToolSetupError(
+            f"The Python of the tools environment ({tools_dir()}) starts but does not "
+            f"work (exit code {result.returncode}): {detail}\n{_REPAIR_ADVICE}")
     missing = [name for name in marker[-1][len("MISSING="):].split(",") if name]
-    _VERIFIED.update(name for name in names if name not in missing)
+    files: Dict[str, List[str]] = {}
+    for line in lines:
+        if line.startswith(_FILES_MARKER):
+            try:
+                files = json.loads(line[len(_FILES_MARKER):])
+            except ValueError:
+                files = {}
+    for name in names:
+        if name not in missing and isinstance(files.get(name), list) and files[name]:
+            _remember(name, files[name])
     return missing
 
 
 def install(requirements: Sequence[str], label: str,
             report: Optional[Callable[[str], None]] = None,
             cancelled: Optional[Callable[[], bool]] = None,
-            timeout: int = 3600) -> None:
+            timeout: int = 3600, reinstall: Sequence[str] = ()) -> None:
     """Install ``requirements`` (names with version rules, or wheel files)
-    into the tools environment. Raises ``ToolSetupError`` with the reason."""
+    into the tools environment. ``reinstall`` names distributions to
+    install again even though the installer's records say they are there.
+    Raises ``ToolSetupError`` with the reason."""
     from .uv_manager import get_uv_path, uv_exists
     from .venv_manager import (
         _get_pip_install_policy_flags, _get_pip_proxy_args,
@@ -165,12 +246,20 @@ def install(requirements: Sequence[str], label: str,
     if uv_exists():
         cmd = [get_uv_path(), "pip", "install", "--python", python_path]
         cmd.extend(_get_uv_install_policy_flags())
+        for name in reinstall:
+            cmd.extend(["--reinstall-package", name])
     else:
         cmd = [python_path, "-m", "pip", "install", "--disable-pip-version-check"]
         cmd.extend(_get_pip_install_policy_flags())
         cmd.extend(_get_pip_proxy_args())
+        if reinstall:
+            # pip has no per-package reinstall: the caller passes only the
+            # requirements of the packages to reinstall.
+            cmd.extend(["--force-reinstall", "--no-deps"])
     cmd.extend(requirements)
-    report(f"Installing {label} (first use only)...")
+    report(f"Installing {label} again (files of {', '.join(reinstall)} are missing or "
+           "cannot be loaded)..." if reinstall
+           else f"Installing {label} (first use only)...")
 
     def progress(_percent: int, message: str) -> None:
         if message:
@@ -206,7 +295,8 @@ def ensure(packages: Sequence[Tuple[str, str]], label: str,
     ``ToolSetupError``; the message says what to do."""
     report = report or (lambda text: None)
     cancelled = cancelled or (lambda: False)
-    with _LOCK:
+    _acquire(report, cancelled)
+    try:
         if not environment_exists():
             _VERIFIED.clear()
             _create(report, cancelled)
@@ -219,9 +309,46 @@ def ensure(packages: Sequence[Tuple[str, str]], label: str,
         install(wanted, label, report, cancelled)
         still = missing_imports(imports)
         if still:
+            # The installer goes by its records: a package whose files were
+            # removed or damaged after its install (another program, a
+            # security scan) still counts as installed. Install those again.
+            by_name = dict(packages)
+            names = [_distribution(by_name[name]) for name in still]
+            if all(names):
+                again = [by_name[name] for name in still]
+                if _uses_uv():
+                    # uv reinstalls only the named packages, within the same resolution.
+                    again = list(wanted) + [spec for spec in again if spec not in wanted]
+                install(again, label, report, cancelled, reinstall=names)
+                still = missing_imports(imports)
+        if still:
             raise ToolSetupError(
                 f"{', '.join(still)} was installed but cannot be imported by the tools "
-                f"environment ({tools_dir()}). Delete that folder and run the tool again; "
-                "if it fails the same way, report the log on the issue tracker.")
+                f"environment ({tools_dir()}). {_REPAIR_ADVICE}")
         report(f"{label}: ready.")
         return {name: name in missing for name in imports}
+    finally:
+        _LOCK.release()
+
+
+def _uses_uv() -> bool:
+    """True when ``install`` goes through uv (else through the environment's pip)."""
+    from .uv_manager import uv_exists
+    return uv_exists()
+
+
+def _distribution(requirement: str) -> Optional[str]:
+    """The distribution name of a requirement such as ``lazrs>=0.6.0``."""
+    match = re.match(r"\s*([A-Za-z0-9][A-Za-z0-9._-]*)", requirement)
+    return match.group(1) if match else None
+
+
+def _acquire(report: Callable[[str], None], cancelled: Callable[[], bool]) -> None:
+    """Take the setup lock, waiting while another tool prepares the
+    environment, and stop waiting as soon as ``cancelled`` returns True."""
+    if _LOCK.acquire(blocking=False):
+        return
+    report("Another tool is checking or preparing the tools environment; waiting for it...")
+    while not _LOCK.acquire(timeout=_LOCK_POLL_S):
+        if cancelled():
+            raise ToolSetupError("Installation cancelled.")

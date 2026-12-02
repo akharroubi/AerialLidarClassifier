@@ -110,10 +110,12 @@ class LitePTBackend:
 
         Not a guarantee: the fill crops are placed one after another in
         cloud order, each where the previous ones left a gap, so on dense
-        data (where fill crops do much of the covering) a tile edge can
-        move them further than any buffer and change a few labels near the
-        tile edges. The placement is kept as it is, so that untiled results
-        stay those of the published versions. Valid after load(), which may
+        data (where fill crops do much of the covering) a tile window can
+        move them further than any buffer and change labels, mostly near
+        tile edges and sometimes further (Power lines, a dense corridor test
+        file: 0.055 % of the labels with automatic tiles, 0.14 % with 100 m
+        tiles). The placement is kept as it is, so that untiled results stay
+        those of the published versions. Valid after load(), which may
         reduce the crops on small GPUs."""
         return 2.0 * float(self.max_radius) + float(self.center_spacing)
 
@@ -139,8 +141,9 @@ class LitePTBackend:
     # parts of the scene hundreds of metres away (measured: heights changed
     # by more than 20 cm up to 210 m from a cut). So the tiles of a file do
     # not each compute their own ground: the ground is computed once on the
-    # whole file and every tile reads its heights from it. Tiled results are
-    # then those of an untiled run of the same file.
+    # whole file and every tile reads its heights from it. The ground is then
+    # the same in every tile; the labels can still differ a little from an
+    # untiled run (see context_buffer_m).
 
     @property
     def needs_ground(self) -> bool:

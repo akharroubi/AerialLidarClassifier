@@ -203,6 +203,43 @@ class ReviewFixChecks(unittest.TestCase):
                                           _expected(original))
 
     # ---- in-memory run, planning, Processing ---------------------------
+    def test_a_tile_with_only_buffer_points_is_not_classified(self):
+        """Two groups of points 40 m apart, 20 m tiles, 15 m buffers: the tile
+        in the gap has points only in its buffer, from both groups. The model
+        is never asked about it, and the labels are those of every other run."""
+        rng = np.random.default_rng(6)
+        left = np.column_stack([rng.uniform(0, 30, 4000), rng.uniform(0, 20, 4000), rng.uniform(0, 5, 4000)])
+        right = np.column_stack([rng.uniform(70, 100, 4000), rng.uniform(0, 20, 4000), rng.uniform(0, 5, 4000)])
+        xyz = np.vstack([left, right, [[0.0, 0.0, 0.0], [100.0, 20.0, 0.0]]])
+        for mode in ('stream', 'memory'):
+            with tempfile.TemporaryDirectory() as folder:
+                source = Path(folder) / 'gap.las'
+                original = _write(source, xyz)
+                spans = []
+
+                def predict(p, cb):
+                    spans.append((float(p[:, 0].min()), float(p[:, 0].max())))
+                    return _labels(p)
+                if mode == 'stream':
+                    output = Path(folder) / 'out.las'
+                    streaming.streaming_tiled_classify(
+                        source, output, predict, 'cpu', spec.class_mapping, laspy, lambda p: None,
+                        lambda: False, tile_auto=False, tile_size_m=20, buffer_m=15, model_spec=spec)
+                    labels = np.asarray(laspy.read(output).classification)
+                else:
+                    pcd = np.column_stack([original.x, original.y, original.z])
+                    tiles = [(x0, 0.0, x0 + 20.0, 20.001) for x0 in (0.0, 20.0, 40.0, 60.0, 80.0)]
+                    tiles[-1] = (80.0, 0.0, 100.001, 20.001)
+                    predictions = np.zeros(len(pcd), dtype=np.int32)
+                    assigned = np.zeros(len(pcd), dtype=bool)
+                    ids = tasks._classify_tiles(tiles, pcd, pcd[:, :2], predict, lambda p: None,
+                                                lambda: False, 15.0, predictions, assigned)
+                    labels = np.array([spec.class_mapping[int(i)].asprs_code for i in ids])
+                    self.assertEqual(len(spans), 4, spans)
+                # Only the tile of the gap would see both groups at once.
+                self.assertFalse([s for s in spans if s[0] <= 30.0 and s[1] >= 70.0], (mode, spans))
+                np.testing.assert_array_equal(labels, _expected(original), err_msg=mode)
+
     def test_cancel_while_writing_keeps_the_previous_output(self):
         rng = np.random.default_rng(6)
         with tempfile.TemporaryDirectory() as folder:

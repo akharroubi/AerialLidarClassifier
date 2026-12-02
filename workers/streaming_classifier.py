@@ -720,6 +720,17 @@ def _infer_tile(tile_idx, n_tiles, tile, tile_dir, count, predictions, assigned,
         overall = 40.0 + ((_i + p / 100.0) / n_tiles) * 50.0
         progress_callback(min(90.0, overall))
 
+    tile_x = tile_pcd[:, 0]
+    tile_y = tile_pcd[:, 1]
+    in_core = (
+        (tile_x >= tx0) & (tile_x < tx1)
+        & (tile_y >= ty0) & (tile_y < ty1)
+    )
+    if not in_core.any():
+        # Only buffer points: the model would label no point of this tile
+        # (each tile is classified on its own, so the others are the same).
+        return True
+
     try:
         tile_preds = predict_fn(tile_pcd, tile_progress)
     except InterruptedError:
@@ -729,12 +740,6 @@ def _infer_tile(tile_idx, n_tiles, tile, tile_dir, count, predictions, assigned,
         raise ValueError(f"Streaming tile {tile_idx + 1}/{n_tiles} returned no predictions.")
     tile_preds = checked_predictions(tile_preds, len(tile_pcd))
 
-    tile_x = tile_pcd[:, 0]
-    tile_y = tile_pcd[:, 1]
-    in_core = (
-        (tile_x >= tx0) & (tile_x < tx1)
-        & (tile_y >= ty0) & (tile_y < ty1)
-    )
     core_preds = tile_preds[in_core]
     core_indices = tile_idx_arr[in_core]
 
