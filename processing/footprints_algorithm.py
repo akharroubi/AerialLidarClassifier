@@ -341,17 +341,23 @@ class _OutlineStyle(QgsProcessingLayerPostProcessorInterface):
             layer.triggerRepaint()
 
 
-def count_rows(geopackage, layer, where) -> int:
-    """The features of a GeoPackage layer that meet an SQL condition (0 when the layer or a
-    field is missing). Read with sqlite3, not through a QGIS layer: reading the features of a
-    layer leaves the file open for a minute afterwards (OGR keeps the connection in a pool),
-    and a run into the same folder meanwhile would find the delivery in use."""
+_COUNT_REVIEW = 'SELECT count(*) FROM "wall_footprint" WHERE "review" = 1'
+_COUNT_FLAG = ("SELECT count(*) FROM \"wall_footprint\" "
+               "WHERE instr(';' || coalesce(\"qa_flags\", '') || ';', ?) > 0")
+
+
+def count_rows(geopackage, query, parameters=()) -> int:
+    """The result of one of the fixed counting queries above on a delivered GeoPackage (0
+    when the layer or a field is missing). Read with sqlite3, not through a QGIS layer:
+    reading the features of a layer leaves the file open for a minute afterwards (OGR keeps
+    the connection in a pool), and a run into the same folder meanwhile would find the
+    delivery in use."""
     import sqlite3
     from contextlib import closing
     try:
         uri = Path(geopackage).resolve().as_uri() + "?mode=ro"
         with closing(sqlite3.connect(uri, uri=True)) as database:
-            row = database.execute(f'SELECT count(*) FROM "{layer}" WHERE {where}').fetchone()
+            row = database.execute(query, tuple(parameters)).fetchone()
         return int(row[0])
     except (sqlite3.Error, OSError, ValueError, TypeError):
         return 0
@@ -879,7 +885,7 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
                 f"points in class {fp_config.BUILDING_CLASS} (ASPRS building).")
         wall_uri = f"{final}|layername=wall_footprint"
         roof_uri = f"{final}|layername=roof_outline"
-        to_review = count_rows(final, "wall_footprint", '"review" = 1')
+        to_review = count_rows(final, _COUNT_REVIEW)
         if buildings:
             feedback.pushInfo(
                 f"{to_review:,} of {buildings:,} buildings are flagged for review. The others "
@@ -973,8 +979,7 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
     @staticmethod
     def _count_flag(geopackage, flag) -> int:
         """Buildings whose qa_flags (separated by ';') hold ``flag``."""
-        return count_rows(geopackage, "wall_footprint",
-                          f"instr(';' || coalesce(\"qa_flags\", '') || ';', ';{flag};') > 0")
+        return count_rows(geopackage, _COUNT_FLAG, (f";{flag};",))
 
     def _process_set(self, sources, parameters, context, feedback):
         """Several tiles of one survey: every tile is extracted in mosaic mode (its core, the
