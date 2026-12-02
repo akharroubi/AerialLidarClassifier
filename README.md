@@ -2,8 +2,8 @@
 
 <p align="center"><img src="assets/logo_128.png" alt="LiDAR AI Classifier logo" width="128" height="128"></p>
 
-Deep-learning semantic segmentation of airborne, mobile mapping and railway
-LiDAR (LAS / LAZ / COPC) inside QGIS 3.34+ and QGIS 4. Two classifiers are
+Deep-learning semantic segmentation of airborne, mobile mapping, railway and
+power line LiDAR (LAS / LAZ / COPC) inside QGIS 3.34+ and QGIS 4. Two classifiers are
 free; the railway and power line models are members' models, each unlocked by
 a licence key (see *Members' models* below):
 
@@ -29,10 +29,12 @@ a licence key (see *Members' models* below):
   city centres: the upper parts of towers higher than about 60 m can be
   labelled as wire. Unlocked by a licence key.
 
-Since 1.3.5 each classifier has its own toolbar button, and two tools work on
-the classified result: **Building footprints** (wall footprint, roof outline
-and a review worklist from an airborne point cloud) and **Class from
-polygons** (water or any other class from a polygon layer). See [Tools](#tools).
+Since 1.3.5 each classifier has its own toolbar button, and three tools work
+on the classified result: **Building footprints** (wall footprint, roof
+outline and a review worklist from an airborne point cloud, one tile or
+several tiles as one mosaic), **Class from polygons** (water or any other
+class from a polygon layer) and, since 1.4, **3D buildings** (LoD2 models
+from the point cloud and footprints). See [Tools](#tools).
 
 ### Members' models
 
@@ -43,22 +45,44 @@ controls are greyed out under a veil, with a padlock, an *About the licence*
 button that opens the page of that licence in the browser (what it includes,
 its terms and its price) and an *I have a licence key* link.
 
-- A licence is one payment for one year and for two computers. Nothing renews
+- A licence is one payment for one year and for two installations (one
+  installation is one user account on one computer). Nothing renews
   by itself and nothing more is charged.
 - The key is entered once, in *Plugins > LiDAR AI Classifier > Licence of the
   members' models* (or from the lock screen). The model then downloads by
   itself at the first run, and its SHA-256 is verified.
 - The internet is needed to activate the key and for the first run of the
-  model (its download, about 172 MB). After that the licence works for a year
-  without any contact. When the internet is there, the plugin asks the
-  licence service about once a month, quietly. A key stays usable for 14 days
-  past its end date.
+  model in each QGIS profile (its download, about 172 MB; a download that
+  stops goes on from where it stopped at the next run, and the model file can
+  also be imported from another profile with the folder button). After that
+  the licence works for a year without any contact. When the internet is
+  there, the plugin asks the licence service about once a month, quietly. A
+  key stays usable for 14 days past its end date.
 - The licence window lists the keys of the computer with what each unlocks.
   *Remove this key from this computer* frees the computer's place for the
   selected key, after a confirmation, so that the key can be activated on
   another computer. Without internet the key still leaves the computer, and
-  its place is freed by itself at the next contact with the service; the
-  window says so.
+  its place is freed the next time QGIS starts with internet (*Check now* in
+  the licence window does it at once); the window says so.
+- When a computer that had the key is lost, replaced or reinstalled without
+  removing it, its place stays taken. If the key is then refused because both
+  places are taken, the licence window offers *Free the places of my other
+  computers*: every computer that has the key will have to activate it again.
+  This can be done twice a year per key; beyond that, the author frees places
+  on request (the window gives the address).
+- The licence file is kept apart from the plugin's environment folder, in
+  `%LOCALAPPDATA%\LiDAR AI Classifier\` (Windows), `~/Library/Application
+  Support/LiDAR AI Classifier/` (macOS) or `$XDG_CONFIG_HOME/lidar-ai-classifier/`
+  (Linux: `~/.config/lidar-ai-classifier/` by default; for the Flathub QGIS
+  `~/.var/app/org.qgis.qgis/config/lidar-ai-classifier/`), so removing or
+  moving that folder leaves the licence in place. Each of these folders is
+  one installation for the licence: two user accounts, or a Flathub and a
+  native QGIS on one Linux computer, take two places.
+- The Railway and Power lines weights come with the key under the
+  [licence of the members' models](MEMBERS_MODELS_LICENCE.md): any use,
+  commercial work included, on the key's computers for its year; the weights
+  file may not be passed on. Results stay yours after the key ends. A refund
+  ends the key.
 - Sent to the licence service of the plugin author: the key (with the proof
   of its activation on this computer), a random label for the installation
   (for example "QGIS a1b2c3d4"), and the name and version of the model to
@@ -80,7 +104,7 @@ saved settings, downloaded weights and Processing models.
 [![QGIS](https://img.shields.io/badge/QGIS-3.34%20to%204.x-1f9b4e)](https://qgis.org)
 [![Python](https://img.shields.io/badge/python-3.9%E2%80%933.13-3776AB)](https://www.python.org)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)
-[![Models: CC BY-NC 4.0 / BY-NC-SA 4.0](https://img.shields.io/badge/models-CC%20BY--NC%20%2F%20BY--NC--SA%204.0-lightgrey)](#model-weights)
+[![Models: free CC BY-NC 4.0 / members' licence](https://img.shields.io/badge/models-free%20CC%20BY--NC%204.0%20%2F%20members'%20licence-lightgrey)](#model-weights)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20macOS-555)](#hardware-and-platform-support)
 
 Every input point is written back with a LAS classification code. The airborne
@@ -210,7 +234,8 @@ downloads:
 
 It usually takes 5 to 15 minutes, and QGIS stays usable meanwhile. Everything
 is stored under `~/.qgis_aerial_lidar_classifier/` (the weights under the
-QGIS profile) and can be removed at any time.
+QGIS profile) and can be removed at any time. The licence file of the
+members' models is not in that folder (see *Members' models*).
 
 If the GPU installation fails, the Setup panel offers **Install the CPU version
 instead** (the Airborne classifier with SegFormer 3D on the CPU). The plugin
@@ -253,7 +278,8 @@ time and an *Open folder* button.
   pickers.
 - **Output**: folder, filename suffix (default `_classified`), label field
   (default `classification`; Airborne only), *Class codes: Edit output
-  codes...* (Mobile mapping and Railway), and *Load classified files in QGIS*.
+  codes...* (Mobile mapping, Railway and Power lines), and *Load classified
+  files in QGIS*.
 - **Advanced parameters** (collapsed): *Use GPU*, *Clear GPU memory*, *GPU
   memory allocator* (automatic, expandable segments or standard; see
   [Troubleshooting](#cuda-driver-error-at-the-first-gpu-allocation)), *Tile
@@ -283,7 +309,7 @@ qgis_process run aeriallidar:classify_point_cloud -- \
 | `OUTPUT_FOLDER`, `SUFFIX` | output location, default suffix `_classified` |
 | `DEVICE` | `0` Auto, `1` GPU (CUDA), `2` CPU, `3` GPU (Apple MPS) |
 | `FIELD_NAME` | `classification` (default). The Airborne classifier also accepts a new name (raw model classes in an extra field) |
-| `OUTPUT_CODES_JSON` | mobile mapping and railway, optional: codes keyed by model class ID, e.g. `{"5":70,"6":71,"7":72}`; blank keeps the defaults |
+| `OUTPUT_CODES_JSON` | mobile mapping (IDs 1-9), railway (1-7) and power lines (1-6), optional: codes keyed by model class ID, e.g. `{"5":70,"6":71,"7":72}`; blank keeps the defaults |
 | `LOAD_AS_LAYER` | add the result to the project |
 | `TILE_ENABLED`, `TILE_SIZE_M`, `TILE_BUFFER_M` | tiling; size `0` is automatic (about 10 M points per tile); buffer `0` (default) is the context the model needs (see *Tiling, streaming and large files*) |
 | `TILE_STREAMING` | always stream from disk (with or without `TILE_ENABLED`); otherwise a file is streamed automatically when it does not fit in RAM |
@@ -402,7 +428,8 @@ not verified**.
 
 | Parameter | Meaning |
 |---|---|
-| `INPUT` | The LAS / LAZ file (airborne). |
+| `INPUT` | The LAS / LAZ file (airborne). May stay empty when `TILES` is given. |
+| `TILES` | Since 1.4: more tiles of the same survey (loaded point cloud layers or files). All the tiles are processed as one mosaic and give one delivery. |
 | `CLASSIFICATION` | *Automatic* uses the classes of the file and classifies it first with the Airborne classifier only when it has none (every point in class 0 or 1). *Use the classes of the file* never classifies. *Classify first* always does: choose it for a file with partial classes (ground only, for example). |
 | `OUTPUT` | The output folder. The panel proposes `<name>_footprints` next to the input. |
 | `AUDIT` | Checks that no building points were left without output and adds what it finds to the worklist as possible misses (on by default). |
@@ -423,9 +450,25 @@ Things to know before relying on the result:
   with the data; the figures are in the release notes of 1.3.5.
 - **The file must be in a projected CRS in metres.** The CRS is read from the
   file; nothing is reprojected. A CRS that contradicts the file is refused.
-- **One file per run.** For a tile of a mosaic, give the tile with about 30 m
-  of neighbouring points and set `CORE` to the tile without that margin, so a
-  building on a tile edge is exported once.
+- **Several tiles (since 1.4).** Give every tile of the area, as loaded layers
+  or files. Each tile is extracted with the points of its neighbours, so a
+  building on a tile edge or in an overlap between tiles is completed and
+  exported once, by one tile; overlaps between tiles are split at their
+  middle. The tiles' results are then assembled into one
+  `<first tile>_mosaic_delivery.gpkg`, and the audit and the worklist cover
+  the whole set; the run records of each tile are kept in
+  `<first tile>_mosaic_tiles`. The tiles must be in one CRS and lie side by
+  side in rows and columns, with or without overlap; where tiles overlap,
+  their data must end at the same line along the outer edge of the area. A
+  tile given twice is used once; a copy of a tile, a tile lying mostly
+  inside another, tiles in different CRSs and irregular overlaps are refused,
+  with the tiles named. Buildings cut by the outer edge of the area are
+  flagged `TILE_EDGE` for review. Cancel, or an error, leaves the previous
+  result as it was. `CORE` (one tile of a mosaic given with its own margin)
+  is for one file only.
+- **Running again into the same folder.** Remove the layers of the previous
+  result from the project first: a file still loaded in QGIS cannot be
+  replaced, and the run then stops before it starts, with nothing written.
 - **Time and memory.** A dense 1 km tile takes minutes to more than an hour.
   Each worker can use several GB. On the tile measured for 1.3.5 (25.9 million
   points, 650 buildings) the whole run takes 81 s with 8 workers, and 12 or 16
@@ -631,7 +674,7 @@ example vehicles and unknown both to 1). In Processing, pass the codes as
 `OUTPUT_CODES_JSON` keyed by model class, for example `{"5":70,"6":71,"7":72}`;
 omitted classes keep their default, and the dock's saved table is not used.
 
-The mobile mapping and railway classifiers always write to the
+The mobile mapping, railway and power lines classifiers always write to the
 `classification` field. Codes above 31 need LAS 1.4; legacy files are upgraded
 automatically (see below).
 
@@ -986,8 +1029,19 @@ The weights download automatically. The URLs below are for offline machines.
 | Size          | ~172 MB |
 | SHA-256       | starts with `bd3356898bcf`; the full value is in `core/registry.py` and the plugin checks it automatically |
 | URL           | Not public: delivered by the plugin's licence service to the holders of a licence key (see *Members' models*) |
-| License       | [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/) |
+| License       | [Licence of the members' models](MEMBERS_MODELS_LICENCE.md): any use, commercial work included, on the key's computers for its year; no redistribution. The file once published with plugin 1.3 also stays under [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/) |
 | Copyright     | © 2026 Abderrazzaq Kharroubi, GeoScITY Lab, University of Liège |
+
+**LitePT-L Power lines (20 cm)**: Power lines classifier
+
+| Field         | Value |
+|---------------|-------|
+| File          | `litept_l_power_20cm_fp16.pth` (stored as float16, run in float32) |
+| Size          | ~172 MB |
+| SHA-256       | starts with `e63bf9c8af8e`; the full value is in `core/registry.py` and the plugin checks it automatically |
+| URL           | Not public: delivered by the plugin's licence service to the holders of a licence key (see *Members' models*) |
+| License       | [Licence of the members' models](MEMBERS_MODELS_LICENCE.md): any use, commercial work included, on the key's computers for its year; no redistribution |
+| Copyright     | © 2026 Abderrazzaq Kharroubi |
 
 **LitePT-L Mobile Mapping (MLS, 5 cm)**: Mobile mapping classifier
 
@@ -1022,8 +1076,12 @@ The weights download automatically. The URLs below are for offline machines.
 | Mirror URL    | [release v1.0.0 of this repository](https://github.com/akharroubi/AerialLidarClassifier/releases/tag/v1.0.0) |
 | License       | [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/) |
 
-**Commercial use of the model weights requires a separate licence from the
-model authors.** The plugin source code is GPL-3.0-or-later.
+**The weights of the free classifiers (Airborne, Mobile mapping, SegFormer 3D)
+are for non-commercial use (CC BY-NC 4.0); commercial use of them requires a
+separate licence from the model authors.** The Railway and Power lines weights
+come with a licence key that includes commercial use
+([licence of the members' models](MEMBERS_MODELS_LICENCE.md)). The plugin
+source code is GPL-3.0-or-later.
 
 ---
 
@@ -1067,11 +1125,17 @@ And, optionally, the plugin itself:
 - **Plugin source code**: [GPL-3.0-or-later](LICENSE). The vendored LitePT
   model code (`core/litept/`) is MIT, (c) Photogrammetry and Remote Sensing Lab,
   ETH Zurich (see `core/litept/LICENSE.upstream`).
-- **Model weights**: [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/),
-  except LitePT-L Railway: [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/) (non-commercial;
-  shared modified versions, such as fine-tuned weights, must use the same
-  licence). The LitePT-L weights (Airborne, Mobile Mapping, Railway) are
-  © 2026 Abderrazzaq Kharroubi, GeoScITY Lab, University of Liège. The SegFormer 3D
+- **Model weights of the free classifiers** (Airborne, Mobile mapping):
+  [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/). The LitePT-L
+  weights (Airborne, Mobile Mapping, Railway) are © 2026 Abderrazzaq
+  Kharroubi, GeoScITY Lab, University of Liège.
+- **Model weights of the members' models** (Railway, Power lines): the
+  [licence of the members' models](MEMBERS_MODELS_LICENCE.md), granted with a
+  licence key: any use, commercial work included, on the key's computers for
+  its year; no redistribution. The Railway file once published with plugin
+  1.3 also stays under [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/)
+  for that file. The Power lines weights are © 2026 Abderrazzaq Kharroubi.
+- The SegFormer 3D
   weights are distributed unchanged from TreeAIBox, whose authors permitted
   their use in this plugin. See
   [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for attribution and scope.

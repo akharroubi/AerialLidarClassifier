@@ -34,7 +34,8 @@ PACKAGE = "Aerial_LiDAR_Classifier"
 DIRS = ("core", "dialogs", "gui", "processing", "tools", "utils", "widgets",
         "workers", "assets", "i18n")
 FILES = ("__init__.py", "plugin.py", "config.py", "metadata.txt", "icon.png",
-         "LICENSE", "README.md", "CHANGELOG.md", "THIRD_PARTY_NOTICES.md")
+         "LICENSE", "README.md", "CHANGELOG.md", "THIRD_PARTY_NOTICES.md",
+         "MEMBERS_MODELS_LICENCE.md")
 SKIP_SUFFIXES = (".pyc", ".pyo", ".pth", ".pt", ".log", ".zip", ".bak")
 TEXT_SUFFIXES = (".py", ".md", ".txt", ".json", ".svg", ".ts", ".ui", ".cfg")
 FIXED_TIME = (2026, 9, 25, 0, 0, 0)

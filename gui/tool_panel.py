@@ -28,7 +28,9 @@ from qgis.core import (
     QgsProcessingParameterFile,
     QgsProcessingParameterFileDestination,
     QgsProcessingParameterFolderDestination,
+    QgsProcessingParameterMultipleLayers,
     QgsProject,
+    QgsSettings,
 )
 from qgis.gui import (
     QgsCollapsibleGroupBox,
@@ -40,13 +42,18 @@ from qgis.gui import (
 from qgis.PyQt.QtCore import Qt, QUrl, pyqtSignal
 from qgis.PyQt.QtGui import QDesktopServices
 from qgis.PyQt.QtWidgets import (
+    QAbstractItemView,
     QDockWidget,
+    QFileDialog,
     QFrame,
     QGroupBox,
     QHBoxLayout,
     QLabel,
     QCheckBox,
     QComboBox,
+    QListWidget,
+    QListWidgetItem,
+    QMenu,
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
@@ -59,18 +66,186 @@ from qgis.PyQt.QtWidgets import (
     QWidget,
 )
 
+from ..config import SETTINGS_PREFIX
 from ..utils.compat import scoped_enum
-from .point_cloud_input import PointCloudInput
+from .point_cloud_input import PointCloudInput, layer_file
 
 _LOG = logging.getLogger(__name__)
 
 try:
     _FLAG_ADVANCED = Qgis.ProcessingParameterFlag.Advanced
     _FLAG_HIDDEN = Qgis.ProcessingParameterFlag.Hidden
+    _POINT_CLOUD = Qgis.ProcessingSourceType.PointCloud
 except AttributeError:
+    from qgis.core import QgsProcessing
     _FLAG_ADVANCED = scoped_enum(QgsProcessingParameterDefinition, "Flag", "FlagAdvanced")
     _FLAG_HIDDEN = scoped_enum(QgsProcessingParameterDefinition, "Flag", "FlagHidden")
+    _POINT_CLOUD = QgsProcessing.TypePointCloud
 _WIDGET_STANDARD = scoped_enum(QgsProcessingGui, "WidgetType", "Standard")
+_POINT_CLOUD_FILES = "Point clouds (*.las *.laz *.LAS *.LAZ)"
+
+
+def _same_path(left, right) -> bool:
+    return os.path.normcase(os.path.abspath(left)) == os.path.normcase(os.path.abspath(right))
+
+
+class PointCloudList(QWidget):
+    """Several point clouds in one list: loaded layers and files.
+
+    "Add layers" offers the point clouds of the project (all of them at
+    once, or one by one), "Add files" a file dialog that takes several
+    files, and files dropped on the list are added too. Every entry is the
+    path of a LAS / LAZ file, listed once."""
+
+    changed = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        box = QVBoxLayout(self)
+        box.setContentsMargins(0, 0, 0, 0)
+        box.setSpacing(4)
+        self.list = QListWidget()
+        self.list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.list.setMinimumHeight(60)
+        self.list.setMaximumHeight(120)
+        self.list.setToolTip("The other tiles of the survey. Add loaded point clouds or files, "
+                             "or drop files here.")
+        self.list.itemSelectionChanged.connect(self._update)
+        box.addWidget(self.list)
+        row = QHBoxLayout()
+        row.setSpacing(4)
+        self.layers_button = QToolButton()
+        self.layers_button.setText("Add layers")
+        self.layers_button.setToolTip("Add point clouds loaded in the project")
+        self.layers_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.layers_menu = QMenu(self.layers_button)
+        self.layers_menu.aboutToShow.connect(self._fill_layers_menu)
+        self.layers_button.setMenu(self.layers_menu)
+        row.addWidget(self.layers_button)
+        self.files_button = QToolButton()
+        self.files_button.setText("Add files…")
+        self.files_button.setToolTip("Add LAS / LAZ files (several can be chosen at once)")
+        self.files_button.clicked.connect(self._browse)
+        row.addWidget(self.files_button)
+        self.remove_button = QToolButton()
+        self.remove_button.setText("Remove")
+        self.remove_button.setToolTip("Remove the selected tiles from the list")
+        self.remove_button.clicked.connect(self._remove_selected)
+        row.addWidget(self.remove_button)
+        self.clear_button = QToolButton()
+        self.clear_button.setText("Clear")
+        self.clear_button.setToolTip("Empty the list")
+        self.clear_button.clicked.connect(lambda: self.set_paths([]))
+        row.addWidget(self.clear_button)
+        row.addStretch(1)
+        self.count = QLabel()
+        row.addWidget(self.count)
+        box.addLayout(row)
+        self.setAcceptDrops(True)
+        self._update()
+
+    # ------------------------------------------------------------------
+    def paths(self) -> list:
+        return [self.list.item(row).data(Qt.ItemDataRole.UserRole)
+                for row in range(self.list.count())]
+
+    def set_paths(self, paths) -> None:
+        self.list.clear()
+        self.add_paths(paths or [], notify=False)
+        self._update()
+        self.changed.emit()
+
+    def add_paths(self, paths, notify=True) -> int:
+        """Add the LAS / LAZ files among ``paths`` that are not listed yet."""
+        present = self.paths()
+        added = 0
+        file_icon = self.style().standardIcon(QStyle.StandardPixmap.SP_FileIcon)
+        for path in paths:
+            path = str(path or "").split("|")[0]
+            if (not path or not path.lower().endswith((".las", ".laz"))
+                    or any(_same_path(path, other) for other in present)):
+                continue
+            item = QListWidgetItem(file_icon, Path(path).name)
+            item.setData(Qt.ItemDataRole.UserRole, path)
+            item.setToolTip(path)
+            self.list.addItem(item)
+            present.append(path)
+            added += 1
+        if notify and added:
+            self._update()
+            self.changed.emit()
+        return added
+
+    def _update(self):
+        count = self.list.count()
+        self.count.setText("No tile" if count == 0 else f"{count} tile{'s' if count > 1 else ''}")
+        self.remove_button.setEnabled(bool(self.list.selectedItems()))
+        self.clear_button.setEnabled(count > 0)
+
+    def _loaded(self) -> list:
+        """(name, file) of every point cloud of the project that reads a LAS / LAZ file."""
+        from qgis.core import QgsPointCloudLayer
+        found = []
+        for layer in QgsProject.instance().mapLayers().values():
+            if isinstance(layer, QgsPointCloudLayer):
+                file = layer_file(layer)
+                if file and not any(_same_path(file, other) for _name, other in found):
+                    found.append((layer.name(), file))
+        return sorted(found, key=lambda entry: entry[0].lower())
+
+    def _fill_layers_menu(self):
+        self.layers_menu.clear()
+        loaded = self._loaded()
+        if not loaded:
+            action = self.layers_menu.addAction("No point cloud is loaded in the project")
+            action.setEnabled(False)
+            return
+        listed = self.paths()
+        every = self.layers_menu.addAction(f"All loaded point clouds ({len(loaded)})")
+        every.triggered.connect(lambda _checked=False: self.add_paths(f for _n, f in loaded))
+        self.layers_menu.addSeparator()
+        for name, file in loaded:
+            action = self.layers_menu.addAction(name)
+            action.setToolTip(file)
+            action.setEnabled(not any(_same_path(file, other) for other in listed))
+            action.triggered.connect(lambda _checked=False, f=file: self.add_paths([f]))
+
+    def _browse(self):
+        settings = QgsSettings()
+        key = f"{SETTINGS_PREFIX}/tools/last_folder"
+        start = str(settings.value(key, "") or "")
+        chosen, _selected = QFileDialog.getOpenFileNames(
+            self, "Tiles of the survey (LAS / LAZ)", start, _POINT_CLOUD_FILES)
+        if chosen:
+            settings.setValue(key, os.path.dirname(chosen[0]))
+            self.add_paths(chosen)
+
+    def _remove_selected(self):
+        for item in self.list.selectedItems():
+            self.list.takeItem(self.list.row(item))
+        self._update()
+        self.changed.emit()
+
+    # ---- files dropped on the list --------------------------------------
+    @staticmethod
+    def _dropped(event) -> list:
+        data = event.mimeData()
+        if data is None or not data.hasUrls():
+            return []
+        return [url.toLocalFile() for url in data.urls()
+                if url.toLocalFile().lower().endswith((".las", ".laz"))
+                and os.path.isfile(url.toLocalFile())]
+
+    def dragEnterEvent(self, event):  # noqa: N802 - Qt API
+        if self._dropped(event):
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):  # noqa: N802 - Qt API
+        files = self._dropped(event)
+        if files:
+            self.add_paths(files)
+            event.acceptProposedAction()
+
 
 # Output proposed when the user leaves the destination empty: next to the
 # input file instead of a temporary folder that QGIS deletes on exit.
@@ -173,6 +348,7 @@ class ToolDock(QDockWidget):
                 "Processing plugin (Plugins > Manage and Install Plugins) and restart QGIS.")
         self.wrappers = {}
         self.inputs = {}                # file parameters shown as a point-cloud row
+        self.tile_lists = {}            # several point clouds, shown as a list
         self._generator = _ContextGenerator()
         self._task = None
         self._context = None
@@ -267,6 +443,18 @@ class ToolDock(QDockWidget):
                 layout.addWidget(chooser)
                 chooser.changed.connect(self._prefill_outputs)
                 self.inputs[definition.name()] = chooser
+                continue
+            if (isinstance(definition, QgsProcessingParameterMultipleLayers)
+                    and definition.layerType() == _POINT_CLOUD):
+                # Several point clouds: a list of loaded layers and files.
+                tiles = PointCloudList()
+                layout = advanced_layout if definition.flags() & _FLAG_ADVANCED else main_layout
+                title = QLabel(definition.description())
+                title.setWordWrap(True)
+                layout.addWidget(title)
+                layout.addWidget(tiles)
+                tiles.changed.connect(self._prefill_outputs)
+                self.tile_lists[definition.name()] = tiles
                 continue
             wrapper = QgsGui.processingGuiRegistry().createParameterWidgetWrapper(
                 definition, _WIDGET_STANDARD)
@@ -384,6 +572,8 @@ class ToolDock(QDockWidget):
     def parameter_values(self) -> dict:
         """What the form holds, as the algorithm's parameter dictionary."""
         values = {name: chooser.path() for name, chooser in self.inputs.items()}
+        for name, tiles in self.tile_lists.items():
+            values[name] = tiles.paths() or None
         for name, wrapper in self.wrappers.items():
             value = wrapper.parameterValue()
             if isinstance(value, QgsProcessingOutputLayerDefinition):
@@ -392,12 +582,16 @@ class ToolDock(QDockWidget):
         return values
 
     def parameter_names(self) -> list:
-        return list(self.inputs) + list(self.wrappers)
+        return list(self.inputs) + list(self.tile_lists) + list(self.wrappers)
 
     def set_value(self, name: str, value) -> None:
         """Fill the field of parameter ``name`` (tests, scripts)."""
         if name in self.inputs:
             self.inputs[name].set_path(value)
+        elif name in self.tile_lists:
+            if isinstance(value, str):
+                value = [part for part in value.split(";") if part.strip()]
+            self.tile_lists[name].set_paths(list(value or []))
         else:
             self.wrappers[name].setParameterValue(value, self._generator.processingContext())
 
@@ -418,6 +612,10 @@ class ToolDock(QDockWidget):
             if text and text != "TEMPORARY_OUTPUT" and text != self._proposed.get(name):
                 continue
             origin = _strip_file(values.get(source))
+            if not origin:
+                # No single input: the first of the tiles names the output.
+                origin = next((_strip_file(entry) for tiles in self.tile_lists
+                               for entry in (values.get(tiles) or []) if _strip_file(entry)), "")
             if not origin:
                 continue
             origin = Path(origin)
@@ -467,6 +665,11 @@ class ToolDock(QDockWidget):
             _LOG.debug("Ignored non-fatal error", exc_info=True)
         ok, message = algorithm.checkParameterValues(values, context)
         if not ok:
+            point_clouds = list(self.inputs) + list(self.tile_lists)
+            if message and self.tile_lists and not any(values.get(name) for name in point_clouds):
+                # One point cloud or several, and none given: the algorithm says what to fill.
+                self._set_status(message, "#c62828")
+                return
             self._set_status(self._parameter_problem(algorithm, values, context, message),
                              "#c62828")
             return

@@ -1,6 +1,7 @@
 """Command line interface.
 
 python -m footprints.cli extract  INPUT.laz [INPUT2.laz ...] -o OUTDIR [--scheme asprs]
+python -m footprints.cli extract  TILE.laz --core XMIN YMIN XMAX YMAX --tile-set INDEX.json -o OUTDIR
 python -m footprints.cli validate PRED.gpkg REF.gpkg [--pred-layer wall_footprint] [--ref-layer ...]
 python -m footprints.cli synth    OUTDIR [--rho 15]
 """
@@ -112,6 +113,122 @@ def resolve_crs(inputs, epsg: int | None, bounds, override: bool = False) -> tup
     return target.to_wkt(), rec
 
 
+def _same_file(a, b) -> bool:
+    import os
+    return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
+class SetReader:
+    """Points of a set of tiles inside a box: the reader of mosaic mode over a tile set.
+
+    The index (written by footprint_tools/tile_set.py) lists every tile of the set with the
+    bounds of its header, its core (what it owns) and its claim (where its points are read; the
+    claims of overlapping tiles meet in the middle of their overlap). A tile is opened only when
+    its bounds meet the box asked for, and only its points inside its claim (half-open) are
+    taken, so tiles that overlap give every point once and every tile that asks for the same box
+    gets the same points in the same order. The
+    completion of a roof can ask for windows far beyond the tile, so no list of neighbours fixed
+    in advance would do.
+
+    The points of each tile inside `keep` (the window this run is expected to read) are kept
+    after the first read, so the tile and its neighbours are decompressed once and not for every
+    window; a box that leaves `keep` is read from the file. Both give the same points."""
+
+    def __init__(self, index: dict, keep, crs_wkt):
+        self.tiles = index["tiles"]
+        self.keep = tuple(float(v) for v in keep)
+        self.crs_wkt = crs_wkt
+        self.cache: dict[str, object] = {}
+        self.read_paths: list[str] = []
+        self.checked: set[str] = set()
+
+    @staticmethod
+    def _meets(b, bb) -> bool:
+        return not (b[0] > bb[2] or b[2] < bb[0] or b[1] > bb[3] or b[3] < bb[1])
+
+    @staticmethod
+    def _inside(bb, k) -> bool:
+        return bb[0] >= k[0] and bb[1] >= k[1] and bb[2] <= k[2] and bb[3] <= k[3]
+
+    @staticmethod
+    def _crop(pc, bb, claim=None):
+        """The points of `pc` inside `bb` (closed, as read_las selects) and inside `claim`
+        (half-open), always as a copy: the kept points are never handed out themselves."""
+        m = (pc.x >= bb[0]) & (pc.y >= bb[1]) & (pc.x <= bb[2]) & (pc.y <= bb[3])
+        if claim is not None:
+            m &= (pc.x >= claim[0]) & (pc.x < claim[2]) & (pc.y >= claim[1]) & (pc.y < claim[3])
+        return pc.subset(m)
+
+    def _check_crs(self, path, pc):
+        if path in self.checked:
+            return
+        self.checked.add(path)
+        if pc.crs_wkt and self.crs_wkt and pc.crs_wkt != self.crs_wkt:
+            from pyproj import CRS
+            a, b = _horizontal(CRS.from_wkt(pc.crs_wkt)), _horizontal(CRS.from_wkt(self.crs_wkt))
+            if not _same_crs(a, b):
+                raise InputError(f"the tiles of the set are in different CRSs: {path} is {a.name}, "
+                                 f"the tile extracted is {b.name}")
+
+    def _points(self, t, bb):
+        from .io_las import read_las, EmptySelection
+        path, claim = t["path"], tuple(t["claim"])
+        if self._inside(bb, self.keep):
+            if path not in self.cache:
+                try:
+                    pc = read_las(path, bbox=self.keep)
+                    self._check_crs(path, pc)
+                    self.cache[path] = self._crop(pc, self.keep, claim)
+                except EmptySelection:
+                    self.cache[path] = None
+                if not any(_same_file(path, p) for p in self.read_paths):
+                    self.read_paths.append(path)
+            pc = self.cache[path]
+            return None if pc is None else self._crop(pc, bb)
+        try:
+            pc = read_las(path, bbox=bb)
+        except EmptySelection:
+            return None
+        self._check_crs(path, pc)
+        if not any(_same_file(path, p) for p in self.read_paths):
+            self.read_paths.append(path)
+        return self._crop(pc, bb, claim)
+
+    def __call__(self, bb):
+        from .io_las import PointCloud, EmptySelection
+        bb = tuple(float(v) for v in bb)
+        pcs = []
+        for t in self.tiles:
+            if not self._meets(t["bounds"], bb):
+                continue
+            pc = self._points(t, bb)
+            if pc is not None and len(pc):
+                pcs.append(pc)
+        if not pcs:
+            raise EmptySelection("no points in the selection in any tile of the set")
+        return PointCloud.concat(pcs) if len(pcs) > 1 else pcs[0]
+
+
+def read_set_index(path, tile) -> dict:
+    """The index of a tile set, checked: every entry has a path, bounds, a core and a claim, and
+    the tile extracted is one of them."""
+    try:
+        index = json.loads(Path(path).read_text(encoding="utf-8"))
+        tiles = index["tiles"]
+        for t in tiles:
+            for key in ("bounds", "core", "claim"):
+                t[key] = [float(v) for v in t[key]]
+                if len(t[key]) != 4:
+                    raise ValueError(f"an entry has no valid {key}")
+            if not t["path"]:
+                raise ValueError("an entry has no path")
+    except (OSError, ValueError, KeyError, TypeError) as ex:
+        raise InputError(f"the tile set index {path} cannot be read: {ex}") from None
+    if not any(_same_file(t["path"], tile) for t in tiles):
+        raise InputError(f"{tile} is not a tile of the set index {path}")
+    return index
+
+
 def cmd_extract(a):
     import traceback
     from .config import Params
@@ -130,6 +247,11 @@ def cmd_extract(a):
     name = a.name or Path(a.inputs[0]).stem
     out = Path(a.out)
     failed = out / f"{name}_run_failed.json"
+    index = None
+    if a.tile_set:
+        if core is None or len(a.inputs) != 1:
+            raise InputError("--tile-set needs --core and exactly one input, the tile to extract")
+        index = read_set_index(a.tile_set, a.inputs[0])
 
     def read(bb):
         # an input that has no points in the box (a neighbour that does not reach it, an empty
@@ -144,24 +266,38 @@ def cmd_extract(a):
             raise EmptySelection("no points in the selection in any input file")
         return PointCloud.concat(pcs) if len(pcs) > 1 else pcs[0]
 
+    set_reader = None
     try:
-        filled = [f for f in a.inputs if las_count(f) > 0]
-        boxes = [las_bounds(f) for f in filled]
-        allb = (min(b[0] for b in boxes), min(b[1] for b in boxes),
-                max(b[2] for b in boxes), max(b[3] for b in boxes)) if boxes else None
+        if index is not None:
+            # the coverage (where data exist, for TILE_EDGE) is the union of every tile of the set
+            boxes = [tuple(t["bounds"]) for t in index["tiles"]]
+            allb = core
+        else:
+            filled = [f for f in a.inputs if las_count(f) > 0]
+            boxes = [las_bounds(f) for f in filled]
+            allb = (min(b[0] for b in boxes), min(b[1] for b in boxes),
+                    max(b[2] for b in boxes), max(b[3] for b in boxes)) if boxes else None
         crs, crs_rec = resolve_crs(a.inputs, a.epsg, core or bbox or allb, a.crs_override)
+        reader = read
+        if index is not None:
+            from .io_las import las_crs
+            reach = a.halo + float(index.get("keep_margin", 130.0))
+            set_reader = SetReader(index, (core[0] - reach, core[1] - reach, core[2] + reach, core[3] + reach),
+                                   las_crs(a.inputs[0]))
+            reader = set_reader
         try:
             if not boxes:
                 raise EmptySelection("the input files hold no points")
             if core is not None:
-                # mosaic mode: the inputs are the tile and its neighbours; roofs crossing the halo are
-                # completed from them so that every roof is exported once, by one tile. The union of
-                # the input tiles is where data exist: a roof at its boundary is flagged TILE_EDGE
-                # (it may be cut by the end of the data) and sent to review
-                res = extract_tile(read, core, a.scheme, P, halo=a.halo, tile_id=name,
+                # mosaic mode: the inputs are the tile and its neighbours (or, with --tile-set, the
+                # tiles of the set); roofs crossing the halo are completed from them so that every
+                # roof is exported once, by one tile. The union of the tiles is where data exist: a
+                # roof at its boundary is flagged TILE_EDGE (it may be cut by the end of the data)
+                # and sent to review
+                res = extract_tile(reader, core, a.scheme, P, halo=a.halo, tile_id=name,
                                    coverage=coverage_from_boxes(boxes))
             else:
-                res = extract(read(bbox), a.scheme, P, tile_id=name)
+                res = extract(reader(bbox), a.scheme, P, tile_id=name)
         except EmptySelection as ex:
             # no points: an empty, valid delivery with a run record that says why, so that a batch
             # over many tiles (water, tiles outside the survey) does not stop
@@ -171,6 +307,10 @@ def cmd_extract(a):
         roof, wall = to_frames(res.buildings, crs)
         meta = dict(res.meta, crs=crs_rec, inputs=[{"path": str(f), "sha256": file_hash(f)} for f in a.inputs],
                     errors_detail=res.errors)
+        if set_reader is not None:
+            # which tiles of the set this run read points from (their own records hold their hashes)
+            meta["tile_set"] = dict(index=str(a.tile_set), tiles=len(index["tiles"]),
+                                    read=[str(p) for p in set_reader.read_paths])
         w = write_outputs(roof, wall, out, name, tuple(a.formats.split(",")), meta)
     except InputError as ex:
         print(f"footprints: {ex}", file=sys.stderr)
@@ -246,6 +386,11 @@ def main(argv=None):
                    help="mosaic mode: keep only buildings owned by this core box (tile without buffer); "
                         "give the neighbouring tiles as inputs too, roofs crossing the halo are completed")
     e.add_argument("--halo", type=float, default=30.0, help="buffer read around --core [m]")
+    e.add_argument("--tile-set", help="mosaic mode over a set of tiles: JSON index of every tile of the set "
+                                      "(path, header bounds, core; footprint_tools/tile_set.py writes it). "
+                                      "Give the tile to extract as the only input and its core as --core; "
+                                      "points are read from the tiles whose bounds meet the window asked for, "
+                                      "each tile only inside its own core")
     e.add_argument("--params", help="JSON file overriding Params")
     e.add_argument("--workers", type=int)
     e.set_defaults(func=cmd_extract)

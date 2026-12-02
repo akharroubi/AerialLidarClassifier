@@ -244,7 +244,8 @@ LITEPT_L_RAIL = ModelSpec(
     ),
     supported_devices=("cuda",),
     extra_packages=("spconv", "scipy"),
-    licence="Code MIT (prs-eth/LitePT); weights CC BY-NC-SA 4.0 (maintainer model)",
+    licence="Code MIT (prs-eth/LitePT); weights under the licence of the members' models "
+            "(licence key, commercial use included; the file of plugin 1.3 also CC BY-NC-SA 4.0)",
     attribution="LitePT architecture: Photogrammetry and Remote Sensing Lab, ETH Zurich. Model weights © 2026 Abderrazzaq Kharroubi, GeoScITY Lab, University of Liège.",
     homepage="https://github.com/prs-eth/LitePT",
     editable_codes=True,
@@ -293,8 +294,9 @@ LITEPT_L_POWER = ModelSpec(
     ),
     supported_devices=("cuda",),
     extra_packages=("spconv", "scipy"),
-    licence="Code MIT (prs-eth/LitePT); weights for the holders of a Supporter licence (maintainer model)",
-    attribution="LitePT architecture: Photogrammetry and Remote Sensing Lab, ETH Zurich. Model weights © 2026 Abderrazzaq Kharroubi, GeoScITY Lab, University of Liège.",
+    licence="Code MIT (prs-eth/LitePT); weights under the licence of the members' models "
+            "(licence key, commercial use included)",
+    attribution="LitePT architecture: Photogrammetry and Remote Sensing Lab, ETH Zurich. Model weights © 2026 Abderrazzaq Kharroubi.",
     homepage="https://github.com/prs-eth/LitePT",
     editable_codes=True,
     licensed=True,

@@ -113,13 +113,68 @@ def _gb(value: float) -> str:
     return f"{value / 1024 ** 3:.1f} GB"
 
 
+# The ground of the models that take the height above ground (core.ground)
+# is a 1 m raster over the bounding box of the file, empty parts included:
+# its cost follows the area of the box, not the number of points. Peak host
+# memory measured with tracemalloc on core/ground.py, for GroundBuilder
+# (streaming: close_lowest then finish) and for smrf (in memory): 81 and
+# 77 B per cell, on 1 M and 9 M cells (and 8.2 GB on 101 M cells, a 10 km
+# box); 90 B leaves a margin. Time on a recent desktop processor: about
+# 2 to 4 microseconds per cell (26 s on 9 M cells, about 400 s on 101 M).
+GROUND_BYTES_PER_CELL = 90
+GROUND_SECONDS_PER_CELL = 4e-6
+# core.ground refuses a raster above this many cells.
+GROUND_MAX_CELLS = 400_000_000
+# The cost is shown as a warning from this size on (about a 3.4 km x 3.4 km
+# box; a 1 km x 1 km file costs about 90 MB), or when it takes more than a
+# quarter of the available memory.
+GROUND_WARN_BYTES = 1024 ** 3
+
+
+def ground_raster_cells(xmin: float, ymin: float, xmax: float, ymax: float,
+                        cell: float = 1.0) -> int:
+    """Cells of the ground raster of a cloud with these bounds (metres), as
+    core.ground sizes it: origin at the floor of the minimum, one cell more
+    than the extent holds."""
+    import math
+    cell = float(cell) if cell and cell > 0 else 1.0
+    columns = int(math.floor((float(xmax) - math.floor(float(xmin))) / cell)) + 1
+    rows = int(math.floor((float(ymax) - math.floor(float(ymin))) / cell)) + 1
+    return max(columns, 1) * max(rows, 1)
+
+
+def ground_warning(cells: int, width_m: float, height_m: float, name: str = "",
+                   available: Optional[int] = None) -> str:
+    """A warning with the cost of the ground raster when it is large, else ""."""
+    if cells <= 0:
+        return ""
+    need = cells * GROUND_BYTES_PER_CELL
+    if available is None:
+        available = available_memory_bytes() or 8 * 1024 ** 3
+    if need < GROUND_WARN_BYTES and need < available * FIT_FRACTION / 4:
+        return ""
+    minutes = cells * GROUND_SECONDS_PER_CELL / 60.0
+    duration = (f"roughly {minutes:.0f} minutes" if minutes >= 1.5 else "about a minute")
+    prefix = f"{name}: " if name else ""
+    return (
+        f"{prefix}the height above ground needs the ground of the whole file, computed on a 1 m "
+        f"grid over its bounding box ({width_m:,.0f} m x {height_m:,.0f} m, {cells / 1e6:,.0f} "
+        f"million cells), empty parts included. This takes about {_gb(need)} of memory "
+        f"({_gb(available)} available) and {duration} of computing on a recent desktop "
+        "processor before the classification starts. A file whose points cover a small "
+        "part of its bounding box, such as a corridor that runs diagonally, costs as much "
+        "as a full one: cutting it into several files along the line makes this much smaller."
+    )
+
+
 def plan_processing(n_points: int, record_length: int, tiling: bool,
                     force_streaming: bool = False,
                     available: Optional[int] = None,
                     bytes_per_point: int = BYTES_PER_TILE_POINT,
-                    output_record_length: int = 0) -> tuple:
+                    output_record_length: int = 0,
+                    ground_cells: int = 0) -> tuple:
     """How to process a file: ``("untiled" | "tiled" | "streaming" |
-    "too_large", reason)``.
+    "too_large" | "ground_too_large", reason)``.
 
     ``tiling`` is the "Tile large files" option. Ticked, a file is tiled in
     memory, or streamed from disk when it would not fit in RAM. Unticked, the
@@ -131,15 +186,29 @@ def plan_processing(n_points: int, record_length: int, tiling: bool,
     ``bytes_per_point`` is the model engine's tile cost
     (bytes_per_tile_point); ``output_record_length`` the length of new output
     records, 0 when the labels are written in place.
+
+    ``ground_cells`` (ground_raster_cells; 0 for a model that does not take
+    the height above ground) adds the ground raster to every mode: the
+    whole-file ground is computed while the file is in memory, or, streamed,
+    next to the predictions of every point. A ground that does not fit even
+    streamed is "ground_too_large": no mode helps, the file must be cut.
     """
-    if force_streaming:
-        return "streaming", ""
     if available is None:
         available = available_memory_bytes() or 8 * 1024 ** 3
     usable = available * FIT_FRACTION
+    ground = max(int(ground_cells), 0) * GROUND_BYTES_PER_CELL
+    if ground_cells > 0 and (ground_cells > GROUND_MAX_CELLS or ground + n_points > usable):
+        return "ground_too_large", (
+            f"the ground for the height above ground is computed on a 1 m grid over the "
+            f"bounding box of the file, empty parts included: {ground_cells / 1e6:,.0f} million "
+            f"cells, about {_gb(ground)} of memory, and {_gb(available)} is available"
+            + (f" (at most {GROUND_MAX_CELLS / 1e6:,.0f} million cells are handled)"
+               if ground_cells > GROUND_MAX_CELLS else "") + ".")
+    if force_streaming:
+        return "streaming", ""
     budget = tile_point_budget(available, bytes_per_point)
     whole_file = n_points * (int(record_length) + int(output_record_length)
-                             + IN_MEMORY_BYTES_PER_POINT)
+                             + IN_MEMORY_BYTES_PER_POINT) + ground
     tiled_need = whole_file + min(n_points, budget) * int(bytes_per_point)
     untiled_need = whole_file + n_points * int(bytes_per_point)
     if not tiling:

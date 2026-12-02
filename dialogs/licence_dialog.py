@@ -10,6 +10,10 @@ The window is the same whatever classifier it was opened from: "Remove"
 acts on the key selected in the list, never on "the classifier on screen".
 The list is therefore always shown, and a removal is confirmed with the
 name of the key and of what it unlocks.
+
+When a key is refused because every place it has is taken, a button
+frees the places of every computer that has it (after a confirmation that
+says what that means), then activates it on this computer at once.
 """
 
 from qgis.PyQt.QtCore import Qt, QUrl, pyqtSignal
@@ -33,6 +37,10 @@ class LicenceDialog(QDialog):
     def __init__(self, parent=None, classifier_id=None):
         super().__init__(parent)
         self._classifier_id = classifier_id
+        self._error_code = ""
+        # The key refused for want of a free place: the one the button
+        # "Free the places of my other computers" acts on.
+        self._full_key = None
         self.setWindowTitle("Licence of the members' models")
         self.setMinimumWidth(480)
         layout = QVBoxLayout(self)
@@ -76,6 +84,7 @@ class LicenceDialog(QDialog):
         add_row = QHBoxLayout()
         self.key_edit = QLineEdit()
         self.key_edit.returnPressed.connect(self._activate)
+        self.key_edit.textChanged.connect(self._key_edited)
         add_row.addWidget(self.key_edit, 1)
         self.activate_button = QPushButton("Activate")
         self.activate_button.setAutoDefault(False)
@@ -87,6 +96,20 @@ class LicenceDialog(QDialog):
         self.message.setWordWrap(True)
         self.message.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         layout.addWidget(self.message)
+
+        # Shown only after a key was refused because all its places are taken.
+        free_row = QHBoxLayout()
+        self.free_button = QPushButton("Free the places of my other computers")
+        self.free_button.setAutoDefault(False)
+        self.free_button.setToolTip(
+            "Frees the place of every computer that has this key, after a confirmation, then "
+            "activates the key on this computer. Every other computer that has the key will "
+            "have to activate it again. Possible twice a year.")
+        self.free_button.clicked.connect(self._free_places)
+        free_row.addWidget(self.free_button)
+        free_row.addStretch(1)
+        layout.addLayout(free_row)
+        self.free_button.hide()
 
         # Said while a removed key still holds its place at the licence service.
         self.waiting_label = QLabel("")
@@ -196,7 +219,11 @@ class LicenceDialog(QDialog):
         """Two short lines for one key: the key (shortened) and its model, then its state."""
         covers = ", ".join(licence.covered_names(entry, short=True)) or "nothing in this version"
         kind, sentence = licence.describe_entry(entry)
-        if kind == "active":
+        if kind == "active" and licence.in_grace(entry):
+            # Never "valid until" a date already passed: the days of grace are named.
+            sentence = (f"Active, end date {licence.end_date_text(entry)} passed, usable until "
+                        f"{licence.grace_end_text(entry)} ({licence.grace_days()} days of grace)")
+        elif kind == "active":
             until = licence.end_date_text(entry)
             sentence = "Active" + (f", valid until {until}" if until else "")
         return f"{licence.mask(entry['key'])}   {covers}\n{sentence}"
@@ -243,11 +270,11 @@ class LicenceDialog(QDialog):
         self.waiting_label.setText(
             "" if not waiting else
             ("A key removed from this computer still holds its place at the licence service, "
-             "which could not be reached. It is freed by itself at the next contact; "
-             "'Check now' does it at once." if waiting == 1 else
+             "which could not be reached. It is freed by itself the next time QGIS starts "
+             "with internet access; 'Check now' does it at once." if waiting == 1 else
              f"{waiting} keys removed from this computer still hold their place at the licence "
-             "service, which could not be reached. They are freed by themselves at the next "
-             "contact; 'Check now' does it at once."))
+             "service, which could not be reached. They are freed by themselves the next time "
+             "QGIS starts with internet access; 'Check now' does it at once."))
         self.waiting_label.setVisible(bool(waiting))
         self._selection_changed()
 
@@ -260,25 +287,116 @@ class LicenceDialog(QDialog):
         self.remove_button.setEnabled(self.selected_key() is not None)
 
     def _busy(self, call):
-        """Run one request with the wait cursor; returns the error text ("" when fine)."""
+        """Run one request with the wait cursor; returns the error text ("" when
+        fine). The code of the refusal is kept in ``_error_code``."""
+        self._error_code = ""
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
             call()
             return ""
         except licence.LicenceError as exc:
+            self._error_code = exc.code
             return str(exc)
+        except OSError as exc:
+            # Said here, never a Python error window: every write of the
+            # licence file that can fail is meant to be a LicenceError.
+            self._error_code = "not_saved"
+            return (f"The licence file of this computer could not be read or written ({exc}). "
+                    f"Check that the folder {licence.state_path().parent} can be written, "
+                    "then try again.")
         finally:
             QApplication.restoreOverrideCursor()
 
+    @staticmethod
+    def _contact():
+        return str(getattr(licence_config, "SUPPORT_CONTACT", "") or "").strip()
+
+    def _support_line(self):
+        """Said under a refusal for too many computers: a computer that no
+        longer has the key cannot remove it, so the button frees them all."""
+        line = ("If a computer that had this key no longer has it (reinstalled, replaced or "
+                f"lost), '{self.free_button.text()}' below frees the places of every computer "
+                "that has the key.")
+        if self._contact():
+            line += f" If that is not possible, write to {self._contact()}."
+        return line
+
+    def _key_edited(self, text):
+        """The button that frees places acts on the key that was refused: gone
+        as soon as another key is in the field."""
+        if self._full_key is not None and str(text).strip() != self._full_key:
+            self._full_key = None
+            self.free_button.hide()
+
     def _activate(self):
-        key = self.key_edit.text().strip()
+        self._activate_key(self.key_edit.text().strip())
+
+    def _activate_key(self, key, before=""):
+        """Activate ``key``; ``before`` is said first (what was just done)."""
         error = self._busy(lambda: licence.activate(key))
+        full = bool(error) and self._error_code == "limit_reached"
+        if full:
+            error = f"{error}\n{self._support_line()}"
+        self._full_key = key if full else None
+        self.free_button.setVisible(full)
         if not error:
             self.key_edit.clear()
-        self.message.setText(error or "The key is activated on this computer.")
+        said = error or "The key is activated on this computer."
+        self.message.setText(f"{before}\n{said}" if before else said)
         self._show_state(select=None if error else key)
         if not error:
             self.changed.emit()
+
+    def _confirm_free(self, key) -> bool:
+        """Ask before the places of every computer that has ``key`` are freed."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle("Free the places of a licence key")
+        box.setText(f"Free the places of every computer that has the key {licence.mask(key)}?")
+        contact = self._contact()
+        box.setInformativeText(
+            "Every computer that has this key will have to activate it again. The key is "
+            "then activated on this computer at once. "
+            "This can be done twice a year (at most twice in any 365 days)."
+            + (f" If it is not possible, write to {contact}." if contact else ""))
+        free = box.addButton("Free the places", QMessageBox.ButtonRole.DestructiveRole)
+        cancel = box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(cancel)
+        box.setEscapeButton(cancel)
+        box.exec()
+        return box.clickedButton() is free
+
+    def _free_places(self):
+        key = self._full_key
+        if not key:
+            return
+        if not self._confirm_free(key):
+            self.message.setText("Nothing was freed.")
+            return
+        result = []
+        error = self._busy(lambda: result.append(licence.free_places(key)))
+        if error:
+            if self._error_code == "free_limit" and self._contact():
+                error += f" If you need it sooner, write to {self._contact()}."
+            self.message.setText(error)
+            self._show_state()
+            return
+        freed = result[0]["freed"]
+        left = result[0].get("frees_left")
+        if freed:
+            said = (f"{freed} place of this key was freed." if freed == 1 else
+                    f"{freed} places of this key were freed.")
+            if left == 0:
+                said += (" Freeing the places of this key is not possible again for now (at "
+                         "most twice in any 365 days).")
+            elif left == 1:
+                said += (" Freeing the places of this key is possible once more for now (at "
+                         "most twice in any 365 days).")
+        else:
+            said = "No computer held a place for this key: nothing was freed, and nothing was counted."
+        self._full_key = None
+        self.free_button.hide()
+        self._activate_key(key, before=said)
 
     def _check(self):
         error = self._busy(lambda: licence.refresh(force=True))

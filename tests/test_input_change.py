@@ -121,16 +121,21 @@ def test_replaced_file_with_same_size_and_times_is_refused(tmp_path):
     assert _refused(source, signature)
 
 
-def test_replaced_file_with_same_content_is_refused_where_file_numbers_exist(tmp_path):
+def test_replaced_file_with_same_content_is_refused_when_its_change_time_differs(tmp_path):
+    """A copy moved over the input: on Windows its creation time, on Linux
+    and macOS its change time, is not the input's."""
     source = tmp_path / "in.las"
     other = tmp_path / "other.las"
     _write(source, b"A" * 4096)
     signature = safety.file_signature(source)
-    if not os.stat(source).st_ino:
-        pytest.skip("this file system gives no file numbers")
     _write(other, b"A" * 4096)
     os.replace(other, source)
     _same_tick(source, signature)
+    if os.stat(source).st_ctime_ns == signature[2]:
+        # Windows gives a file replaced under the same name within 15 s the
+        # creation time of the one it replaced (file system tunnelling). The
+        # copy then carries the same bytes and times, so its labels are valid.
+        pytest.skip("the change time did not move (same-name replacement)")
     assert _refused(source, signature)
 
 
@@ -143,10 +148,37 @@ def test_missing_file_numbers_do_not_refuse(tmp_path):
     without_numbers[3] = without_numbers[4] = 0
     safety.require_unchanged(source, without_numbers)
     assert safety._signatures_match(without_numbers, signature)
-    if signature[3]:
-        other_numbers = list(signature)
-        other_numbers[3] += 1
-        assert not safety._signatures_match(other_numbers, signature)
+
+
+@pytest.mark.parametrize("index", [3, 4])
+def test_new_file_or_volume_number_alone_does_not_refuse(tmp_path, monkeypatch, index):
+    """The Linux FAT and exFAT drivers number a file anew each time the
+    kernel drops it from its cache: only st_ino (or st_dev) changes while
+    the file stays the same. Such a file must not be refused."""
+    source = tmp_path / "in.las"
+    _write(source, os.urandom(3 * MIB))
+    signature = safety.file_signature(source)
+    other = list(signature)
+    other[index] = (other[index] or 7) + 1
+    assert safety._signatures_match(other, signature)
+    assert safety._signatures_match(signature, other)
+
+    real_stat = os.stat
+    field = "st_ino" if index == 3 else "st_dev"
+
+    class _Renumbered:
+        def __init__(self, stat):
+            self._stat = stat
+
+        def __getattr__(self, name):
+            value = getattr(self._stat, name)
+            return value + 1000 if name == field else value
+
+    monkeypatch.setattr(safety.os, "stat", lambda path, *a, **k: _Renumbered(real_stat(path, *a, **k)))
+    renumbered = safety.file_signature(source)
+    assert renumbered[index] != signature[index]
+    assert renumbered[:index] + renumbered[index + 1:] == signature[:index] + signature[index + 1:]
+    safety.require_unchanged(source, signature)
 
 
 def test_growing_file_is_refused(tmp_path):

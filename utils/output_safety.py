@@ -117,8 +117,9 @@ def file_signature(path):
     the file and volume numbers (0 where the platform or a network drive
     does not give them) and a digest of sampled content (see _sample_ranges).
     The times alone miss a rewrite of the same size within one tick of the
-    file system clock; the file numbers catch a file replaced by another and
-    the digest a rewrite of the sampled bytes. A rewrite of the same size
+    file system clock; the digest catches a rewrite of the sampled bytes.
+    The file and volume numbers are kept in the tuple for the record but
+    never compared (see _signatures_match). A rewrite of the same size
     that only touches bytes outside the samples, within one clock tick, is
     still missed: this is a guard against another program writing the
     input, not a full content check."""
@@ -129,14 +130,22 @@ def file_signature(path):
             _sampled_digest(path, size))
 
 
+# Indexes of the file and volume numbers in a file_signature tuple. They are
+# never compared: the Linux FAT and exFAT drivers give a file a new number
+# each time the kernel drops it from its cache and reads it again, some
+# network drives and FUSE mounts do the same, and Python gives 0 when it
+# cannot open the file for its full information. An unchanged file would
+# then be refused after hours of work. A file replaced by another one is
+# still caught by its size, times or sampled content; a byte-identical copy
+# with the same times carries the same points, so its labels stay valid.
+_UNCOMPARED = (3, 4)
+
+
 def _signatures_match(current, signature):
-    """Equal size, times and digest. The file and volume numbers are only
-    compared when both signatures have them: some file systems and network
-    drives give 0 for them, and Python falls back to 0 when it cannot open
-    the file for its full information."""
+    """Equal size, modification time, change time and sampled digest."""
     signature = tuple(signature)
     for index, (now, before) in enumerate(zip(current, signature)):
-        if index in (3, 4) and not (now and before):
+        if index in _UNCOMPARED:
             continue
         if now != before:
             return False
@@ -153,8 +162,8 @@ def require_unchanged(path, signature):
                            "no output published.") from exc
     if not _signatures_match(current, signature):
         raise RuntimeError(
-            f"The input file {Path(path).name} changed during the run (its size, times, file "
-            "number or sampled content differ), so the computed labels may not match its "
+            f"The input file {Path(path).name} changed during the run (its size, times "
+            "or sampled content differ), so the computed labels may not match its "
             "points; no output published. Run again once the file is no longer being written.")
 
 

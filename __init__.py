@@ -2,8 +2,9 @@
 
 Deep-learning semantic segmentation of airborne, mobile mapping and railway
 LiDAR with separate LitePT-L models (prs-eth/LitePT) or the 3D SegFormer from the
-TreeAIBox project (NRCan, Crown Copyright, Government of Canada). Model
-weights are CC BY-NC 4.0 (railway: CC BY-NC-SA 4.0); see core/registry.py.
+TreeAIBox project (NRCan, Crown Copyright, Government of Canada). The weights
+of the free classifiers are CC BY-NC 4.0; the Railway and Power lines weights
+come with a licence key under MEMBERS_MODELS_LICENCE.md; see core/registry.py.
 """
 
 import os

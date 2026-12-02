@@ -26,8 +26,12 @@ QGIS_SCRIPTS = ("qgis_release_checks.py", "qgis_mls_checks.py", "qgis_rail_check
                 "qgis_gpu_readiness_checks.py", "qgis_pointcloud_view_checks.py",
                 "qgis_numpy_host_checks.py", "qgis_review_fix_checks.py",
                 "qgis_setup_env_checks.py", "qgis_dock_state_checks.py",
+                "qgis_dock_lifecycle_checks.py", "qgis_ground_checks.py",
+                "qgis_download_resume_checks.py",
                 # 1.3.5 tools (writes its own test scene)
                 "qgis_tools_checks.py",
+                # Building footprints on a set of tiles (1.4.0)
+                "qgis_footprints_mosaic_checks.py",
                 # licence of the members' models, against a stand-in service on this computer
                 "qgis_licence_checks.py")
 GPU_SCRIPTS = ("qgis_mls_gpu.py", "qgis_rail_gpu.py", "qgis_power_gpu.py")
@@ -38,7 +42,13 @@ DEFAULTS = {
                             r"C:\Program Files\QGIS 3.44.10\bin\python-qgis-ltr.bat"),
     "qgis4": os.environ.get("ALC_QGIS4_PYTHON",
                             r"C:\Users\user\qgis4_test\app\bin\python-qgis.bat"),
+    "tools": os.environ.get("ALC_TOOLS_PYTHON", str(
+        Path.home() / ".qgis_aerial_lidar_classifier/tools_py3.12/Scripts/python.exe")),
 }
+# Unit tests of the tools, which need the packages of the tools' environment
+# (shapely, geopandas): run with its Python, pytest taken from the plugin's
+# environment (appended last, so the tools' own packages win).
+TOOLS_TESTS = ("test_polygon_classify.py", "test_footprints_mosaic.py")
 
 
 def run(label, command, log_dir):
@@ -83,6 +93,7 @@ def main():
     parser.add_argument("--venv", default=DEFAULTS["venv"])
     parser.add_argument("--qgis3", default=DEFAULTS["qgis3"])
     parser.add_argument("--qgis4", default=DEFAULTS["qgis4"])
+    parser.add_argument("--tools", default=DEFAULTS["tools"])
     parser.add_argument("--skip-gpu", action="store_true",
                         help="skip the real CUDA end-to-end QGIS run")
     parser.add_argument("--logs", default=str(TESTS.parent.parent / "test_logs"))
@@ -100,6 +111,20 @@ def main():
     else:
         rows.append(("pytest", 1, "", f"plugin venv Python not found: {args.venv}", None))
     stopped = args.fail_fast and rows[-1][1] != 0
+    if not stopped:
+        if Path(args.tools).is_file() and Path(args.venv).is_file():
+            site = Path(args.venv).resolve().parent.parent / "Lib" / "site-packages"
+            code = ("import sys; sys.path.append(sys.argv[1]); import pytest; "
+                    "sys.exit(pytest.main(sys.argv[2:]))")
+            rows.append(("tools tests", *run("tools tests", [
+                args.tools, "-c", code, str(site),
+                *[str(TESTS / name) for name in TOOLS_TESTS],
+                "-q", "--rootdir", str(TESTS), "--confcutdir", str(TESTS),
+                "-p", "no:cacheprovider"], log_dir)))
+        else:
+            rows.append(("tools tests", 1, "",
+                         f"tools Python or plugin venv not found: {args.tools}", None))
+        stopped = args.fail_fast and rows[-1][1] != 0
     for name, launcher in (("QGIS 3", args.qgis3), ("QGIS 4", args.qgis4)):
         if stopped:
             break

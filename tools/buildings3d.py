@@ -27,12 +27,23 @@ text (CityJSONSeq). This step makes of them:
   <name>_buildings_run.json    what was run and what came out.
 
 Each file is written under a temporary name and takes its final name only
-when complete, so a failure or a Cancel never leaves a half-written file
-that looks like a result. Nothing else in the output folder is touched.
+when complete, so a failure never leaves a half-written file that looks
+like a result. ``out_dir`` is a staging folder of the QGIS side, never the
+user's output folder: a Cancel ends this program at once (its cleanup does
+not run), and the QGIS side then removes the staging folder with whatever
+it holds. The QGIS side moves the finished files into the output folder.
 
 The job file (JSON):
+    inputs     roofer's *.city.jsonl files of this run (only these are read;
+               when absent, every *.city.jsonl under ``raw``)
     raw        folder holding roofer's *.city.jsonl files
-    out_dir    folder of the delivery
+    out_dir    folder the files are written to (the staging folder)
+    files      the paths to write, by kind ("cityjson", "geopackage",
+               "record"): short names in the staging folder (default: the
+               final names in out_dir)
+    final_dir  folder they will be moved to, for the paths reported in the
+               result and the run record (out_dir when absent)
+    final_names  their names there, by kind (default: from ``name``)
     name       base name of the outputs
     id_field   attribute of the footprints used as building identifier
     crs_wkt    CRS of the point cloud (WKT), or null
@@ -51,7 +62,6 @@ import math
 import os
 import sys
 import time
-import uuid
 from pathlib import Path
 
 import numpy as np
@@ -440,16 +450,25 @@ def prepare_footprints(job):
     return {"written": len(polygons), "outside": outside, "invalid": invalid, "split": split}
 
 
+def _part(path):
+    """The name ``path`` has while it is written: c.json -> c.part.json."""
+    return path.with_name(f"{path.stem}.part{path.suffix}")
+
+
 def run(job):
     started = time.time()
     raw = Path(job["raw"])
     out_dir = Path(job["out_dir"])
+    final_dir = Path(job.get("final_dir") or out_dir)
     name = job["name"]
-    files = sorted(str(path) for path in raw.rglob("*.city.jsonl"))
+    if job.get("inputs") is not None:
+        # The QGIS side names the files roofer wrote for this run: nothing
+        # else in the folder is read.
+        files = [str(path) for path in job["inputs"]]
+    else:
+        files = sorted(str(path) for path in raw.rglob("*.city.jsonl"))
     if not files:
-        raise RuntimeError(
-            "roofer wrote no building. Check that the footprints lie on the point cloud and "
-            "that both are in the same coordinate reference system.")
+        raise RuntimeError(f"roofer wrote no building model (no *.city.jsonl in {raw}).")
     say(f"Merging {len(files)} CityJSONSeq file(s) of roofer...")
     city = merge_cityjsonseq(files)
     if not city["metadata"].get("referenceSystem") and job.get("epsg"):
@@ -457,12 +476,20 @@ def run(job):
             f"https://www.opengis.net/def/crs/EPSG/0/{int(job['epsg'])}")
     city["metadata"]["title"] = f"Buildings reconstructed from {job.get('source') or name}"
 
-    token = uuid.uuid4().hex[:8]
-    city_final = out_dir / f"{name}_buildings.city.json"
-    gpkg_final = out_dir / f"{name}_buildings.gpkg"
-    record_final = out_dir / f"{name}_buildings_run.json"
-    city_tmp = out_dir / f".{name}_buildings.{token}.city.json.part"
-    gpkg_tmp = out_dir / f".{name}_buildings.{token}.gpkg"
+    # The files are written under the names the job gives (short names in a
+    # staging folder: QGIS on Windows cannot open paths past 259 characters)
+    # and reported under their final names in final_dir.
+    final_names = {"cityjson": f"{name}_buildings.city.json",
+                   "geopackage": f"{name}_buildings.gpkg",
+                   "record": f"{name}_buildings_run.json"}
+    final_names.update(job.get("final_names") or {})
+    targets = {key: out_dir / value for key, value in final_names.items()}
+    targets.update({key: Path(value) for key, value in (job.get("files") or {}).items()})
+    city_final = targets["cityjson"]
+    gpkg_final = targets["geopackage"]
+    record_final = targets["record"]
+    city_tmp = _part(city_final)
+    gpkg_tmp = _part(gpkg_final)
     try:
         with open(city_tmp, "w", encoding="utf-8") as stream:
             json.dump(city, stream, separators=(",", ":"), ensure_ascii=False)
@@ -481,7 +508,8 @@ def run(job):
             "roof_area_m2": round(stats["roof_area"], 1), "volume_m3": round(stats["volume"], 1),
             "height_median_m": round(float(np.median(heights)), 2) if len(heights) else None,
             "height_max_m": round(float(heights.max()), 2) if len(heights) else None,
-            "cityjson": str(city_final), "geopackage": str(gpkg_final),
+            "cityjson": str(final_dir / final_names["cityjson"]),
+            "geopackage": str(final_dir / final_names["geopackage"]),
         }
         record = dict(result, tool="3D buildings", roofer=job.get("roofer"),
                       lods=job.get("lods"), source=job.get("source"),
@@ -501,11 +529,12 @@ def run(job):
                         "choose another output folder; nothing was changed.") from exc
         os.replace(city_tmp, city_final)
         os.replace(gpkg_tmp, gpkg_final)
-        record_tmp = out_dir / f".{name}_buildings_run.{token}.json"
+        record_tmp = _part(record_final)
         record_tmp.write_text(json.dumps(record, indent=1), encoding="utf-8")
         os.replace(record_tmp, record_final)
     finally:
-        for leftover in (city_tmp, gpkg_tmp, Path(str(gpkg_tmp) + "-journal"),
+        for leftover in (city_tmp, gpkg_tmp, _part(record_final),
+                         Path(str(gpkg_tmp) + "-journal"),
                          Path(str(gpkg_tmp) + "-wal"), Path(str(gpkg_tmp) + "-shm")):
             try:
                 leftover.unlink()

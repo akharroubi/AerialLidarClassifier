@@ -19,18 +19,23 @@ about=Classifies airborne and mobile mapping LiDAR point clouds
     fences) and the Power lines classifier (power line corridors, airborne
     or drone) are members' models: each is unlocked by a licence key
     entered in the plugin, and its model then downloads by itself.
-    Two tools work on point clouds without a GPU: Building footprints
+    Three tools work on point clouds without a GPU: Building footprints
     (wall footprint, roof outline and an ordered review worklist from an
-    airborne point cloud; an unclassified file is classified first) and Class from polygons (water or any class from
-    a polygon layer, with a class field, a filter on the classes that may
-    change and a buffer). Each classifier and each tool has its own
+    airborne point cloud; an unclassified file is classified first), Class
+    from polygons (water or any class from a polygon layer, with a class
+    field, a filter on the classes that may change and a buffer) and 3D
+    buildings (LoD2 models as CityJSON and GeoPackage from a classified
+    point cloud and footprints, with roofer from the 3DBAG project,
+    downloaded at the first run). Each classifier and each tool has its own
     toolbar button.
     External dependencies: PyTorch, laspy, lazrs, timm, scipy and, on
     NVIDIA GPUs, spconv. A one-click setup installs them into a separate
     per-user folder on first use (no admin rights, nothing to
     configure), and the model weights download automatically. Files in
     feet are converted from their CRS; tiling and streaming handle files
-    larger than RAM. Model weights are CC BY-NC 4.0 (railway: CC BY-NC-SA 4.0). Documentation:
+    larger than RAM. The weights of the free classifiers are CC BY-NC 4.0;
+    a licence key of a members' model includes commercial use of that
+    model (licence of the members' models). Documentation:
     https://github.com/akharroubi/AerialLidarClassifier
     Like the plugin? Help it grow: the author's live Cohort, LiDAR Point
     Clouds Processing in QGIS, funds the next models and releases:
@@ -53,16 +58,20 @@ server=False
 changelog=
     1.4.0
         - Railway and Power lines are unlocked by a licence key (one payment
-          for one year, two computers). The key is entered once in the
-          plugin; the model then downloads by itself. Internet is needed
-          once; after that the licence works for a year without contact.
-          The licence window lists the keys of the computer, and removing
-          one asks for a confirmation.
+          for one year, two installations, commercial use included; licence of
+          the members' models). The key is entered once in the plugin; the
+          model then downloads by itself. Internet is needed to activate
+          the key and once per QGIS profile for the download; after that
+          the licence works for a year without contact. The licence window
+          lists the keys of the computer, removing one asks for a
+          confirmation, and the places of lost computers can be freed from
+          it twice a year.
         - Power lines classifier: its model now runs in the plugin (LitePT-L
           at 20 cm, airborne or drone corridors, six classes, editable
-          output codes, NVIDIA CUDA GPU). A file that fits in memory is
-          classified in one piece, the reference result; tiled runs, for
-          larger files, can give a small share of points another label.
+          output codes, NVIDIA CUDA GPU). With Tile large files unticked a
+          file is classified in one piece, the reference result; tiled
+          runs, for files that do not fit in memory, can give a small share
+          of points another label.
         - Class from polygons keeps the records stored after the points of
           a LAS 1.4 file (the coordinate reference system can be stored
           only there; 1.3.5 lost it). A file cut in those records is
@@ -71,12 +80,20 @@ changelog=
           without a coordinate reference system, less context per crop on
           a GPU with little memory) are shown at the end of a run, in a
           warning with a button that opens the log.
+        - Building footprints takes several tiles of a survey in one run and
+          gives one delivery: buildings on tile borders and in tile overlaps
+          are completed from the neighbouring tiles and exported once.
         - New tool 3D buildings (LoD2): a 3D model of every building from a
           classified airborne point cloud and building footprints, written
           as CityJSON and GeoPackage with a review flag per building. The
           reconstruction is done by roofer 1.0.0 (3DBAG, 3DGI and TU Delft,
           GPL version 3), downloaded from its official release at the
           first run and run as a separate program.
+        - Fixes: classification on Python 3.9 QGIS builds, input files on
+          Linux FAT drives no longer refused as changed, downloads that stop
+          go on at the next run, cancel during setup is immediate, icons
+          follow the QGIS theme, the settings of a running classification
+          are frozen until it ends.
     1.3.5
         - One toolbar button per classifier (Airborne, Mobile mapping,
           Railway, Power lines) replaces the selector of the panel.
