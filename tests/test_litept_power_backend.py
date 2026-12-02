@@ -68,6 +68,9 @@ def test_reduced_memory_never_expands_the_crops():
         backend._configure_crop_budget(memory_gb)
         assert backend.points_per_crop == expected
         assert backend.max_radius <= 50.0 and backend.center_spacing <= 45.0
+        # Less context per crop is kept for the visible summary of the run.
+        assert bool(backend.notices) == (expected < 250000), (memory_gb, backend.notices)
+        assert all("less context" in notice for notice in backend.notices)
 
 
 def test_the_other_models_do_not_compute_a_ground():

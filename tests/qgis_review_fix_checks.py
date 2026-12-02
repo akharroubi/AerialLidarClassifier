@@ -292,6 +292,94 @@ class ReviewFixChecks(unittest.TestCase):
                                             'classification', units_override='auto')
             task._plan(source, laspy)
             self.assertEqual(task.unit_warnings, [])
+            self.assertEqual(task.notices, [])
+
+    def test_metres_assumed_for_a_file_without_crs_is_a_notice(self):
+        """Auto units and a file with no CRS: metres are assumed, which can be
+        wrong (a file in feet); the task keeps it for the dock's visible warning."""
+        rng = np.random.default_rng(10)
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / 'nocrs.las'
+            h = laspy.LasHeader(point_format=6, version='1.4')
+            h.scales = [0.01, 0.01, 0.01]
+            d = laspy.LasData(h)
+            d.x, d.y, d.z = rng.uniform(0, 100, (3, 200))
+            d.write(source)
+            warnings = []
+            task = tasks.ClassificationTask([source], Path(folder), '_c', spec.id, 'cpu',
+                                            'classification', units_override='auto')
+            with patch.object(tasks, 'log_warning', warnings.append):
+                task._plan(source, laspy)
+                task._plan(source, laspy)          # twice: noted once
+            self.assertEqual(len(task.notices), 1, task.notices)
+            self.assertIn('nocrs.las', task.notices[0])
+            self.assertIn('metres assumed', task.notices[0])
+            self.assertTrue(warnings)
+            # Forced units: the user chose them, nothing to add.
+            task = tasks.ClassificationTask([source], Path(folder), '_c', spec.id, 'cpu',
+                                            'classification', units_override='metre')
+            task._plan(source, laspy)
+            self.assertEqual(task.notices, [])
+
+    def test_dock_shows_the_notices_of_a_run_visibly(self):
+        panel_module = module('gui.main_panel')
+        with patch.object(panel_module, 'get_gpu_info', return_value={'available': False}), \
+                patch.object(panel_module.ModelManager, 'is_model_available', return_value=True):
+            panel = panel_module.ClassifierDockWidget(None)
+            try:
+                pushed = []
+
+                class Bar:
+                    def createMessage(self, title, text):
+                        from qgis.gui import QgsMessageBarItem
+                        self.item = QgsMessageBarItem(title, text)
+                        return self.item
+
+                    def pushWidget(self, item, level, duration):
+                        pushed.append((item.text(), level, duration))
+
+                    def pushMessage(self, *a, **k):
+                        pushed.append((a[1], k.get('level'), k.get('duration')))
+                bar = Bar()
+                panel.iface = types.SimpleNamespace(messageBar=lambda: bar)
+                panel.task = types.SimpleNamespace(notices=[])
+                panel._push_run_notices()
+                self.assertEqual(pushed, [])
+                notices = ['nocrs.las: no CRS in the LAS header; metres assumed. If ...',
+                           'LitePT-L: GPU has 6.0 GB, using 35 000-point / 20 m crops (less context per crop).']
+                # A cancelled run that wrote nothing: a note, not "check the result".
+                panel.task = types.SimpleNamespace(notices=notices, output_files=[])
+                panel._push_run_notices()
+                self.assertTrue(pushed and pushed[0][0].startswith('Note from this run: nocrs.las'), pushed)
+                pushed.clear()
+                panel.task = types.SimpleNamespace(notices=notices, output_files=[Path('nocrs_c.las')])
+                panel._push_run_notices()
+                self.assertEqual(len(pushed), 1)
+                text, level, duration = pushed[0]
+                self.assertIn('Check the result: nocrs.las', text)
+                self.assertIn('1 more', text)
+                self.assertEqual(level, panel_module.Qgis.MessageLevel.Warning)
+                self.assertEqual(duration, 0)                  # stays until closed
+                button = [w for w in bar.item.findChildren(panel_module.QPushButton)
+                          if w.text() == 'Show log']
+                self.assertEqual(len(button), 1)
+                panel.log_btn.setChecked(False)
+                button[0].click()
+                self.assertTrue(panel.log_btn.isChecked())
+                # The dock closed after the run: the button brings it back with its log.
+                panel.log_panel.setVisible(False)
+                panel.hide()
+                button[0].click()
+                self.assertTrue(panel.isVisible())
+                self.assertTrue(panel.log_btn.isChecked() and not panel.log_panel.isHidden())
+                # The plugin reloaded or upgraded: the message stays, its dock is gone.
+                from qgis.PyQt import sip
+                sip.delete(panel)
+                button[0].click()                       # no error
+                panel = None
+            finally:
+                if panel is not None:
+                    panel.close()
 
     def test_dock_forgets_forced_units_and_shows_them_while_set(self):
         panel_module = module('gui.main_panel')

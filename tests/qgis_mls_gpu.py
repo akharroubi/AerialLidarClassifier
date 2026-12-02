@@ -64,7 +64,13 @@ print("weights:", manager.get_model_path(), flush=True)
 
 xyz = np.load(ARTIFACTS / "mls_reference_input.npy")
 reference_predictions = np.load(ARTIFACTS / "mls_reference_predictions.npy")
+import atexit  # noqa: E402
+import shutil  # noqa: E402
+
 work = Path(tempfile.mkdtemp(prefix="alc_mls_gpu_"))
+# The folder holds a copy of the weights (a members' model for Railway and Power lines)
+# and every output: it is removed when the check ends, passed or failed.
+atexit.register(shutil.rmtree, str(work), True)
 source_path = work / "mls_input.las"
 header = laspy.LasHeader(point_format=3, version="1.2")
 header.scales = [.00001, .00001, .00001]

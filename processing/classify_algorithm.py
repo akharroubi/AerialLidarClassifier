@@ -605,11 +605,18 @@ class _ClassifyAlgorithmBase(QgsProcessingAlgorithm):
             new_records = output_record_length(
                 reader.header.point_format, field_name, spec.class_mapping)
             try:
-                conflict = resolve_units(reader.header, units_override).conflict
+                planned_units = resolve_units(reader.header, units_override)
             except ValueError:
-                conflict = ""
+                planned_units = None
+        conflict = planned_units.conflict if planned_units is not None else ""
         if conflict:
             feedback.pushWarning(self.tr(f"{input_path.name}: {conflict}"))
+        elif planned_units is not None and not planned_units.detected and not planned_units.angular:
+            # Metres assumed for a file that states no unit: a file in feet would
+            # be read 3.28 times too small. Shown as a warning, not an info line.
+            feedback.pushWarning(self.tr(
+                f"{input_path.name}: {planned_units.source}. If its coordinates are in feet, "
+                "set 'Input units' and run again."))
         # Tiling is the user's choice; streaming follows from the memory the
         # file needs, and TILE_STREAMING forces it (with or without tiling).
         mode, reason = plan_processing(n_points, record_length, tile_enabled,

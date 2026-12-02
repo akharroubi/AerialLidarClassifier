@@ -64,7 +64,13 @@ import numpy as np
 from unittest.mock import patch
 from licence_stand_in import StandInRelay
 
+import atexit  # noqa: E402
+import shutil  # noqa: E402
+
 work = Path(tempfile.mkdtemp(prefix="alc_rail_gpu_"))
+# The folder holds a copy of the weights (a members' model for Railway and Power lines)
+# and every output: it is removed when the check ends, passed or failed.
+atexit.register(shutil.rmtree, str(work), True)
 relay = StandInRelay()
 relay.add_key("RAIL-KEY", limit=1, entitlements=["railway"])
 os.environ["ALC_LICENCE_RELAY"] = relay.start()

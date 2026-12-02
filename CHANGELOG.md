@@ -32,12 +32,36 @@ and the project follows [Semantic Versioning](https://semver.org/).
   without internet gives its place back by itself at the next contact.
 - **Power lines classifier.** Its model now runs in the plugin (LitePT-L at
   20 cm, airborne or drone corridors, six classes, editable output codes,
-  NVIDIA CUDA GPU). Tiled and streaming runs give the same labels as a run
-  in one piece.
+  NVIDIA CUDA GPU). A file that fits in memory is classified in one piece.
+  A tiled or streamed run, for files that do not, keeps 145 m of context
+  around each tile and takes about three times as long; on a dense corridor
+  file of 36.6 million points (about 220 points per m²), 0.055 % of the points
+  got another label than in one piece, with wires and poles agreeing at
+  99.99 % or more.
 
 ### Changed
 - The Railway model has no public download address any more: it comes
   through the licence service only.
+
+### Fixed
+- **Class from polygons lost the records stored after the points of a LAS
+  1.4 file** (extended records, EVLR). A coordinate reference system stored
+  only there was lost with them, so the output had no CRS while the tool
+  reported success. They are now written to the output, the COPC index
+  records excepted as before, and the finished file is compared with the
+  input before it replaces anything: an output missing a record of the
+  input is never published. A file cut in its extended records (all points
+  present, the end of the file missing) is refused instead of giving an
+  output with empty records. A record name of 16 characters, or a name or
+  description outside plain ASCII, is written the way the LAS library can
+  store it (15 characters, ASCII), with a warning; the content of the record
+  is copied unchanged. Present since 1.3.5.
+- **Notes that can change a result are shown at the end of a run**, in a
+  warning of the QGIS message bar that stays until closed, with a button
+  that opens the log: metres assumed for a file without a CRS, and less
+  context per crop on a GPU with little memory (or after running out of GPU
+  memory). They were written only to the log, which is hidden by default.
+  Processing shows metres assumed as a warning too.
 
 ## [1.3.5] - 2026-11-27
 
