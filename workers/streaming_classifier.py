@@ -266,6 +266,11 @@ def streaming_tiled_classify(
     for d in tile_dirs:
         d.mkdir()
 
+    # A model that takes the height above ground computes the ground of the
+    # whole file after pass 2: pass 2 then ends at GROUND_PROGRESS[0].
+    needs_ground = getattr(predict_fn, "needs_ground", None)
+    pass2_end = GROUND_PROGRESS[0] if needs_ground is not None and needs_ground() else 40.0
+
     try:
         for attempt in (1, 2):
             grid = PointCountGrid(xmin, ymin, xmax, ymax)
@@ -276,6 +281,7 @@ def streaming_tiled_classify(
                 input_path, tiles, tile_dirs, buffer_m,
                 chunk_size, laspy_module, progress_callback, cancel_callback,
                 units, grid=grid, counts=counts, lows=lows, highs=highs,
+                progress_end=pass2_end,
             ):
                 return None
             # Tiles come from the header's bounds; a header that does not
@@ -316,10 +322,15 @@ def streaming_tiled_classify(
         make_builder = getattr(predict_fn, "ground_builder", None)
         builder = make_builder(lows, highs) if make_builder is not None else None
         if builder is not None:
-            if not _ground_passes(input_path, builder, chunk_size, laspy_module,
-                                  cancel_callback, units, emit_info):
+            model = _ground_passes(input_path, builder, chunk_size, laspy_module,
+                                   cancel_callback, units, emit_info, progress_callback,
+                                   span=(pass2_end, 40.0))
+            if model is None:
                 return None
-            predict_fn.set_ground(builder.finish(), builder.origin)
+            predict_fn.set_ground(model, builder.origin)
+        # The backend keeps the model; the builder and its rasters are not
+        # needed through the inference and the writing.
+        builder = model = None
 
         tiles, tile_dirs, counts = _split_dense_tiles(
             tiles, tile_dirs, counts, grid, buffer_m, workdir,
@@ -401,26 +412,58 @@ def streaming_tiled_classify(
 # Pass 2: stream-partition input into per-tile sidecars
 # ---------------------------------------------------------------------------
 
+# Progress of a streamed run whose model takes the height above ground:
+# pass 2 up to GROUND_PROGRESS[0], then the ground of the whole file up to
+# 40 % (two reads of the file and the raster steps, see _ground_passes).
+# The other models keep pass 2 up to 40 %.
+GROUND_PROGRESS = (25.0, 40.0)
+
+
 def _ground_passes(input_path: Path, builder, chunk_size: int, laspy_module,
-                   cancel_callback, units, emit_info) -> bool:
+                   cancel_callback, units, emit_info, progress_callback=None,
+                   span=GROUND_PROGRESS):
     """Feed every point of the file to the ground builder, twice (the lowest
-    return of each cell, then the ground returns). False when cancelled."""
+    return of each cell, then the ground returns), and compute it.
+
+    Returns the ground model (``builder.finish()``), or None when cancelled.
+    Cancel is checked between the chunks read and between the steps of the
+    raster computations (core.ground.watch), and the progress moves through
+    ``span`` (percent of the run): first read, raster of the lowest returns,
+    second read, final raster."""
+    from ..core.ground import watch
+
+    start, end = span
+    width = end - start
+    # Shares of the span: the reads and the raster steps.
+    stages = ((0.0, 0.3), (0.3, 0.5), (0.5, 0.8), (0.8, 1.0))
+
+    def report(stage, fraction):
+        if progress_callback is not None:
+            low, high = stages[stage]
+            progress_callback(start + width * (low + (high - low) * min(max(fraction, 0.0), 1.0)))
+
     emit_info("Streaming: computing the ground of the whole file for the height above "
               "ground (two more reads of the file)")
-    for add, close in ((builder.add_lowest, builder.close_lowest), (builder.add_ground, None)):
+    for stage, add in ((0, builder.add_lowest), (2, builder.add_ground)):
         with laspy_module.open(str(input_path)) as reader:
             n_points = int(reader.header.point_count)
+            done = 0
             for chunk in _safe_chunk_iterator(reader, chunk_size, n_points):
                 if cancel_callback():
-                    return False
+                    return None
                 add(np.column_stack([
                     np.asarray(chunk.x, dtype=np.float64) * units.xy_to_m,
                     np.asarray(chunk.y, dtype=np.float64) * units.xy_to_m,
                     np.asarray(chunk.z, dtype=np.float64) * units.z_to_m,
                 ]))
-        if close is not None:
-            close()
-    return True
+                done += len(chunk)
+                report(stage, done / max(n_points, 1))
+        if cancel_callback():
+            return None
+        computation = builder.close_lowest if stage == 0 else builder.finish
+        with watch(cancel_callback, lambda fraction, _s=stage + 1: report(_s, fraction)):
+            result = computation()
+    return result
 
 
 def _pass2_partition(
@@ -437,6 +480,7 @@ def _pass2_partition(
     counts: list | None = None,
     lows=None,
     highs=None,
+    progress_end: float = 40.0,
 ) -> bool:
     log_info("Streaming pass 2/4: partitioning points into tile sidecars")
 
@@ -490,7 +534,7 @@ def _pass2_partition(
             global_offset += n_chunk
             chunk_idx += 1
             progress_callback(
-                min(40.0, (global_offset / max(n_points, 1)) * 40.0))
+                min(progress_end, (global_offset / max(n_points, 1)) * progress_end))
 
     return True
 

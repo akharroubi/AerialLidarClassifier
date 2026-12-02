@@ -3,10 +3,12 @@
 One ``ModelManager`` per model (``core.registry.ModelSpec``). Weights live
 under the QGIS user profile, ``AerialLidarClassifier/models/<model id>/``.
 Downloads are atomic (write to a temporary file, then rename) so a failure
-never leaves truncated weights on disk, every candidate URL is tried in
-order, and the SHA-256 declared in the registry is verified before the
-file is accepted. ``import_file`` does the same for a file the user
-already has (an offline machine, or a release that is not published yet).
+never leaves truncated weights in place of the model, every candidate URL
+is tried in order, and the SHA-256 declared in the registry is verified
+before the file is accepted. ``import_file`` does the same for a file the
+user already has (an offline machine, or a release that is not published
+yet). A members' model download that stops is kept apart
+(``weights-<sha>.resume``) so the next run goes on from it.
 """
 
 import hashlib
@@ -188,6 +190,11 @@ class ModelManager:
             return False, f"Cannot replace the model file; the previous weights were retained: {exc}"
         size_mb = final_path.stat().st_size / 1e6
         log_info(f"{self.spec.short_name}: weights ready ({size_mb:.1f} MB) from {origin}")
+        # A download of the same weights stopped earlier is no longer needed.
+        try:
+            self._resume_path().unlink(missing_ok=True)
+        except OSError:
+            _LOG.debug("Ignored non-fatal error", exc_info=True)
         return True, ""
 
     def ensure_available(
@@ -230,12 +237,40 @@ class ModelManager:
                     f"{2 * self.spec.weights_size_mb:.0f} MB free and, on "
                     "Windows, that its full path stays under 260 characters."
                 )
+            elif msg.startswith("SHA-256 mismatch"):
+                # The whole file arrived but is not the released one, and it was
+                # removed: nothing is kept, the next run starts from its first byte.
+                if getattr(self.spec, "licensed", False) and not self.spec.weights_urls:
+                    elsewhere = (
+                        "If the model already runs in another QGIS profile or QGIS version "
+                        f"on this computer, import its {self.spec.weights_filename} file (in "
+                        f"the AerialLidarClassifier/models/{self.spec.id} folder of that "
+                        "profile) with the folder icon next to the model selector."
+                    )
+                else:
+                    elsewhere = ("On an offline machine, import the weights file with the "
+                                 "folder icon next to the model selector.")
+                advice = (
+                    "The next run downloads the whole file again from the beginning. "
+                    "If this happens again, a proxy, a "
+                    "firewall or an antivirus may be changing the file on its way; check "
+                    "the proxy in Settings > Options > Network. " + elsewhere
+                )
             elif getattr(self.spec, "licensed", False) and not self.spec.weights_urls:
                 # A members' model: it comes through the licence service only.
+                # The weights are kept per QGIS profile, so a second profile or
+                # another QGIS version asks for them again unless they are imported.
+                check = ("Run again" if "Check the internet connection" in msg else
+                         "Check the internet connection or the proxy in Settings > "
+                         "Options > Network, then run again")
                 advice = (
-                    "Check the internet connection or the proxy in Settings > "
-                    "Options > Network, then run again: the download goes on by "
-                    "itself. The model needs the internet once, at its first run."
+                    f"{check}: the download goes on by "
+                    "itself from the part already received. The model needs the "
+                    "internet once per QGIS profile, at its first run there. If it "
+                    "already runs in another QGIS profile or QGIS version on this "
+                    f"computer, import its {self.spec.weights_filename} file (in the "
+                    f"AerialLidarClassifier/models/{self.spec.id} folder of that "
+                    "profile) with the folder icon next to the model selector."
                 )
             else:
                 advice = (
@@ -322,31 +357,117 @@ class ModelManager:
     PART_BYTES = 16 * 1024 * 1024
     PART_TRIES = 4                    # failures in a row before giving up
     PART_WAITS_S = (1.0, 3.0, 6.0)    # pause before the 2nd, 3rd and 4th try
+    # A download that stopped (connection lost, run cancelled, QGIS closed
+    # after the error) is kept between runs as ``weights-<sha>.resume`` in
+    # the model's folder, named after the SHA-256 of the weights it belongs
+    # to. The next run goes on from its size. When the file completed from
+    # it fails the SHA-256 check, it is discarded and the whole file is
+    # downloaded once more from its first byte, in the same run. It is
+    # removed when the plugin carries other weights (another SHA-256), and
+    # when nothing was added to it for this many days.
+    RESUME_KEEP_DAYS = 30
+
+    def _resume_path(self) -> Path:
+        sha = (self.spec.weights_sha256 or "").lower().strip()[:16] or "unknown"
+        # Next to the weights file, where its partial downloads are written.
+        return self._cache_path().parent / f"weights-{sha}.resume"
+
+    def _clear_stale_resumes(self) -> None:
+        """Remove the stopped downloads of other weights, and old ones."""
+        import time
+        keep = self._resume_path()
+        try:
+            found = list(keep.parent.glob("weights-*.resume"))
+        except OSError:
+            return
+        for path in found:
+            try:
+                age = time.time() - path.stat().st_mtime
+                if path != keep or age > self.RESUME_KEEP_DAYS * 86400:
+                    path.unlink()
+                    log_info(f"{self.spec.short_name}: removed a stopped download that is "
+                             f"no longer of use ({path.name}).")
+            except OSError:
+                _LOG.debug("Ignored non-fatal error", exc_info=True)
+
+    def _keep_for_resume(self, tmp_path: Path) -> None:
+        """Keep what ``tmp_path`` received for the next run, or remove it."""
+        import os
+        try:
+            size = tmp_path.stat().st_size if tmp_path.exists() else 0
+        except OSError:
+            size = 0
+        if size <= 0:
+            tmp_path.unlink(missing_ok=True)
+            return
+        resume = self._resume_path()
+        try:
+            # Two QGIS windows may have downloaded at once: the longer part stays.
+            if resume.exists() and resume.stat().st_size >= size:
+                tmp_path.unlink(missing_ok=True)
+                return
+            os.replace(str(tmp_path), str(resume))
+            log_info(f"{self.spec.short_name}: {size / 1e6:.0f} MB received are kept; the next "
+                     "run goes on from there.")
+        except OSError:
+            _LOG.debug("Could not keep the partial download", exc_info=True)
+            tmp_path.unlink(missing_ok=True)
 
     def _download_from_licence_service(self, progress_callback=None, cancel_callback=None):
         """Fetch this members' model through the licence service, verify it
-        and put it in place. Returns ``(success, message)``."""
+        and put it in place. Returns ``(success, message)``.
+
+        What a previous run received is taken back (see RESUME_KEEP_DAYS)
+        and what this run receives is kept when it stops before the end."""
         import os
         final_path = self._cache_path()
         self._clear_old_parts(final_path.parent)
+        self._clear_stale_resumes()
         try:
             fd, name = tempfile.mkstemp(prefix="weights-", suffix=".part", dir=str(final_path.parent))
             os.close(fd)
         except OSError as exc:
             return False, f"Cannot write the model file in {final_path.parent} ({exc})"
         tmp_path = Path(name)
+        resume_from = 0
         try:
-            log_info(f"Downloading {self.spec.short_name} weights through the licence service.")
-            try:
-                ok, message = self._fetch_in_parts(tmp_path, progress_callback, cancel_callback)
-            except OSError as exc:
-                # A full disk, a folder that cannot be written: said plainly.
-                return False, f"Cannot write the model file in {final_path.parent} ({exc})"
-            if not ok:
-                return False, message
-            return self._verify_and_promote(tmp_path, "the licence service")
+            # A rename is atomic: two windows never take the same stopped download.
+            os.replace(str(self._resume_path()), str(tmp_path))
+            resume_from = tmp_path.stat().st_size
+        except FileNotFoundError:
+            pass
+        except OSError:
+            _LOG.debug("Could not take back the partial download", exc_info=True)
+        try:
+            if resume_from:
+                log_info(f"Downloading {self.spec.short_name} weights through the licence service, "
+                         f"going on from {resume_from / 1e6:.0f} MB received earlier.")
+            else:
+                log_info(f"Downloading {self.spec.short_name} weights through the licence service.")
+            while True:
+                fetched = {}
+                try:
+                    ok, message = self._fetch_in_parts(tmp_path, progress_callback, cancel_callback,
+                                                       resume_from=resume_from, fetched=fetched)
+                except OSError as exc:
+                    # A full disk, a folder that cannot be written: said plainly.
+                    return False, f"Cannot write the model file in {final_path.parent} ({exc})"
+                if not ok:
+                    return False, message
+                # A SHA-256 mismatch removes tmp_path.
+                ok, message = self._verify_and_promote(tmp_path, "the licence service")
+                mismatch = not ok and message.startswith("SHA-256 mismatch")
+                if not (mismatch and fetched.get("kept_bytes")):
+                    return ok, message
+                # The file was completed from a part kept by an earlier run, and
+                # that part may be what was wrong: the whole file is downloaded
+                # once more, from its first byte, in this same run.
+                log_warning(f"{self.spec.short_name}: the file completed from the part kept "
+                            "from an earlier run failed the SHA-256 check. That part was "
+                            "discarded; downloading the whole file again from the beginning.")
+                resume_from = 0
         finally:
-            tmp_path.unlink(missing_ok=True)
+            self._keep_for_resume(tmp_path)
 
     @staticmethod
     def _clear_old_parts(folder: Path) -> None:
@@ -369,8 +490,18 @@ class ModelManager:
         """An error text without the download token an address may carry."""
         return re.sub(r"token=[^&\s\"'<>)]+", "token=...", str(text))
 
-    def _fetch_in_parts(self, tmp_path: Path, progress_callback=None, cancel_callback=None):
-        """Write the model to ``tmp_path``, part by part. ``(success, message)``."""
+    def _fetch_in_parts(self, tmp_path: Path, progress_callback=None, cancel_callback=None,
+                        resume_from: int = 0, fetched: Optional[dict] = None):
+        """Write the model to ``tmp_path``, part by part. ``(success, message)``.
+
+        ``resume_from``: the bytes ``tmp_path`` already holds from a run that
+        stopped; the download goes on after them. ``fetched`` (a dict), when
+        given, receives ``kept_bytes``: how many of those bytes the finished
+        file still starts with (0 when they were not used or were replaced
+        by a download of the whole file)."""
+        if fetched is None:
+            fetched = {}
+        fetched["kept_bytes"] = 0
         import time
 
         from . import licence
@@ -409,13 +540,23 @@ class ModelManager:
         if grant is None:
             return False, message
         total = int(grant.get("size") or 0) or None
-        offset = 0
+        offset = max(0, int(resume_from or 0))
+        if offset and (total is None or offset > total):
+            # The size of the file is not known, or what was kept is longer
+            # than it: the kept bytes cannot be trusted as its beginning.
+            offset = 0
+        fetched["kept_bytes"] = offset
         failures = 0
         last = ""
         plain = False
         # Bounds the work whatever the network does (parts cut short, addresses renewed).
         budget = 6 * ((total or self.PART_BYTES) // self.PART_BYTES + 1) + 40
-        with open(str(tmp_path), "wb") as handle:
+        with open(str(tmp_path), "r+b" if offset else "wb") as handle:
+            if offset:
+                handle.seek(offset)
+                handle.truncate()
+                if progress_callback:
+                    progress_callback(int(offset), int(total or 0))
             while total is None or offset < total:
                 if cancelled():
                     return False, "Download cancelled."
@@ -441,6 +582,7 @@ class ModelManager:
                     handle.truncate()
                     handle.write(data)
                     offset = total = len(data)
+                    fetched["kept_bytes"] = 0
                     break
                 if kind == "part" and data:
                     handle.write(data)
@@ -479,6 +621,7 @@ class ModelManager:
         if plain:
             log_info(f"{self.spec.short_name}: part requests are not passed on this network; "
                      "downloading in one piece.")
+            fetched["kept_bytes"] = 0          # the whole file replaces what was kept
             grant, message = patient_address()
             if grant is None:
                 return False, message

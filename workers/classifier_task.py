@@ -5,6 +5,10 @@ imports (torch, laspy, classifier core) are deferred to the ``run()``
 method so creating the task does not pull them in.
 """
 
+# Annotations such as ``float | None`` stay unevaluated, so the module also
+# imports on the Python 3.9 some QGIS 3.34 builds ship.
+from __future__ import annotations
+
 import traceback
 from pathlib import Path
 
@@ -16,7 +20,8 @@ from qgis.PyQt.QtCore import pyqtSignal
 from ..config import TILE_DEFAULT_BUFFER_M
 from ..core.backends import create_backend
 from ..core.registry import get_model
-from ..core.memory import (BYTES_PER_TILE_POINT, bytes_per_tile_point, plan_processing,
+from ..core.memory import (BYTES_PER_TILE_POINT, GROUND_BYTES_PER_CELL, bytes_per_tile_point,
+                           ground_raster_cells, ground_warning, plan_processing,
                            tile_point_budget)
 from ..core.tiling import (PointCountGrid, compute_tile_grid, refine_dense_plans, resolve_buffer,
                            split_dense_tiles)
@@ -295,6 +300,102 @@ def _classify_tiles(tiles, pcd, xy, predict_fn, progress_callback, cancel_callba
     return predictions
 
 
+def ground_cell_of(backend):
+    """The ground raster cell (metres) of a backend whose model takes the
+    height above ground, else None."""
+    if getattr(backend, "needs_ground", False) is not True:
+        return None
+    settings = getattr(backend, "smrf", None) or {}
+    try:
+        return float(settings.get("cell", 1.0)) or 1.0
+    except (TypeError, ValueError):
+        return 1.0
+
+
+def ground_estimate(header, units, cell):
+    """``(cells, width_m, height_m)`` of the ground raster of a file, from the
+    bounds of its header in metres; ``(0, 0, 0)`` when ``cell`` is None (a
+    model without the height above ground) or the units are not known."""
+    if cell is None or units is None or getattr(units, "angular", False):
+        return 0, 0.0, 0.0
+    xmin = float(header.mins[0]) * units.xy_to_m
+    ymin = float(header.mins[1]) * units.xy_to_m
+    xmax = float(header.maxs[0]) * units.xy_to_m
+    ymax = float(header.maxs[1]) * units.xy_to_m
+    return ground_raster_cells(xmin, ymin, xmax, ymax, cell), xmax - xmin, ymax - ymin
+
+
+def ground_too_large_message(name, reason) -> str:
+    return (f"Not enough memory for the ground of {name}: {reason} Tiling or streaming does "
+            "not reduce it. Cut the file into smaller files (a corridor into pieces along "
+            "its line) and run again.")
+
+
+def bind_ground_hooks(predict_fn, backend, cancel_callback, progress_callback, before=None):
+    """Give ``predict_fn`` the hooks of one ground for a file processed in
+    tiles (models that take the height above ground; see
+    LitePTBackend.prepare_ground), as the panel and Processing both use them.
+
+    Every ground computation (the whole-file ground, and the one a predict()
+    of an untiled file runs) then stops between its steps when
+    ``cancel_callback()`` is True (InterruptedError) and reports its share
+    done (0 to 1) to ``progress_callback``. ``before`` (optional) runs before
+    the backend is asked for anything (Processing loads it lazily).
+    ``predict_fn`` itself is returned wrapped the same way."""
+    from contextlib import nullcontext
+
+    def ready():
+        if before is not None:
+            before()
+
+    def needs_ground():
+        return getattr(backend, "needs_ground", False) is True
+
+    def watching():
+        # core.ground needs scipy, which only the models that take the
+        # height above ground install.
+        if not needs_ground():
+            return nullcontext()
+        from ..core.ground import watch
+        return watch(cancel_callback, progress_callback)
+
+    def prepare_ground(xyz_m):
+        if not needs_ground():
+            return
+        ready()
+        with watching():
+            backend.prepare_ground(xyz_m)
+
+    def ground_builder(lows, highs):
+        if not needs_ground():
+            return None
+        ready()
+        return backend.ground_builder(lows, highs)
+
+    def set_ground(model, origin):
+        ready()
+        backend.set_ground(model, origin)
+
+    def clear_ground():
+        clear = getattr(backend, "clear_ground", None)
+        if clear is not None:
+            clear()
+
+    def predict(xyz_m, progress_cb):
+        with watching():
+            return predict_fn(xyz_m, progress_cb)
+
+    for name in ("set_reference_origin", "context_buffer", "bytes_per_point"):
+        if hasattr(predict_fn, name):
+            setattr(predict, name, getattr(predict_fn, name))
+    predict.prepare_ground = prepare_ground
+    predict.ground_builder = ground_builder
+    predict.set_ground = set_ground
+    predict.clear_ground = clear_ground
+    predict.needs_ground = needs_ground
+    return predict
+
+
 def _empty_gpu_cache_safe():
     try:
         t = _get_torch()
@@ -356,6 +457,23 @@ class ClassificationTask(QgsTask):
         # Set while a stage other than a file is running (weights download).
         self.status_text = ""
         self.files_processed = 0
+        # Ground raster cell of the model (None: no height above ground),
+        # the size of the current file's ground, and its progress range.
+        self._ground_cell = None
+        self._ground_size = ""
+        self._file_progress = (0.0, 100.0)
+
+    def _ground_progress(self, fraction: float) -> None:
+        """Progress of a ground computation (0 to 1) of the current file."""
+        if fraction >= 1.0:
+            self.status_text = ""
+        else:
+            size = f", {self._ground_size}" if self._ground_size else ""
+            self.status_text = (f"{self.current_file_name}: computing the ground for the height "
+                                f"above ground ({fraction:.0%}{size})")
+        base, span = self._file_progress
+        # Emitted so the panel shows the step (before the tiles, 5 to 10 %).
+        self.setProgress(base + span * (0.05 + 0.05 * min(max(fraction, 0.0), 1.0)))
 
     # ------------------------------------------------------------------
     def run(self) -> bool:
@@ -443,13 +561,13 @@ class ClassificationTask(QgsTask):
             # buffer (see LitePTBackend.set_reference_origin, resolve_buffer).
             predict_fn.set_reference_origin = getattr(backend, "set_reference_origin", None)
             predict_fn.context_buffer = lambda: getattr(backend, "context_buffer_m", None)
-            # One ground for a file processed in tiles (models that take the
-            # height above ground; see LitePTBackend.prepare_ground).
-            predict_fn.prepare_ground = getattr(backend, "prepare_ground", None)
-            predict_fn.ground_builder = getattr(backend, "ground_builder", None)
-            predict_fn.set_ground = getattr(backend, "set_ground", None)
-            predict_fn.clear_ground = getattr(backend, "clear_ground", None)
             predict_fn.bytes_per_point = bytes_per_tile_point(self.spec.family)
+            # One ground for a file processed in tiles (models that take the
+            # height above ground; see LitePTBackend.prepare_ground), whose
+            # computation can be cancelled and shows its progress.
+            self._ground_cell = ground_cell_of(backend)
+            predict_fn = bind_ground_hooks(predict_fn, backend, self.isCanceled,
+                                           self._ground_progress)
 
             for i, fp in enumerate(self.files):
                 if self.isCanceled():
@@ -554,11 +672,24 @@ class ClassificationTask(QgsTask):
             new_records = output_record_length(
                 reader.header.point_format, self.field_name, self.class_mapping)
             self._warn_units_conflict(fp, reader.header)
+            try:
+                units = resolve_units(reader.header, self.units_override)
+            except ValueError:
+                units = None
+            cells, width_m, height_m = ground_estimate(reader.header, units, self._ground_cell)
         mode, reason = plan_processing(
             n_points, record_length, self.tile_enabled,
             force_streaming=self.tile_streaming,
             bytes_per_point=bytes_per_tile_point(self.spec.family),
-            output_record_length=new_records)
+            output_record_length=new_records,
+            ground_cells=cells)
+        if mode == "ground_too_large":
+            raise RuntimeError(ground_too_large_message(fp.name, reason))
+        warning = ground_warning(cells, width_m, height_m, fp.name)
+        self._ground_size = (f"about {cells * GROUND_BYTES_PER_CELL / 1024 ** 3:.1f} GB"
+                             if warning else "")
+        if warning:
+            log_warning(warning)
         if mode == "too_large":
             raise RuntimeError(
                 f"Not enough memory to classify {fp.name} in one piece: {reason} "
@@ -640,6 +771,7 @@ class ClassificationTask(QgsTask):
     def _process_one(self, fp, out_path, predict_fn, laspy,
                      file_base, file_span):
         """Run inference on a single file and write the result."""
+        self._file_progress = (file_base, file_span)
         # Streaming when the file does not fit in RAM ---------------------
         mode = self._plan(fp, laspy)
         if mode == "streaming":

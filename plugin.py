@@ -21,7 +21,7 @@ import webbrowser
 from qgis.PyQt.QtCore import Qt
 from qgis.PyQt.QtGui import QIcon
 from qgis.PyQt.QtWidgets import QAction
-from qgis.core import QgsApplication, Qgis
+from qgis.core import QgsApplication, QgsTask, Qgis
 
 from . import tr
 from .config import PLUGIN_NAME
@@ -51,6 +51,61 @@ TOOLS = (
      "Reconstruct a 3D model of every building from a classified point cloud and "
      "building footprints, as CityJSON and GeoPackage."),
 )
+
+
+def _task_flags():
+    """Cancellable (QGIS exit) and left out of the task list in the status bar."""
+    from .utils.compat import scoped_enum
+    flags = scoped_enum(QgsTask, "Flag", "CanCancel")
+    try:
+        flags = flags | scoped_enum(QgsTask, "Flag", "Hidden")
+    except AttributeError:
+        _LOG.debug("This QGIS has no hidden tasks", exc_info=True)
+    return flags
+
+
+def _running_places_tasks() -> set:
+    """Running _FreePlacesTask objects. Their Python side must outlive the
+    plugin instance that started them, and this module too: a reload or an
+    update removes the plugin's modules from sys.modules and imports them
+    again (qgis.utils._unloadPluginModules), while the task goes on. The
+    set is kept for the QGIS session (core.run_lock.session_object), so
+    the new instance finds a task started by the old one."""
+    from .core.run_lock import session_object
+    return session_object("licence_places_tasks_v1", set)
+
+
+_PLACES_TASKS = _running_places_tasks()
+
+
+class _FreePlacesTask(QgsTask):
+    """Frees, in a thread of the QGIS task manager, the places at the licence
+    service still held by keys removed from this computer without internet
+    (utils.licence.free_pending_removals_quietly, which never raises). Then
+    calls ``done(freed)`` in the QGIS window, unless it was set to None."""
+
+    def __init__(self):
+        super().__init__("Free the licence places of removed keys", _task_flags())
+        self.done = None
+        self.freed = False
+
+    def run(self):
+        try:
+            from .utils import licence
+            self.freed = bool(licence.free_pending_removals_quietly())
+        except Exception:
+            _LOG.debug("Ignored non-fatal error", exc_info=True)
+            self.freed = False
+        return True
+
+    def finished(self, _result):
+        _PLACES_TASKS.discard(self)
+        done, self.done = self.done, None
+        if done is not None:
+            try:
+                done(self.freed)
+            except Exception:
+                _LOG.debug("Ignored non-fatal error", exc_info=True)
 
 
 class AerialLidarClassifierPlugin:
@@ -84,6 +139,10 @@ class AerialLidarClassifierPlugin:
 
         # Says when a theme change gives the icons another ink (initGui).
         self._palette_watcher = None
+
+        # The task that frees the licence places of keys removed without
+        # internet (_free_licence_places); None when none runs for us.
+        self._places_task = None
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -178,6 +237,11 @@ class AerialLidarClassifierPlugin:
         except Exception as exc:
             log_warning(f"Could not register the Processing provider: {exc}")
 
+        try:
+            self._free_licence_places()
+        except Exception:
+            _LOG.debug("Ignored non-fatal error", exc_info=True)
+
     def initProcessing(self):  # noqa: N802 - QGIS headless entry point
         if self.provider is not None:
             return
@@ -188,6 +252,11 @@ class AerialLidarClassifierPlugin:
         self.provider = provider
 
     def unload(self):
+        # The licence places go on being freed; the answer no longer comes here.
+        if self._places_task is not None:
+            self._places_task.done = None
+            self._places_task = None
+
         if self._palette_watcher is not None:
             try:
                 self._palette_watcher.ink_changed.disconnect(self._refresh_icons)
@@ -229,8 +298,23 @@ class AerialLidarClassifierPlugin:
                 _LOG.debug("Ignored non-fatal error", exc_info=True)
         self.tool_docks = {}
 
-        # Tear down the main dock (it owns running tasks)
+        # Tear down the main dock (it owns running tasks). removeDockWidget
+        # sends no closeEvent: shutdown() saves the settings and cancels the
+        # run, so it does not go on unseen while a new panel looks idle.
         if self.dock is not None:
+            try:
+                if self.dock.shutdown():
+                    self.iface.messageBar().pushMessage(
+                        PLUGIN_NAME,
+                        tr("The classification in progress was cancelled because the plugin "
+                           "was reloaded, updated or turned off. Files it had finished are "
+                           "kept. Run it again for the others: a run started before it has "
+                           "stopped waits for it, which can take a moment (it finishes the "
+                           "step under way first)."),
+                        level=Qgis.MessageLevel.Warning, duration=0,
+                    )
+            except Exception:
+                _LOG.debug("Ignored non-fatal error", exc_info=True)
             try:
                 self.iface.removeDockWidget(self.dock)
                 self.dock.deleteLater()
@@ -393,6 +477,39 @@ class AerialLidarClassifierPlugin:
             return False
         picture.setPixmap(icon.pixmap(picture.size()))
         return True
+
+    def _free_licence_places(self):
+        """Keys removed from this computer while the licence service could not
+        be reached still hold their place there (utils.licence, "leaving").
+        At start, a task asks the service to free them, away from the QGIS
+        window, so the key can be activated on another computer without
+        opening a members' classifier here first. Nothing is contacted when
+        no removal is pending."""
+        from .core import licence_config
+        from .utils import licence
+        if not licence_config.available() or licence.pending_removals() <= 0:
+            return
+        # A reload or an update while the first attempt runs (started by the
+        # instance unloaded, from the modules imported before): that one
+        # answers us, no second request is sent.
+        task = next(iter(_PLACES_TASKS), None)
+        if task is None:
+            task = _FreePlacesTask()
+            _PLACES_TASKS.add(task)
+            task.done = self._on_licence_places_freed
+            if not QgsApplication.taskManager().addTask(task):
+                _PLACES_TASKS.discard(task)
+                return
+        else:
+            task.done = self._on_licence_places_freed
+        self._places_task = task
+
+    def _on_licence_places_freed(self, freed: bool):
+        """In the QGIS window (QgsTask.finished): the buttons, menu and panel
+        follow the licence file when a place was freed."""
+        self._places_task = None
+        if freed:
+            self.refresh_locks()
 
     def open_licence_dialog(self, classifier_id=None):
         """Enter, check or remove the licence keys of the members' models.

@@ -4,7 +4,7 @@ All notable changes to **LiDAR AI Classifier** will be documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project follows [Semantic Versioning](https://semver.org/).
 
-## [1.4.0] - unreleased
+## [1.4.0] - 2026-12-02
 
 ### Added
 - **3D buildings (LoD2)** tool (`aeriallidar:buildings3d`, toolbar button and
@@ -18,26 +18,60 @@ and the project follows [Semantic Versioning](https://semver.org/).
   and it runs as a separate program. One version is pinned; a newer one comes
   with a new version of the plugin.
 
+- **Building footprints: several tiles in one run.** Add the other tiles of a
+  survey (loaded layers or files, new parameter `TILES`) and get one delivery
+  for all of them. Each tile is extracted with its neighbours' points, so a
+  building on a tile border or in a tile overlap is completed and exported
+  once; overlaps are split at their middle. The tiles' results are assembled
+  into one delivery, and the audit and the review worklist cover the whole
+  set. Tiles in different CRSs, a copy of a tile and irregular overlaps are
+  refused with the tiles named. Cancel or an error leaves the previous result
+  as it was. A result still loaded in QGIS is detected before the run starts
+  (one file or several), with the advice to remove its layers.
 - **Licence key for the members' models.** The Railway and Power lines
   classifiers are each unlocked by a licence key (one payment for one year,
-  two computers): "I have a licence key" on the lock screen, "Licence of the
+  two installations, one installation being one user account on one
+  computer): "I have a licence key" on the lock screen, "Licence of the
   members' models" in the plugin menu, and the automatic, checksum-verified
-  download of the model at its first run. The key is checked by a licence
+  download of the model at its first run. The weights come with the key
+  under the licence of the members' models (MEMBERS_MODELS_LICENCE.md): any
+  use, commercial work included, on the key's computers for its year; the
+  weights file may not be passed on. The key is checked by a licence
   service of the plugin author; the plugin sends it the key (with the proof
   of its activation), a random label for the installation, and the name and
   version of the model to download. The internet is needed to activate a
-  key and for the first run of its model; after that the licence works for a
-  year without contact. A key stays usable for 14 days past its end date.
-  Removing a key asks for a confirmation that names it, and a key removed
-  without internet gives its place back by itself at the next contact.
+  key and for the first run of its model in each QGIS profile; after that
+  the licence works for a year without contact, and offline a key stays
+  usable until its end date and 14 days more. A download that stops goes on
+  from where it stopped at the next run.
+- **The licence window** lists the keys of the computer with what each
+  unlocks. Removing a key asks for a confirmation that names it; a key
+  removed without internet gives its place back the next time QGIS starts
+  with internet, or at once with "Check now". When both places of a key are
+  taken by computers that no longer have it, "Free the places of my other
+  computers" frees them (twice a year per key; beyond that, the window gives
+  the author's address). A refund ends the key.
+- The licence file is kept in the per-user configuration folder
+  (`%LOCALAPPDATA%\LiDAR AI Classifier` on Windows,
+  `~/Library/Application Support/LiDAR AI Classifier` on macOS,
+  `$XDG_CONFIG_HOME/lidar-ai-classifier`, by default
+  `~/.config/lidar-ai-classifier`, on Linux), apart from the environment
+  folder that can be removed or moved; a file of a development build is
+  moved there by itself. A licence file that cannot be read for a moment is
+  never taken as "no licence", and two QGIS windows no longer undo each
+  other's licence changes.
 - **Power lines classifier.** Its model now runs in the plugin (LitePT-L at
   20 cm, airborne or drone corridors, six classes, editable output codes,
-  NVIDIA CUDA GPU). A file that fits in memory is classified in one piece,
-  which is the reference result. A tiled or streamed run, for files that do
-  not fit, keeps 145 m of context around each tile and takes longer. It can
-  give some points another label than a run in one piece: on a dense
-  corridor test file, 0.055 % of the points with automatic tiles, with
-  wires and poles unchanged. Smaller tiles differ more.
+  NVIDIA CUDA GPU). With "Tile large files" unticked a file is classified in
+  one piece, which is the reference result. A tiled or streamed run, for
+  files that do not fit in memory, keeps 145 m of context around each tile
+  and takes longer. It can give some points another label than a run in one
+  piece: on a dense corridor test file, 0.055 % of the points with automatic
+  tiles, with wires and poles unchanged. Smaller tiles differ more. The
+  ground used for the height above ground is computed once for the whole
+  file, in the panel and in Processing; its memory and time are counted
+  before the run, a very large one is announced with its figures, one that
+  cannot fit is refused, and Cancel works during it.
 
 ### Changed
 - The Railway model has no public download address any more: it comes
@@ -80,8 +114,25 @@ and the project follows [Semantic Versioning](https://semver.org/).
   tiling, input units, loading of the result) can no longer be changed, and
   the status line names the engine of the running task.
 - A file changed while a run reads it is detected more reliably: besides
-  its size and time, the check reads small samples of its content and, where
-  the system gives them, its file number and change time.
+  its size and modification time, the check reads small samples of its
+  content and the file's change time.
+- Classification runs on QGIS builds with Python 3.9 (a type annotation
+  stopped every run there).
+- 3D buildings works with folders and file names that contain accents or
+  Asian characters, with long output folders, and with a Windows account
+  whose name has an accent (roofer then runs in a short work folder). A
+  Cancel no longer leaves hidden temporary files or a raw folder in the
+  output folder. A CRS parameter without an authority code is refused at
+  once, with the reason (roofer accepts only codes such as EPSG:2154).
+- A licence that ends during a run of its model no longer hides the running
+  panel; the panel locks when the run ends. "Show log" on a run's warning
+  opens a readable log when a locked classifier is on screen.
+- Reloading, updating or turning off the plugin saves the panel settings
+  and cancels the running classification, with a warning.
+- The Processing help and the output codes parameter name the Power lines
+  classifier (model IDs 1 to 6).
+- The About window describes the members' models and the licences of all
+  weights correctly.
 
 ## [1.3.5] - 2026-11-27
 

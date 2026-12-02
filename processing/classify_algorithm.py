@@ -165,7 +165,10 @@ class _ClassifyAlgorithmBase(QgsProcessingAlgorithm):
             "pole-like objects, vehicles and fences/barriers. Railway uses the ASPRS "
             "classes Ground 2, Rail 10, Wire conductor 14 and Transmission tower 15 "
             "(masts and poles), High vegetation 5 for vegetation, 64 for fences (no ASPRS "
-            "class; first user-definable code) and Unclassified 1 for other objects.</p>"
+            "class; first user-definable code) and Unclassified 1 for other objects. "
+            "Power lines uses Ground 2, High vegetation 5, Building 6, Wire conductor 14, "
+            "Transmission tower 15 (poles, towers and masts) and Unclassified 1 for other "
+            "objects.</p>"
             "<h4>Parameters</h4>"
             "<ul>"
             "<li><b>Input point cloud</b> - a single LAS, LAZ or "
@@ -177,15 +180,17 @@ class _ClassifyAlgorithmBase(QgsProcessingAlgorithm):
             "extension. Default <code>_classified</code>.</li>"
             "<li><b>Classification field</b> - the dimension to write "
             "predictions into. Default <code>classification</code> "
-            "(ASPRS standard). Mobile Mapping and Railway always write to this existing field. "
+            "(ASPRS standard). Mobile Mapping, Railway and Power lines always write to this "
+            "existing field. "
             "Airborne models also support a new name to store raw model IDs in an extra-byte field.</li>"
             "<li><b>Output codes (JSON)</b> - optional overrides keyed "
             "by model class ID, for example <code>{\"5\": 64, \"6\": 65, \"7\": 66}</code>. "
             "Use the model IDs from the selected model's table above (1-9 for Mobile "
-            "Mapping, 1-7 for Railway). Values must be "
+            "Mapping, 1-7 for Railway, 1-6 for Power lines). Values must be "
             "integers 0-255; omitted classes use model defaults. Repeated values "
-            "merge classes. This parameter applies only to the Mobile Mapping and Railway "
-            "models (Railway: with its licence key) and the existing classification field. "
+            "merge classes. This parameter applies only to the Mobile Mapping, Railway and "
+            "Power lines models (Railway and Power lines: with their licence key) and the "
+            "existing classification field. "
             "Model IDs identify mapping rows; "
             "no extra label field is added. "
             "Processing uses this explicit parameter, independently of dock settings.</li>"
@@ -236,7 +241,8 @@ class _ClassifyAlgorithmBase(QgsProcessingAlgorithm):
             "<h4>Notes</h4>"
             "<ul>"
             "<li>Airborne model mappings retain their established defaults. "
-            "Mobile Mapping and Railway output codes can be customized with the JSON parameter. "
+            "Mobile Mapping, Railway and Power lines output codes can be customized with the "
+            "JSON parameter. "
             "The actual mapping and model identity are recorded in the output metadata.</li>"
             "</ul>")
 
@@ -294,7 +300,8 @@ class _ClassifyAlgorithmBase(QgsProcessingAlgorithm):
         self._add_advanced(
             QgsProcessingParameterString(
                 self.OUTPUT_CODES_JSON,
-                self.tr("Mobile Mapping / Railway output codes (JSON; blank = model defaults)"),
+                self.tr("Mobile Mapping / Railway / Power lines output codes "
+                        "(JSON; blank = model defaults)"),
                 defaultValue="",
                 optional=True,
             )
@@ -598,9 +605,19 @@ class _ClassifyAlgorithmBase(QgsProcessingAlgorithm):
             _write_las,
         )
 
+        from ..workers.classifier_task import (bind_ground_hooks, ground_cell_of, ground_estimate,
+                                               ground_too_large_message)
+        from ..core.memory import GROUND_BYTES_PER_CELL, ground_warning
+
         from ..utils.output_safety import (validate_label_field, read_complete, checked_predictions,
                                            label_values, assign_labels, add_label_metadata, add_extra_dim_preserving_raw,
                                            extra_dim_description)
+        # Created (not loaded) now: the plan needs to know whether the model
+        # takes the height above ground, whose ground raster costs memory.
+        backend = create_backend(
+            spec, manager.get_model_path(), log=feedback.pushWarning,
+        )
+        ground_cell = ground_cell_of(backend)
         with laspy.open(str(input_path)) as reader:
             field_name = validate_label_field(reader.header.point_format, field_name, laspy)
             n_points = int(reader.header.point_count)
@@ -611,6 +628,8 @@ class _ClassifyAlgorithmBase(QgsProcessingAlgorithm):
                 planned_units = resolve_units(reader.header, units_override)
             except ValueError:
                 planned_units = None
+            ground_cells, ground_w, ground_h = ground_estimate(
+                reader.header, planned_units, ground_cell)
         conflict = planned_units.conflict if planned_units is not None else ""
         if conflict:
             feedback.pushWarning(self.tr(f"{input_path.name}: {conflict}"))
@@ -625,7 +644,13 @@ class _ClassifyAlgorithmBase(QgsProcessingAlgorithm):
         mode, reason = plan_processing(n_points, record_length, tile_enabled,
                                        force_streaming=tile_streaming,
                                        bytes_per_point=bytes_per_tile_point(spec.family),
-                                       output_record_length=new_records)
+                                       output_record_length=new_records,
+                                       ground_cells=ground_cells)
+        if mode == "ground_too_large":
+            raise QgsProcessingException(self.tr(ground_too_large_message(input_path.name, reason)))
+        ground_note = ground_warning(ground_cells, ground_w, ground_h, input_path.name)
+        if ground_note:
+            feedback.pushWarning(self.tr(ground_note))
         if mode == "too_large":
             raise QgsProcessingException(self.tr(
                 f"Not enough memory to classify {input_path.name} in one piece: {reason} "
@@ -645,9 +670,6 @@ class _ClassifyAlgorithmBase(QgsProcessingAlgorithm):
         if supports_output_codes(spec):
             feedback.pushInfo(self.tr(f"{spec.short_name} output codes: {output_codes_json(spec)}"))
 
-        backend = create_backend(
-            spec, manager.get_model_path(), log=feedback.pushWarning,
-        )
         if classifier is not None:
             feedback.pushInfo(self.tr(f"Classifier: {classifier.display_name}"))
         feedback.pushInfo(self.tr(f"Model: {spec.display_name}"))
@@ -671,6 +693,23 @@ class _ClassifyAlgorithmBase(QgsProcessingAlgorithm):
         predict_fn.set_reference_origin = getattr(backend, "set_reference_origin", None)
         predict_fn.context_buffer = context_buffer
         predict_fn.bytes_per_point = bytes_per_tile_point(spec.family)
+
+        # One ground for a file processed in tiles or streamed (models that
+        # take the height above ground), as in the panel. These hooks use only
+        # the settings of the model card, so the network need not be loaded
+        # for them; cancel and progress follow the ground computation.
+        ground_size = (f", about {ground_cells * GROUND_BYTES_PER_CELL / 1024 ** 3:.1f} GB"
+                       if ground_note else "")
+
+        def ground_progress(fraction):
+            if fraction >= 1.0:
+                feedback.setProgressText(self.tr(f"Running {spec.display_name}"))
+            else:
+                feedback.setProgressText(self.tr(
+                    "Computing the ground for the height above ground "
+                    f"({fraction:.0%}{ground_size})"))
+
+        predict_fn = bind_ground_hooks(predict_fn, backend, feedback.isCanceled, ground_progress)
 
         # ---- Streaming dispatch (writes the output directly) ----------------
         is_asprs_field = field_name.lower() == ASPRS_CLASSIFICATION_FIELD
@@ -948,7 +987,7 @@ class ClassifyPointCloudAlgorithm(_ClassifyAlgorithmBase):
         return "classify_point_cloud"
 
     def displayName(self) -> str:  # noqa: N802
-        return self.tr("Classify LiDAR point cloud (airborne, mobile mapping, railway)")
+        return self.tr("Classify LiDAR point cloud (airborne, mobile mapping, railway, power lines)")
 
     def _intro_help(self) -> str:
         return (

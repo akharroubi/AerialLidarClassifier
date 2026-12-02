@@ -119,7 +119,9 @@ def write_audited(bundle: Path, out: Path, recs: list, crs) -> int:
 def main_bundle(a):
     from _bundle import check_bundle_crs
     crs = check_bundle_crs(a.bundle)
-    st, recs = audit_delivery(Path(a.bundle).stem, [Path(a.bundle)], [(p, None) for p in a.points], a.scheme,
+    # clouds: (path, core or None); with a core only the points inside it count (a tile set)
+    clouds = getattr(a, "clouds", None) or [(p, None) for p in a.points]
+    st, recs = audit_delivery(Path(a.bundle).stem, [Path(a.bundle)], clouds, a.scheme,
                               a.min_cells or 10, a.min_pts or 30)
     print(json.dumps(st, indent=1))
     out = Path(a.out) if a.out else Path(a.bundle).with_name(Path(a.bundle).stem + "_coverage_patches.gpkg")

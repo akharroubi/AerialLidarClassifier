@@ -25,11 +25,46 @@ in parts (two rounds over the points) when it is not.
 """
 from __future__ import annotations
 
+import threading
+from contextlib import contextmanager
+
 import numpy as np
 from scipy import ndimage
 
 DEFAULTS = dict(cell=1.0, slope=0.15, window=18.0, threshold=0.5, scalar=1.25, low_outlier=5.0)
 _CHUNK = 20_000_000
+
+# The raster covers the bounding box of the cloud, empty parts included, so
+# its cost follows the area of the box, not the number of points (see
+# core.memory.GROUND_BYTES_PER_CELL). Its steps are single numpy calls that
+# can take minutes on a large box: ``watch`` lets the caller cancel between
+# them and follow their progress. It changes nothing in the computation.
+_WATCH = threading.local()
+
+
+@contextmanager
+def watch(cancel_callback=None, progress_callback=None):
+    """Within the block, the ground computations of this thread (``smrf``,
+    ``GroundBuilder.close_lowest`` and ``finish``) call ``cancel_callback()``
+    between their steps and raise InterruptedError when it returns True, and
+    report the share done (0 to 1) of each computation to
+    ``progress_callback``."""
+    previous = getattr(_WATCH, "value", None)
+    _WATCH.value = (cancel_callback, progress_callback)
+    try:
+        yield
+    finally:
+        _WATCH.value = previous
+
+
+def _step(fraction: float, scale=(0.0, 1.0)) -> None:
+    """Between two steps: stop when cancelled, report ``fraction`` of the
+    computation (placed within ``scale``)."""
+    cancel, progress = getattr(_WATCH, "value", None) or (None, None)
+    if cancel is not None and cancel():
+        raise InterruptedError("Ground computation cancelled.")
+    if progress is not None:
+        progress(min(1.0, max(0.0, scale[0] + (scale[1] - scale[0]) * float(fraction))))
 
 
 def _fill_nearest(values: np.ndarray, valid: np.ndarray) -> np.ndarray:
@@ -41,10 +76,14 @@ def _fill_nearest(values: np.ndarray, valid: np.ndarray) -> np.ndarray:
     return values[index[0], index[1]]
 
 
-def _inpaint(values: np.ndarray, valid: np.ndarray, iterations: int = 25) -> np.ndarray:
-    """Nearest fill, then relax the filled cells towards their neighbours' mean."""
+def _inpaint(values: np.ndarray, valid: np.ndarray, iterations: int = 25,
+             scale=None) -> np.ndarray:
+    """Nearest fill, then relax the filled cells towards their neighbours' mean.
+    ``scale``: the share of the computation this step covers (see _step)."""
     filled = _fill_nearest(values, valid)
-    for _ in range(iterations):
+    for done in range(iterations):
+        if scale is not None:
+            _step(done / iterations, scale)
         smooth = ndimage.uniform_filter(filled, size=3, mode="nearest")
         filled = np.where(valid, filled, smooth)
     return filled
@@ -130,37 +169,54 @@ def smrf(xyz, cell=DEFAULTS["cell"], slope=DEFAULTS["slope"], window=DEFAULTS["w
     shape = (int(iy.max()) + 1, int(ix.max()) + 1)
     if shape[0] * shape[1] > 400_000_000:
         raise ValueError("Raster too large; tile the cloud before running SMRF")
+    _step(0.0)
     zmin = _raster_min(ix, iy, xyz[:, 2], shape)
-    rule = _ground_rule(zmin, origin, cell, slope, window, threshold, scalar, low_outlier)
+    rule = _ground_rule(zmin, origin, cell, slope, window, threshold, scalar, low_outlier,
+                        scale=(0.02, 0.75))
     is_ground = rule.is_ground(xyz)
+    _step(0.8)
     mean, valid = _raster_mean(ix[is_ground], iy[is_ground], xyz[is_ground, 2], shape)
-    final = GroundModel(_inpaint(mean, valid), origin, cell)
+    final = GroundModel(_inpaint(mean, valid, scale=(0.8, 0.97)), origin, cell)
+    _step(0.97)
+    hag = final.hag(xyz)
+    _step(1.0)
     if return_rule:
-        return is_ground, final.hag(xyz), final, rule
-    return is_ground, final.hag(xyz), final
+        return is_ground, hag, final, rule
+    return is_ground, hag, final
 
 
-def _ground_rule(zmin, origin, cell, slope, window, threshold, scalar, low_outlier) -> GroundRule:
-    """Steps 1 (after the minimum raster) to 3: the ground test of a scene from its minimum-z raster."""
+def _ground_rule(zmin, origin, cell, slope, window, threshold, scalar, low_outlier,
+                 scale=(0.0, 1.0)) -> GroundRule:
+    """Steps 1 (after the minimum raster) to 3: the ground test of a scene from its minimum-z raster.
+    ``scale``: the share of the computation these steps cover (see _step)."""
+    def at(fraction):
+        return scale[0] + (scale[1] - scale[0]) * fraction
+
     shape = zmin.shape
     empty = ~np.isfinite(zmin)
     surface = _fill_nearest(np.where(empty, 0.0, zmin), ~empty)
+    _step(0.08, scale)
     if low_outlier:
         median = ndimage.median_filter(surface, size=5, mode="nearest")
         low = surface < median - float(low_outlier)
         if low.any():
             empty |= low
             surface = _fill_nearest(np.where(empty, 0.0, zmin), ~empty)
+    _step(0.2, scale)
     last = surface
     objects = np.zeros(shape, dtype=bool)
-    for radius in range(1, int(np.ceil(window / cell)) + 1):
+    radii = int(np.ceil(window / cell))
+    for radius in range(1, radii + 1):
         opened = ndimage.grey_opening(last, size=(2 * radius + 1, 2 * radius + 1), mode="nearest")
         objects |= (last - opened) > slope * radius * cell
         last = opened
+        _step(0.2 + 0.6 * radius / radii, scale)
     ground_cells = ~objects & ~empty
     if not ground_cells.any():
         raise ValueError("SMRF found no ground cell")
-    provisional = GroundModel(_inpaint(np.where(ground_cells, zmin, 0.0), ground_cells), origin, cell)
+    provisional = GroundModel(_inpaint(np.where(ground_cells, zmin, 0.0), ground_cells,
+                                       scale=(at(0.8), at(0.97))), origin, cell)
+    _step(1.0, scale)
     return GroundRule(provisional, threshold, scalar)
 
 
@@ -198,6 +254,7 @@ class GroundBuilder:
         self._rule = None
         self._sums = None
         self._counts = None
+        self._finished = False
 
     def _local(self, xyz):
         """float32 metres from the origin, with the raster cell of each point."""
@@ -218,6 +275,7 @@ class GroundBuilder:
         cell, slope, window, threshold, scalar, low_outlier = self._parameters
         if not np.isfinite(self._lowest).any():
             raise ValueError("No point was given to the ground filter")
+        _step(0.0)
         self._rule = _ground_rule(self._lowest.reshape(self.shape), np.zeros(2), cell, slope, window,
                                   threshold, scalar, low_outlier)
         self._lowest = None
@@ -225,6 +283,8 @@ class GroundBuilder:
         self._counts = np.zeros(self.shape[0] * self.shape[1], dtype=np.int64)
 
     def add_ground(self, xyz) -> None:
+        if self._finished:
+            raise RuntimeError("finish() was already called: a GroundBuilder gives one ground")
         if self._rule is None:
             raise RuntimeError("close_lowest() first")
         if not len(xyz):
@@ -237,11 +297,29 @@ class GroundBuilder:
             self._counts += np.bincount(flat[ground], minlength=size)
 
     def finish(self) -> GroundModel:
+        """The ground model. A builder gives one: its rasters (the provisional
+        ground, the sums and counts per cell) are released here, before the
+        final raster is computed, so they do not stay in memory through the
+        rest of the run. A second call, or ``add_ground`` after it, raises."""
+        if self._finished:
+            raise RuntimeError("finish() was already called: a GroundBuilder gives one ground")
         if self._sums is None:
             raise RuntimeError("close_lowest() first")
-        valid = self._counts > 0
-        mean = np.divide(self._sums, self._counts, out=np.zeros_like(self._sums), where=valid)
-        return GroundModel(_inpaint(mean.reshape(self.shape), valid.reshape(self.shape)), np.zeros(2), self.cell)
+        _step(0.0)
+        sums, counts = self._sums, self._counts
+        self._rule = self._sums = self._counts = None
+        self._finished = True
+        valid = counts > 0
+        # In place: cells without a ground point hold a sum of 0 and stay 0.
+        mean = np.divide(sums, counts, out=sums, where=valid)
+        mean[~valid] = 0.0
+        del sums, counts
+        dem = _inpaint(mean.reshape(self.shape), valid.reshape(self.shape), scale=(0.05, 0.95))
+        del mean, valid
+        _step(0.95)
+        model = GroundModel(dem, np.zeros(2), self.cell)
+        _step(1.0)
+        return model
 
 
 def height_above_ground(xyz, **params) -> np.ndarray:

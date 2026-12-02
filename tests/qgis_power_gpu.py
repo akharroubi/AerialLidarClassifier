@@ -22,7 +22,10 @@ profile and no real licence is touched:
 - the file is classified three ways: in memory, in memory in tiles, and in
   streaming mode in tiles. Same point count and order, source attributes
   unchanged, input file unchanged;
-- the three results are identical (the tiles of a file share one ground),
+- the file is also classified through Processing, in tiles and streamed:
+  the whole-file ground is computed there too, and the labels equal those
+  of the panel's tiled and streamed runs;
+- the results are identical (the tiles of a file share one ground),
   identical to a direct inference on the same coordinates, and agree with
   the reference labels when they are given.
 """
@@ -141,7 +144,62 @@ try:
                     raise SystemExit("the download did not name the version this plugin carries")
                 results["weights"] = {"parts": len(parts), "megabytes": round(len(content) / 1e6, 1)}
 
-        for mode in ("tiled", "streaming"):
+        # Processing (toolbox, models, qgis_process), tiled and streamed: the same
+        # whole-file ground as the panel, so the same labels as the panel's runs.
+        from qgis.core import QgsProcessingContext, QgsProcessingFeedback
+        processing = importlib.import_module(ROOT.name + ".processing.classify_algorithm")
+        litept = importlib.import_module(ROOT.name + ".core.backends.litept")
+        ground_calls = []
+        real_prepare, real_set = litept.LitePTBackend.prepare_ground, litept.LitePTBackend.set_ground
+
+        def counted_prepare(self, xyz_m):
+            ground_calls.append("prepare")
+            return real_prepare(self, xyz_m)
+
+        def counted_set(self, model, origin):
+            ground_calls.append("set")
+            return real_set(self, model, origin)
+
+        for mode, streamed in (("processing_tiled", False), ("processing_streaming", True)):
+            start = time.monotonic()
+            del ground_calls[:]
+            algorithm = processing.ClassifyPointCloudAlgorithm()
+            algorithm.initAlgorithm()
+            parameters = {
+                algorithm.INPUT: str(source_path), algorithm.CLASSIFIER: 3,
+                algorithm.OUTPUT_FOLDER: str(work), algorithm.SUFFIX: "_" + mode,
+                algorithm.DEVICE: 1, algorithm.FIELD_NAME: "classification",
+                algorithm.LOAD_AS_LAYER: False, algorithm.TILE_ENABLED: True,
+                algorithm.TILE_STREAMING: streamed, algorithm.TILE_SIZE_M: 100.0,
+                algorithm.TILE_BUFFER_M: 0.0, algorithm.UNITS: 1,
+            }
+            with patch.object(litept.LitePTBackend, "prepare_ground", counted_prepare), \
+                    patch.object(litept.LitePTBackend, "set_ground", counted_set):
+                answer = algorithm.processAlgorithm(parameters, QgsProcessingContext(),
+                                                    QgsProcessingFeedback())
+            expected_calls = ["set"] if streamed else ["prepare", "set"]
+            if ground_calls != expected_calls:
+                raise SystemExit(f"{mode}: the whole-file ground was not computed "
+                                 f"(calls {ground_calls}, expected {expected_calls})")
+            result = laspy.read(answer[algorithm.OUTPUT_FILE])
+            if len(result.points) != n:
+                raise SystemExit(f"{mode}: {len(result.points)} points written for {n}")
+            for name in ("X", "Y", "Z", "intensity"):
+                np.testing.assert_array_equal(result[name], original[name])
+            outputs[mode] = np.asarray(result.classification).copy()
+            panel = "streaming" if streamed else "tiled"
+            different = int((outputs[panel] != outputs[mode]).sum())
+            results[f"{mode}_differs_from_panel_{panel}"] = different
+            if different:
+                raise SystemExit(f"{mode}: {different} of {n} labels differ from the panel's "
+                                 f"{panel} run")
+            results[mode] = {"points": n, "seconds": round(time.monotonic() - start, 2),
+                             "ground_calls": list(ground_calls)}
+            print("PASS", mode, results[mode], flush=True)
+        if hashlib.sha256(source_path.read_bytes()).hexdigest() != source_hash:
+            raise SystemExit("the input file was modified")
+
+        for mode in ("tiled", "streaming", "processing_tiled", "processing_streaming"):
             different = int((outputs["memory"] != outputs[mode]).sum())
             results[f"{mode}_differs_from_memory"] = different
             if different:

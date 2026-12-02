@@ -164,6 +164,12 @@ class ClassifierDockWidget(QDockWidget):
         # (model spec, device) of the running task; None when idle. The
         # status line names it while the run lasts (see _set_running).
         self._run_engine = None
+        # Classifier of the last run started here: 'Show log' on the warning
+        # of its notes comes back to it (_show_log_from_message).
+        self._run_classifier_id = None
+        # The lock of the running classifier waits for the end of the run;
+        # this warning says so while the run lasts (_show_lock).
+        self._lock_notice = None
         # The selected engine writes its own class codes (Output > Class codes).
         self._codes_editable = False
         # Text -> copies waiting for their twin (see _on_log_message).
@@ -212,6 +218,38 @@ class ClassifierDockWidget(QDockWidget):
 
     def closeEvent(self, event):  # noqa: N802 - Qt API
         self._save_settings()
+        self._stop_background_work()
+        running = self._running
+        if self._stop_task() and running:
+            # The dock is only hidden: when it is shown again it must be
+            # able to start a new run. A run already over keeps its summary.
+            self._set_running(False)
+            self._check_model()
+            self.current_file_label.setText("Cancelled when the panel was closed.")
+
+        self.closed.emit()
+        super().closeEvent(event)
+
+    def shutdown(self) -> bool:
+        """The plugin is unloaded (reload, update, turned off, QGIS exit):
+        what closing the panel does, without a closeEvent (removeDockWidget
+        and deleteLater send none). Saves the settings, stops the file
+        scans, cancels the running classification and disconnects it.
+        Returns True when a run in progress was cancelled."""
+        try:
+            self._save_settings()
+        except Exception:
+            _LOG.debug("Ignored non-fatal error", exc_info=True)
+        self._stop_background_work()
+        try:
+            self._ink_watcher.ink_changed.disconnect(self._on_ink_changed)
+        except Exception:
+            _LOG.debug("Ignored non-fatal error", exc_info=True)
+        running = self._running
+        return self._stop_task() and running
+
+    def _stop_background_work(self):
+        """Stop listening to the QGIS log and reap the file scans."""
         try:
             message_log_signal().disconnect(self._on_log_message)
         except Exception:
@@ -231,36 +269,33 @@ class ClassifierDockWidget(QDockWidget):
                 _LOG.debug("Ignored non-fatal error", exc_info=True)
         self._loaders.clear()
 
-        # Cancel any running classification task and disconnect its
-        # signals so completion callbacks do not reach into a deleted
-        # dock object after we are gone, and its last messages (it may
-        # still be unloading the model) do not enter the next run's log.
-        # A run started after the dock reopens waits for this one to end
-        # (core.run_lock).
-        if self.task is not None:
+    def _stop_task(self) -> bool:
+        """Cancel the running classification task and disconnect its
+        signals, so completion callbacks do not reach into a deleted dock
+        after we are gone, and its last messages (it may still be unloading
+        the model) do not enter the next run's log. A run started afterwards
+        waits for this one to end (core.run_lock). Returns True when there
+        was a task."""
+        if self.task is None:
+            return False
+        try:
+            # A task whose run is over (self.task stays until the next run)
+            # has nothing to cancel.
+            if self._running and not self.task.isCanceled():
+                self.task.cancel()
+        except Exception:
+            _LOG.debug("Ignored non-fatal error", exc_info=True)
+        for signal_name in (
+            "progressChanged",
+            "taskCompleted",
+            "taskTerminated",
+                "log_message"):
             try:
-                if not self.task.isCanceled():
-                    self.task.cancel()
+                getattr(self.task, signal_name).disconnect()
             except Exception:
                 _LOG.debug("Ignored non-fatal error", exc_info=True)
-            for signal_name in (
-                "progressChanged",
-                "taskCompleted",
-                "taskTerminated",
-                    "log_message"):
-                try:
-                    getattr(self.task, signal_name).disconnect()
-                except Exception:
-                    _LOG.debug("Ignored non-fatal error", exc_info=True)
-            self.task = None
-            # The dock is only hidden: when it is shown again it must be
-            # able to start a new run.
-            self._set_running(False)
-            self._check_model()
-            self.current_file_label.setText("Cancelled when the panel was closed.")
-
-        self.closed.emit()
-        super().closeEvent(event)
+        self.task = None
+        return True
 
     def showEvent(self, event):  # noqa: N802 - Qt API
         # closeEvent disconnects the log; reconnect when the dock reopens.
@@ -1235,13 +1270,42 @@ class ClassifierDockWidget(QDockWidget):
         self._check_model()
 
     def _show_lock(self, classifier):
-        """Lock screen on for a locked classifier, off for the others."""
+        """Lock screen on for a locked classifier, off for the others.
+
+        Not while a run is in progress: a key that ends or leaves this
+        computer during a run of its model would hide that run's Cancel,
+        progress and log until it ends. The lock then waits for the end of
+        the run (_on_task_completed / _on_task_terminated / closeEvent call
+        _check_model after _set_running(False)), and the panel says so."""
         locked = classifier.locked
+        if locked and self._running:
+            if self._lock_notice is None:
+                # Stays while the run lasts; the lock screen speaks after it.
+                self._lock_notice = self.message_bar.createMessage(
+                    f"The licence of the {classifier.display_name} is no longer active on "
+                    "this computer. The run in progress keeps going, and the panel locks "
+                    "when it ends.")
+                self.message_bar.pushWidget(self._lock_notice, Qgis.MessageLevel.Warning, 0)
+            locked = False
+        elif self._lock_notice is not None:
+            # The key is back during the run: the panel will not lock, and the
+            # warning saying it would goes at once.
+            self._drop_lock_notice()
         self.status_row.setVisible(not locked)
         self.import_btn.setVisible(not locked)
         for widget in self._lockable:
             widget.setEnabled(not locked)
-        self.lock_overlay.set_classifier(classifier)
+        self.lock_overlay.set_classifier(classifier if locked else None)
+
+    def _drop_lock_notice(self):
+        """Take away the warning of _show_lock (the run ended, or the key is back)."""
+        if self._lock_notice is None:
+            return
+        try:
+            self.message_bar.popWidget(self._lock_notice)
+        except RuntimeError:
+            _LOG.debug("The warning was already closed", exc_info=True)
+        self._lock_notice = None
 
     def _check_model(self):
         classifier = self._current_classifier()
@@ -1726,6 +1790,10 @@ class ClassifierDockWidget(QDockWidget):
         """
         self._running = bool(running)
         self._run_engine = engine if running else None
+        if running:
+            self._run_classifier_id = self._classifier_id
+        else:
+            self._drop_lock_notice()
         idle = not self._running
         for widget in (self.output_widget, self.suffix_edit, self.load_result_check,
                        self.tile_check, self.units_combo):
@@ -1906,8 +1974,17 @@ class ClassifierDockWidget(QDockWidget):
 
     def _show_log_from_message(self):
         """The warning stays in the message bar after the dock is closed, and
-        after the plugin is reloaded or upgraded (this dock is then deleted)."""
+        after the plugin is reloaded or upgraded (this dock is then deleted).
+
+        The log sits under the lock screen of a locked classifier: the panel
+        then goes back to the classifier of the last run (the default one
+        when that is locked too), never while a run is in progress."""
         try:
+            if not self._running and self._current_classifier().locked:
+                target = next((c.id for c in CLASSIFIERS
+                               if c.id == self._run_classifier_id and not c.locked),
+                              DEFAULT_CLASSIFIER_ID)
+                self.set_classifier(target)
             self.show()
             self.raise_()
             if self.log_btn.isChecked():

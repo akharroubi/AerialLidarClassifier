@@ -15,7 +15,9 @@ itself (``127.0.0.1`` / ``localhost``).
 What the plugin sends to the relay: the key, a random label for this
 installation ("QGIS a1b2c3d4", made once on this computer), and the name
 of the model to download. Nothing else: no user name, no computer name,
-no file name, no usage data.
+no file name, no usage data. The same key and label go with a request to
+free the places of the key (``/v1/free-places``), made only when the
+holder asks for it in the licence window.
 
 The rules are meant to be generous to the holder of a licence: the
 internet is needed once, to activate the key and download the model.
@@ -44,6 +46,13 @@ PURCHASE_BUTTON = "About the licence"
 # to cancel. Shown in the licence window.
 MANAGE_URL = "https://polar.sh/geomatic/portal"
 MANAGE_BUTTON = "Your purchase and invoice"
+
+# Where a holder writes when the places of a key cannot be freed from the
+# licence window: a computer that held the key no longer has it
+# (reinstalled, replaced, lost), and the places of the key were already
+# freed twice in the last 365 days (the limit set by the licence service).
+# The public address of the plugin (metadata.txt).
+SUPPORT_CONTACT = "akharroubi2@gmail.com"
 
 VALIDATE_EVERY_S = 30 * 24 * 3600     # the key is checked again about once a month
 OFFLINE_GRACE_S = 365 * 24 * 3600     # and stays valid a year without an answer

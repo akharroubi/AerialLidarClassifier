@@ -1,19 +1,28 @@
 """A stand-in for the licence relay, on this computer, for the tests.
 
-It answers the five requests of the relay contract the plugin uses
+It answers the six requests of the relay contract the plugin uses
 (utils/licence.py, utils/model_manager.py) with the same JSON as the real
 service, from a table of keys held in memory:
 
-    POST /v1/activate    {"key", "instance_name"}
-    POST /v1/validate    {"key", "instance_id"}
-    POST /v1/deactivate  {"key", "instance_id"}
-    POST /v1/download    {"key", "instance_id", "model", "sha256"?}
+    POST /v1/activate     {"key", "instance_name"}
+    POST /v1/validate     {"key", "instance_id"}
+    POST /v1/deactivate   {"key", "instance_id"}
+    POST /v1/free-places  {"key", "instance_name"}
+    POST /v1/download     {"key", "instance_id", "model", "sha256"?}
     GET  /v1/models/<model>?token=...     (whole, or a part with a Range header)
 
 Refusals carry ``{"ok": false, "code", "message"}`` with the codes
 invalid_key, wrong_product, disabled, expired, limit_reached,
 instance_unknown, unknown_model, unknown_version, not_entitled, bad_request,
-bad_token.
+bad_token, and free_limit (status 429, with ``next_at``).
+
+``/v1/free-places`` removes every place of the key (they go to the key's
+``removed`` list, so those computers get instance_unknown at their next
+check), records the time in ``frees`` and answers ``{"ok": true, "freed",
+"frees_left"}``. At most ``FREES_PER_YEAR`` frees in any ``FREE_WINDOW_S``
+seconds: one more answers free_limit with ``next_at``, when one is
+possible again. A key with no place answers ok with freed 0 and does not
+count.
 
 A model may have several versions (``add_model`` again puts a newer one
 in front); a download names the wanted one by its SHA-256. Bad networks
@@ -31,6 +40,7 @@ end the download addresses).
 """
 import hashlib
 import json
+import math
 import socket
 import threading
 import time
@@ -45,7 +55,8 @@ MESSAGES = {
     "expired": "This licence has reached its end date.",
     "limit_reached": "This key is already active on its maximum number of computers. Remove it "
                      "from one of them first (licence window of the plugin, \"Remove this key from "
-                     "this computer\").",
+                     "this computer\"), or, if a computer no longer has it, use \"Free the places "
+                     "of my other computers\".",
     "upstream_unavailable": "The licence could not be checked just now. Try again in a moment.",
     "instance_unknown": "This computer is no longer registered for this key. Activate the key again.",
     "unknown_model": "This model is not distributed by the licence service.",
@@ -54,11 +65,14 @@ MESSAGES = {
     "not_entitled": "This licence does not cover this model.",
     "bad_request": "The request is incomplete.",
     "bad_token": "The download link is no longer valid.",
+    "free_limit": "The places of this key were already freed twice in the last 365 days.",
 }
 
 
 class StandInRelay:
     TOKEN_SECONDS = 600
+    FREES_PER_YEAR = 2
+    FREE_WINDOW_S = 365 * 86400
 
     def __init__(self):
         self.keys = {}
@@ -68,6 +82,7 @@ class StandInRelay:
         self.ranges = []            # the Range header of every GET ("" when none)
         self.downloads = []         # the body of every POST /v1/download
         self.checks = []            # the body of every POST /v1/validate
+        self.free_requests = []     # the body of every POST /v1/free-places
         self.cuts = []              # bytes to send before dropping the next GETs
         self.failures = 0           # GETs to answer with a 500
         self.ignore_range = False   # answer a part request with the whole file
@@ -82,7 +97,7 @@ class StandInRelay:
                 expires_at=None, status="active", product_ok=True):
         self.keys[key] = {"limit": int(limit), "entitlements": list(entitlements), "holder": holder,
                           "expires_at": expires_at, "status": status, "product_ok": product_ok,
-                          "instances": {}}
+                          "instances": {}, "frees": [], "removed": []}
 
     def add_model(self, model_id, content: bytes, entitlement, plugin=""):
         """A model, or a newer version of one already here (``plugin``: the
@@ -136,9 +151,13 @@ class StandInRelay:
             if known is not None:
                 known["instances"].pop(str(body.get("instance_id") or ""), None)
             return {"ok": True}
+        if path == "/v1/free-places":
+            self.free_requests.append(dict(body))
         record, refusal = self._usable(key)
         if refusal:
             return refusal
+        if path == "/v1/free-places":
+            return self._free_places(record)
         instance = str(body.get("instance_id") or "")
         if path == "/v1/activate":
             label = str(body.get("instance_name") or "")
@@ -180,6 +199,24 @@ class StandInRelay:
                     "newest": index == 0}
         return self.refuse("bad_request")
 
+    def _free_places(self, record):
+        """Remove every place of the key, at most FREES_PER_YEAR times in any
+        FREE_WINDOW_S seconds; a key with no place frees nothing and does not count."""
+        now = time.time()
+        recent = sorted(moment for moment in record["frees"] if now - moment < self.FREE_WINDOW_S)
+        left = max(0, self.FREES_PER_YEAR - len(recent))
+        if not record["instances"]:
+            return {"ok": True, "freed": 0, "frees_left": left}
+        if not left:
+            # The oldest free that counts leaves the window first.
+            next_at = int(math.ceil(recent[-self.FREES_PER_YEAR] + self.FREE_WINDOW_S))
+            return dict(self.refuse("free_limit"), next_at=next_at)
+        freed = list(record["instances"])
+        record["removed"].extend(freed)
+        record["instances"].clear()
+        record["frees"].append(now)
+        return {"ok": True, "freed": len(freed), "frees_left": left - 1}
+
     def content_for(self, model_id, token):
         granted = self.tokens.get(token)
         if granted is None or granted[0] != model_id or time.time() >= granted[2]:
@@ -213,7 +250,7 @@ class StandInRelay:
                 # The relay's own status codes.
                 status = 200 if answer.get("ok") else {
                     "bad_request": 400, "upstream_unavailable": 503, "unknown_model": 404,
-                    "unknown_version": 404}.get(answer.get("code"), 403)
+                    "unknown_version": 404, "free_limit": 429}.get(answer.get("code"), 403)
                 self._send(status, answer)
 
             def do_GET(self):  # noqa: N802
