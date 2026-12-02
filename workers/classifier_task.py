@@ -339,6 +339,10 @@ class ClassificationTask(QgsTask):
         self.output_files = []
         # Files whose CRS states another unit than the forced input units.
         self.unit_warnings = []
+        # Other things of this run that can change the result (metres
+        # assumed for a file without a CRS, less context per crop on a
+        # smaller GPU): the dock shows them visibly at the end.
+        self.notices = []
         self.prepare_qgis_view = bool(prepare_qgis_view)
         self.view_files = {}
         self.error_message = None
@@ -517,6 +521,9 @@ class ClassificationTask(QgsTask):
             _empty_gpu_cache_safe()
             return False
         finally:
+            for message in getattr(backend, "notices", None) or []:
+                if message not in self.notices:
+                    self.notices.append(message)
             if backend is not None:
                 try:
                     backend.unload()
@@ -557,8 +564,20 @@ class ClassificationTask(QgsTask):
 
     def _warn_units_conflict(self, fp, header) -> None:
         """Say so, per file, when the forced input units contradict the
-        unit the file's CRS states (the dock reports the files at the end)."""
+        unit the file's CRS states (the dock reports the files at the end).
+        Without a forced unit: say so when the file states none and metres
+        are assumed (a file in feet would then be read 3.28 times too small)."""
         if (self.units_override or "auto") == "auto":
+            try:
+                units = resolve_units(header, "auto")
+            except ValueError:
+                return
+            if not units.detected and not units.angular:
+                message = (f"{fp.name}: {units.source}. If its coordinates are in feet, set "
+                           "Input units under Advanced parameters and run again.")
+                log_warning(message)
+                if message not in self.notices:
+                    self.notices.append(message)
             return
         try:
             units = resolve_units(header, self.units_override)

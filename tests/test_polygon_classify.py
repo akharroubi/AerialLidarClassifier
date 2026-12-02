@@ -382,6 +382,206 @@ def test_copc_records_of_the_input_are_not_copied(tmp_path):
     assert "mine" in users and "copc" not in [user.lower() for user in users]
 
 
+WKT_32631 = (
+    'PROJCS["WGS 84 / UTM zone 31N",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",'
+    '6378137,298.257223563,AUTHORITY["EPSG","7030"]],AUTHORITY["EPSG","6326"]],PRIMEM["Greenwich",0,'
+    'AUTHORITY["EPSG","8901"]],UNIT["degree",0.0174532925199433,AUTHORITY["EPSG","9122"]],'
+    'AUTHORITY["EPSG","4326"]],PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",0],'
+    'PARAMETER["central_meridian",3],PARAMETER["scale_factor",0.9996],PARAMETER["false_easting",500000],'
+    'PARAMETER["false_northing",0],UNIT["metre",1,AUTHORITY["EPSG","9001"]],AXIS["Easting",EAST],'
+    'AXIS["Northing",NORTH],AUTHORITY["EPSG","32631"]]')
+
+
+def _cloud_with_extended_records(path):
+    """LAS 1.4 whose only CRS is an extended record (EVLR) after the points,
+    with a large record of its own, a COPC record and an extra dimension."""
+    x, y = grid(n=40)
+    write_cloud(path, x, y, extra=True)
+    las = laspy.read(str(path))
+    las.header.global_encoding.wkt = True
+    assert not las.header.vlrs.get("WktCoordinateSystemVlr")
+    las.header.evlrs = laspy.vlrs.vlrlist.VLRList([
+        laspy.vlrs.known.WktCoordinateSystemVlr(WKT_32631),
+        laspy.VLR(user_id="mine", record_id=42, description="big",
+                  record_data=bytes(range(256)) * 344),          # 88,064 bytes
+        laspy.VLR(user_id="copc", record_id=1000, description="hierarchy",
+                  record_data=b"\0" * 32),
+    ])
+    las.write(str(path))
+    return las
+
+
+def _evlr_view(header):
+    # laspy reads a COPC record into an object it cannot write back.
+    return [(str(record.user_id).strip("\x00"), int(record.record_id),
+             b"" if str(record.user_id).lower().startswith("copc") else bytes(record.record_data_bytes()))
+            for record in header.evlrs or []]
+
+
+@pytest.mark.parametrize("source_suffix,output_suffix", [(".las", ".las"), (".las", ".laz"),
+                                                         (".laz", ".laz"), (".laz", ".las")])
+def test_records_stored_after_the_points_and_the_crs_are_carried(tmp_path, source_suffix,
+                                                                  output_suffix):
+    cloud = tmp_path / ("in" + source_suffix)
+    _cloud_with_extended_records(cloud)
+    source = laspy.read(str(cloud))
+    assert [user for user, _id, _data in _evlr_view(source.header)] == [
+        "LASF_Projection", "mine", "copc"]
+    output = tmp_path / ("out" + output_suffix)
+    result = tool.classify({"input": str(cloud), "output": str(output),
+                            "polygons": [item(box(0, 0, 30, 60), 9)]})
+    out = laspy.read(str(output))
+    expected = [record for record in _evlr_view(source.header) if record[0] != "copc"]
+    assert _evlr_view(out.header) == expected
+    assert out.header.global_encoding.wkt
+    assert result["changed"] > 0 and len(out.points) == len(source.points)
+    assert np.array_equal(np.asarray(out.tag), np.asarray(source.tag))
+    try:
+        import pyproj  # noqa: F401
+    except ImportError:
+        return
+    assert out.header.parse_crs() is not None
+    assert out.header.parse_crs().to_epsg() == 32631 == source.header.parse_crs().to_epsg()
+
+
+def test_an_output_missing_records_of_the_input_is_never_published(tmp_path, monkeypatch):
+    cloud = tmp_path / "in.las"
+    _cloud_with_extended_records(cloud)
+    output = tmp_path / "out.laz"
+    output.write_bytes(b"earlier output")
+    # The defect of 1.3.5: the extended records are not written.
+    monkeypatch.setattr(laspy.LasWriter, "write_evlrs", lambda self, evlrs: None)
+    with pytest.raises(RuntimeError, match="metadata records"):
+        tool.classify({"input": str(cloud), "output": str(output),
+                       "polygons": [item(box(0, 0, 30, 60), 9)]})
+    assert output.read_bytes() == b"earlier output"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["in.las", "out.laz"]
+
+
+@pytest.mark.parametrize("suffix", [".las", ".laz"])
+@pytest.mark.parametrize("cut_after", [0, 30, 160])
+def test_a_file_cut_in_its_extended_records_is_refused(tmp_path, suffix, cut_after):
+    """laspy reads the records of a cut file without an error (empty or
+    shortened ones): the tool walks them in the file itself."""
+    cloud = tmp_path / ("in" + suffix)
+    _cloud_with_extended_records(cloud)
+    with laspy.open(str(cloud)) as reader:
+        start = int(reader.header.start_of_first_evlr)
+    data = cloud.read_bytes()
+    cloud.write_bytes(data[:start + cut_after])
+    output = tmp_path / "out.laz"
+    with pytest.raises(tool.Refused, match="extended record"):
+        tool.classify({"input": str(cloud), "output": str(output),
+                       "polygons": [item(box(0, 0, 30, 60), 9)]})
+    assert not output.exists()
+
+
+def test_extended_records_past_the_end_of_the_file_are_refused(tmp_path):
+    cloud = tmp_path / "in.las"
+    x, y = grid(n=10)
+    write_cloud(cloud, x, y)
+    data = bytearray(cloud.read_bytes())
+    # LAS 1.4 header: start of first EVLR (uint64) at 235, number of EVLRs (uint32) at 243.
+    data[235:243] = (len(data) + 1000).to_bytes(8, "little")
+    data[243:247] = (2).to_bytes(4, "little")
+    cloud.write_bytes(bytes(data))
+    with pytest.raises(tool.Refused, match="beyond the end"):
+        tool.classify({"input": str(cloud), "output": str(tmp_path / "out.las"),
+                       "polygons": [item(box(0, 0, 30, 60), 9)]})
+
+
+def _set_user_id_bytes(path, old, new):
+    data = path.read_bytes()
+    position = data.index(old.encode("ascii"))
+    path.write_bytes(data[:position] + new + data[position + len(new):])
+
+
+@pytest.mark.parametrize("extended", [False, True])
+def test_a_record_name_of_16_characters_is_written_shorter_with_a_warning(tmp_path, extended):
+    """The LAS user id holds 16 characters with no final null; laspy writes
+    15. The run completes, says so, and carries the record's content."""
+    x, y = grid(n=10)
+    cloud = tmp_path / "in.las"
+    write_cloud(cloud, x, y)
+    las = laspy.read(str(cloud))
+    record = laspy.VLR(user_id="Leica Geosystem", record_id=7, description="vendor",
+                       record_data=b"vendor data")
+    if extended:
+        las.header.evlrs = laspy.vlrs.vlrlist.VLRList([record])
+    else:
+        las.header.vlrs.append(record)
+    las.write(str(cloud))
+    _set_user_id_bytes(cloud, "Leica Geosystem", b"Leica Geosystems")
+    source = laspy.read(str(cloud))
+    kind = "evlrs" if extended else "vlrs"
+    assert [r.user_id for r in getattr(source.header, kind)
+            if r.record_id == 7] == ["Leica Geosystems"]
+    result, out, messages = run(tmp_path, cloud, [item(box(0, 0, 30, 60), 9)])
+    carried = [r for r in getattr(out.header, kind) if r.record_id == 7]
+    assert [(r.user_id, r.record_data) for r in carried] == [("Leica Geosystem", b"vendor data")]
+    assert any("Leica Geosystems" in warning for warning in warnings_of(messages)), messages
+    assert result["changed"] > 0
+
+
+def _crs_epsg(header):
+    try:
+        import pyproj  # noqa: F401
+    except ImportError:
+        return "no pyproj"
+    crs = header.parse_crs()
+    return crs.to_epsg() if crs is not None else None
+
+
+@pytest.mark.parametrize("version,point_format", [("1.4", 6), ("1.2", 1)])
+def test_a_crs_record_whose_name_is_padded_with_a_space_keeps_the_crs(tmp_path, version,
+                                                                      point_format):
+    """'LASF_Projection ' (a space instead of the null): laspy keeps the record
+    raw in the input and reads it as a CRS record in the output, in its own
+    form; the check must compare like with like."""
+    x, y = grid(n=10)
+    cloud = tmp_path / "in.las"
+    write_cloud(cloud, x, y, point_format=point_format, version=version)
+    las = laspy.read(str(cloud))
+    if version == "1.4":
+        las.header.global_encoding.wkt = True
+        # A WKT with no final null: laspy adds one when it writes its own record.
+        las.header.vlrs.append(laspy.VLR(user_id="LASF_Projectioq", record_id=2112,
+                                         description="wkt", record_data=WKT_32631.encode()))
+    else:
+        import pyproj
+        las.header.add_crs(pyproj.CRS.from_epsg(32631))
+        for record in las.header.vlrs:
+            if record.record_id == 34735:
+                record._user_id = "LASF_Projectioq"
+                break
+    las.write(str(cloud))
+    _set_user_id_bytes(cloud, "LASF_Projectioq", b"LASF_Projection ")
+    source = laspy.read(str(cloud))
+    assert "LASF_Projection " in [r.user_id for r in source.header.vlrs]
+    result, out, messages = run(tmp_path, cloud, [item(box(0, 0, 30, 60), 9)])
+    assert result["changed"] > 0
+    assert any("LASF_Projection " in warning for warning in warnings_of(messages)), messages
+    assert _crs_epsg(out.header) in (32631, "no pyproj")
+
+
+def test_a_non_ascii_description_does_not_stop_the_run(tmp_path):
+    cloud = tmp_path / "in.las"
+    _cloud_with_extended_records(cloud)
+    data = bytearray(cloud.read_bytes())
+    position = data.index(b"big")
+    data[position:position + 4] = b"b\xe9g\x00"
+    cloud.write_bytes(bytes(data))
+    assert laspy.read(str(cloud)).header.evlrs[1].description == b"b\xe9g"
+    result, out, messages = run(tmp_path, cloud, [item(box(0, 0, 30, 60), 9)])
+    assert any("description 'b\xe9g'" in warning and "'b?g'" in warning
+               for warning in warnings_of(messages)), messages
+    mine = [r for r in out.header.evlrs if r.user_id == "mine"]
+    assert len(mine) == 1 and mine[0].record_data == bytes(range(256)) * 344
+    assert mine[0].description == "b?g"
+    assert _evlr_view(out.header)[0][:2] == ("LASF_Projection", 2112)
+    assert result["changed"] > 0
+
+
 # ---------------------------------------------------------------------------
 # Command line (how the plugin starts it)
 # ---------------------------------------------------------------------------

@@ -59,7 +59,13 @@ import laspy
 import numpy as np
 from licence_stand_in import StandInRelay
 
+import atexit  # noqa: E402
+import shutil  # noqa: E402
+
 work = Path(tempfile.mkdtemp(prefix="alc_power_gpu_"))
+# The folder holds a copy of the weights (a members' model for Railway and Power lines)
+# and every output: it is removed when the check ends, passed or failed.
+atexit.register(shutil.rmtree, str(work), True)
 relay = StandInRelay()
 relay.add_key("POWER-KEY", limit=1, entitlements=["power_lines"])
 os.environ["ALC_LICENCE_RELAY"] = relay.start()

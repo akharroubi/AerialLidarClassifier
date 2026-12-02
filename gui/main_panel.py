@@ -1795,6 +1795,42 @@ class ClassifierDockWidget(QDockWidget):
 
         self._push_completion_message(summary, outputs)
         self._push_unit_warnings()
+        self._push_run_notices()
+
+    def _push_run_notices(self):
+        """After a run: what can change the result (metres assumed for a file
+        without a CRS, less context per crop), in a warning that stays until
+        closed, with a button that opens the log."""
+        notices = list(getattr(self.task, "notices", []) or []) if self.task else []
+        if not notices:
+            return
+        more = (f" ({len(notices) - 1} more note(s) of this kind in the log)"
+                if len(notices) > 1 else "")
+        wrote = bool(getattr(self.task, "output_files", None))
+        text = f"{'Check the result' if wrote else 'Note from this run'}: {notices[0]}{more}"
+        bar = self.iface.messageBar()
+        try:
+            item = bar.createMessage(PLUGIN_NAME, text)
+            show_log = QPushButton("Show log")
+            show_log.clicked.connect(self._show_log_from_message)
+            item.layout().addWidget(show_log)
+            bar.pushWidget(item, Qgis.MessageLevel.Warning, 0)
+        except Exception:
+            bar.pushMessage(PLUGIN_NAME, text + " See the log.",
+                            level=Qgis.MessageLevel.Warning, duration=0)
+
+    def _show_log_from_message(self):
+        """The warning stays in the message bar after the dock is closed, and
+        after the plugin is reloaded or upgraded (this dock is then deleted)."""
+        try:
+            self.show()
+            self.raise_()
+            if self.log_btn.isChecked():
+                self._show_log(True)        # already on: no toggled signal
+            else:
+                self.log_btn.setChecked(True)
+        except RuntimeError:
+            _LOG.debug("The dock of this message no longer exists", exc_info=True)
 
     def _update_units_note(self, *_):
         """Show, next to Run, that the input units are forced."""
@@ -1851,6 +1887,7 @@ class ClassifierDockWidget(QDockWidget):
         self.cancel_btn.setEnabled(False)
         self._check_model()
         self._push_unit_warnings()
+        self._push_run_notices()
 
         if self.task and self.task.error_message:
             self.current_file_label.setText("Error: see the Log.")

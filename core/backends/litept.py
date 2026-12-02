@@ -65,6 +65,9 @@ class LitePTBackend:
         self.weights_path = Path(weights_path)
         # Messages worth showing the user (crop budget changes, OOM retries).
         self.log = log if log is not None else (lambda message: None)
+        # The subset of those that can change the result (less context per
+        # crop): the dock shows them visibly at the end of the run.
+        self.notices = []
         self.card = json.loads(self.config_path.read_text(encoding="utf-8"))
         self.architecture = dict(self.card["architecture"])
         self.num_classes = int(self.card["num_classes"])
@@ -312,7 +315,7 @@ class LitePTBackend:
                     points = min(self.points_per_crop, int(profile["points_per_crop"]))
                     radius = min(self.max_radius, float(profile["max_radius"]))
                     spacing = min(self.center_spacing, float(profile["center_spacing"]))
-                    self.log(
+                    self._notice(
                         f"{self.card['display_name']}: GPU has {total_gb:.1f} GB; "
                         f"using {points:,}-point / {radius:g} m crops with less context "
                         "than the standard inference settings."
@@ -320,11 +323,18 @@ class LitePTBackend:
                     self._set_crop_budget(points, radius, spacing)
                     break
         elif 0 < total_gb < 7.5 and self.points_per_crop > 35_000:
-            self.log(
+            self._notice(
                 f"LitePT-L: GPU has {total_gb:.1f} GB, using 35 000-point / "
-                "20 m crops instead of 70 000 / 30 m."
+                "20 m crops instead of 70 000 / 30 m (less context per crop)."
             )
             self._set_crop_budget(35_000, 20.0)
+
+    def _notice(self, message: str) -> None:
+        """Log a message that can change the result and keep it for the
+        visible summary at the end of the run."""
+        self.log(message)
+        if message not in self.notices:
+            self.notices.append(message)
 
     def _set_crop_budget(self, points_per_crop: int, max_radius: float,
                          center_spacing: Optional[float] = None) -> None:
@@ -475,9 +485,9 @@ class LitePTBackend:
                         ) from exc
                     k = max(5_000, k // 2)
                     self.points_per_crop = k
-                    self.log(
+                    self._notice(
                         "LitePT-L: GPU out of memory; retrying with "
-                        f"{k:,}-point crops for the rest of the run."
+                        f"{k:,}-point crops (less context per crop) for the rest of the run."
                     )
                 except RuntimeError as exc:
                     # The driver refused expandable segments mid-run: the

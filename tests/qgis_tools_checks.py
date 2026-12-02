@@ -342,6 +342,61 @@ class ToolChecks(unittest.TestCase):
         self.assertGreater(result["CHANGED"], 0, feedback.text())
         self.assertEqual(read_classes(output)["c"], self.reference)
 
+    def test_16b_crs_stored_only_after_the_points_is_kept(self):
+        """LAS 1.4 can store its CRS only as an extended record (EVLR) after the
+        points; 1.3.5 dropped those records and the output had no CRS."""
+        proc = module("utils.proc")
+        tool_env = module("utils.tool_process").tool_environment()
+        evlr_source = self.out / "crs_in_evlr.las"
+        make = ("import laspy, sys, numpy as np\n"
+                "from laspy.vlrs.known import WktCoordinateSystemVlr\n"
+                "from laspy.vlrs.vlrlist import VLRList\n"
+                "las = laspy.read(sys.argv[1])\n"
+                "wkt = las.header.parse_crs().to_wkt()\n"
+                "las = laspy.convert(las, point_format_id=6, file_version='1.4')\n"
+                "kept = [v for v in las.header.vlrs if v.user_id.strip(chr(0)) != 'LASF_Projection']\n"
+                "las.header.vlrs.clear(); las.header.vlrs.extend(kept)\n"
+                "las.header.global_encoding.wkt = True\n"
+                "las.header.evlrs = VLRList([WktCoordinateSystemVlr(wkt), laspy.VLR(\n"
+                "    user_id='mine', record_id=42, description='big', record_data=bytes(range(256)) * 344)])\n"
+                "las.write(sys.argv[2])\n"
+                "check = laspy.read(sys.argv[2]).header\n"
+                "assert not [v for v in check.vlrs if v.user_id.strip(chr(0)) == 'LASF_Projection']\n"
+                "assert check.parse_crs().to_epsg() == 32631\n")
+        done = proc.run([tools_env.tools_python(), "-c", make, str(SOURCE), str(evlr_source)],
+                        timeout=300, env=tool_env)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        describe = ("import laspy, sys, json, hashlib\n"
+                    "h = laspy.read(sys.argv[1]).header\n"
+                    "crs = h.parse_crs()\n"
+                    "print(json.dumps({'evlrs': [[v.user_id.strip(chr(0)), v.record_id,\n"
+                    "    hashlib.sha256(v.record_data_bytes()).hexdigest()] for v in h.evlrs or []],\n"
+                    "    'epsg': crs.to_epsg() if crs else None, 'points': h.point_count}))\n")
+
+        def records(path):
+            out = proc.run([tools_env.tools_python(), "-c", describe, str(path)], timeout=300,
+                           env=tool_env)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            return json.loads(out.stdout.strip().splitlines()[-1])
+        before = records(evlr_source)
+        self.assertEqual(before["epsg"], 32631)
+        self.assertEqual([record[:2] for record in before["evlrs"]],
+                         [["LASF_Projection", 2112], ["mine", 42]])
+        lake = polygon_layer(self.out / "lake_evlr.gpkg", [box_wkt(X0 + 2, Y0 + 2, X0 + 12, Y0 + 9)])
+        for suffix in (".las", ".laz"):
+            output = self.out / f"evlr_water{suffix}"
+            result, feedback = run("aeriallidar:classfrompolygons", {
+                "INPUT": str(evlr_source), "POLYGONS": lake, "TARGET_CLASS": 9,
+                "OUTPUT": str(output), "LOAD_AS_LAYER": False})
+            self.assertGreater(result["CHANGED"], 0, feedback.text())
+            after = records(output)
+            self.assertEqual(after, before, suffix)
+            self.assertEqual(read_classes(output)["c"], self.reference, suffix)
+        from qgis.core import QgsPointCloudLayer
+        layer = QgsPointCloudLayer(str(self.out / "evlr_water.las"), "evlr", "pdal")
+        self.assertTrue(layer.isValid())
+        self.assertEqual(layer.crs().authid(), "EPSG:32631")
+
     def test_17_result_is_registered_for_loading_without_warning(self):
         """The loading step must not need laspy inside QGIS's own Python."""
         lake = polygon_layer(self.out / "lake4.gpkg", [box_wkt(X0 + 2, Y0 + 2, X0 + 12, Y0 + 9)])

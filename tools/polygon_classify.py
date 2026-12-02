@@ -470,6 +470,133 @@ def _strip_copc(header):
         container.extend(kept)
 
 
+def _record_bytes(record):
+    try:
+        return bytes(record.record_data_bytes())
+    except Exception:
+        return bytes(getattr(record, "record_data", b"") or b"")
+
+
+def _metadata_records(header):
+    """(kind, user id, record id, bytes) of every record the output must carry:
+    the VLRs and the extended records (EVLRs) of a LAS 1.4 file. The LAZ
+    compression record is the writer's own and is left out; the extra-bytes
+    description is rewritten by laspy from the point format (whose dimensions
+    the output keeps), so only its presence is compared. Sorted: the writer
+    may change the order of the records."""
+    records = []
+    for kind in ("vlrs", "evlrs"):
+        for record in getattr(header, kind, None) or []:
+            user_id = str(getattr(record, "user_id", "")).strip("\x00 ").lower()
+            record_id = int(getattr(record, "record_id", -1))
+            if user_id == "laszip encoded":
+                continue
+            data = b"" if (user_id, record_id) == ("lasf_spec", 4) else _record_bytes(record)
+            records.append((kind, user_id, record_id, data))
+    return sorted(records)
+
+
+def _as_laspy_writes_them(header):
+    """The records of ``header`` written by laspy and read back, in memory.
+    laspy parses a record it knows (a CRS record, for example) into its own
+    form when it reads a file: a record kept raw in the input, because its
+    name was not exactly the standard one, comes back from the output in that
+    form. The expected records are put through the same round trip so that
+    the check compares like with like."""
+    import io
+    from types import SimpleNamespace
+    from laspy.vlrs.vlrlist import VLRList
+
+    kinds = {}
+    for kind, extended in (("vlrs", False), ("evlrs", True)):
+        records = [record for record in getattr(header, kind, None) or []
+                   if str(getattr(record, "user_id", "")).strip("\x00 ").lower() != "laszip encoded"]
+        stream = io.BytesIO()
+        VLRList(records).write_to(stream, as_extended=extended)
+        stream.seek(0)
+        kinds[kind] = VLRList.read_from(stream, len(records), extended=extended)
+    return SimpleNamespace(**kinds)
+
+
+EVLR_HEADER_BYTES = 60
+
+
+def _require_complete_evlrs(path, header):
+    """Refuse a LAS 1.4 file whose extended records (EVLR, after the points)
+    are not all in the file. laspy does not fail on them: past the end of a
+    cut file it makes empty or shortened records, so the output would carry
+    those instead of the coordinate reference system they can hold. The
+    records are walked in the file's own bytes."""
+    declared = int(getattr(header, "number_of_evlrs", 0) or 0)
+    version = getattr(header, "version", None)
+    if not declared or getattr(version, "minor", 0) < 4:
+        return
+    path = Path(path)
+
+    def refuse(reason):
+        raise Refused(
+            f"{path.name} declares {declared} extended record(s) (EVLR) after its points, "
+            f"but {reason}: the file is cut or damaged. These records can hold the "
+            "coordinate reference system, so the output would lose it. Nothing is written; "
+            "repair the file or export it again.")
+
+    if len(getattr(header, "evlrs", None) or []) != declared:
+        refuse("they could not be read")
+    size = path.stat().st_size
+    position = int(getattr(header, "start_of_first_evlr", 0) or 0)
+    if position < int(getattr(header, "offset_to_point_data", 0) or 0):
+        refuse("the file says they start before its points")
+    with open(path, "rb") as stream:
+        for number in range(1, declared + 1):
+            if position + EVLR_HEADER_BYTES > size:
+                refuse(f"record {number} lies beyond the end of the file")
+            stream.seek(position)
+            record_header = stream.read(EVLR_HEADER_BYTES)
+            length = int.from_bytes(record_header[20:28], "little", signed=False)
+            if position + EVLR_HEADER_BYTES + length > size:
+                refuse(f"record {number} ends beyond the end of the file")
+            position += EVLR_HEADER_BYTES + length
+
+
+USER_ID_CHARS = 15        # 16 bytes in the file, the last one a null for laspy
+DESCRIPTION_CHARS = 31    # 32 bytes, the same
+
+
+def _ascii_text(value, limit):
+    """``value`` as laspy can write it: ASCII, at most ``limit`` characters."""
+    raw = value if isinstance(value, (bytes, bytearray)) else str(value).encode("utf-8", "replace")
+    text = "".join(ch if 32 <= ord(ch) < 127 else "?" for ch in bytes(raw).decode("latin-1"))
+    return text[:limit]
+
+
+def _make_records_writable(header):
+    """laspy writes a record's user id on 15 characters and its description
+    on 31, in ASCII only; a longer or non-ASCII one makes the writer cut it or
+    stop with an error at the very end of the run. Shorten them now (the data
+    of the records is not touched) and return the user ids that changed."""
+    changed = []
+    for kind in ("vlrs", "evlrs"):
+        for record in getattr(header, kind, None) or []:
+            if hasattr(record, "_user_id"):
+                user_id = record._user_id
+                writable = _ascii_text(user_id, USER_ID_CHARS)
+                if writable != user_id:
+                    record._user_id = writable
+                    changed.append(f"'{user_id}' (record {getattr(record, 'record_id', '?')}) "
+                                   f"written as '{writable}'")
+            if hasattr(record, "_description"):
+                description = record._description
+                writable = _ascii_text(description, DESCRIPTION_CHARS)
+                if writable != description:
+                    record._description = writable
+                    shown = (description.decode("latin-1") if isinstance(description, (bytes, bytearray))
+                             else str(description))
+                    changed.append(f"description '{shown}' of record "
+                                   f"'{getattr(record, 'user_id', '')}' "
+                                   f"{getattr(record, 'record_id', '?')} written as '{writable}'")
+    return changed
+
+
 def _class_list(values):
     if values is None:
         return None
@@ -567,6 +694,7 @@ def classify(job, report=None, cancelled=None):
     with laspy.open(str(source)) as reader:
         header = reader.header
         safety.validate_waveform_storage(header)
+        _require_complete_evlrs(source, header)
         declared = int(header.point_count)
         format_id = int(header.point_format.id)
         if format_id < 6 and max(written_classes) > LEGACY_MAX_CLASS:
@@ -604,6 +732,18 @@ def classify(job, report=None, cancelled=None):
 
         out_header = copy.deepcopy(header)
         _strip_copc(out_header)
+        renamed = _make_records_writable(out_header)
+        if renamed:
+            report("warning",
+                   f"{len(renamed)} name(s) or description(s) of metadata records of the input "
+                   "can only be written shorter or in plain ASCII by the LAS library: "
+                   + "; ".join(renamed[:3])
+                   + (f" (and {len(renamed) - 3} more)" if len(renamed) > 3 else "")
+                   + ". Check these records if another program relies on them.")
+        # Every record of the input except the COPC index is carried over,
+        # the extended ones (EVLR, after the points) included.
+        expected_records = _metadata_records(_as_laspy_writes_them(out_header))
+        evlrs = getattr(out_header, "evlrs", None) or []
 
         read = inside_total = changed = already = 0
         by_source = np.zeros(256, dtype=np.int64)
@@ -618,6 +758,23 @@ def classify(job, report=None, cancelled=None):
                     f"The file declares {declared:,} points but {read:,} were read: it is "
                     "truncated or damaged. No output is written; repair or export the file again.")
             safety.require_unchanged(source, signature)
+            # The finished file must carry the metadata of the input (the
+            # coordinate reference system among it) before it replaces
+            # anything.
+            with laspy.open(str(temporary)) as written:
+                carried = _metadata_records(written.header)
+                points_written = int(written.header.point_count)
+            if points_written != declared:
+                raise RuntimeError(
+                    f"The output declares {points_written:,} points for {declared:,} in the "
+                    "input. No output is written; report this with the log.")
+            if carried != expected_records:
+                missing = [f"{user_id} {record_id}" for kind, user_id, record_id, data
+                           in expected_records if (kind, user_id, record_id, data) not in carried]
+                raise RuntimeError(
+                    "The output does not carry the metadata records of the input "
+                    f"({', '.join(missing[:4]) or 'records differ'}); they can hold the "
+                    "coordinate reference system. No output is written; report this with the log.")
 
         with safety.atomic_output_path(destination, before_publish) as temporary:
             with laspy.open(str(temporary), mode="w", header=out_header) as writer:
@@ -655,6 +812,10 @@ def classify(job, report=None, cancelled=None):
                     read += count
                     if declared:
                         report("progress", min(99.0, 100.0 * read / declared))
+                if cancelled():
+                    raise RuntimeError("Cancelled")
+                if evlrs:
+                    writer.write_evlrs(evlrs)
 
     # Check the published file the way a user would: its header must
     # declare the points of the input.
