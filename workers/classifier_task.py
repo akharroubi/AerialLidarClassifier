@@ -256,6 +256,12 @@ def _classify_tiles(tiles, pcd, xy, predict_fn, progress_callback, cancel_callba
             (xy[buffer_idx, 0] >= tx0) & (xy[buffer_idx, 0] < tx1)
             & (xy[buffer_idx, 1] >= ty0) & (xy[buffer_idx, 1] < ty1)
         )
+        if not in_core_local.any():
+            # Only buffer points: the model would label no point of this
+            # tile (each tile is classified on its own, so the others are
+            # the same with or without it).
+            progress_callback(((i + 1) / n_tiles) * 100.0)
+            continue
 
         def tile_progress(p, _i=i):
             # Map (0..100) within the tile to the overall progress range.

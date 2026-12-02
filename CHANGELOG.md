@@ -32,16 +32,22 @@ and the project follows [Semantic Versioning](https://semver.org/).
   without internet gives its place back by itself at the next contact.
 - **Power lines classifier.** Its model now runs in the plugin (LitePT-L at
   20 cm, airborne or drone corridors, six classes, editable output codes,
-  NVIDIA CUDA GPU). A file that fits in memory is classified in one piece.
-  A tiled or streamed run, for files that do not, keeps 145 m of context
-  around each tile and takes about three times as long; on a dense corridor
-  file of 36.6 million points (about 220 points per m²), 0.055 % of the points
-  got another label than in one piece, with wires and poles agreeing at
-  99.99 % or more.
+  NVIDIA CUDA GPU). A file that fits in memory is classified in one piece,
+  which is the reference result. A tiled or streamed run, for files that do
+  not fit, keeps 145 m of context around each tile and takes longer. It can
+  give some points another label than a run in one piece: on a dense
+  corridor test file, 0.055 % of the points with automatic tiles, with
+  wires and poles unchanged. Smaller tiles differ more.
 
 ### Changed
 - The Railway model has no public download address any more: it comes
   through the licence service only.
+- A tile whose own area holds no point (only points of its buffer) is no
+  longer sent to the model: it labels nothing, so the result is the same
+  and the run is shorter on irregular or sparse files.
+- The README, the Processing help and the plugin page say that a run in one
+  piece is the reference result and that tiles can give a small share of
+  the points another label with the LitePT-L models.
 
 ### Fixed
 - **Class from polygons lost the records stored after the points of a LAS
@@ -62,6 +68,20 @@ and the project follows [Semantic Versioning](https://semver.org/).
   context per crop on a GPU with little memory (or after running out of GPU
   memory). They were written only to the log, which is hidden by default.
   Processing shows metres assumed as a warning too.
+- Cancel during the setup of the tools' environment stops the download of
+  Python or uv within about a second (it waited for the download to end),
+  and a tool waiting for another one to finish that setup stops too.
+- A package of the tools' environment removed or damaged after its check is
+  found at the next start of a tool and installed again; a damaged Python
+  of that environment gets the same repair advice as a damaged package.
+- The plugin's icons follow a change of the QGIS theme at once (they kept
+  the colours of the old theme until QGIS restarted).
+- During a run the settings that define it (GPU, output, field, codes,
+  tiling, input units, loading of the result) can no longer be changed, and
+  the status line names the engine of the running task.
+- A file changed while a run reads it is detected more reliably: besides
+  its size and time, the check reads small samples of its content and, where
+  the system gives them, its file number and change time.
 
 ## [1.3.5] - 2026-11-27
 

@@ -16,8 +16,6 @@ import tempfile
 import zipfile
 
 from qgis.core import Qgis, QgsBlockingNetworkRequest, QgsMessageLog
-from qgis.PyQt.QtCore import QUrl
-from qgis.PyQt.QtNetwork import QNetworkRequest
 
 from . import proc
 from .compat import scoped_enum
@@ -137,13 +135,18 @@ def download_uv(progress_callback=None, cancel_check=None):
         if cancel_check and cancel_check():
             return False, "Download cancelled"
 
+        from .python_manager import cancellable_get
+
         request = QgsBlockingNetworkRequest()
-        qurl = QUrl(url)
 
         if progress_callback:
             progress_callback(5, "Connecting to download server...")
 
-        err = request.get(QNetworkRequest(qurl))
+        err = cancellable_get(request, url, cancel_check)
+
+        # Before the error code: an aborted request reports no error.
+        if cancel_check and cancel_check():
+            return False, "Download cancelled"
 
         if err != scoped_enum(QgsBlockingNetworkRequest, "ErrorCode", "NoError"):
             error_msg = request.errorMessage()
@@ -154,9 +157,6 @@ def download_uv(progress_callback=None, cancel_check=None):
                 error_msg = f"Download failed: {error_msg}"
             _log(error_msg, Qgis.MessageLevel.Critical)
             return False, error_msg
-
-        if cancel_check and cancel_check():
-            return False, "Download cancelled"
 
         reply = request.reply()
         content = reply.content()
@@ -181,6 +181,9 @@ def download_uv(progress_callback=None, cancel_check=None):
         if progress_callback:
             progress_callback(60, "Extracting uv...")
 
+        if cancel_check and cancel_check():
+            return False, "Download cancelled"
+
         if os.path.exists(UV_DIR):
             shutil.rmtree(UV_DIR)
         os.makedirs(UV_DIR, exist_ok=True)
@@ -192,12 +195,12 @@ def download_uv(progress_callback=None, cancel_check=None):
                 with zipfile.ZipFile(temp_path, "r") as z:
                     from .python_manager import _safe_extract_zip
 
-                    _safe_extract_zip(z, extract_dir)
+                    _safe_extract_zip(z, extract_dir, cancel_check)
             else:
                 with tarfile.open(temp_path, "r:gz") as tar:
                     from .python_manager import _safe_extract_tar
 
-                    _safe_extract_tar(tar, extract_dir)
+                    _safe_extract_tar(tar, extract_dir, cancel_check)
 
             # Find the uv binary in the extracted contents
             uv_binary_name = "uv.exe" if sys.platform == "win32" else "uv"

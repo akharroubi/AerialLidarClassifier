@@ -161,6 +161,11 @@ class ClassifierDockWidget(QDockWidget):
         self.gpu_info: dict = {"available": False}
         self.task = None
         self._running = False
+        # (model spec, device) of the running task; None when idle. The
+        # status line names it while the run lasts (see _set_running).
+        self._run_engine = None
+        # The selected engine writes its own class codes (Output > Class codes).
+        self._codes_editable = False
         # Text -> copies waiting for their twin (see _on_log_message).
         self._log_twins = {}
         self._run_started = 0.0
@@ -185,6 +190,12 @@ class ClassifierDockWidget(QDockWidget):
         self._select_initial_model()
         self._check_model()
         self.gpu_check.toggled.connect(self._on_gpu_toggled)
+
+        # A theme change while QGIS runs: the classifier's icon in the header
+        # is drawn again in the new ink.
+        from .icons import PaletteWatcher
+        self._ink_watcher = PaletteWatcher(self)
+        self._ink_watcher.ink_changed.connect(self._on_ink_changed)
 
         # Listen for plugin log messages
         self._connect_log()
@@ -244,10 +255,9 @@ class ClassifierDockWidget(QDockWidget):
             self.task = None
             # The dock is only hidden: when it is shown again it must be
             # able to start a new run.
-            self._running = False
-            self.cancel_btn.setEnabled(False)
+            self._set_running(False)
+            self._check_model()
             self.current_file_label.setText("Cancelled when the panel was closed.")
-            self._update_run_button()
 
         self.closed.emit()
         super().closeEvent(event)
@@ -817,7 +827,11 @@ class ClassifierDockWidget(QDockWidget):
             "the end). The log says when that happens.\n\n"
             "Unticked, each file is classified in one piece; a file too large "
             "for the free memory is refused with a message asking to tick "
-            "this option."
+            "this option.\n\n"
+            "A run in one piece is the reference result. With the LitePT-L "
+            "models, tiles can give a small share of the points another "
+            "label (more with small tiles): tick this only for files that "
+            "do not fit in memory."
         )
         self.tile_check.toggled.connect(self._update_tile_controls_enabled)
         lay.addWidget(self.tile_check)
@@ -916,7 +930,7 @@ class ClassifierDockWidget(QDockWidget):
         return label
 
     def _update_tile_controls_enabled(self):
-        on = self.tile_check.isChecked()
+        on = self.tile_check.isChecked() and not self._running
         self.tile_auto_check.setEnabled(on)
         self.tile_buffer_spin.setEnabled(on)
         self.tile_size_spin.setEnabled(
@@ -1143,6 +1157,9 @@ class ClassifierDockWidget(QDockWidget):
         self.classifier_icon_label.setPixmap(classifier_icon(classifier).pixmap(22, 22))
         self.setWindowTitle(classifier.display_name)
 
+    def _on_ink_changed(self, _ink=None):
+        self._show_classifier_header()
+
     def _update_output_codes_button(self, _text=None):
         spec = self._current_spec()
         # A locked classifier edits nothing: its codes keep their saved
@@ -1174,18 +1191,26 @@ class ClassifierDockWidget(QDockWidget):
             self._airborne_field_name = self.field_edit.text().strip() or "classification"
             self.field_edit.setToolTip(self._airborne_field_tooltip)
         self.field_edit.blockSignals(False)
-        self.field_edit.setEnabled(not editable)
+        self._codes_editable = editable
+        self._update_output_codes_enabled()
         self.mms_codes_row.setVisible(editable)
-        self.mms_codes_btn.setEnabled(True)
         if editable:
             selected = output_model_spec(spec, self._output_codes_by_model.get(spec.id))
             self.mms_codes_btn.setToolTip("\n".join(
                 f"{info.name}: {info.asprs_code}" for info in selected.class_mapping.values()
             ))
 
+    def _update_output_codes_enabled(self):
+        """Field name and class codes: frozen during a run; the field is set
+        by the engine when it writes its own codes."""
+        idle = not self._running
+        self.field_edit.setEnabled(idle and not self._codes_editable)
+        self.mms_codes_btn.setEnabled(idle)
+
     def _edit_output_codes(self):
         spec = self._current_spec()
-        if spec is None or not supports_output_codes(spec) or self._current_classifier().locked:
+        if (self._running or spec is None or not supports_output_codes(spec)
+                or self._current_classifier().locked):
             return
         from ..dialogs.class_mapping_dialog import ClassMappingDialog
         dialog = ClassMappingDialog(spec, self._output_codes_by_model.get(spec.id), self)
@@ -1221,10 +1246,15 @@ class ClassifierDockWidget(QDockWidget):
     def _check_model(self):
         classifier = self._current_classifier()
         self._show_lock(classifier)
+        if self._running and self._run_engine is not None:
+            # The status names the engine that runs, not the one the current
+            # settings would choose for the next run.
+            self._show_running_status()
+            return
         device = self._current_device()
         spec = select_engine(classifier, device, self._model_runs_here)
         self._update_output_codes_button()
-        self.import_btn.setEnabled(not classifier.locked)
+        self.import_btn.setEnabled(not classifier.locked and not self._running)
         if classifier.locked:
             # Not part of the free plugin: the lock screen says where access
             # is granted; nothing is downloaded, checked or run.
@@ -1683,6 +1713,44 @@ class ClassifierDockWidget(QDockWidget):
     # Run / cancel
     # ------------------------------------------------------------------
 
+    def _set_running(self, running: bool, engine=None):
+        """Start or end the run state of the panel.
+
+        While a task runs, the controls it was started with (compute device,
+        output folder, suffix, field, class codes, tiling, input units,
+        loading of the result, weights import) are greyed out: a change
+        would apply to the next run only, and the panel would describe a
+        run other than the one in progress. ``engine`` is the (model spec,
+        device) of the task, named by the status line until the run ends.
+        The classifier itself cannot change either (``set_classifier``).
+        """
+        self._running = bool(running)
+        self._run_engine = engine if running else None
+        idle = not self._running
+        for widget in (self.output_widget, self.suffix_edit, self.load_result_check,
+                       self.tile_check, self.units_combo):
+            widget.setEnabled(idle)
+        # Without a usable GPU the box stays greyed out after the run too.
+        self.gpu_check.setEnabled(idle and bool(self.gpu_info.get("available")))
+        self._update_tile_controls_enabled()
+        self._update_output_codes_enabled()
+        self.import_btn.setEnabled(idle and not self._current_classifier().locked)
+        self.cancel_btn.setEnabled(self._running)
+        if self._running:
+            self.run_btn.setEnabled(False)
+
+    def _show_running_status(self):
+        """Status line during a run: the engine and device of the task."""
+        spec, device = self._run_engine
+        where = "CPU" if device == "cpu" else f"GPU ({device.upper()})"
+        self.model_label.setText(
+            f"<span style='color:{_OK};'>●</span> Running · "
+            f"{spec.short_name} engine ({spec.resolution}) on {where}")
+        classes = self._refresh_classifier_tooltips(device)
+        note = self.engine_note if spec is not self._current_classifier().primary else ""
+        self.model_label.setToolTip(
+            (f"{html.escape(note, quote=False)}<hr>" if note else "") + classes)
+
     def _run(self):
         if self._running:
             return
@@ -1693,10 +1761,8 @@ class ClassifierDockWidget(QDockWidget):
             )
             return
 
-        self._running = True
+        self._set_running(True)
         self._run_started = time.monotonic()
-        self.run_btn.setEnabled(False)
-        self.cancel_btn.setEnabled(True)
         self.progress_bar.setValue(0)
         self.progress_bar.show()
         self.current_file_label.setText("Starting classification...")
@@ -1717,8 +1783,7 @@ class ClassifierDockWidget(QDockWidget):
                 classifier.access_message() if classifier.locked else self.model_gate_message,
                 Qgis.MessageLevel.Warning, duration=8,
             )
-            self._running = False
-            self.cancel_btn.setEnabled(False)
+            self._set_running(False)
             self._update_run_button()
             return
         field = self.field_edit.text().strip() or "classification"
@@ -1740,28 +1805,49 @@ class ClassifierDockWidget(QDockWidget):
             self._log(f"{spec.short_name} output codes: {output_codes_json(selected)}")
 
         from ..workers.classifier_task import ClassificationTask
-        self.task = ClassificationTask(
-            self.files.copy(),
-            out_dir,
-            self.suffix_edit.text(),
-            spec.id,
-            device,
-            field,
-            tile_enabled=self.tile_check.isChecked(),
-            tile_auto=self.tile_auto_check.isChecked(),
-            tile_size_m=self.tile_size_spin.value(),
-            tile_buffer_m=self.tile_buffer_spin.value(),
-            units_override=self.units_combo.currentData() or "auto",
-            output_codes=self._output_codes_by_model.get(spec.id),
-            prepare_qgis_view=self.load_result_check.isChecked(),
-        )
+        try:
+            task = ClassificationTask(
+                self.files.copy(),
+                out_dir,
+                self.suffix_edit.text(),
+                spec.id,
+                device,
+                field,
+                tile_enabled=self.tile_check.isChecked(),
+                tile_auto=self.tile_auto_check.isChecked(),
+                tile_size_m=self.tile_size_spin.value(),
+                tile_buffer_m=self.tile_buffer_spin.value(),
+                units_override=self.units_combo.currentData() or "auto",
+                output_codes=self._output_codes_by_model.get(spec.id),
+                prepare_qgis_view=self.load_result_check.isChecked(),
+            )
+        except Exception as exc:
+            # Nothing started: the panel goes back to its idle state.
+            self._run_not_started(str(exc))
+            return
+        self.task = task
         self.task.progressChanged.connect(self._on_progress)
         self.task.taskCompleted.connect(self._on_task_completed)
         self.task.taskTerminated.connect(self._on_task_terminated)
         self._log_twins.clear()
         self.task.log_message.connect(self._on_task_log_message)
 
-        QgsApplication.taskManager().addTask(self.task)
+        self._set_running(True, engine=(spec, device))
+        self._check_model()
+        if not QgsApplication.taskManager().addTask(self.task):
+            self.task = None
+            self._run_not_started("QGIS did not accept the task.")
+
+    def _run_not_started(self, reason: str):
+        """The task could not be created or queued: back to the idle state."""
+        self._log(f"ERROR: the classification could not start: {reason}")
+        self.message_bar.pushMessage(
+            f"The classification could not start: {reason}",
+            Qgis.MessageLevel.Critical, duration=0,
+        )
+        self._set_running(False)
+        self.progress_bar.hide()
+        self._check_model()
 
     def _on_progress(self, p):
         self.progress_bar.setValue(int(p))
@@ -1774,8 +1860,7 @@ class ClassifierDockWidget(QDockWidget):
             )
 
     def _on_task_completed(self):
-        self._running = False
-        self.cancel_btn.setEnabled(False)
+        self._set_running(False)
         # Refresh the model status (the run may have fetched the weights).
         self._check_model()
         self.progress_bar.setValue(100)
@@ -1883,8 +1968,7 @@ class ClassifierDockWidget(QDockWidget):
                             level=Qgis.MessageLevel.Success, duration=8)
 
     def _on_task_terminated(self):
-        self._running = False
-        self.cancel_btn.setEnabled(False)
+        self._set_running(False)
         self._check_model()
         self._push_unit_warnings()
         self._push_run_notices()

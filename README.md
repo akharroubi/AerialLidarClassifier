@@ -735,18 +735,23 @@ warning in Processing), and the choice returns to auto-detect when QGIS starts.
   buffer; only the core of each tile is written. Tile size is automatic (about
   10 M points per tile at the file's average density) or set in metres. The
   file is read into RAM once and the model works on one tile at a time.
-- **Tiles give the labels of an untiled run.** Every tile places the model's
-  crops (LitePT-L) or blocks (SegFormer 3D) on the same grid as an untiled run
-  of the whole file, and the buffer is, by default, the context the model
-  needs: 91.5 m for Airborne LitePT-L, 35 m for Mobile mapping and Railway
-  (less on GPUs under 16 GB, where the crops are smaller), 34 m for SegFormer
-  3D. For SegFormer 3D this gives the untiled labels by construction. For
-  LitePT-L, the default tiles gave identical labels on a street tile, a
-  26 M-point mobile mapping corridor and a DALES airborne tile (real model).
-  LitePT-L places its "fill" crops (for the points its regular crops miss)
-  one after another, so on very dense data cut into many small tiles a few
-  labels near tile edges can differ. A buffer set larger is used as given; a
-  smaller one is raised to the model's need.
+- **A run in one piece is the reference; tiles come close to it.** Every
+  tile places the model's crops (LitePT-L) or blocks (SegFormer 3D) on the
+  same grid as a run of the whole file, and the buffer is, by default, the
+  context the model needs: 91.5 m for Airborne LitePT-L, 35 m for Mobile
+  mapping and Railway, 145 m for Power lines (less on GPUs with less memory,
+  where the crops are smaller), 34 m for SegFormer 3D. For SegFormer 3D this
+  gives the labels of a run in one piece by construction. For LitePT-L it
+  reduces the differences without removing them: LitePT-L adds "fill" crops
+  one after another for the points its regular crops miss, and which points
+  are left depends on the tile, so some labels can differ, mostly near tile
+  edges. With the default tiles the labels were identical on a street tile,
+  a 26 M-point mobile mapping corridor and an airborne tile; on a dense power
+  line corridor test file, 0.055 % of the points differed with automatic
+  tiles (wires and poles unchanged) and 0.14 % with 100 m tiles. Tile only
+  the files that do not fit in memory, and prefer the automatic tile size. A
+  buffer set larger is used as given; a smaller one is raised to the
+  model's need.
 - **Streaming is automatic.** Before each file the plugin reads its header and
   compares the memory an in-memory run needs (the point records, the
   coordinates and one tile) with the memory free at that moment. A file that

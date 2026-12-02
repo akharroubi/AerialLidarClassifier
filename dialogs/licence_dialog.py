@@ -324,9 +324,9 @@ class LicenceDialog(QDialog):
             self.message.setText(removed + " It can be activated again here or on another computer.")
         else:
             # Never said to be free when it is not: the service did not confirm.
+            # The line under the message says how the place is freed.
             self.message.setText(
                 removed + " The licence service could not be reached, so this computer's place "
-                "for the key is not free yet: it is freed by itself at the next contact with the "
-                "service ('Check now' with internet does it at once).")
+                "for the key is not free yet.")
         self._show_state()
         self.changed.emit()

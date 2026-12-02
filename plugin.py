@@ -82,6 +82,9 @@ class AerialLidarClassifierPlugin:
         self._deps_worker = None
         self._deps_available = False
 
+        # Says when a theme change gives the icons another ink (initGui).
+        self._palette_watcher = None
+
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
@@ -163,6 +166,12 @@ class AerialLidarClassifierPlugin:
         )
         self.iface.addPluginToMenu(MENU_LABEL, about_action)
 
+        # A theme change while QGIS runs (light to dark or back): the icons
+        # drawn in the plugin's ink are asked for again in the new ink.
+        from .gui.icons import PaletteWatcher
+        self._palette_watcher = PaletteWatcher()
+        self._palette_watcher.ink_changed.connect(self._refresh_icons)
+
         # The dock must stay usable even if the provider cannot register.
         try:
             self.initProcessing()
@@ -179,6 +188,14 @@ class AerialLidarClassifierPlugin:
         self.provider = provider
 
     def unload(self):
+        if self._palette_watcher is not None:
+            try:
+                self._palette_watcher.ink_changed.disconnect(self._refresh_icons)
+                self._palette_watcher.deleteLater()
+            except Exception:
+                _LOG.debug("Ignored non-fatal error", exc_info=True)
+            self._palette_watcher = None
+
         # Stop any in-flight install worker
         if self._deps_worker and self._deps_worker.isRunning():
             try:
@@ -346,6 +363,36 @@ class AerialLidarClassifierPlugin:
                               f"{tr(self._classifier_tip(classifier))}")
         if self.dock is not None:
             self.dock.refresh_lock()
+
+    def _refresh_icons(self, *_args):
+        """The theme changed the ink: every toolbar and menu button of the
+        plugin, and the header of every tool panel, gets its icon again.
+        The classification panel redraws its own header."""
+        from .gui.icons import classifier_icon, tool_icon
+        for classifier in CLASSIFIERS:
+            action = self.classifier_actions.get(classifier.id)
+            if action is not None:
+                action.setIcon(classifier_icon(classifier))
+        icon_names = {key: icon for key, _title, icon, _algorithm, _tip in TOOLS}
+        for key, action in self.tool_actions.items():
+            action.setIcon(tool_icon(icon_names[key]))
+        for key, dock in self.tool_docks.items():
+            try:
+                self._set_tool_header_icon(dock, tool_icon(icon_names[key]))
+            except RuntimeError:
+                _LOG.debug("The panel of this tool no longer exists", exc_info=True)
+
+    @staticmethod
+    def _set_tool_header_icon(dock, icon) -> bool:
+        """Put ``icon`` in the header of a tool panel (``ToolDock.header_picture``,
+        set by gui/tool_panel.py)."""
+        from qgis.PyQt.QtWidgets import QLabel
+        picture = getattr(dock, "header_picture", None)
+        if not isinstance(picture, QLabel):
+            _LOG.debug("No header picture found in the panel %s", dock.objectName())
+            return False
+        picture.setPixmap(icon.pixmap(picture.size()))
+        return True
 
     def open_licence_dialog(self, classifier_id=None):
         """Enter, check or remove the licence keys of the members' models.

@@ -1,0 +1,422 @@
+"""State of the panels across theme changes and runs.
+
+- Icons follow a theme change made while QGIS runs: toolbar and menu
+  buttons, the header of the classification panel and of the tool panels.
+- During a run the controls the task was started with are greyed out, the
+  status line names the engine of the running task, and everything comes
+  back exactly when the run ends (completed, cancelled, failed, not started).
+
+Run with QGIS's Python (python-qgis-ltr.bat on QGIS 3, python-qgis.bat on
+QGIS 4); no network, GPU, or live settings needed. The task is a stand-in
+that records its arguments: nothing is classified.
+"""
+import os
+import sys
+from pathlib import Path
+
+os.environ['QT_QPA_PLATFORM'] = 'offscreen'
+os.environ.setdefault('ALC_LICENCE_STATE', str(Path(__file__).resolve().parent / '_no_licence' / 'licence.json'))
+from qgis.core import QgsApplication  # noqa: E402
+app = QgsApplication([], True)
+app.initQgis()
+
+import collections  # noqa: E402
+import contextlib  # noqa: E402
+import importlib  # noqa: E402
+import tempfile  # noqa: E402
+import unittest  # noqa: E402
+from unittest.mock import patch  # noqa: E402
+
+from qgis.PyQt.QtCore import QObject, pyqtSignal  # noqa: E402
+from qgis.PyQt.QtGui import QColor, QPalette  # noqa: E402
+from qgis.PyQt.QtWidgets import QMainWindow, QToolBar  # noqa: E402
+from qgis.gui import QgsMapCanvas, QgsMessageBar  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT.parent))
+
+
+def module(name):
+    return importlib.import_module(ROOT.name + '.' + name)
+
+
+icons = module('gui.icons')
+panel_module = module('gui.main_panel')
+plugin_module = module('plugin')
+registry = module('core.registry')
+readiness = module('utils.backend_readiness')
+tasks = module('workers.classifier_task')
+
+LIGHT_INK = icons._INK.lower()
+DARK_INK = icons._INK_ON_DARK.lower()
+
+
+def _set_window_colour(colour):
+    palette = QPalette(app.palette())
+    palette.setColor(QPalette.ColorRole.Window, QColor(colour))
+    app.setPalette(palette)
+    app.processEvents()
+
+
+def _ink_of_pixmap(pixmap):
+    """Most frequent opaque colour of a picture: the ink it is drawn in."""
+    image = pixmap.toImage()
+    counts = collections.Counter()
+    for y in range(image.height()):
+        for x in range(image.width()):
+            colour = QColor(image.pixelColor(x, y))
+            if colour.alpha() >= 250:
+                counts[colour.name()] += 1
+    return counts.most_common(1)[0][0] if counts else None
+
+
+def _ink_of(icon):
+    return _ink_of_pixmap(icon.pixmap(48, 48))
+
+
+class Settings:
+    """Never the user's QGIS settings."""
+    store = {}
+
+    def value(self, key, default=None, **kwargs):
+        return self.store.get(key, default)
+
+    def setValue(self, key, value):  # noqa: N802
+        self.store[key] = value
+
+    def remove(self, key):
+        self.store.pop(key, None)
+
+
+class Interface:
+    def __init__(self):
+        self.window = QMainWindow()
+        self.canvas = QgsMapCanvas()
+        self.bar = QgsMessageBar()
+
+    def mainWindow(self):  # noqa: N802
+        return self.window
+
+    def mapCanvas(self):  # noqa: N802
+        return self.canvas
+
+    def messageBar(self):  # noqa: N802
+        return self.bar
+
+    def browserModel(self):  # noqa: N802
+        return None
+
+    def addToolBar(self, name):  # noqa: N802
+        toolbar = QToolBar(name, self.window)
+        self.window.addToolBar(toolbar)
+        return toolbar
+
+    def addPluginToMenu(self, *_args):  # noqa: N802
+        pass
+
+    def removePluginMenu(self, *_args):  # noqa: N802
+        pass
+
+    def addDockWidget(self, area, dock):  # noqa: N802
+        self.window.addDockWidget(area, dock)
+
+    def removeDockWidget(self, dock):  # noqa: N802
+        self.window.removeDockWidget(dock)
+
+
+class FakeTask(QObject):
+    """Records the arguments of ClassificationTask; runs nothing."""
+    progressChanged = pyqtSignal(float)
+    taskCompleted = pyqtSignal()
+    taskTerminated = pyqtSignal()
+    log_message = pyqtSignal(str)
+    made = []
+
+    def __init__(self, *args, **kwargs):
+        super().__init__()
+        self.args, self.kwargs = args, kwargs
+        self.model_id, self.device = args[3], args[4]
+        self.output_files = []
+        self.error_message = ''
+        self.notices = []
+        self.unit_warnings = []
+        self.status_text = ''
+        self.current_file_name = ''
+        self._cancelled = False
+        FakeTask.made.append(self)
+
+    def cancel(self):
+        self._cancelled = True
+
+    def isCanceled(self):  # noqa: N802
+        return self._cancelled
+
+
+class FakeManager:
+    def addTask(self, task):  # noqa: N802
+        return 1
+
+
+class IconsFollowTheTheme(unittest.TestCase):
+    """R2-005: icons already handed out are drawn again in the new ink."""
+
+    def setUp(self):
+        _set_window_colour('#f0f0f0')
+        self.assertEqual(icons.ink().lower(), LIGHT_INK)
+
+    def tearDown(self):
+        _set_window_colour('#f0f0f0')
+
+    def test_plugin_buttons_and_panel_headers_follow_a_live_palette_change(self):
+        iface = Interface()
+        plugin = plugin_module.AerialLidarClassifierPlugin(iface)
+        stack = contextlib.ExitStack()
+        stack.enter_context(patch.object(panel_module, 'QgsSettings', Settings))
+        stack.enter_context(patch.object(panel_module, 'get_gpu_info', return_value={'available': False}))
+        stack.enter_context(patch.object(panel_module.ModelManager, 'is_model_available', return_value=True))
+        with stack:
+            plugin.initGui()
+            try:
+                plugin._deps_available = True
+                plugin.open_classifier('airborne')
+                tool_dock = plugin._create_tool_dock('footprints')
+                actions = list(plugin.classifier_actions.values()) + list(plugin.tool_actions.values())
+                self.assertEqual(len(actions), len(registry.CLASSIFIERS) + len(plugin_module.TOOLS))
+
+                # The header picture of the tool panel: the 22 px label next
+                # to the title (other labels of the panel may show pictures).
+                header = [label for label in tool_dock.widget().findChildren(panel_module.QLabel)
+                          if label.width() == 22 and label.height() == 22
+                          and label.pixmap() is not None and not label.pixmap().isNull()]
+                self.assertEqual(len(header), 1)
+
+                def inks():
+                    return ([_ink_of(action.icon()) for action in actions]
+                            + [_ink_of_pixmap(plugin.dock.classifier_icon_label.pixmap()),
+                               _ink_of_pixmap(header[0].pixmap())])
+
+                self.assertEqual(set(inks()), {LIGHT_INK})
+                _set_window_colour('#202020')
+                self.assertEqual(icons.ink().lower(), DARK_INK)
+                self.assertEqual(set(inks()), {DARK_INK})
+                # The hidden panel follows too, and the way back to light.
+                plugin.dock.hide()
+                _set_window_colour('#f0f0f0')
+                self.assertEqual(set(inks()), {LIGHT_INK})
+                # The padlock of a locked classifier is kept.
+                locked = [c for c in registry.CLASSIFIERS if c.locked]
+                for classifier in locked:
+                    icon = plugin.classifier_actions[classifier.id].icon()
+                    self.assertEqual(icon.cacheKey(), icons.classifier_icon(classifier).cacheKey())
+            finally:
+                plugin.unload()
+        self.assertIsNone(plugin._palette_watcher)
+
+    def test_the_watcher_speaks_only_when_the_ink_changes(self):
+        watcher = icons.PaletteWatcher()
+        heard = []
+        watcher.ink_changed.connect(heard.append)
+        _set_window_colour('#eeeeee')          # another light colour: same ink
+        self.assertEqual(heard, [])
+        _set_window_colour('#101010')
+        self.assertEqual([ink.lower() for ink in heard], [DARK_INK])
+        self.assertFalse(watcher.isVisible())
+        watcher.deleteLater()
+
+
+class RunState(unittest.TestCase):
+    """R2-006: the run's controls are frozen and the status names its engine."""
+
+    def setUp(self):
+        FakeTask.made.clear()
+        Settings.store = {}
+        self.folder = tempfile.TemporaryDirectory()
+        self.stack = contextlib.ExitStack()
+        readiness.litept_dependency_status.cache_clear()
+        self.stack.enter_context(patch.object(panel_module, 'QgsSettings', Settings))
+        self.stack.enter_context(patch.object(readiness, 'litept_dependency_status', return_value=(True, '')))
+        self.stack.enter_context(patch.object(panel_module.ModelManager, 'is_model_available', return_value=True))
+        self.stack.enter_context(patch.object(tasks, 'ClassificationTask', FakeTask))
+        self.stack.enter_context(patch.object(panel_module.QgsApplication, 'taskManager',
+                                              return_value=FakeManager()))
+        self.iface = Interface()
+
+    def tearDown(self):
+        self.stack.close()
+        readiness.litept_dependency_status.cache_clear()
+        self.folder.cleanup()
+
+    def panel(self, gpu=True, classifier='airborne', tiles=False):
+        info = ({'available': True, 'backend': 'cuda', 'mem': 24.0, 'name': 'NVIDIA Test GPU'}
+                if gpu else {'available': False, 'reason': 'no_gpu'})
+        with patch.object(panel_module, 'get_gpu_info', return_value=info):
+            panel = panel_module.ClassifierDockWidget(self.iface, self.iface.window)
+        self.addCleanup(self._close, panel)
+        self.assertTrue(panel.set_classifier(classifier))
+        if gpu:
+            panel.gpu_check.setChecked(True)
+        panel.tile_check.setChecked(tiles)
+        panel.files = [Path(self.folder.name) / 'tile.las']
+        panel.output_widget.setFilePath(self.folder.name)
+        panel._update_run_button()
+        return panel
+
+    @staticmethod
+    def _close(panel):
+        panel.task = None
+        panel._running = False
+        panel.close()
+        panel.deleteLater()
+
+    @staticmethod
+    def run_controls(panel):
+        return {
+            'gpu': panel.gpu_check, 'folder': panel.output_widget, 'suffix': panel.suffix_edit,
+            'field': panel.field_edit, 'codes': panel.mms_codes_btn, 'tiles': panel.tile_check,
+            'tile_auto': panel.tile_auto_check, 'tile_size': panel.tile_size_spin,
+            'tile_buffer': panel.tile_buffer_spin, 'units': panel.units_combo,
+            'load_result': panel.load_result_check, 'import': panel.import_btn,
+        }
+
+    def enabled(self, panel):
+        return {name: widget.isEnabled() for name, widget in self.run_controls(panel).items()}
+
+    def start(self, panel):
+        before = self.enabled(panel)
+        self.assertTrue(panel.run_btn.isEnabled(), panel.current_file_label.text())
+        panel._run()
+        self.assertTrue(panel._running)
+        task = FakeTask.made[-1]
+        self.assertIs(panel.task, task)
+        during = self.enabled(panel)
+        self.assertFalse(any(during.values()), during)
+        self.assertFalse(panel.run_btn.isEnabled())
+        self.assertTrue(panel.cancel_btn.isEnabled())
+        return task, before
+
+    def assert_idle_again(self, panel, before):
+        self.assertFalse(panel._running)
+        self.assertEqual(self.enabled(panel), before)
+        self.assertFalse(panel.cancel_btn.isEnabled())
+        self.assertNotIn('Running', panel.model_label.text())
+
+    def test_status_names_the_running_engine_when_the_gpu_box_changes(self):
+        panel = self.panel()
+        task, before = self.start(panel)
+        self.assertEqual((task.model_id, task.device), (registry.LITEPT_L_DALES.id, 'cuda'))
+        self.assertIn(registry.LITEPT_L_DALES.short_name, panel.model_label.text())
+        self.assertIn('CUDA', panel.model_label.text())
+        # The box is greyed out; a change made anyway (a script) is not shown
+        # as the engine of the run in progress.
+        panel.gpu_check.setChecked(False)
+        self.assertIn(registry.LITEPT_L_DALES.short_name, panel.model_label.text())
+        self.assertNotIn(registry.SEGFORMER3D_URBANFILTERING.short_name, panel.model_label.text())
+        panel.gpu_check.setChecked(True)
+        task.taskCompleted.emit()
+        self.assert_idle_again(panel, before)
+        self.assertEqual(before['gpu'], True)
+
+    def test_run_then_cancel(self):
+        panel = self.panel(tiles=True)
+        task, before = self.start(panel)
+        panel._cancel()
+        self.assertTrue(task.isCanceled())
+        self.assertTrue(panel._running)                # until the task says it ended
+        self.assertFalse(any(self.enabled(panel).values()))
+        task.taskTerminated.emit()
+        self.assert_idle_again(panel, before)
+        self.assertTrue(before['tile_auto'] and not before['tile_size'])  # auto-size on
+        self.assertIn('Cancelled', panel.current_file_label.text())
+
+    def test_run_then_fail(self):
+        panel = self.panel()
+        task, before = self.start(panel)
+        task.error_message = 'CUDA out of memory'
+        task.taskTerminated.emit()
+        self.assert_idle_again(panel, before)
+        self.assertIn('Error', panel.current_file_label.text())
+        self.assertTrue(panel.log_btn.isChecked())
+
+    def test_two_runs_in_a_row(self):
+        panel = self.panel(gpu=False)
+        first, before = self.start(panel)
+        self.assertEqual(first.device, 'cpu')
+        self.assertIn(registry.SEGFORMER3D_URBANFILTERING.short_name, panel.model_label.text())
+        self.assertIn('CPU', panel.model_label.text())
+        first.taskCompleted.emit()
+        self.assert_idle_again(panel, before)
+        self.assertFalse(before['gpu'])                # no GPU: stays greyed out
+        self.assertFalse(before['tile_auto'] or before['tile_size'] or before['tile_buffer'])
+        second, again = self.start(panel)
+        self.assertIsNot(first, second)
+        self.assertEqual(again, before)
+        # A late signal of the first run changes nothing.
+        first.taskCompleted.disconnect()
+        second.taskTerminated.emit()
+        self.assert_idle_again(panel, before)
+
+    def test_task_that_cannot_start_gives_the_panel_back(self):
+        panel = self.panel()
+        before = self.enabled(panel)
+
+        def refuse(*args, **kwargs):
+            raise ValueError('refused for the test')
+        with patch.object(tasks, 'ClassificationTask', refuse):
+            panel._run()
+        self.assert_idle_again(panel, before)
+        self.assertTrue(panel.run_btn.isEnabled())
+        self.assertIsNone(panel.task)
+
+    def test_engine_with_its_own_codes_keeps_the_field_fixed(self):
+        mls = registry.get_classifier('mobile_mapping')
+        if mls.locked:
+            self.skipTest('Mobile mapping is locked in this version')
+        panel = self.panel(classifier='mobile_mapping')
+        self.assertFalse(panel.field_edit.isEnabled())     # 'classification' only
+        task, before = self.start(panel)
+        self.assertFalse(before['field'])
+        self.assertTrue(before['codes'])
+        task.taskCompleted.emit()
+        self.assert_idle_again(panel, before)
+        self.assertEqual(panel.field_edit.text(), 'classification')
+
+    def test_lock_screen_while_idle_and_during_a_run(self):
+        locked = [c for c in registry.CLASSIFIERS if c.locked]
+        if not locked:
+            self.skipTest('no locked classifier in this version')
+        panel = self.panel()
+        before = self.enabled(panel)
+        # Idle: the lock screen greys out everything under it, and the
+        # controls come back as they were with a free classifier.
+        self.assertTrue(panel.set_classifier(locked[0].id))
+        self.assertFalse(panel.gpu_check.isEnabled())
+        self.assertFalse(panel.run_btn.isEnabled())
+        self.assertTrue(panel.set_classifier('airborne'))
+        self.assertEqual(self.enabled(panel), before)
+        # During a run: the classifier cannot change, the controls stay frozen.
+        task, before = self.start(panel)
+        self.assertFalse(panel.set_classifier(locked[0].id))
+        self.assertEqual(panel.classifier_id, 'airborne')
+        self.assertFalse(any(self.enabled(panel).values()))
+        task.taskCompleted.emit()
+        self.assert_idle_again(panel, before)
+        self.assertTrue(panel.set_classifier(locked[0].id))
+        self.assertTrue(panel.set_classifier('airborne'))
+        self.assertEqual(self.enabled(panel), before)
+
+    def test_closing_the_panel_during_a_run_gives_the_controls_back(self):
+        panel = self.panel()
+        task, before = self.start(panel)
+        panel.close()
+        self.assertTrue(task.isCanceled())
+        self.assert_idle_again(panel, before)
+        self.assertIn('closed', panel.current_file_label.text())
+
+
+if __name__ == '__main__':
+    suite = unittest.TestSuite()
+    for case in (IconsFollowTheTheme, RunState):
+        suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(case))
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    app.exitQgis()
+    sys.exit(0 if result.wasSuccessful() else 1)
