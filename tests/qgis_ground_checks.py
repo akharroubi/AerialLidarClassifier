@@ -337,6 +337,66 @@ class GroundChecks(unittest.TestCase):
             self.assertTrue(all(backend.predicted_with_ground))
             self.assertFalse(any(backend.alive_in_predict))
 
+    # ---- a cloud narrower than one ground cell ----------------------------
+    def test_10_strip_narrower_than_one_cell_runs_in_every_mode(self):
+        """200 points on a flat strip 99 m by 0.4 m: a ground raster of one
+        row. The plan accepts it; the real ground must be computed in one
+        piece, in tiles and streamed (1.3.5 stopped on numpy's gradient)."""
+        class RealGround(GroundStub):
+            def __init__(self):
+                super().__init__(real_ground=True)
+                self.shapes = []
+                self.heights = []
+
+            def prepare_ground(self, xyz):
+                self.calls.append('prepare')
+                origin = np.floor(xyz.min(axis=0))
+                model = ground.smrf((xyz - origin).astype(np.float32))[2]
+                self.set_ground(model, origin)
+
+            def ground_builder(self, lows, highs):
+                self.calls.append('builder')
+                return ground.GroundBuilder(lows, highs, cell=1.0)
+
+            def set_ground(self, model, origin):
+                self.calls.append('set')
+                self.ground = (model, np.asarray(origin, dtype=np.float64))
+                self.shapes.append(model.dem.shape)
+
+            def predict(self, xyz, progress=None, cancel=None):
+                if self.ground is None:          # one piece: the ground of the call
+                    origin = np.floor(xyz.min(axis=0))
+                    local = (xyz - origin).astype(np.float32)
+                    model = ground.smrf(local)[2]
+                    self.shapes.append(model.dem.shape)
+                else:
+                    model, origin = self.ground
+                    local = (xyz - origin).astype(np.float32)
+                self.heights.append(model.hag(local))
+                return base.predictions(xyz, progress, cancel)
+
+        x, y = np.meshgrid(np.arange(100) + .1, [.1, .5])
+        xyz = np.column_stack([500000 + x.ravel(), 5600000 + y.ravel(), np.full(x.size, 10.)])
+        cells = memory.ground_raster_cells(*xyz.min(axis=0)[:2], *xyz.max(axis=0)[:2])
+        self.assertEqual(cells, 100)
+        for tiled, streamed in ((False, False), (True, False), (True, True)):
+            with self.subTest(tiled=tiled, streamed=streamed), \
+                    tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
+                folder = Path(folder)
+                source = folder / 'strip.las'
+                write_cloud(source, xyz)
+                backend = RealGround()
+                result = self.processing_run(stack, backend, source, folder, tiled, streamed)
+                written = laspy.read(result['OUTPUT_FILE'])
+                self.assertEqual(len(written.points), 200)
+                self.assertTrue(backend.shapes and all(shape == (1, 100) for shape in backend.shapes),
+                                backend.shapes)
+                heights = np.concatenate(backend.heights)
+                print(f'    tiled={tiled} streamed={streamed}: ground raster {backend.shapes[0]}, '
+                      f'{len(backend.heights)} prediction(s), heights within '
+                      f'{float(np.abs(heights).max()):.2e} m of the ground')
+                self.assertLess(float(np.abs(heights).max()), 1e-4)
+
     # ---- help names Power lines (#13, #40) --------------------------------
     def test_08_processing_help_names_power_lines(self):
         for algorithm in (processing.ClassifyLidarAlgorithm(), processing.ClassifyPointCloudAlgorithm()):

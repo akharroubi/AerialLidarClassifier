@@ -45,29 +45,38 @@ def _layers(p):
     return {str(r[0]) for r in pyogrio.list_layers(p)}
 
 
-def audit_delivery(name: str, bundles: list, clouds: list, scheme: str, min_cells: int = 10, min_pts: int = 30):
+def audit_delivery(name: str, bundles: list, clouds: list, scheme: str, min_cells: int = 10, min_pts: int = 30,
+                   xy_to_metre: float = 1.0):
     """bundles: GeoPackages of the delivery (one mosaic, or its tiles). clouds: (path, bounds or
     None); with bounds only the points in the half-open box count (every point counted once).
-    min_pts: returns a patch must hold. Returns (statistics, patch records)."""
+    min_pts: returns a patch must hold. xy_to_metre: the length in metres of the unit of the
+    CRS of the delivery (and of the clouds and the bounds): the cells are 1 m, so everything is
+    brought to metres. Returns (statistics, patch records); the records are in metres."""
     from footprints.config import CLASS_SCHEMES
-    from footprints.io_las import read_las
+    from footprints.io_las import read_las, EmptySelection
     from footprints.pipeline import coverage_gaps, _cell_keys
+    from _bundle import scaled
     cls = list(CLASS_SCHEMES[scheme]["building"])
+    f = float(xy_to_metre)
     roofs, rej, keys = [], [], []
     for b in bundles:
-        roofs += [dict(geom_roof=g) for g in gpd.read_file(b, layer="roof_outline").geometry
+        roofs += [dict(geom_roof=g) for g in scaled(gpd.read_file(b, layer="roof_outline"), f).geometry
                   if g is not None and not g.is_empty]
         if "rejected_groups" in _layers(b):
             # the record's own outline (a box in outputs before v13), not its bounding box
             rej += [dict(bounds=list(g.bounds), wkt=g.wkt)
-                    for g in gpd.read_file(b, layer="rejected_groups").geometry if g is not None and not g.is_empty]
+                    for g in scaled(gpd.read_file(b, layer="rejected_groups"), f).geometry
+                    if g is not None and not g.is_empty]
     for path, bounds in clouds:
         try:
-            pc = read_las(path, classes=cls)
-        except ValueError:                                # a file without any building return
-            continue
+            # only x and y are used here: Z is read as it is stored
+            pc = read_las(path, classes=cls, z_to_metre=1.0, xy_to_metre=f)
+        except EmptySelection:                            # a file without any building return; a file
+            continue                                      # that is damaged or incomplete stops the audit
         x, y = pc.x, pc.y
         if bounds is not None:
+            if f != 1.0:
+                bounds = [v * f for v in bounds]
             m_ = (x >= bounds[0]) & (x < bounds[2]) & (y >= bounds[1]) & (y < bounds[3])
             x, y = x[m_], y[m_]
         keys.append(_cell_keys(x, y))
@@ -117,12 +126,20 @@ def write_audited(bundle: Path, out: Path, recs: list, crs) -> int:
 
 
 def main_bundle(a):
-    from _bundle import check_bundle_crs
+    from _bundle import check_bundle_crs, metre_factor, scaled
     crs = check_bundle_crs(a.bundle)
+    unit = metre_factor(crs)
     # clouds: (path, core or None); with a core only the points inside it count (a tile set)
     clouds = getattr(a, "clouds", None) or [(p, None) for p in a.points]
     st, recs = audit_delivery(Path(a.bundle).stem, [Path(a.bundle)], clouds, a.scheme,
-                              a.min_cells or 10, a.min_pts or 30)
+                              a.min_cells or 10, a.min_pts or 30, xy_to_metre=unit)
+    if unit != 1.0:
+        # the patches go into the delivery: their outlines in the unit of its CRS (their
+        # area stays the number of 1 m cells)
+        for q in recs:
+            q["bounds"] = [float(v) / unit for v in q["bounds"]]
+            if q.get("wkt"):
+                q["wkt"] = shapely.to_wkt(scaled(shapely.from_wkt(q["wkt"]), 1.0 / unit), rounding_precision=-1)
     print(json.dumps(st, indent=1))
     out = Path(a.out) if a.out else Path(a.bundle).with_name(Path(a.bundle).stem + "_coverage_patches.gpkg")
     if out.resolve() == Path(a.bundle).resolve():

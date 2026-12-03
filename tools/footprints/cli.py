@@ -58,9 +58,12 @@ def resolve_crs(inputs, epsg: int | None, bounds, override: bool = False) -> tup
       * input files in different CRSs;
       * --epsg different from the CRS in the headers (unless --crs-override: the headers are
         declared wrong);
-      * a CRS that is not projected in metres (every distance parameter is in metres);
+      * a CRS that is not projected, or whose unit is not a known length (the engine works in
+        metres: coordinates in feet are converted when they are read, and the output goes back
+        to the unit of the CRS; degrees cannot be converted);
       * coordinates outside the area the CRS is defined for (unless --crs-override).
-    Returns (WKT of the horizontal CRS, a record for the run JSON)."""
+    Returns (WKT of the horizontal CRS, a record for the run JSON); the record holds the unit
+    of X and Y and its length in metres (xy_unit, xy_to_metre)."""
     from pyproj import CRS, Transformer
     from .io_las import las_crs
     heads = []
@@ -92,10 +95,13 @@ def resolve_crs(inputs, epsg: int | None, bounds, override: bool = False) -> tup
         rec["source"] = "file header"
     else:
         raise InputError("the input has no CRS in its header: give --epsg (the CRS the coordinates are in).")
-    unit = target.axis_info[0].unit_name.lower() if target.axis_info else ""
-    if not target.is_projected or unit not in ("metre", "meter"):
-        raise InputError(f"{target.name} is not a projected CRS in metres (unit: {unit or 'unknown'}). The tool "
-                         "works in metres: reproject the point cloud to a projected metric CRS.")
+    from .io_las import horizontal_unit
+    unit, factor = horizontal_unit(target)
+    if factor is None:
+        raise InputError(f"{target.name} is not a projected CRS in metres or in feet (unit: {unit or 'unknown'}). "
+                         "The tool measures in metres and converts lengths only: reproject the point cloud to "
+                         "a projected CRS.")
+    rec["xy_unit"], rec["xy_to_metre"] = unit, factor
     aou = target.area_of_use
     if aou is not None and bounds is not None and not override:
         cx, cy = 0.5 * (bounds[0] + bounds[2]), 0.5 * (bounds[1] + bounds[3])
@@ -111,6 +117,229 @@ def resolve_crs(inputs, epsg: int | None, bounds, override: bool = False) -> tup
     rec["output"] = target.to_string()
     rec["z_note"] = "heights are in the vertical datum of the input; it is not transformed or verified"
     return target.to_wkt(), rec
+
+
+Z_DATUM_NOTE = "in the vertical datum of the input, which is not transformed or verified"
+
+
+def given_vertical(epsg: int | None):
+    """The vertical CRS of --epsg when it is a compound CRS; no declaration otherwise."""
+    from .io_las import Vertical, crs_vertical, LasFileError
+    if not epsg:
+        return Vertical()
+    from pyproj import CRS
+    try:
+        return crs_vertical(CRS.from_epsg(epsg), f"--epsg {epsg}", "CRS given (--epsg)")
+    except LasFileError as ex:
+        raise InputError(str(ex)) from None
+
+
+def file_vertical(path, given, override: bool = False):
+    """The unit of Z one file is read with (io_las.Vertical).
+
+    The header of the file decides: its vertical CRS, the third axis of its CRS, or its GeoTIFF
+    vertical keys. A header that declares none leaves it to --epsg (a compound CRS), else Z is
+    in the unit of X and Y (resolve_vertical). With --crs-override the header is declared wrong
+    and not used.
+    Refused (InputError): a unit that is declared but cannot be determined, and a header that
+    contradicts --epsg."""
+    from .io_las import las_vertical, LasFileError
+    if override:
+        return given
+    try:
+        head = las_vertical(path)
+    except LasFileError as ex:
+        raise InputError(str(ex)) from None
+    if not head.declared:
+        return given
+    if given.declared and not head.same(given):
+        raise InputError(f"--epsg gives the heights as {given.label()}, but the header of {Path(path).name} "
+                         f"says {head.label()}. Pass --crs-override if the file header is wrong.")
+    return head
+
+
+class Heights:
+    """The unit of Z of every input file, as resolve_vertical found it. `first`: the
+    io_las.Vertical of the first file (the only one, for one file); `of`: the Vertical of every
+    file by its path. A file that declares no unit for Z carries the unit of X and Y."""
+
+    def __init__(self, found: list):
+        self.found = list(found)
+        self.first = self.found[0][1]
+        self.of = {_file_key(f): v for f, v in self.found}
+
+    def factor(self, path) -> float:
+        """The length in metres of one unit of Z of this file."""
+        return self.of[_file_key(path)].to_metre
+
+
+def _file_key(path) -> str:
+    import os
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
+DATUM_ADVICE = ("Heights cannot be brought from one vertical datum to another here: give files with one vertical "
+                "datum (convert the others first). When the vertical CRS written in a file is wrong, declare the "
+                "CRS of the files wrong and give the right one (--crs-override with --epsg; in QGIS: 'The CRS in "
+                "the file is wrong' with the CRS).")
+
+
+def resolve_vertical(inputs, epsg: int | None, override: bool = False, what: str = "the input files",
+                     xy: tuple[str, float] = ("metre", 1.0)):
+    """The unit of Z of the input files, checked: (Heights, a record for the run JSON).
+
+    Every height the tool computes and writes is in metres (heights above ground, the minimum
+    height of a building, the Z_* elevations), so the Z of each file is converted to metres
+    when it is read, with the unit that file declares. Files of one survey may differ in that
+    unit (heights in metres in one file, in feet in another): each is read with its own.
+
+      * Files whose vertical CRSs name different vertical datums are refused with their names:
+        nothing here brings heights from one datum to another. The datums are compared, not the
+        CRSs: two vertical CRSs on one datum that differ in their unit go together.
+      * A file that declares no unit for Z has Z in the unit of its X and Y (`xy`: that unit and
+        its length in metres, from resolve_crs). When other files do name a vertical CRS, the
+        files without one are taken to be on the same datum, and the record carries a warning
+        that names them (`without_vertical_crs`, `warning`).
+      * A unit that is declared but cannot be determined is refused (file_vertical)."""
+    from .io_las import las_vertical, LasFileError, Vertical
+    noun = "tiles" if "tile" in what.lower() else "files"
+    given = given_vertical(epsg)
+    found = []
+    for f in inputs:
+        v = file_vertical(f, given, override)
+        if not v.declared:
+            v = Vertical(False, xy[0], float(xy[1]), None, None,
+                         "no unit for Z in the header: the unit of X and Y is used")
+        found.append((f, v))
+    # one vertical datum for the files that name one
+    groups: list[tuple[object, list[str]]] = []
+    for f, v in found:
+        if v.datum is None:
+            continue
+        for v0, names in groups:
+            if v0.same_datum(v):
+                names.append(Path(f).name)
+                break
+        else:
+            groups.append((v, [Path(f).name]))
+    if len(groups) > 1:
+        raise InputError(f"{what} do not have the same vertical datum: "
+                         + "; ".join(f"{v.datum_label()}: {', '.join(names)}" for v, names in groups)
+                         + f". {DATUM_ADVICE}")
+    heights = Heights(found)
+    used = heights.first
+    units: list[tuple[object, list[str]]] = []          # the files by unit of Z, in the order given
+    for f, v in found:
+        for v0, names in units:
+            if abs(v0.to_metre - v.to_metre) <= 1e-12 * max(v0.to_metre, v.to_metre):
+                names.append(Path(f).name)
+                break
+        else:
+            units.append((v, [Path(f).name]))
+    mixed = len(units) > 1
+    rec = dict(used.record(), converted=any(not v.metric for _f, v in found), mixed_units=mixed)
+    rec["files"] = [dict(file=Path(f).name, **v.record()) for f, v in found]
+    if groups:
+        rec["vertical_datum"], rec["vertical_datum_epsg"] = groups[0][0].datum, groups[0][0].datum_code
+    ignored = None
+    if override:
+        rec["source"] = (f"{used.source}; the file header is overridden" if used.declared
+                         else "the file header is overridden (--crs-override) and --epsg has no vertical CRS: "
+                              "the unit of X and Y is used")
+        for f in inputs:
+            try:
+                head = las_vertical(f)
+            except LasFileError:
+                ignored = f"{Path(f).name}: a vertical CRS whose unit cannot be determined"
+                break
+            if head.declared and not head.same(used):
+                ignored = f"{Path(f).name}: {head.label()}"
+                break
+
+    def said(v) -> str:
+        return (f"{v.unit}, 1 {v.unit} = {v.to_metre!r} m" if not v.metric else "metre") + (
+            f", {v.name}" if v.name else "")
+
+    if mixed:
+        rec["unit"], rec["to_metre"] = None, None
+        note = (f"the {noun} do not have their heights in one unit: "
+                + "; ".join(f"{', '.join(names)}: {said(v)}" for v, names in units)
+                + f". The Z of each of the {noun} was converted to metres with its own unit. Every height and Z "
+                  "value of the output is in metres, " + Z_DATUM_NOTE)
+    elif not used.declared and used.metric:
+        note = "the input declares no unit for Z: Z is taken to be in metres. Heights are " + Z_DATUM_NOTE
+    elif not used.declared:
+        note = (f"the input declares no unit for Z: Z is taken to be in the unit of X and Y, {used.unit}, and "
+                f"was converted to metres (1 {used.unit} = {used.to_metre!r} m). Every height and Z value of "
+                "the output is in metres, " + Z_DATUM_NOTE)
+    elif used.metric:
+        note = f"Z of the input is in metres ({used.label()}; {used.source}). Heights are " + Z_DATUM_NOTE
+    else:
+        note = (f"Z of the input is in {used.unit} ({used.label()}; {used.source}): it was converted to metres "
+                f"(1 {used.unit} = {used.to_metre!r} m). Every height and Z value of the output is in metres, "
+                + Z_DATUM_NOTE)
+    rec["summary"] = "; ".join(f"{', '.join(names)}: {said(v)}" for v, names in units)
+    without = [Path(f).name for f, v in found if v.datum is None]
+    if groups and without:
+        # a vertical CRS in some files only
+        plain = [Path(f).name for f, v in found if v.datum is None and not v.declared]
+        unit_only = [f"{Path(f).name} ({v.unit})" for f, v in found if v.datum is None and v.declared]
+        how = []
+        if plain:
+            how.append(f"The Z of {', '.join(plain)} is read in the unit of X and Y, {xy[0]}.")
+        if unit_only:
+            how.append(f"The Z of {', '.join(unit_only)} is read in the unit its header gives.")
+        rec["without_vertical_crs"] = without
+        rec["warning"] = (
+            f"These {noun} name no vertical CRS: {', '.join(without)}. {' '.join(how)} Their heights are "
+            f"taken to be on the vertical datum of the other {noun}, {groups[0][0].datum_label()}. Check "
+            "that this is so: heights are not brought from one vertical datum to another.")
+        note += ". " + rec["warning"]
+    if ignored:
+        rec["header_not_used"] = ignored
+        note += (f". The CRS in the file header is declared wrong (--crs-override), so its vertical CRS is "
+                 f"not used ({ignored})")
+    rec["note"] = note
+    return heights, rec
+
+
+def units_record(xy_unit: str, xy: float, z_rec: dict) -> dict:
+    """What the run record says about units: those of the input, the factors, those of the output."""
+    metric = xy == 1.0
+    note = ("X and Y of the input are in metres." if metric else
+            f"X and Y of the input are in {xy_unit} (1 {xy_unit} = {xy!r} m): they were converted to metres for "
+            f"the extraction, and the geometry of every layer written is in {xy_unit}, the unit of its CRS.")
+    return dict(
+        xy_unit=xy_unit, xy_to_metre=xy,
+        z_unit=z_rec.get("unit") or ("one per file: see z_unit.files" if z_rec.get("mixed_units") else xy_unit),
+        z_to_metre=z_rec.get("to_metre"),
+        geometry_of_the_layers=f"in the CRS of the input ({xy_unit})",
+        attributes=("areas in square metres, lengths and heights in metres, Z_* elevations in metres above "
+                    "the vertical datum of the input, whatever the unit of the input"),
+        coordinates_in_this_record=("in the CRS of the input" if metric else
+                                    f"core, window and seam coordinates in metres (input coordinates times "
+                                    f"{xy!r}); rejected_groups in the CRS of the input ({xy_unit})"),
+        note=note)
+
+
+def to_file_units(res, xy: float) -> None:
+    """Bring the geometry of a result from metres back to the unit of the CRS of the input
+    (coordinates divided by `xy`, the length of that unit in metres): the roof and the wall of
+    every building, and the outline and the box of every rejection record. The attributes are
+    not touched: they are defined in metres and square metres."""
+    import shapely
+    k = 1.0 / xy
+
+    def back(g):
+        return None if g is None else shapely.transform(g, lambda c: c * k)
+
+    for b in res.buildings:
+        b["geom_roof"], b["geom_wall"] = back(b["geom_roof"]), back(b["geom_wall"])
+    for r in res.meta.get("rejected_groups") or []:
+        if r.get("bounds"):
+            r["bounds"] = [float(v) * k for v in r["bounds"]]
+        if r.get("wkt"):
+            r["wkt"] = shapely.to_wkt(back(shapely.from_wkt(r["wkt"])), rounding_precision=-1)
 
 
 def _same_file(a, b) -> bool:
@@ -134,13 +363,42 @@ class SetReader:
     after the first read, so the tile and its neighbours are decompressed once and not for every
     window; a box that leaves `keep` is read from the file. Both give the same points."""
 
-    def __init__(self, index: dict, keep, crs_wkt):
-        self.tiles = index["tiles"]
+    def __init__(self, index: dict, keep, crs_wkt, vertical=None, given=None, override: bool = False,
+                 xy_to_metre: float = 1.0):
+        """keep and every box asked for are in metres. xy_to_metre: the length of the unit of X
+        and Y of the tiles (and of the rectangles of the index) in metres.
+        vertical: the vertical declaration of the tile extracted (io_las.Vertical); every tile is
+        read with its own unit of Z and must not be on another vertical datum. None: each tile is
+        read with the unit its own header declares, unchecked. given, override: the vertical CRS
+        of --epsg and --crs-override, as file_vertical takes them."""
+        # the index is in the unit of the files; the reader works in metres, as the engine does
+        self.xy = float(xy_to_metre)
+        self.tiles = index["tiles"] if self.xy == 1.0 else [
+            dict(t, bounds=[v * self.xy for v in t["bounds"]], claim=[v * self.xy for v in t["claim"]])
+            for t in index["tiles"]]
         self.keep = tuple(float(v) for v in keep)
         self.crs_wkt = crs_wkt
+        self.vertical, self.given, self.override = vertical, given, override
         self.cache: dict[str, object] = {}
         self.read_paths: list[str] = []
         self.checked: set[str] = set()
+        self.factors: dict[str, float | None] = {}
+
+    def _z(self, path):
+        """The factor that brings the Z of a tile to metres; None: from its header (read_las).
+        Each tile is read with the unit its own header declares (the unit of X and Y when it
+        declares none); a tile on another vertical datum than the tile extracted is refused."""
+        if self.vertical is None:
+            return None
+        if path not in self.factors:
+            from .io_las import Vertical
+            v = file_vertical(path, self.given or Vertical(), self.override)
+            if not v.same_datum(self.vertical):
+                raise InputError(f"the tiles of the set do not have the same vertical datum: {path} has "
+                                 f"{v.datum_label()}, the tile extracted has {self.vertical.datum_label()}. "
+                                 f"{DATUM_ADVICE}")
+            self.factors[path] = v.to_metre if v.declared else self.xy
+        return self.factors[path]
 
     @staticmethod
     def _meets(b, bb) -> bool:
@@ -176,7 +434,7 @@ class SetReader:
         if self._inside(bb, self.keep):
             if path not in self.cache:
                 try:
-                    pc = read_las(path, bbox=self.keep)
+                    pc = read_las(path, bbox=self.keep, z_to_metre=self._z(path), xy_to_metre=self.xy)
                     self._check_crs(path, pc)
                     self.cache[path] = self._crop(pc, self.keep, claim)
                 except EmptySelection:
@@ -186,7 +444,7 @@ class SetReader:
             pc = self.cache[path]
             return None if pc is None else self._crop(pc, bb)
         try:
-            pc = read_las(path, bbox=bb)
+            pc = read_las(path, bbox=bb, z_to_metre=self._z(path), xy_to_metre=self.xy)
         except EmptySelection:
             return None
         self._check_crs(path, pc)
@@ -232,7 +490,7 @@ def read_set_index(path, tile) -> dict:
 def cmd_extract(a):
     import traceback
     from .config import Params
-    from .io_las import read_las, PointCloud, EmptySelection, las_bounds, las_count
+    from .io_las import read_las, PointCloud, EmptySelection, LasFileError, las_bounds, las_check, las_count
     from .pipeline import extract, extract_tile, coverage_from_boxes, TileResult
     from .io_out import to_frames, write_outputs
     from .provenance import file_hash, provenance
@@ -242,14 +500,17 @@ def cmd_extract(a):
         P.workers = a.workers
     if a.z_datum:
         P.z_datum = a.z_datum
-    bbox = tuple(a.bbox) if a.bbox else None
-    core = tuple(a.core) if a.core else None
+    # --bbox and --core are given in the unit of the CRS of the input; the engine gets metres
+    bbox_in = tuple(a.bbox) if a.bbox else None
+    core_in = tuple(a.core) if a.core else None
+    bbox = core = None
+    xy = 1.0
     name = a.name or Path(a.inputs[0]).stem
     out = Path(a.out)
     failed = out / f"{name}_run_failed.json"
     index = None
     if a.tile_set:
-        if core is None or len(a.inputs) != 1:
+        if core_in is None or len(a.inputs) != 1:
             raise InputError("--tile-set needs --core and exactly one input, the tile to extract")
         index = read_set_index(a.tile_set, a.inputs[0])
 
@@ -259,7 +520,7 @@ def cmd_extract(a):
         pcs = []
         for f in a.inputs:
             try:
-                pcs.append(read_las(f, bbox=bb))
+                pcs.append(read_las(f, bbox=bb, z_to_metre=heights.factor(f), xy_to_metre=xy))
             except EmptySelection:
                 continue
         if not pcs:
@@ -267,23 +528,46 @@ def cmd_extract(a):
         return PointCloud.concat(pcs) if len(pcs) > 1 else pcs[0]
 
     set_reader = None
+    heights = None
     try:
+        # a file that cannot hold the points its header declares is refused before anything runs
+        for f in a.inputs:
+            las_check(f)
         if index is not None:
             # the coverage (where data exist, for TILE_EDGE) is the union of every tile of the set
             boxes = [tuple(t["bounds"]) for t in index["tiles"]]
-            allb = core
+            allb = core_in
         else:
             filled = [f for f in a.inputs if las_count(f) > 0]
             boxes = [las_bounds(f) for f in filled]
             allb = (min(b[0] for b in boxes), min(b[1] for b in boxes),
                     max(b[2] for b in boxes), max(b[3] for b in boxes)) if boxes else None
-        crs, crs_rec = resolve_crs(a.inputs, a.epsg, core or bbox or allb, a.crs_override)
+        crs, crs_rec = resolve_crs(a.inputs, a.epsg, core_in or bbox_in or allb, a.crs_override)
+        # The engine works in metres. Coordinates in another unit of length (feet) are converted
+        # when they are read, and the geometry of the output is brought back to the unit of the
+        # CRS at the end; with metres nothing is converted.
+        xy = float(crs_rec["xy_to_metre"])
+        if xy != 1.0:
+            boxes = [tuple(v * xy for v in b) for b in boxes]
+        bbox = None if bbox_in is None else tuple(v * xy for v in bbox_in)
+        core = None if core_in is None else tuple(v * xy for v in core_in)
+        # the unit of Z: every height is computed and written in metres
+        heights, z_rec = resolve_vertical(a.inputs, a.epsg, a.crs_override,
+                                          xy=(crs_rec["xy_unit"], xy))
+        crs_rec["z_unit"] = z_rec
+        crs_rec["z_note"] = z_rec["note"]
+        crs_rec["units"] = units_record(crs_rec["xy_unit"], xy, z_rec)
+        if xy != 1.0:
+            print(f"[{name}] {crs_rec['units']['note']}")
+        if z_rec["converted"] or z_rec.get("header_not_used") or z_rec.get("warning"):
+            print(f"[{name}] {z_rec['note']}")
         reader = read
         if index is not None:
             from .io_las import las_crs
             reach = a.halo + float(index.get("keep_margin", 130.0))
             set_reader = SetReader(index, (core[0] - reach, core[1] - reach, core[2] + reach, core[3] + reach),
-                                   las_crs(a.inputs[0]))
+                                   las_crs(a.inputs[0]), heights.first, given_vertical(a.epsg), a.crs_override,
+                                   xy_to_metre=xy)
             reader = set_reader
         try:
             if not boxes:
@@ -304,6 +588,8 @@ def cmd_extract(a):
             res = TileResult([], dict(tile_id=name, n_points=0, n_buildings=0, errors=0, scheme=a.scheme,
                                       core=core, rejected_groups=[], params=asdict(P), provenance=provenance(P),
                                       note=f"no points: {ex}"), [], {})
+        if xy != 1.0:
+            to_file_units(res, xy)
         roof, wall = to_frames(res.buildings, crs)
         meta = dict(res.meta, crs=crs_rec, inputs=[{"path": str(f), "sha256": file_hash(f)} for f in a.inputs],
                     errors_detail=res.errors)
@@ -312,6 +598,10 @@ def cmd_extract(a):
             meta["tile_set"] = dict(index=str(a.tile_set), tiles=len(index["tiles"]),
                                     read=[str(p) for p in set_reader.read_paths])
         w = write_outputs(roof, wall, out, name, tuple(a.formats.split(",")), meta)
+    except LasFileError as ex:
+        # a point cloud that is damaged or incomplete, or whose unit of Z cannot be known: refused
+        print(f"footprints: {ex}", file=sys.stderr)
+        raise InputError(str(ex)) from None
     except InputError as ex:
         print(f"footprints: {ex}", file=sys.stderr)
         raise

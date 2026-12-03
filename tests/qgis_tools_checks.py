@@ -12,7 +12,8 @@ tools environment is the plugin's own: its first use creates it and adds
 the packages of the two tools, which needs internet access once.
 
 ALC_TOOLS_TESTS (optional) runs only the checks whose names start with one
-of its comma-separated prefixes, for example "test_41,test_43".
+of its comma-separated prefixes, for example "test_41,test_43". A selection
+that matches no check is an error (exit code 2), never a passed run.
 
 The 3D buildings checks run roofer in its Windows work folder (under
 %LOCALAPPDATA%, else ProgramData); a run that sets LOCALAPPDATA, ProgramData
@@ -257,6 +258,264 @@ def strip_crs(source, target):
                     timeout=300, env=module("utils.tool_process").tool_environment())
     if done.returncode != 0:
         raise RuntimeError(done.stderr or done.stdout)
+
+
+# Twin fixtures of one scene, for the units of the 3D buildings tool: a gable
+# roof (eaves at 106 m, ridge at 108 m) on ground at 100 m. The files in feet
+# hold the same integer point records as the file in metres: only their
+# scale factors, offsets and CRS differ, so the metric copy the tool makes
+# of them is the metric file itself and the models must be the same. The
+# two "survey" files are rounded to hundredths of a foot, as delivered data.
+_UNIT_SCENES = """
+import struct
+import sys
+import numpy as np
+import laspy
+from pyproj import CRS
+from pyproj.crs import CompoundCRS
+
+out = sys.argv[1]
+FT = 1200.0 / 3937.0
+x0, y0 = 500000.0, 5600000.0
+roof = (x0 + 8, y0 + 16, x0 + 32, y0 + 24)
+
+
+def grid(a, b, c, d, step, z):
+    X, Y = np.meshgrid(np.arange(a + step / 2, c, step), np.arange(b + step / 2, d, step))
+    return np.column_stack([X.ravel(), Y.ravel(), np.full(X.size, float(z))])
+
+
+g = grid(x0, y0, x0 + 40, y0 + 40, 0.5, 100.0)
+g = g[~((g[:, 0] > roof[0]) & (g[:, 0] < roof[2]) & (g[:, 1] > roof[1]) & (g[:, 1] < roof[3]))]
+r = grid(*roof, 0.25, 0.0)
+r[:, 2] = 108.0 - 2.0 * np.abs(r[:, 1] - (roof[1] + roof[3]) / 2) / 4.0
+xyz = np.vstack([g, r])
+cls = np.r_[np.full(len(g), 2, np.uint8), np.full(len(r), 6, np.uint8)]
+
+
+def write(name, fx, fz, crs=None, exact=True, keys=None):
+    old = keys is not None
+    header = laspy.LasHeader(point_format=1 if old else 6, version="1.2" if old else "1.4")
+    if exact:
+        header.scales = np.array([0.001 / fx, 0.001 / fx, 0.001 / fz])
+        header.offsets = np.array([x0 / fx, y0 / fx, 0.0])
+    else:
+        header.scales = np.array([0.001 if fx == 1 else 0.01, 0.001 if fx == 1 else 0.01,
+                                  0.001 if fz == 1 else 0.01])
+        header.offsets = np.array([np.floor(x0 / fx), np.floor(y0 / fx), 0.0])
+    if crs is not None:
+        header.add_crs(crs)
+    if keys is not None:
+        data = struct.pack("<4H", 1, 1, 0, len(keys))
+        for key, value in keys:
+            data += struct.pack("<4H", key, 0, 1, value)
+        header.vlrs.append(laspy.VLR(user_id="LASF_Projection", record_id=34735,
+                                     description="GeoTIFF keys", record_data=data))
+    las = laspy.LasData(header)
+    if exact:
+        las.X = np.rint((xyz[:, 0] - x0) / 0.001).astype(np.int32)
+        las.Y = np.rint((xyz[:, 1] - y0) / 0.001).astype(np.int32)
+        las.Z = np.rint(xyz[:, 2] / 0.001).astype(np.int32)
+    else:
+        las.x, las.y, las.z = xyz[:, 0] / fx, xyz[:, 1] / fx, xyz[:, 2] / fz
+    las.classification = cls
+    las.return_number = np.ones(len(xyz), np.uint8)
+    las.number_of_returns = np.ones(len(xyz), np.uint8)
+    las.write(out + "/" + name)
+
+
+utm, plane = CRS.from_epsg(26918), CRS.from_epsg(2263)
+metre = CompoundCRS("NAD83 / UTM zone 18N + NAVD88 height", [utm, CRS.from_epsg(5703)])
+z_feet = CompoundCRS("NAD83 / UTM zone 18N + NAVD88 height (ftUS)", [utm, CRS.from_epsg(6360)])
+feet = CompoundCRS("NAD83 / New York Long Island (ftUS) + NAVD88 height (ftUS)",
+                   [plane, CRS.from_epsg(6360)])
+write("a_metre.las", 1.0, 1.0, metre)
+write("b_z_feet.las", 1.0, FT, z_feet)
+write("c_feet.las", FT, FT, feet)
+write("d_feet_no_vertical.las", FT, FT, plane)
+write("g_xy_feet.las", FT, 1.0, CompoundCRS(
+    "NAD83 / New York Long Island (ftUS) + NAVD88 height", [plane, CRS.from_epsg(5703)]))
+write("e_keys_z_feet.las", 1.0, FT, keys=[(1024, 1), (3072, 26918), (4099, 9003)])
+write("f_unknown_unit.las", 1.0, FT, keys=[(1024, 1), (3072, 26918), (4099, 9999)])
+write("h_keys_z_clarke.las", 1.0, 0.3047972654, keys=[(1024, 1), (3072, 26918), (4099, 9005)])
+write("b_z_feet_survey.laz", 1.0, FT, z_feet, exact=False)
+write("c_feet_survey.laz", FT, FT, feet, exact=False)
+"""
+
+# What pyproj says of the units of a list of CRS, in three spellings of WKT.
+_UNIT_PROBE = """
+import json
+from pyproj import CRS
+
+cases = []
+for definition in ("EPSG:26918+5703", "EPSG:26918+6360", "EPSG:2263+6360", "EPSG:2263+5703",
+                   "EPSG:2263+8228", "EPSG:2263", "EPSG:32631", "EPSG:7415", "EPSG:6360",
+                   "EPSG:8228", "EPSG:5703", "3D:2263"):
+    crs = CRS.from_epsg(2263).to_3d() if definition == "3D:2263" else \\
+        CRS.from_user_input(definition)
+    horizontal = vertical = None
+    for part in (crs.sub_crs_list if crs.is_compound else [crs]):
+        axes = part.axis_info
+        if part.is_vertical:
+            vertical = axes[0].unit_conversion_factor
+        elif part.is_projected:
+            horizontal = axes[0].unit_conversion_factor
+            if len(axes) == 3:
+                vertical = axes[2].unit_conversion_factor
+    texts = {}
+    for version in ("WKT2_2019", "WKT1_GDAL", "WKT1_ESRI"):
+        try:
+            texts[version] = crs.to_wkt(version)
+        except Exception:
+            continue
+    cases.append({"definition": definition, "horizontal": horizontal, "vertical": vertical,
+                  "wkt": texts})
+from pyproj.database import get_units_map
+
+linear = {unit.code: unit.conv_factor
+          for unit in get_units_map(auth_name="EPSG", category="linear").values()}
+angular = [unit.code for unit in get_units_map(auth_name="EPSG", category="angular").values()]
+print(json.dumps({"cases": cases, "linear": linear, "angular": angular}))
+"""
+
+# Reads a point cloud and its metric copy and compares them point by point.
+_TWIN_PROBE = """
+import json
+import sys
+import numpy as np
+import laspy
+
+original, twin = laspy.read(sys.argv[1]), laspy.read(sys.argv[2])
+fx, fz = float(sys.argv[3]), float(sys.argv[4])
+same_records = bool(np.array_equal(original.X, twin.X) and np.array_equal(original.Y, twin.Y)
+                    and np.array_equal(original.Z, twin.Z)
+                    and np.array_equal(original.classification, twin.classification))
+worst = max(float(np.abs(np.asarray(twin.x) - np.asarray(original.x) * fx).max()),
+            float(np.abs(np.asarray(twin.y) - np.asarray(original.y) * fx).max()),
+            float(np.abs(np.asarray(twin.z) - np.asarray(original.z) * fz).max()))
+extent = max(float(np.abs(np.asarray(twin.header.mins) - np.asarray(original.header.mins)
+                          * np.array([fx, fx, fz])).max()),
+             float(np.abs(np.asarray(twin.header.maxs) - np.asarray(original.header.maxs)
+                          * np.array([fx, fx, fz])).max()))
+print(json.dumps({"points": int(len(twin.points)), "same_records": same_records,
+                  "worst": worst, "extent": extent, "crs": str(twin.header.parse_crs()),
+                  "original_crs": original.header.parse_crs() is not None}))
+"""
+
+
+def tools_script(code, *arguments):
+    """Run ``code`` in the tools environment; returns what it printed."""
+    proc = module("utils.proc")
+    done = proc.run([tools_env.tools_python(), "-c", code, *[str(a) for a in arguments]],
+                    timeout=600, env=module("utils.tool_process").tool_environment())
+    if done.returncode != 0:
+        raise RuntimeError(done.stderr or done.stdout)
+    return done.stdout
+
+
+def identified_layer(rings, identifiers, crs="EPSG:32631", field="bid"):
+    """A polygon layer in memory with a text field holding ``identifiers``."""
+    layer = QgsVectorLayer(f"Polygon?crs={crs}&field={field}:string(80)", "footprints", "memory")
+    features = []
+    for wkt, identifier in zip(rings, identifiers):
+        feature = QgsFeature(layer.fields())
+        feature.setGeometry(QgsGeometry.fromWkt(wkt))
+        feature.setAttributes([identifier])
+        features.append(feature)
+    layer.dataProvider().addFeatures(features)
+    layer.updateExtents()
+    if layer.featureCount() != len(rings):
+        raise RuntimeError("the footprint layer was not built")
+    return layer
+
+
+def tree_hashes(folder):
+    """{relative path: SHA-256} of every file under ``folder``."""
+    import hashlib
+    folder = Path(folder)
+    return {str(path.relative_to(folder)).replace("\\", "/"):
+            hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in sorted(folder.rglob("*")) if path.is_file()}
+
+
+def stand_in_feature(identifier, children=None, part="BuildingPart", walls=True,
+                     corner=(0, 0), outline=True):
+    """One CityJSON feature as roofer writes it: a building ``identifier``
+    with a block 4 x 4 x 3 m as its part. ``children`` names other objects as
+    its parts instead; ``part`` is the type of the part; without ``walls``
+    the sides of the block are not typed as walls; without ``outline`` the
+    building has no 2D outline (level of detail 0)."""
+    x, y = corner[0] * 1000, corner[1] * 1000
+    vertices = [[x, y, 0], [x + 4000, y, 0], [x + 4000, y + 4000, 0], [x, y + 4000, 0],
+                [x, y, 3000], [x + 4000, y, 3000], [x + 4000, y + 4000, 3000],
+                [x, y + 4000, 3000]]
+    building = {"type": "Building",
+                "attributes": {"bid": identifier, "rf_success": True, "rf_h_ground": 0.0,
+                               "rf_h_roof_70p": 3.0, "rf_h_roof_max": 3.0,
+                               "rf_roof_type": "horizontal", "rf_extrusion_mode": "standard",
+                               "rf_volume_lod22": 48.0, "rf_rmse_lod22": 0.01},
+                "geometry": [{"type": "MultiSurface", "lod": "0",
+                              "boundaries": [[[0, 1, 2, 3]]]}] if outline else []}
+    objects = {identifier: building}
+    if children is None:
+        name = f"{identifier}-0"
+        building["children"] = [name]
+        side = {"type": "WallSurface"} if walls else {"type": "RoofSurface"}
+        objects[name] = {
+            "type": part, "parents": [identifier],
+            "geometry": [{"type": "Solid", "lod": "2.2", "boundaries": [[
+                [[0, 3, 2, 1]], [[0, 1, 5, 4]], [[1, 2, 6, 5]], [[2, 3, 7, 6]], [[3, 0, 4, 7]],
+                [[4, 5, 6, 7]]]],
+                "semantics": {"surfaces": [{"type": "GroundSurface"}, side,
+                                           {"type": "RoofSurface"}],
+                              "values": [[0, 1, 1, 1, 1, 2]]}}]}
+    else:
+        building["children"] = list(children)
+    return {"type": "CityJSONFeature", "id": identifier, "CityObjects": objects,
+            "vertices": vertices}
+
+
+def stand_in_roofer(folder, features=None):
+    """A program that answers ``--version`` like roofer and, as a run, writes
+    ``features`` (see stand_in_feature) as its output: what the tool does
+    with an output roofer should never write can then be seen through a real
+    run. Without ``features`` it writes nothing."""
+    home = Path(folder) / "bin"
+    home.mkdir(parents=True, exist_ok=True)
+    payload = home / "payload.jsonl"
+    if features is not None:
+        header = {"type": "CityJSON", "version": "2.0", "CityObjects": {}, "vertices": [],
+                  "metadata": {"identifier": "0"},
+                  "transform": {"scale": [0.001, 0.001, 0.001],
+                                "translate": [X0 + 8, Y0 + 16, 0.0]}}
+        payload.write_text("\n".join(json.dumps(line) for line in [header] + list(features))
+                           + "\n", encoding="utf-8")
+    if sys.platform == "win32":
+        program = home / "roofer.bat"
+        program.write_text(
+            "@echo off\r\n"
+            "if \"%~1\"==\"--version\" (\r\n"
+            "  echo roofer 1.0.0 stand-in\r\n  exit /b 0\r\n)\r\n"
+            ":next\r\n"
+            "if \"%~2\"==\"\" goto last\r\n"
+            "shift /1\r\n"
+            "goto next\r\n"
+            ":last\r\n"
+            "if exist \"%~dp0payload.jsonl\" copy /y \"%~dp0payload.jsonl\" "
+            "\"%~1\\000000_000000.city.jsonl\" >nul\r\n"
+            "echo stand-in: run ended\r\nexit /b 0\r\n", encoding="ascii")
+    else:
+        program = home / "roofer"
+        program.write_text(
+            "#!/bin/sh\n"
+            "if [ \"$1\" = \"--version\" ]; then echo 'roofer 1.0.0 stand-in'; exit 0; fi\n"
+            "for last; do :; done\n"
+            "here=$(dirname \"$0\")\n"
+            "if [ -f \"$here/payload.jsonl\" ]; then cp \"$here/payload.jsonl\" "
+            "\"$last/000000_000000.city.jsonl\"; fi\n"
+            "echo 'stand-in: run ended'\nexit 0\n", encoding="ascii")
+        program.chmod(0o755)
+    return program
 
 
 def run(algorithm, parameters, feedback=None, context=None):
@@ -601,8 +860,10 @@ class ToolChecks(unittest.TestCase):
                 "INPUT": str(SOURCE), "CLASSIFICATION": 1, "OUTPUT": str(folder),
                 "LOAD_AS_LAYER": False}, feedback)
         elapsed = time.monotonic() - started
-        if "Cancelled" not in str(caught.exception):
-            self.skipTest(f"the extraction finished before the cancel ({elapsed:.1f} s)")
+        # Any error but the cancel fails the check: it is never taken for an
+        # extraction that ended before the cancel (that one raises nothing).
+        self.assertIn("Cancelled", str(caught.exception),
+                      f"the run ended with another error after {elapsed:.1f} s")
         self.assertLess(elapsed, 12.0)
         self.assertFalse((folder / "t_delivery.gpkg").exists())
         del QTimer
@@ -677,6 +938,74 @@ class ToolChecks(unittest.TestCase):
                 program.ensure(download=fake_download)
             self.assertFalse(program.is_installed())
             self.assertEqual([entry.name for entry in root.iterdir()], [])
+
+    def test_40b_roofer_setup_stops_on_cancel(self):
+        """A setup that waits for another one, or that is cancelled when it
+        starts, stops at once and downloads nothing."""
+        import threading
+        from unittest.mock import patch
+        program = module("utils.roofer_program")
+        root = self.out / "roofer_cancel"
+        root.mkdir()
+        with patch.object(program, "root_dir", return_value=root):
+            self.assertFalse(program.is_installed())
+            owned, release = threading.Event(), threading.Event()
+
+            def busy(url, target, report, cancelled):
+                owned.set()
+                release.wait(20)
+                raise program.RooferUnavailable("the first setup was stopped")
+
+            def first():
+                try:
+                    program.ensure(download=busy)
+                except program.RooferUnavailable:
+                    pass
+
+            holder = threading.Thread(target=first)
+            holder.start()
+            self.assertTrue(owned.wait(10))
+            calls = []
+            try:
+                # Cancelled before it starts, while the other setup holds the lock.
+                started = time.monotonic()
+                with self.assertRaisesRegex(program.RooferUnavailable, "Cancelled"):
+                    program.ensure(cancelled=lambda: True,
+                                   download=lambda *a: calls.append("waiter"))
+                self.assertLess(time.monotonic() - started, 2.0)
+                # Cancelled while it waits.
+                started = time.monotonic()
+                with self.assertRaisesRegex(program.RooferUnavailable, "Cancelled"):
+                    program.ensure(cancelled=lambda: time.monotonic() - started > 0.5,
+                                   download=lambda *a: calls.append("late waiter"))
+                self.assertLess(time.monotonic() - started, 2.5)
+            finally:
+                release.set()
+                holder.join(30)
+            # Cancelled with the lock free: the download is not started.
+            with self.assertRaisesRegex(program.RooferUnavailable, "Cancelled"):
+                program.ensure(cancelled=lambda: True, download=lambda *a: calls.append("free"))
+            self.assertEqual(calls, [])
+            # Cancelled during the download: nothing is installed, nothing is left.
+            state = {"cancel": False}
+
+            def cancelled_meanwhile(url, target, report, cancelled):
+                Path(target).write_bytes(b"partial")
+                state["cancel"] = True
+
+            with self.assertRaisesRegex(program.RooferUnavailable, "not installed"):
+                program.ensure(cancelled=lambda: state["cancel"], download=cancelled_meanwhile)
+            self.assertFalse(program.is_installed())
+            self.assertEqual([entry.name for entry in root.iterdir()], [])
+        # Through the tool: a run cancelled before it starts downloads nothing.
+        feedback = Feedback()
+        feedback.cancel()
+        with patch.object(program, "root_dir", return_value=root), \
+                patch.object(program, "_download",
+                             side_effect=lambda *a: calls.append("tool")):
+            with self.assertRaisesRegex(QgsProcessingException, "Cancelled"):
+                self._buildings3d(SOURCE, self.out / "buildings3d_cancelled_setup", feedback)
+        self.assertEqual(calls, [])
 
     def test_41_buildings3d_models_a_roof(self):
         """A flat roof 6 m above flat ground and its outline: one 3D model of the
@@ -1408,6 +1737,785 @@ class ToolChecks(unittest.TestCase):
             os.chmod(source, stat_module.S_IWRITE)
             shutil.rmtree(scratch, ignore_errors=True)
 
+    # ---- 3D buildings: identifiers, delivery, units (final review) --------
+    def _city_checked(self, path):
+        """The CityJSON file at ``path``, after checking that every building
+        and its parts name each other. Returns (objects, {building: counts of
+        its surfaces by type})."""
+        city = json.loads(Path(path).read_text(encoding="utf-8"))
+        objects = city["CityObjects"]
+        counts = {}
+        owners = {}
+        for identifier, city_object in objects.items():
+            if city_object["type"] != "Building":
+                self.assertEqual(city_object["type"], "BuildingPart", identifier)
+                self.assertEqual(len(city_object["parents"]), 1, identifier)
+                self.assertEqual(objects[city_object["parents"][0]]["type"], "Building")
+                self.assertIn(identifier, objects[city_object["parents"][0]]["children"])
+                continue
+            counts[identifier] = {}
+            for child in city_object.get("children") or []:
+                self.assertEqual(objects[child]["type"], "BuildingPart", (identifier, child))
+                self.assertEqual(objects[child]["parents"], [identifier])
+                self.assertNotIn(child, owners, "one part for two buildings")
+                owners[child] = identifier
+                geometry = max(objects[child]["geometry"], key=lambda g: float(g["lod"]))
+                kinds = geometry["semantics"]["surfaces"]
+                for value in geometry["semantics"]["values"][0]:
+                    kind = kinds[value]["type"]
+                    counts[identifier][kind] = counts[identifier].get(kind, 0) + 1
+        return objects, counts
+
+    def test_54_identifiers_like_part_names_stay_apart(self):
+        """roofer names the parts of a building 'name-0', 'name-1'...: a
+        footprint whose own identifier is 'block-0' must not be taken for the
+        part of the building 'block' (final review, GEO-01)."""
+        x0, y0, x1, y1 = self.roof
+        third = (x1 - x0) / 3
+        names = ["block", "block-0", "Bât 3 一"]
+        layer = identified_layer(
+            [box_wkt(x0 + n * third, y0, x0 + (n + 1) * third, y1) for n in range(3)], names)
+        folder = self.out / "buildings3d_identifiers"
+        result, feedback = run("aeriallidar:buildings3d", {
+            "INPUT": str(SOURCE), "FOOTPRINTS": layer, "ID_FIELD": "bid", "OUTPUT": str(folder),
+            "LOAD_AS_LAYER": False, "KEEP_RAW": True})
+        self.assertEqual(result["MODELLED"], 3, feedback.text()[-3000:])
+        objects, counts = self._city_checked(result["CITYJSON"])
+        self.assertEqual(sorted(counts), sorted(names))
+        self.assertEqual(len(objects), 6, sorted(objects))
+        for name in names:
+            self.assertEqual(objects[name]["attributes"]["bid"], name)
+            self.assertNotIn("footprint_id", objects[name]["attributes"])
+            self.assertEqual(len(objects[name]["children"]), 1, name)
+            self.assertGreaterEqual(counts[name].get("RoofSurface", 0), 1, name)
+            self.assertGreaterEqual(counts[name].get("WallSurface", 0), 4, name)
+        # The parts keep roofer's way of naming them; the one whose name is
+        # taken by a building gets an ending.
+        self.assertEqual(objects["block"]["children"], ["block-0_part"])
+        self.assertEqual(objects["block-0"]["children"], ["block-0-0"])
+        self.assertEqual(objects[names[2]]["children"], [names[2] + "-0"])
+        buildings = QgsVectorLayer(result["BUILDINGS"], "buildings", "ogr")
+        surfaces = QgsVectorLayer(result["SURFACES"], "surfaces", "ogr")
+        rows = {f["id"]: (f["modelled"], f["parts"]) for f in buildings.getFeatures()}
+        self.assertEqual(rows, {name: (1, 1) for name in names})
+        written = {}
+        for feature in surfaces.getFeatures():
+            self.assertEqual(objects[feature["part"]]["parents"], [feature["building"]])
+            kinds = written.setdefault(feature["building"], {})
+            kinds[feature["type"]] = kinds.get(feature["type"], 0) + 1
+        self.assertEqual(written, counts)
+        del buildings, surfaces
+        # What roofer was given: numbers of the tool, with the user's identifier
+        # next to them (kept with the raw output).
+        given = QgsVectorLayer(f"{folder / 't_roofer_raw' / 'footprints.gpkg'}|layername=footprints",
+                               "given", "ogr")
+        self.assertTrue(given.isValid())
+        pairs = sorted((f["bid"], f["footprint_id"]) for f in given.getFeatures())
+        self.assertEqual(pairs, [("f0000001", names[0]), ("f0000002", names[1]),
+                                 ("f0000003", names[2])])
+        del given
+        # Valid identifiers give the result of before: the part of 'annex' is 'annex-0'.
+        plain = identified_layer(
+            [box_wkt(x0 + n * third, y0, x0 + (n + 1) * third, y1) for n in range(2)],
+            ["block", "annex"])
+        result, _feedback = run("aeriallidar:buildings3d", {
+            "INPUT": str(SOURCE), "FOOTPRINTS": plain, "ID_FIELD": "bid",
+            "OUTPUT": str(self.out / "buildings3d_identifiers_plain"), "LOAD_AS_LAYER": False})
+        objects, _counts = self._city_checked(result["CITYJSON"])
+        self.assertEqual(sorted(objects), ["annex", "annex-0", "block", "block-0"])
+
+    def test_55_output_roofer_should_never_write_is_refused(self):
+        """An identifier written twice, a building whose part is another
+        building, a part that is not a part: each stops the run with the
+        reason and delivers nothing (final review, GEO-01). Seen through real
+        runs, with a stand-in for roofer that writes such an output."""
+        x0, y0, _x1, _y1 = self.roof
+        one = identified_layer([box_wkt(x0, y0, x0 + 4, y0 + 4)], ["block"])
+        two = identified_layer([box_wkt(x0, y0, x0 + 4, y0 + 4),
+                                box_wkt(x0 + 6, y0, x0 + 10, y0 + 4)], ["block", "annex"])
+        cases = [
+            ("twice", one, [stand_in_feature("f0000001"), stand_in_feature("f0000001")],
+             "identifier 'f0000001' for two objects"),
+            ("child", two, [stand_in_feature("f0000001", children=["f0000002"]),
+                            stand_in_feature("f0000002", corner=(6, 0))],
+             "building 'block' names 'annex' as its part, and that object is a Building"),
+            ("part type", one, [stand_in_feature("f0000001", part="Building")],
+             "is a Building"),
+        ]
+        before = work_folders()
+        for label, layer, features, expected in cases:
+            program = stand_in_roofer(self.out / f"stand_in_{label.replace(' ', '_')}", features)
+            folder = self.out / f"buildings3d_refused_{label.replace(' ', '_')}"
+            with self.assertRaises(QgsProcessingException, msg=label) as caught:
+                run("aeriallidar:buildings3d", {
+                    "INPUT": str(SOURCE), "FOOTPRINTS": layer, "ID_FIELD": "bid",
+                    "OUTPUT": str(folder), "ROOFER": str(program), "LOAD_AS_LAYER": False})
+            message = str(caught.exception)
+            self.assertIn(expected, message, label)
+            self.assertIn("nothing was delivered", message.lower(), label)
+            self.assertEqual([entry.name for entry in folder.iterdir()], [], label)
+        self.assertEqual(work_folders(), before)
+        # The same stand-in with a sound output is delivered: the refusals
+        # above come from the output, not from the stand-in.
+        program = stand_in_roofer(self.out / "stand_in_sound",
+                                  [stand_in_feature("f0000001"),
+                                   stand_in_feature("f0000002", corner=(6, 0))])
+        folder = self.out / "buildings3d_stand_in_sound"
+        result, feedback = run("aeriallidar:buildings3d", {
+            "INPUT": str(SOURCE), "FOOTPRINTS": two, "ID_FIELD": "bid", "OUTPUT": str(folder),
+            "ROOFER": str(program), "LOAD_AS_LAYER": False})
+        self.assertEqual(result["MODELLED"], 2, feedback.text()[-2000:])
+        objects, counts = self._city_checked(result["CITYJSON"])
+        self.assertEqual(sorted(objects), ["annex", "annex-0", "block", "block-0"])
+        self.assertEqual(counts["block"], {"GroundSurface": 1, "WallSurface": 4,
+                                           "RoofSurface": 1})
+
+    def test_55b_an_odd_building_is_delivered_with_its_flag(self):
+        """A model without a wall surface and a building roofer returned
+        without an outline, among normal ones: the run succeeds, the normal
+        buildings are those of a run without the odd ones, the odd ones are
+        delivered with their flag, a warning names them and the counts are
+        the same in the layers, the CityJSON file, the run record and the
+        summary. One odd building never costs the whole tile."""
+        x0, y0, _x1, _y1 = self.roof
+        names = ["first", "second", "open", "bare"]
+        boxes = [box_wkt(x0 + 6 * n, y0, x0 + 6 * n + 4, y0 + 4) for n in range(4)]
+        normal = [stand_in_feature("f0000001"), stand_in_feature("f0000002", corner=(6, 0))]
+        odd = [stand_in_feature("f0000003", walls=False, corner=(12, 0)),
+               stand_in_feature("f0000004", outline=False, corner=(18, 0))]
+
+        def delivered(label, count, features):
+            program = stand_in_roofer(self.out / f"stand_in_odd_{label}", features)
+            folder = self.out / f"buildings3d_odd_{label}"
+            result, feedback = run("aeriallidar:buildings3d", {
+                "INPUT": str(SOURCE), "FOOTPRINTS": identified_layer(boxes[:count],
+                                                                     names[:count]),
+                "ID_FIELD": "bid", "OUTPUT": str(folder), "ROOFER": str(program),
+                "LOAD_AS_LAYER": False})
+            rows = {}
+            for key in ("BUILDINGS", "SURFACES"):
+                layer = QgsVectorLayer(result[key], key, "ogr")
+                self.assertTrue(layer.isValid(), key)
+                fields = [field.name() for field in layer.fields()]
+                rows[key] = [dict(zip(fields, (str(value) for value in feature.attributes())),
+                                  wkb=feature.geometry().asWkb().data().hex(),
+                                  area=feature.geometry().area(),
+                                  box=feature.geometry().boundingBox().toString(2))
+                             for feature in layer.getFeatures()]
+                del layer
+            city = json.loads(Path(result["CITYJSON"]).read_text(encoding="utf-8"))
+            record = json.loads((folder / "t_buildings_run.json").read_text(encoding="utf-8"))
+            return result, feedback, rows, city, record
+
+        result, feedback, rows, city, record = delivered("with", 4, normal + odd)
+        plain_result, plain_feedback, plain_rows, plain_city, plain_record = delivered(
+            "without", 2, normal)
+        # The run succeeded, and says what it found.
+        self.assertEqual((result["MODELLED"], result["NOT_MODELLED"], result["TO_REVIEW"]),
+                         (4, 0, 2), feedback.text()[-2000:])
+        incomplete = [line for line in feedback.warnings if "without a roof surface" in line]
+        bare = [line for line in feedback.warnings if "without an outline" in line]
+        self.assertEqual(len(incomplete), 1, feedback.warnings)
+        self.assertIn("flagged INCOMPLETE_MODEL", incomplete[0])
+        self.assertTrue(any("2 building(s) are flagged for review (INCOMPLETE_MODEL: 1, "
+                            "NO_OUTLINE: 1)" in line for line in feedback.warnings),
+                        feedback.warnings)
+        self.assertIn("1 building(s) have a 3D model without a roof surface or without a wall "
+                      "surface ('open')", incomplete[0])
+        self.assertEqual(len(bare), 1, feedback.warnings)
+        self.assertIn("1 building(s) came back from roofer without an outline ('bare')", bare[0])
+        self.assertIn("flagged NO_OUTLINE", bare[0])
+        self.assertTrue(any("Buildings: 4; with a 3D model: 4 (of which 1 incomplete)" in line
+                            for line in feedback.infos), feedback.infos[-6:])
+        # The odd ones are in the layers, with their flag.
+        by_id = {row["id"]: row for row in rows["BUILDINGS"]}
+        self.assertEqual(sorted(by_id), sorted(names))
+        self.assertEqual((by_id["open"]["modelled"], by_id["open"]["review"],
+                          by_id["open"]["review_why"]), ("1", "1", "INCOMPLETE_MODEL"))
+        self.assertIn("no roof surface or no wall surface", by_id["open"]["review_hint"])
+        self.assertEqual((by_id["bare"]["modelled"], by_id["bare"]["review"],
+                          by_id["bare"]["review_why"]), ("1", "1", "NO_OUTLINE"))
+        # The building without outline is shown with the footprint given for it.
+        self.assertAlmostEqual(by_id["bare"]["area"], 16.0, delta=1e-6)
+        given = QgsGeometry.fromWkt(boxes[3])
+        self.assertEqual(by_id["bare"]["box"], given.boundingBox().toString(2))
+        kinds = {}
+        for row in rows["SURFACES"]:
+            kinds.setdefault(row["building"], {}).setdefault(row["type"], 0)
+            kinds[row["building"]][row["type"]] += 1
+        self.assertEqual(kinds["open"], {"GroundSurface": 1, "RoofSurface": 5})
+        self.assertEqual(kinds["bare"], {"GroundSurface": 1, "WallSurface": 4,
+                                         "RoofSurface": 1})
+        # The counts agree: layers, CityJSON file, run record, summary.
+        objects, counts = self._city_checked(result["CITYJSON"])
+        self.assertEqual(counts, kinds)
+        with_model = [name for name in counts if counts[name]]
+        self.assertEqual(len(with_model), 4)
+        self.assertEqual(objects["bare"]["geometry"], [])
+        self.assertEqual((record["buildings"], record["modelled"], record["not_modelled"],
+                          record["review"]), (4, 4, 0, 2))
+        self.assertEqual((record["incomplete_models"], record["incomplete_identifiers"]),
+                         (1, ["open"]))
+        self.assertEqual((record["without_outline"], record["without_outline_identifiers"]),
+                         (1, ["bare"]))
+        self.assertEqual(record["reasons"], {"INCOMPLETE_MODEL": 1, "NO_OUTLINE": 1})
+        self.assertEqual(sum(int(row["modelled"]) for row in rows["BUILDINGS"]), 4)
+        self.assertEqual(sum(int(row["review"]) for row in rows["BUILDINGS"]), 2)
+        # The normal buildings are those of the run without the odd ones.
+        self.assertEqual((plain_result["MODELLED"], plain_result["TO_REVIEW"]), (2, 0))
+        self.assertEqual([line for line in plain_feedback.warnings
+                          if "Using the roofer given in the parameters" not in line], [])
+        self.assertEqual((plain_record["incomplete_models"], plain_record["without_outline"]),
+                         (0, 0))
+        for key in ("BUILDINGS", "SURFACES"):
+            owner = "id" if key == "BUILDINGS" else "building"
+            kept = [row for row in rows[key] if row[owner] in names[:2]]
+            self.assertEqual(kept, plain_rows[key], key)
+            self.assertGreater(len(kept), 1)
+        for name in ("first", "first-0", "second", "second-0"):
+            self.assertEqual(city["CityObjects"][name], plain_city["CityObjects"][name], name)
+        # Without the footprints (the step used on its own), the building
+        # without outline keeps its row, with no geometry: never dropped.
+        proc = module("utils.proc")
+        alone = self.out / "finish_alone"
+        alone.mkdir()
+        payload = self.out / "stand_in_odd_with" / "bin" / "payload.jsonl"
+        job = alone / "job.json"
+        job.write_text(json.dumps({"inputs": [str(payload)], "raw": str(payload.parent),
+                                   "out_dir": str(alone), "name": "alone",
+                                   "crs_wkt": None, "epsg": 32631}), encoding="utf-8")
+        done = proc.run([tools_env.tools_python(), str(ROOT / "tools" / "buildings3d.py"),
+                         "finish", str(job)], timeout=600,
+                        env=module("utils.tool_process").tool_environment())
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        layer = QgsVectorLayer(f"{alone / 'alone_buildings.gpkg'}|layername=buildings",
+                               "alone", "ogr")
+        found = {feature["id"]: (feature["review_why"], feature.hasGeometry())
+                 for feature in layer.getFeatures()}
+        del layer
+        self.assertEqual(found, {"f0000001": ("", True), "f0000002": ("", True),
+                                 "f0000003": ("INCOMPLETE_MODEL", True),
+                                 "f0000004": ("NO_OUTLINE", False)})
+
+    def test_56_kept_raw_output_survives_a_run_that_does_not_end(self):
+        """With 'Keep the raw output of roofer', a rerun that is cancelled or
+        fails leaves the raw output of the earlier run, and its result, as
+        they were; a rerun that succeeds replaces both (final review, GEO-03)."""
+        before = work_folders()
+        footprints = polygon_layer(self.out / "fp_keep.gpkg", [box_wkt(*self.roof)], name="roof")
+        failing = stand_in_roofer(self.out / "stand_in_silent")
+        for label, folder in (("output folder", self.out / "keep_raw"),
+                              ("work folder", self.out / "keep_raw_é")):
+            result, feedback = self._buildings3d(SOURCE, folder, footprints=footprints,
+                                                 KEEP_RAW=True)
+            self.assertEqual(result["MODELLED"], 1, label)
+            raw = folder / "t_roofer_raw"
+            first = tree_hashes(folder)
+            self.assertTrue([name for name in first if name.endswith(".city.jsonl")], first)
+            self.assertIn("t_roofer_raw/footprints.gpkg", first)
+            for step, marker in (("roofer", "roofer: "), ("writing", "Merging"), ("moving", 92)):
+                cancel = CancelOn(marker)
+                with self.assertRaisesRegex(QgsProcessingException, "Cancelled"):
+                    self._buildings3d(SOURCE, folder, cancel, footprints=footprints,
+                                      KEEP_RAW=True)
+                self.assertEqual(tree_hashes(folder), first, f"{label}, cancel during {step}")
+            with self.assertRaisesRegex(QgsProcessingException, "wrote no building model"):
+                self._buildings3d(SOURCE, folder, footprints=footprints, KEEP_RAW=True,
+                                  ROOFER=str(failing))
+            self.assertEqual(tree_hashes(folder), first, f"{label}, failed run")
+            self.assertEqual(sorted(entry.name for entry in folder.iterdir()),
+                             sorted(DELIVERY + ["t_roofer_raw"]), label)
+            # A rerun that succeeds replaces the result and the raw output together.
+            result, feedback = self._buildings3d(SOURCE, folder, footprints=footprints,
+                                                 KEEP_RAW=True, LOD=3)
+            self.assertEqual(result["MODELLED"], 1, label)
+            second = tree_hashes(folder)
+            kept = [name for name in second if name.endswith(".city.jsonl")]
+            self.assertEqual(len(kept), 1, second)
+            self.assertNotEqual(second[kept[0]], first[kept[0]], label)
+            self.assertIn('"lod":"1.2"', (folder / kept[0]).read_text(encoding="utf-8"))
+            self.assertNotEqual(second["t_buildings.city.json"], first["t_buildings.city.json"])
+            self.assertEqual(sorted(entry.name for entry in folder.iterdir()),
+                             sorted(DELIVERY + ["t_roofer_raw"]), label)
+            # A run that keeps none removes the one of the earlier run with its result.
+            result, feedback = self._buildings3d(SOURCE, folder, footprints=footprints)
+            self.assertEqual(sorted(entry.name for entry in folder.iterdir()), DELIVERY, label)
+            self.assertFalse(raw.exists())
+            self.assertEqual(work_folders(), before, label)
+
+    def test_57_delivery_is_all_or_nothing(self):
+        """A file of the earlier result that gets locked after the checks, in
+        the middle of the delivery, leaves the whole earlier result in place:
+        never files of two runs (final review, GEO-04)."""
+        from unittest.mock import patch
+        algorithm = module("processing.buildings3d_algorithm")
+        scratch = self.out / "deliver_unit"
+        published, staged = scratch / "published", scratch / "new"
+        names = ["site_buildings.city.json", "site_buildings.gpkg", "site_buildings_run.json"]
+
+        def lay_out():
+            shutil.rmtree(scratch, ignore_errors=True)
+            published.mkdir(parents=True)
+            (staged / "raw" / "out").mkdir(parents=True)
+            (published / "site_roofer_raw" / "out").mkdir(parents=True)
+            for name in names:
+                (published / name).write_text("run A")
+                (staged / name).write_text("run B")
+            (published / "site_roofer_raw" / "out" / "1_1.city.jsonl").write_text("raw A")
+            (staged / "raw" / "out" / "1_1.city.jsonl").write_text("raw B")
+            return ([(staged / name, name) for name in names]
+                    + [(staged / "raw", "site_roofer_raw")])
+
+        def contents():
+            return {name: text for name, text in (
+                (str(path.relative_to(published)).replace("\\", "/"), path.read_text())
+                for path in sorted(published.rglob("*")) if path.is_file())}
+
+        earlier = {**{name: "run A" for name in names},
+                   "site_roofer_raw/out/1_1.city.jsonl": "raw A"}
+        newer = {**{name: "run B" for name in names},
+                 "site_roofer_raw/out/1_1.city.jsonl": "raw B"}
+        # 1. The GeoPackage of the earlier result is opened by a program after
+        #    the checks, before the files take their names (Windows refuses to
+        #    rename an open file).
+        if sys.platform == "win32":
+            files = lay_out()[:3]
+            held = []
+
+            def lock_late():
+                if not held:
+                    held.append((published / names[1]).open("rb"))
+                return False
+
+            try:
+                with self.assertRaises(QgsProcessingException) as caught:
+                    algorithm.deliver(files, published, lock_late)
+            finally:
+                for handle in held:
+                    handle.close()
+            self.assertEqual(contents(), earlier, "files of two runs in the output folder")
+            self.assertIn("site_buildings.gpkg is in use", str(caught.exception))
+            self.assertIn("Nothing was changed", str(caught.exception))
+            self.assertEqual(sorted(entry.name for entry in published.iterdir()),
+                             sorted(names + ["site_roofer_raw"]))
+        # 2. Any failure while the new files take their names puts every
+        #    earlier file back, the kept raw output included.
+        files = lay_out()
+        real_replace = os.replace
+
+        def fail_on_the_record(first, second):
+            if Path(second).name == names[2] and Path(first).name.startswith(".b3d") \
+                    and ".o" not in Path(first).name:
+                raise OSError(28, "No space left on device", str(second))
+            return real_replace(first, second)
+
+        with patch.object(algorithm.os, "replace", side_effect=fail_on_the_record):
+            with self.assertRaisesRegex(QgsProcessingException,
+                                        "could not be moved into the output folder") as caught:
+                algorithm.deliver(files, published, lambda: False)
+        self.assertIn("Nothing was changed", str(caught.exception))
+        self.assertEqual(contents(), earlier)
+        self.assertEqual(sorted(entry.name for entry in published.iterdir()),
+                         sorted(names + ["site_roofer_raw"]))
+        # 3. Without a failure the whole result is the new one, and a kept raw
+        #    output that the new run does not write goes with the earlier one.
+        files = lay_out()
+        self.assertEqual(algorithm.deliver(files, published, lambda: False), [])
+        self.assertEqual(contents(), newer)
+        files = lay_out()[:3]
+        self.assertEqual(algorithm.deliver(files, published, lambda: False,
+                                           retire=("site_roofer_raw",)), [])
+        self.assertEqual(contents(), {name: "run B" for name in names})
+        self.assertEqual(sorted(entry.name for entry in published.iterdir()), sorted(names))
+        shutil.rmtree(scratch, ignore_errors=True)
+        if sys.platform != "win32":
+            return
+        # 4. The same through a real run: the GeoPackage of the first run is
+        #    opened by a program while the second run delivers.
+        footprints = polygon_layer(self.out / "fp_lock.gpkg", [box_wkt(*self.roof)], name="roof")
+        folder = self.out / "late_lock"
+        self._buildings3d(SOURCE, folder, footprints=footprints, KEEP_RAW=True)
+        first = tree_hashes(folder)
+
+        class LateLock(Feedback):
+            """Opens the earlier GeoPackage at the first look at Cancel after
+            the result is written (progress 92): inside the delivery."""
+            armed, handle = False, None
+
+            def setProgress(self, value):  # noqa: N802
+                super().setProgress(value)
+                self.armed = self.armed or value >= 92
+
+            def isCanceled(self):  # noqa: N802
+                if self.armed and self.handle is None:
+                    self.handle = (folder / "t_buildings.gpkg").open("rb")
+                return super().isCanceled()
+
+        feedback = LateLock()
+        try:
+            with self.assertRaises(QgsProcessingException) as caught:
+                self._buildings3d(SOURCE, folder, feedback, footprints=footprints,
+                                  KEEP_RAW=True, LOD=3)
+            self.assertIsNotNone(feedback.handle, "the lock was never taken")
+        finally:
+            if feedback.handle is not None:
+                feedback.handle.close()
+        self.assertEqual(tree_hashes(folder), first, "files of two runs in the output folder")
+        self.assertIn("t_buildings.gpkg is in use", str(caught.exception))
+        self.assertEqual(sorted(entry.name for entry in folder.iterdir()),
+                         sorted(DELIVERY + ["t_roofer_raw"]))
+        result, feedback = self._buildings3d(SOURCE, folder, footprints=footprints,
+                                             KEEP_RAW=True, LOD=3)
+        self.assertEqual(result["MODELLED"], 1)
+        self.assertNotEqual(tree_hashes(folder)["t_buildings.city.json"],
+                            first["t_buildings.city.json"])
+        self.assertEqual(feedback.warnings, [])
+
+    def test_58a_units_are_read_as_pyproj_reads_them(self):
+        """The units the tool reads from a CRS are those pyproj gives, for
+        WKT 2, WKT 1 and the Esri spelling, with a vertical CRS, without one
+        and with a third axis (final review, GEO-07)."""
+        algorithm = module("processing.buildings3d_algorithm")
+        from qgis.core import QgsCoordinateReferenceSystem as Crs
+        probe = json.loads(tools_script(_UNIT_PROBE).strip().splitlines()[-1])
+        cases = probe["cases"]
+        self.assertGreaterEqual(len(cases), 12)
+        checked = 0
+        for case in cases:
+            for version, text in case["wkt"].items():
+                label = f"{case['definition']} {version}"
+                vertical = algorithm.wkt_vertical_unit(text)
+                if case["vertical"] is None:
+                    self.assertIsNone(vertical, label)
+                else:
+                    self.assertIsNotNone(vertical, label)
+                    self.assertAlmostEqual(algorithm.unit_metres(vertical), case["vertical"],
+                                           delta=1e-12, msg=label)
+                horizontal = algorithm.wkt_horizontal_unit(text)
+                if case["horizontal"] is not None:
+                    self.assertAlmostEqual(algorithm.unit_metres(horizontal),
+                                           case["horizontal"], delta=1e-12, msg=label)
+                # The same through the header records, as PROJ in QGIS reads them.
+                declared = algorithm.declared_vertical_unit(text, {})
+                if case["vertical"] is None:
+                    self.assertIsNone(declared, label)
+                else:
+                    self.assertAlmostEqual(algorithm.unit_metres(declared), case["vertical"],
+                                           delta=1e-12, msg=label)
+                checked += 1
+        self.assertGreaterEqual(checked, 30)
+        # GeoTIFF keys of LAS 1.0 to 1.3: the vertical unit key, then the
+        # vertical CRS key; a unit with no known length is said, not guessed.
+        foot = 1200.0 / 3937.0
+        self.assertEqual(algorithm.unit_metres(algorithm.declared_vertical_unit(
+            None, {3072: 26918, 4099: 9003})), foot)
+        self.assertEqual(algorithm.unit_metres(algorithm.declared_vertical_unit(
+            None, {3072: 26918, 4096: 6360})), foot)
+        self.assertEqual(algorithm.unit_metres(algorithm.declared_vertical_unit(
+            None, {3072: 26918, 4096: 5703})), 1.0)
+        self.assertIsNone(algorithm.declared_vertical_unit(None, {3072: 26918}))
+        unknown = algorithm.declared_vertical_unit(None, {3072: 26918, 4099: 9999})
+        self.assertIsNone(algorithm.unit_metres(unknown))
+        self.assertIn("not known", algorithm.vertical_unit_problem(unknown))
+        self.assertEqual(algorithm.vertical_unit_problem(None), "")
+        # The vertical unit key may name any unit of length of PROJ's own
+        # database, read here from the proj.db of this QGIS: each has the
+        # length pyproj gives it. A code that is not a unit of length (an
+        # angle) or that is not there has no length, and is refused.
+        from unittest.mock import patch
+        database = algorithm.proj_database()
+        self.assertIsNotNone(database)
+        self.assertEqual(database.name, "proj.db")
+        self.assertGreaterEqual(len(probe["linear"]), 40)
+        for code, metres in probe["linear"].items():
+            name, size = algorithm.length_unit_of_code(int(code))
+            self.assertIsNotNone(size, f"EPSG:{code} {name}")
+            self.assertAlmostEqual(size, metres, delta=1e-12 * metres, msg=f"EPSG:{code}")
+        self.assertEqual(algorithm.length_unit_of_code(9005), ("Clarke's foot", 0.3047972654))
+        self.assertEqual(algorithm.length_unit_of_code(9036), ("kilometre", 1000.0))
+        self.assertEqual(algorithm.unit_metres(algorithm.declared_vertical_unit(
+            None, {3072: 26918, 4099: 9036})), 1000.0)
+        self.assertGreaterEqual(len(probe["angular"]), 10)
+        for code in probe["angular"]:
+            name, size = algorithm.length_unit_of_code(int(code))
+            self.assertIsNone(size, f"EPSG:{code} {name}")
+            self.assertIn("not of length", name)
+        degree = algorithm.declared_vertical_unit(None, {3072: 26918, 4099: 9102})
+        problem = algorithm.vertical_unit_problem(degree)
+        self.assertIn("degree (EPSG:9102, a unit of angle, not of length)", problem)
+        self.assertIn("is not known to this tool", problem)
+        # Without the database, the metre, the foot and the US survey foot.
+        with patch.object(algorithm, "proj_database", return_value=None), \
+                patch.dict(algorithm._PROJ_UNITS, clear=True):
+            self.assertEqual(algorithm.length_unit_of_code(9003), ("US survey foot", foot))
+            self.assertEqual(algorithm.length_unit_of_code(9001), ("metre", 1.0))
+            self.assertEqual(algorithm.length_unit_of_code(9005), ("unit EPSG:9005", None))
+        # A point cloud without CRS records: the CRS parameter speaks.
+        self.assertIsNone(algorithm.declared_vertical_unit(None, {}, Crs("EPSG:32631")))
+        units = algorithm.cloud_units(Crs("EPSG:32631"), None)
+        self.assertTrue(units["metric"])
+        self.assertIn("taken as metres", units["vertical_from"])
+        units = algorithm.cloud_units(Crs("EPSG:2263"), None)
+        self.assertEqual((units["fx"], units["fz"]), (foot, foot))
+        self.assertIn("taken as the unit of the horizontal coordinates", units["vertical_from"])
+        units = algorithm.cloud_units(Crs("EPSG:2263"), ("metre", 1.0, "vertical CRS 'x'"))
+        self.assertEqual((units["fx"], units["fz"], units["metric"]), (foot, 1.0, False))
+        self.assertEqual(algorithm.reference_system_url(Crs("EPSG:2263")),
+                         "https://www.opengis.net/def/crs/EPSG/0/2263")
+
+    def _unit_scenes(self):
+        folder = self.out / "unit_scenes"
+        if not all((folder / name).is_file() for name in (
+                "c_feet_survey.laz", "g_xy_feet.las", "h_keys_z_clarke.las")):
+            folder.mkdir(exist_ok=True)
+            tools_script(_UNIT_SCENES, folder)
+        return folder
+
+    def _unit_run(self, source, crs, fx, folder, **extra):
+        x0, y0, x1, y1 = (value / fx for value in (X0 + 8, Y0 + 16, X0 + 32, Y0 + 24))
+        layer = identified_layer([box_wkt(x0, y0, x1, y1)], ["gable"], crs=crs)
+        return run("aeriallidar:buildings3d", {
+            "INPUT": str(source), "FOOTPRINTS": layer, "ID_FIELD": "bid", "OUTPUT": str(folder),
+            "LOAD_AS_LAYER": False, **extra})
+
+    @staticmethod
+    def _unit_result(result, fx=1.0, fz=1.0):
+        """What a run delivered, with its positions and elevations in metres."""
+        buildings = QgsVectorLayer(result["BUILDINGS"], "buildings", "ogr")
+        surfaces = QgsVectorLayer(result["SURFACES"], "surfaces", "ogr")
+        row = next(buildings.getFeatures())
+        measures = {name: row[name] for name in (
+            "modelled", "parts", "roof_type", "lod", "roof_planes", "height", "height_max",
+            "volume", "area", "rmse", "pt_density", "nodata_frac", "review", "mode")}
+        elevations = {name: (None if row[name] is None or str(row[name]) == "NULL"
+                             else float(row[name]) * fz)
+                      for name in ("h_ground", "h_roof_min", "h_roof_50p", "h_roof_70p",
+                                   "h_roof_max", "h_ridge")}
+        outline = [(v.x() * fx, v.y() * fx) for v in row.geometry().vertices()]
+        faces = []
+        for feature in surfaces.getFeatures():
+            faces.append({
+                "type": feature["type"], "slope": feature["slope"], "aspect": feature["aspect"],
+                "area": feature["area"], "z_min": float(feature["z_min"]) * fz,
+                "z_max": float(feature["z_max"]) * fz,
+                "xyz": [(v.x() * fx, v.y() * fx, v.z() * fz)
+                        for v in feature.geometry().vertices()]})
+        city = json.loads(Path(result["CITYJSON"]).read_text(encoding="utf-8"))
+        crs = (buildings.crs().description(), surfaces.crs().description())
+        del row, buildings, surfaces
+        return {"measures": measures, "elevations": elevations, "outline": outline,
+                "faces": faces, "city": city, "crs": crs}
+
+    def test_58b_point_cloud_in_feet_gives_the_model_of_its_metric_twin(self):
+        """One scene in metres, with heights in US survey feet, and with all
+        coordinates in US survey feet: the three models are the same building
+        (within 1 mm once brought back to metres), a ridge 8 m above the
+        ground is 8 m high and never 26, and each result is delivered in the
+        units and the CRS of its file (final review, GEO-07)."""
+        algorithm = module("processing.buildings3d_algorithm")
+        scenes = self._unit_scenes()
+        foot = 1200.0 / 3937.0
+        before = work_folders()
+        hashes = tree_hashes(scenes)
+        result, feedback = self._unit_run(scenes / "a_metre.las", "EPSG:26918", 1.0,
+                                          self.out / "units_a")
+        self.assertEqual(result["MODELLED"], 1, feedback.text()[-2000:])
+        reference = self._unit_result(result)
+        self.assertEqual(reference["measures"]["roof_type"], "slanted")
+        self.assertAlmostEqual(float(reference["measures"]["height_max"]), 8.0, delta=0.3)
+        self.assertAlmostEqual(reference["elevations"]["h_ground"], 100.0, delta=0.05)
+        metric_log = list(feedback.infos)
+        reference_record = json.loads(
+            (self.out / "units_a" / "a_metre_buildings_run.json").read_text(encoding="utf-8"))
+        roofs = [face for face in reference["faces"] if face["type"] == "RoofSurface"]
+        self.assertEqual(len(roofs), 2)
+        for face in roofs:      # 2 m of rise over 4 m: 26.57 degrees
+            self.assertAlmostEqual(float(face["slope"]), 26.57, delta=0.5)
+        worst = {}
+        cases = [
+            ("b", "b_z_feet.las", "EPSG:26918", 1.0, foot, True, "NAVD88 height (ftUS)"),
+            ("c", "c_feet.las", "EPSG:2263", foot, foot, True, "New York Long Island (ftUS)"),
+            ("d", "d_feet_no_vertical.las", "EPSG:2263", foot, foot, True,
+             "New York Long Island (ftUS)"),
+            ("e", "e_keys_z_feet.las", "EPSG:26918", 1.0, foot, True, "UTM zone 18N"),
+            # Heights in Clarke's feet, a unit named by its EPSG code alone.
+            ("h", "h_keys_z_clarke.las", "EPSG:26918", 1.0, 0.3047972654, True, "UTM zone 18N"),
+            ("g", "g_xy_feet.las", "EPSG:2263", foot, 1.0, True, "New York Long Island (ftUS)"),
+            ("b survey", "b_z_feet_survey.laz", "EPSG:26918", 1.0, foot, False,
+             "NAVD88 height (ftUS)"),
+            ("c survey", "c_feet_survey.laz", "EPSG:2263", foot, foot, False,
+             "New York Long Island (ftUS)"),
+        ]
+        for label, name, crs, fx, fz, exact, crs_name in cases:
+            folder = self.out / f"units_{label.replace(' ', '_')}"
+            keep = label in ("c", "b survey")       # also with the raw output kept
+            result, feedback = self._unit_run(scenes / name, crs, fx, folder, KEEP_RAW=keep)
+            text = feedback.text()
+            self.assertEqual(result["MODELLED"], 1, f"{label}: {text[-2000:]}")
+            got = self._unit_result(result, fx, fz)
+            # The same building: a ridge 8 m above the ground, in metres.
+            self.assertAlmostEqual(float(got["measures"]["height_max"]), 8.0, delta=0.3,
+                                   msg=label)
+            self.assertLess(float(got["measures"]["height_max"]), 9.0, label)
+            self.assertEqual([face["type"] for face in got["faces"]],
+                             [face["type"] for face in reference["faces"]], label)
+            limit = 0.001 if exact else 0.02
+            distance = 0.0
+            for face, expected in zip(got["faces"], reference["faces"]):
+                self.assertEqual(len(face["xyz"]), len(expected["xyz"]), label)
+                for point, wanted in zip(face["xyz"], expected["xyz"]):
+                    distance = max(distance, *(abs(a - b) for a, b in zip(point, wanted)))
+                for key in ("z_min", "z_max"):
+                    self.assertAlmostEqual(face[key], expected[key], delta=limit + 0.0002,
+                                           msg=f"{label} {key}")
+                for key, delta in (("slope", 0.01), ("aspect", 0.1), ("area", 0.01)):
+                    if expected[key] is None or str(expected[key]) == "NULL":
+                        self.assertTrue(face[key] is None or str(face[key]) == "NULL", label)
+                    elif exact:
+                        self.assertEqual(face[key], expected[key], f"{label} {key}")
+                    else:
+                        self.assertAlmostEqual(float(face[key]), float(expected[key]),
+                                               delta=delta * 20, msg=f"{label} {key}")
+            for point, wanted in zip(got["outline"], reference["outline"]):
+                distance = max(distance, *(abs(a - b) for a, b in zip(point, wanted)))
+            self.assertLess(distance, limit, label)
+            worst[label] = distance
+            for key, value in reference["measures"].items():
+                if exact or key in ("modelled", "parts", "roof_type", "lod", "roof_planes",
+                                    "review", "mode"):
+                    self.assertEqual(got["measures"][key], value, f"{label} {key}")
+                elif key != "rmse":
+                    self.assertAlmostEqual(float(got["measures"][key]), float(value),
+                                           delta=0.005 * max(1.0, abs(float(value))),
+                                           msg=f"{label} {key}")
+            for key, value in reference["elevations"].items():
+                if value is None:
+                    self.assertIsNone(got["elevations"][key], f"{label} {key}")
+                else:
+                    self.assertAlmostEqual(got["elevations"][key], value, delta=limit,
+                                           msg=f"{label} {key}")
+            # Delivered in the units of the file: the elevations as they are
+            # written are those of the file (328 ft for 100 m), not metres.
+            buildings = QgsVectorLayer(result["BUILDINGS"], "buildings", "ogr")
+            row = next(buildings.getFeatures())
+            self.assertAlmostEqual(float(row["h_ground"]), 100.0 / fz, delta=0.05, msg=label)
+            del row, buildings
+            self.assertIn(crs_name, got["crs"][0], label)
+            self.assertEqual(got["crs"][0], got["crs"][1], label)
+            # CityJSON: the integer vertices of the metric model, its transform
+            # divided by the length of the units, elevations in the file's unit.
+            city, wanted = got["city"], reference["city"]
+            if exact:
+                self.assertEqual(city["vertices"], wanted["vertices"], label)
+            for axis, length in enumerate((fx, fx, fz)):
+                self.assertAlmostEqual(city["transform"]["scale"][axis] * length, 0.001,
+                                       delta=1e-15, msg=label)
+                self.assertAlmostEqual(city["transform"]["translate"][axis] * length,
+                                       wanted["transform"]["translate"][axis], delta=limit,
+                                       msg=label)
+                for end in (axis, axis + 3):
+                    self.assertAlmostEqual(
+                        city["metadata"]["geographicalExtent"][end] * length,
+                        wanted["metadata"]["geographicalExtent"][end], delta=limit + 0.001,
+                        msg=label)
+            attributes = city["CityObjects"]["gable"]["attributes"]
+            expected = wanted["CityObjects"]["gable"]["attributes"]
+            self.assertAlmostEqual(attributes["rf_h_ground"] * fz, expected["rf_h_ground"],
+                                   delta=limit, msg=label)
+            self.assertAlmostEqual(attributes["rf_h_roof_max"] * fz, expected["rf_h_roof_max"],
+                                   delta=limit, msg=label)
+            self.assertAlmostEqual(attributes["rf_volume_lod22"], expected["rf_volume_lod22"],
+                                   delta=0 if exact else 5.0, msg=label)
+            extent = city["CityObjects"]["gable"]["geographicalExtent"]
+            self.assertAlmostEqual(extent[2] * fz, 100.0, delta=0.05, msg=label)
+            if crs == "EPSG:2263" and "vertical" in name:
+                self.assertEqual(city["metadata"]["referenceSystem"],
+                                 "https://www.opengis.net/def/crs/EPSG/0/2263")
+            # Said in the log and in the run record.
+            self.assertIn("Clarke's foot of 0.3047972654 m" if label == "h" else
+                          "US survey foot of 0.3048006096 m", text, label)
+            self.assertIn("computed on a metric copy of the inputs and delivered in the units "
+                          "of the file", text, label)
+            if label == "d":
+                self.assertIn("taken as the unit of the horizontal coordinates", text)
+            record = json.loads(next(folder.glob("*_buildings_run.json")).read_text(
+                encoding="utf-8"))
+            self.assertEqual(record["units"]["horizontal"]["metres"], fx, label)
+            self.assertEqual(record["units"]["vertical"]["metres"], fz, label)
+            self.assertEqual(record["units"]["vertical"]["declared"], label != "d", label)
+            self.assertIn("metric copy", record["units"]["computed_in"], label)
+            for key in ("height_max_m", "height_median_m", "volume_m3", "roof_area_m2"):
+                self.assertAlmostEqual(record[key], reference_record[key],
+                                       delta=0 if exact else 0.005 * reference_record[key],
+                                       msg=f"{label} {key}")
+            self.assertEqual(len(list(folder.iterdir())), 4 if keep else 3, label)
+            if keep:
+                self.assertIn("its coordinates are in metres and it carries no CRS", text)
+                self.assertTrue(list(folder.glob("*_roofer_raw/out/*.city.jsonl")), label)
+            self.assertEqual(work_folders(), before, f"{label}: a work folder was left")
+        print("units: largest distance to the metric model, in metres:",
+              {label: f"{value:.2e}" for label, value in worst.items()}, flush=True)
+        # Nothing of the inputs changed.
+        self.assertEqual(tree_hashes(scenes), hashes)
+        # The file in metres is read as it is, and the run says its units too.
+        self.assertTrue(any("horizontal unit: metre; unit of the heights: metre" in line
+                            for line in metric_log), metric_log)
+        self.assertFalse(any("metric copy" in line for line in metric_log))
+        self.assertEqual(reference_record["units"]["vertical"],
+                         {"name": "metre", "metres": 1.0, "declared": True,
+                          "source": reference_record["units"]["vertical"]["source"]})
+        self.assertEqual(reference_record["units"]["computed_in"], "metres")
+        # A unit that is declared but has no known length: refused when the
+        # parameters are checked and by the run, before anything is written.
+        folder = self.out / "units_unknown"
+        with self.assertRaisesRegex(QgsProcessingException, "is not known to this tool"):
+            self._unit_run(scenes / "f_unknown_unit.las", "EPSG:26918", 1.0, folder)
+        self.assertFalse(folder.exists())
+        instance = algorithm.Buildings3DAlgorithm()
+        instance.initAlgorithm()
+        layer = identified_layer([box_wkt(X0 + 8, Y0 + 16, X0 + 32, Y0 + 24)], ["gable"],
+                                 crs="EPSG:26918")
+        ok, message = instance.checkParameterValues(
+            {"INPUT": str(scenes / "f_unknown_unit.las"), "FOOTPRINTS": layer,
+             "OUTPUT": str(folder)}, QgsProcessingContext())
+        self.assertFalse(ok)
+        self.assertIn("unit EPSG:9999", message)
+        ok, message = instance.checkParameterValues(
+            {"INPUT": str(scenes / "c_feet.las"), "FOOTPRINTS": layer, "OUTPUT": str(folder)},
+            QgsProcessingContext())
+        self.assertTrue(ok, message)
+
+    def test_58c_metric_copy_changes_the_header_alone(self):
+        """The metric copy of a point cloud in feet holds the same point
+        records; read with laspy, every coordinate is the original times the
+        length of its unit, in LAS and in LAZ, and the copy has no CRS."""
+        algorithm = module("processing.buildings3d_algorithm")
+        scenes = self._unit_scenes()
+        foot = 1200.0 / 3937.0
+        scratch = self.out / "unit_twins"
+        scratch.mkdir(exist_ok=True)
+        for name, fx, fz in (("c_feet.las", foot, foot), ("c_feet_survey.laz", foot, foot),
+                             ("b_z_feet.las", 1.0, foot), ("b_z_feet_survey.laz", 1.0, foot),
+                             ("g_xy_feet.las", foot, 1.0),
+                             ("e_keys_z_feet.las", 1.0, foot),
+                             ("h_keys_z_clarke.las", 1.0, 0.3047972654)):
+            twin = scratch / name
+            shutil.copyfile(scenes / name, twin)
+            algorithm.patch_las_units(twin, fx, fz)
+            self.assertEqual(twin.stat().st_size, (scenes / name).stat().st_size)
+            seen = json.loads(tools_script(_TWIN_PROBE, scenes / name, twin, repr(fx),
+                                           repr(fz)).strip().splitlines()[-1])
+            self.assertTrue(seen["same_records"], name)
+            self.assertGreater(seen["points"], 8000, name)
+            self.assertLess(seen["worst"], 1e-8, f"{name}: {seen}")
+            self.assertLess(seen["extent"], 1e-8, f"{name}: {seen}")
+            self.assertEqual(seen["crs"], "None", name)
+            self.assertEqual(algorithm.las_crs_records(twin), (None, {}), name)
+            if not name.startswith("e_"):
+                self.assertTrue(seen["original_crs"], name)
+            print(f"metric copy of {name}: largest difference {seen['worst']:.2e} m",
+                  flush=True)
+
     # ---- 3D buildings inside the QGIS GUI executable (review 2, #8) -------
     def test_59_runs_inside_the_qgis_gui_executable(self):
         """qgis-bin.exe (qgis-ltr-bin.exe on QGIS 3) has no long path support,
@@ -1573,8 +2681,15 @@ if __name__ == "__main__":
     if _ONLY:
         suite = unittest.TestSuite(test for test in suite
                                    if test._testMethodName.startswith(tuple(_ONLY)))
+    if suite.countTestCases() == 0:
+        # A selection that matches nothing must not look like a passed run.
+        print(f"ALC_TOOLS_TESTS={os.environ.get('ALC_TOOLS_TESTS', '')!r} selects no check: "
+              "nothing was run.", file=sys.stderr)
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(2)
     outcome = unittest.TextTestRunner(verbosity=2).run(suite)
-    code = 0 if outcome.wasSuccessful() else 1
+    code = 0 if outcome.wasSuccessful() and outcome.testsRun > 0 else 1
     sys.stdout.flush()
     sys.stderr.flush()
     # Not app.exitQgis(): tearing QGIS down after Processing ran crashes

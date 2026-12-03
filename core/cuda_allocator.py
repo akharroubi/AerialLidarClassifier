@@ -79,11 +79,21 @@ def _settings_key(name: str) -> Optional[str]:
     return f"{SETTINGS_PREFIX}/{name}"
 
 
-def preferred_mode() -> str:
+def preferred_mode(setting: Optional[str] = None) -> str:
     """The user's choice: environment override, then the plugin setting,
-    then automatic. Unknown values mean automatic."""
+    then automatic. Unknown values mean automatic.
+
+    ``setting`` is the value of the plugin setting when the caller holds it
+    already (the dock's control); None reads it from QgsSettings.
+
+    A run takes this value once, when it is created, and hands it to
+    ``configure_cuda_allocator(mode=...)`` when its model is loaded: a run
+    that waits for another one, or for its weights, applies the choice of
+    its start, whatever the setting says by then."""
     value = os.environ.get(ENV_OVERRIDE, "").strip().lower()
-    if not value:
+    if not value and setting is not None:
+        value = str(setting).strip().lower()
+    elif not value:
         try:
             from qgis.core import QgsSettings
             value = str(QgsSettings().value(

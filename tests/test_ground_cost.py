@@ -184,3 +184,87 @@ def test_without_a_watch_nothing_is_asked():
     with ground.watch(lambda: True):
         pass
     ground.smrf(local)                    # the watch ended with its block
+
+
+# --- a raster with a single row or column ------------------------------------
+# A cloud narrower than one ground cell (a strip of points along a wall, a
+# single scan line, a small sample) gives a raster of one row, one column or
+# one cell. The plan accepts it, so the ground must be computed, with the
+# same answer in memory (smrf) and streamed (GroundBuilder). 1.3.5 stopped
+# there on numpy's gradient.
+
+def _strip(shape, slope=0.0, seed=11):
+    """A strip 99 m long and 0.4 m wide: flat or sloping ground at 10 m, and
+    an object 3 m high between 40 and 45 m along it. ``shape``: "row" (along
+    X), "column" (along Y) or "cell" (0.4 m by 0.4 m, no object)."""
+    rng = np.random.default_rng(seed)
+    along = np.sort(np.concatenate([[0.1, 99.05], rng.uniform(0.1, 99.0, 598)]))
+    across = rng.uniform(0.1, 0.5, along.size)
+    z = 10.0 + slope * along
+    z[(along >= 40.0) & (along < 45.0)] += 3.0
+    if shape == "cell":
+        along = rng.uniform(0.1, 0.5, along.size)
+        z = np.full(along.size, 10.0) + rng.uniform(0.0, 0.02, along.size)
+    x, y = (along, across) if shape != "column" else (across, along)
+    return np.column_stack([x, y, z])
+
+
+@pytest.mark.parametrize("shape,raster", [("row", (1, 100)), ("column", (100, 1)),
+                                          ("cell", (1, 1))])
+def test_cloud_narrower_than_one_cell_gets_its_ground_in_both_paths(shape, raster):
+    xyz = _strip(shape)
+    lows, highs = xyz.min(axis=0), xyz.max(axis=0)
+    cells = memory.ground_raster_cells(lows[0], lows[1], highs[0], highs[1])
+    assert cells == raster[0] * raster[1]
+    assert memory.plan_processing(len(xyz), 34, False, available=4 * GB,
+                                  ground_cells=cells) == ("untiled", "")
+    # In the coordinates the model backend uses (float32 from the floor of
+    # the minimum), which are also those of the streamed ground.
+    local = (xyz - np.floor(lows)).astype(np.float32)
+    is_ground, hag, model = ground.smrf(local)
+    assert model.dem.shape == raster and model.slope.shape == raster
+    np.testing.assert_array_equal(model.slope, 0.0)       # flat ground
+    along = xyz[:, 1] if shape == "column" else xyz[:, 0]
+    raised = (along >= 40.0) & (along < 45.0) if shape != "cell" else np.zeros(len(xyz), bool)
+    assert is_ground[~raised].all() and not is_ground[raised].any()
+    assert np.abs(hag[~raised]).max() < 0.05
+    if raised.any():
+        np.testing.assert_allclose(hag[raised], 3.0, atol=1e-5)
+    streamed = _builder_ground(xyz)
+    assert streamed.dem.shape == raster
+    np.testing.assert_allclose(streamed.dem, model.dem, rtol=0, atol=1e-9)
+    np.testing.assert_array_equal(streamed.slope, 0.0)
+    np.testing.assert_allclose(streamed.hag(local), hag, rtol=0, atol=1e-6)
+
+
+def test_single_row_keeps_the_slope_along_it_and_none_across():
+    xyz = _strip("row", slope=0.05)
+    model = ground.smrf(xyz)[2]
+    assert model.dem.shape == (1, 100)
+    np.testing.assert_allclose(model.slope[0, 5:35], 0.05, atol=0.01)
+
+
+def test_single_row_equals_the_same_row_repeated():
+    # The filter repeats the raster edges in every step, so one row stands
+    # for the same row repeated: the ground of the strip must be the ground
+    # of two identical strips side by side, where numpy computes the
+    # gradient across (zero).
+    xyz = _strip("row", slope=0.05)
+    twice = np.vstack([xyz, xyz + [0.0, 1.0, 0.0]])
+    one_ground, one_hag, one = ground.smrf(xyz)
+    two_ground, two_hag, two = ground.smrf(twice)
+    assert one.dem.shape == (1, 100) and two.dem.shape == (2, 100)
+    np.testing.assert_array_equal(two.dem[0], two.dem[1])
+    np.testing.assert_allclose(one.dem[0], two.dem[0], rtol=0, atol=1e-12)
+    np.testing.assert_allclose(one.slope[0], two.slope[0], rtol=0, atol=1e-12)
+    np.testing.assert_array_equal(one_ground, two_ground[:len(xyz)])
+    np.testing.assert_allclose(one_hag, two_hag[:len(xyz)], rtol=0, atol=1e-6)
+
+
+def test_slope_of_a_raster_with_rows_and_columns_is_unchanged():
+    rng = np.random.default_rng(2)
+    for shape in ((2, 2), (2, 9), (7, 2), (40, 31)):
+        dem = rng.normal(100.0, 3.0, shape)
+        gy, gx = np.gradient(dem, 1.0)
+        np.testing.assert_array_equal(ground.GroundModel(dem, (0.0, 0.0), 1.0).slope,
+                                      np.hypot(gx, gy))

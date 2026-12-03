@@ -275,11 +275,68 @@ def _find_node(node: _Node, keywords: set) -> Optional[_Node]:
     return None
 
 
+_VERTICAL_DIRECTIONS = {"up", "down"}
+
+
+def _direct_unit_factor(node: _Node) -> Optional[float]:
+    """Linear unit given directly under ``node`` (not in a subtree)."""
+    for arg in node.args:
+        if isinstance(arg, _Node) and arg.keyword in _LINEAR_UNIT_KEYWORDS:
+            factor = _unit_node_factor(arg)
+            if factor is not None:
+                return factor
+    return None
+
+
+def _axis_units(node: _Node) -> list:
+    """``(direction, own unit or None)`` of each AXIS directly under ``node``.
+
+    The direction is the second argument of AXIS (``east``, ``north``,
+    ``up``..., lower case). WKT2 allows a LENGTHUNIT per axis; an axis
+    without one uses the unit of the coordinate system.
+    """
+    axes = []
+    for arg in node.args:
+        if not isinstance(arg, _Node) or arg.keyword != "AXIS":
+            continue
+        direction = ""
+        for item in arg.args[1:]:
+            if isinstance(item, str):
+                direction = item.strip().lower()
+                break
+        axes.append((direction, _direct_unit_factor(arg)))
+    return axes
+
+
+def _three_axis_units(horizontal: _Node) -> Optional[tuple]:
+    """``(xy, z)`` units of a projected or engineering CRS that has its own
+    vertical axis (a 3D CRS such as EPSG:2263 promoted to 3D: easting and
+    northing in US survey feet, ellipsoidal height in metres); None when the
+    CRS has no vertical axis or its unit cannot be read."""
+    axes = _axis_units(horizontal)
+    if not any(direction in _VERTICAL_DIRECTIONS for direction, _unit in axes):
+        return None
+    shared = _direct_unit_factor(horizontal)
+    xy = z = None
+    for direction, own in axes:
+        unit = own if own is not None else shared
+        if direction in _VERTICAL_DIRECTIONS:
+            z = unit if z is None else z
+        else:
+            xy = unit if xy is None else xy
+    if xy is None or z is None:
+        return None
+    return xy, z
+
+
 def units_from_wkt(wkt: str) -> Optional[LinearUnits]:
     """Read the horizontal and vertical linear units from a WKT CRS string.
 
-    Returns None when the string cannot be parsed or carries no linear
-    unit; an ``angular`` result for a geographic (degrees) CRS.
+    The vertical unit comes from the vertical CRS of a compound CRS, or
+    from the vertical axis of a three-axis projected CRS (each axis of a
+    WKT2 CRS can carry its own unit). Returns None when the string cannot
+    be parsed or carries no linear unit; an ``angular`` result for a
+    geographic (degrees) CRS.
     """
     root = _parse_wkt(wkt or "")
     if root is None:
@@ -295,6 +352,14 @@ def units_from_wkt(wkt: str) -> Optional[LinearUnits]:
     vertical = _find_node(root, _VERTICAL)
     z = _find_unit_factor(vertical) if vertical is not None else None
     if z is None:
+        three_axis = _three_axis_units(horizontal)
+        if three_axis is not None:
+            xy, z = three_axis
+            return LinearUnits(
+                xy, z,
+                f"WKT CRS: {unit_label(xy)} horizontal, {unit_label(z)} vertical "
+                "(third axis of the CRS)",
+            )
         return LinearUnits(
             xy, xy,
             f"WKT CRS: {unit_label(xy)}; no vertical CRS, Z assumed in the "

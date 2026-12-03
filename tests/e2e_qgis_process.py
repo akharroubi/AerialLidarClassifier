@@ -19,6 +19,18 @@ reference-label field is required.
 The plugin environment comes from AERIAL_LIDAR_CLASSIFIER_CACHE_DIR (an
 existing install). Reports and logs remain in the printed work directory.
 Any missing prerequisite, integrity failure or missing run returns exit 1.
+
+The qgis_process launchers: --qgis3 and --qgis4, or the environment variables
+ALC_QGIS3_PROCESS and ALC_QGIS4_PROCESS. Without them the launcher is looked
+up next to the Python launcher named by ALC_QGIS3_PYTHON / ALC_QGIS4_PYTHON,
+then in the newest "QGIS 3.x" / "QGIS 4.x" folder under Program Files.
+
+The CRS of each output is checked with the readers that matter: the pdal
+program next to the QGIS launcher (the reader QGIS uses) must find in the
+output the CRS it finds in the input, and laspy (with pyproj, when this
+Python has it) too. An output promoted to LAS 1.4 point formats 6 to 10 must
+carry its CRS as one WKT record with the WKT bit set and no GeoTIFF record;
+every other record of the input must be there byte for byte.
 """
 import argparse
 import ast
@@ -152,15 +164,104 @@ def run_qgis_process(launcher, profile, cache, algorithm, args, log):
     return code, time.monotonic() - start
 
 
-def record_signature(records):
+PROJECTION = "LASF_Projection"
+GEOTIFF_RECORDS = (34735, 34736, 34737)
+WKT_RECORD = 2112
+
+
+def is_crs_record(record):
+    return record.user_id == PROJECTION and record.record_id in GEOTIFF_RECORDS + (WKT_RECORD,)
+
+
+def record_signature(records, crs=False):
     # laspy may reorder the Extra Bytes VLR during a format upgrade. Compare
     # every record's raw payload and metadata, retaining duplicate counts.
+    # ``crs``: the CRS records only (GeoTIFF keys and WKT); else all the others.
     return sorted((record.user_id, record.record_id, record.description,
                    bytes(record.record_data_bytes()))
-                  for record in (records or []) if record.user_id != "AerialLiDAR")
+                  for record in (records or [])
+                  if record.user_id != "AerialLiDAR" and is_crs_record(record) == crs)
 
 
-def check(source_path, out_path, codes):
+def pdal_srs(pdal, path):
+    """What the pdal program reads as the CRS of a file: (PROJJSON of the
+    CRS or {}, warnings)."""
+    result = subprocess.run([str(pdal), "info", "--metadata", str(path)], capture_output=True,  # nosec B603
+                            encoding="utf-8", errors="replace", check=False, timeout=600)
+    if result.returncode:
+        raise ValueError(f"pdal info failed on {path}: {result.stderr.strip()}")
+    srs = json.loads(result.stdout)["metadata"].get("srs", {})
+    return (srs.get("json") or {}) if srs.get("wkt") else {}, result.stderr.strip()
+
+
+def crs_problems(source, output, upgrade, source_path, out_path, pdal=None):
+    """Format-aware comparison of the CRS of the input and of the output."""
+    problems = []
+    records = {name: [r for attr in ("vlrs", "evlrs") for r in (getattr(las.header, attr) or [])
+                      if is_crs_record(r)]
+               for name, las in (("source", source), ("output", output))}
+    declared = bool(records["source"])
+    ids = [record.record_id for record in records["output"]]
+    verified = False
+    if not upgrade:
+        # Same LAS version and point format: the CRS records are not touched.
+        if record_signature(records["source"], crs=True) != record_signature(records["output"], crs=True):
+            problems.append("CRS records changed although the point format did not")
+        elif source.header.global_encoding.wkt != output.header.global_encoding.wkt:
+            problems.append("WKT bit changed although the point format did not")
+        else:
+            verified = True         # the same records and bit: the same CRS for any reader
+    else:
+        # LAS 1.4 point formats 6 to 10: WKT only (LAS 1.4 R15, 2.2 and 3.1).
+        if not output.header.global_encoding.wkt:
+            problems.append("WKT bit not set in a point format 6 to 10 output")
+        if any(record_id in GEOTIFF_RECORDS for record_id in ids):
+            problems.append("GeoTIFF CRS records left in a point format 6 to 10 output")
+        if declared and ids.count(WKT_RECORD) != 1:
+            problems.append("the CRS of the source is not written as one WKT record")
+        if not declared and ids:
+            problems.append("CRS records appeared in the output")
+    if pdal is not None:
+        (before, _), (after, warnings) = pdal_srs(pdal, source_path), pdal_srs(pdal, out_path)
+        verified = True
+        if before and not after:
+            problems.append("PDAL finds the CRS of the source and none in the output")
+        elif before != after:
+            problems.append("PDAL reads another CRS from the output than from the source")
+        if "WKT flag" in warnings:
+            problems.append("PDAL warns about the WKT flag of the output")
+    try:
+        import pyproj  # noqa: F401
+    except ImportError:
+        pyproj = None
+    if pyproj is not None:
+        verified = True
+        before = source.header.parse_crs(prefer_wkt=bool(source.header.global_encoding.wkt))
+        after = output.header.parse_crs()
+        if (before is None) != (after is None):
+            problems.append("laspy finds a CRS in only one of source and output")
+        elif before is not None:
+            def horizontal(crs):
+                return crs.sub_crs_list[0] if crs.is_compound else crs
+            left, right = horizontal(before), horizontal(after)
+            if left != right and (left.to_epsg() is None or left.to_epsg() != right.to_epsg()):
+                problems.append("laspy reads another horizontal CRS from the output")
+            # laspy reads only the horizontal CRS of GeoTIFF keys: the vertical
+            # CRS code of the keys must be the one of the output.
+            vertical = [int(key.value_offset) for record in records["source"]
+                        if record.record_id == GEOTIFF_RECORDS[0]
+                        for key in getattr(record, "geo_keys", []) if int(key.id) == 4096]
+            if vertical and vertical[0] not in (0, 32767):
+                parts = after.sub_crs_list if after.is_compound else []
+                if len(parts) != 2 or parts[1].to_epsg() != vertical[0]:
+                    problems.append("the vertical CRS of the source is not in the output")
+    if declared and not verified:
+        problems.append("the CRS could not be verified: no pdal program next to the QGIS "
+                        "launcher and no pyproj in this Python")
+    return problems
+
+
+def check(source_path, out_path, codes, pdal=None):
     source, output = laspy.read(source_path), laspy.read(out_path)
     problems = []
     if len(output.points) != len(source.points):
@@ -168,8 +269,12 @@ def check(source_path, out_path, codes):
     for attr in ("scales", "offsets", "mins", "maxs"):
         if not np.array_equal(getattr(source.header, attr), getattr(output.header, attr)):
             problems.append(f"header {attr} changed")
-    if source.header.parse_crs() != output.header.parse_crs():
-        problems.append("CRS changed")
+    # Both writers upgrade only when a code actually written exceeds 31 (a
+    # class the model did not predict on this file does not count).
+    written_codes = np.asarray(output.classification)
+    upgrade = bool(source.point_format.id < 6 and written_codes.size and int(written_codes.max()) > 31)
+    problems += crs_problems(source, output, upgrade, source_path, out_path, pdal)
+    # Every record that is not a CRS record stays byte for byte.
     for attr in ("vlrs", "evlrs"):
         if record_signature(getattr(source.header, attr)) != record_signature(getattr(output.header, attr)):
             problems.append(f"non-plugin {attr.upper()} changed")
@@ -177,10 +282,6 @@ def check(source_path, out_path, codes):
     output_extras = list(output.point_format.extra_dimension_names)
     if output_extras != source_extras:
         problems.append(f"extra dimensions changed: {source_extras} -> {output_extras}")
-    # Both writers upgrade only when a code actually written exceeds 31 (a
-    # class the model did not predict on this file does not count).
-    written_codes = np.asarray(output.classification)
-    upgrade = source.point_format.id < 6 and written_codes.size and int(written_codes.max()) > 31
     expected_format = ({0: 6, 1: 6, 2: 7, 3: 7, 4: 9, 5: 10}[source.point_format.id]
                        if upgrade else source.point_format.id)
     expected_version = "1.4" if upgrade else str(source.header.version)
@@ -236,6 +337,32 @@ def class_ids(labels, codes):
     return result
 
 
+def default_qgis_process(major):
+    """The qgis_process launcher of QGIS ``major``: ALC_QGIS<major>_PROCESS,
+    else next to the Python launcher named by ALC_QGIS<major>_PYTHON, else in
+    the newest "QGIS <major>.x" folder under Program Files; "" when none."""
+    named = os.environ.get(f"ALC_QGIS{major}_PROCESS")
+    if named:
+        return named
+    folders = []
+    python = os.environ.get(f"ALC_QGIS{major}_PYTHON")
+    if python:
+        folders.append(Path(python).parent)
+
+    def version(folder):
+        return [int(part) for part in folder.name.split()[-1].split(".") if part.isdigit()]
+
+    for root in sorted({os.environ.get("ProgramFiles", ""), os.environ.get("ProgramW6432", "")}):
+        if root:
+            folders += [folder / "bin" for folder in
+                        sorted(Path(root).glob(f"QGIS {major}.*"), key=version, reverse=True)]
+    for folder in folders:
+        for name in ("qgis_process-qgis-ltr.bat", "qgis_process-qgis.bat"):
+            if (folder / name).is_file():
+                return str(folder / name)
+    return ""
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--model", choices=sorted(TARGETS), default="mls")
@@ -247,8 +374,10 @@ def main():
     parser.add_argument("--weights-dir", default=str(PLUGIN.parent / "model_release"))
     parser.add_argument("--cache", default=os.environ.get("AERIAL_LIDAR_CLASSIFIER_CACHE_DIR",
                                                           str(Path.home() / ".qgis_aerial_lidar_classifier")))
-    parser.add_argument("--qgis3", default=r"C:\Program Files\QGIS 3.44.10\bin\qgis_process-qgis-ltr.bat")
-    parser.add_argument("--qgis4", default=r"C:\Users\user\qgis4_test\app\bin\qgis_process-qgis.bat")
+    parser.add_argument("--qgis3", default=default_qgis_process(3),
+                        help="qgis_process launcher of QGIS 3 (ALC_QGIS3_PROCESS)")
+    parser.add_argument("--qgis4", default=default_qgis_process(4),
+                        help="qgis_process launcher of QGIS 4 (ALC_QGIS4_PROCESS)")
     args = parser.parse_args()
     select_target(args.model)
     work_parent = Path(args.work).resolve()
@@ -265,10 +394,13 @@ def main():
     labels = {}
     failed = False
     try:
-        launchers = {"qgis3": Path(args.qgis3).resolve(), "qgis4": Path(args.qgis4).resolve()}
-        missing = [str(path) for path in launchers.values() if not path.is_file()]
+        named = {"qgis3": args.qgis3, "qgis4": args.qgis4}
+        missing = [f"{label} ({value or 'not found'})" for label, value in named.items()
+                   if not value or not Path(value).is_file()]
         if missing:
-            raise ValueError("Both QGIS launchers are required; missing: " + "; ".join(missing))
+            raise ValueError("Both QGIS launchers are required; missing: " + "; ".join(missing)
+                             + ". Give --qgis3 / --qgis4 or set ALC_QGIS3_PROCESS / ALC_QGIS4_PROCESS.")
+        launchers = {label: Path(value).resolve() for label, value in named.items()}
         source_path = Path(args.input).resolve(strict=True)
         zip_path = Path(args.zip).resolve(strict=True)
         expected_hash, public_url = release_weights(zip_path)
@@ -341,7 +473,11 @@ def main():
                     outputs = sorted(out_dir.glob("*_classified.la*")) if out_dir.exists() else []
                     if len(outputs) != 1:
                         raise ValueError(f"Expected one classified output, found {len(outputs)}")
-                    problems, labels[label] = check(source_path, outputs[0], codes)
+                    # The pdal program of the same QGIS: the reader its layers use.
+                    pdal = launchers[label].parent / "pdal.exe"
+                    entry["crs_reader"] = str(pdal) if pdal.is_file() else "laspy with pyproj only"
+                    problems, labels[label] = check(source_path, outputs[0], codes,
+                                                    pdal if pdal.is_file() else None)
                     entry.update(output=str(outputs[0]), points=len(labels[label]), problems=problems)
                     if problems:
                         failed = True

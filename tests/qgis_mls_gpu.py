@@ -13,12 +13,14 @@ same point count and order, every source attribute unchanged, the input
 file unchanged, LAS 1.4 upgrade for codes above 31, the mapping VLR, a
 COPC viewing copy that QGIS opens with the same point count, identical
 labels between both modes and direct backend inference on the same LAS
-coordinates, and agreement with the reference predictions.
+coordinates (zero differing points), and agreement with the reference
+predictions (a percentage with its own minimum).
 
 Writing the sample to LAS rounds coordinates by up to 5 micrometres, which
 alone changes about 0.75 % of the labels of the float64 sample (measured
 with the float32 weights too), so the reference agreement bound is 99 %;
 the exact comparison is the direct inference on the LAS coordinates.
+The comparisons and their result lines are in gpu_compare.py.
 """
 import os
 import sys
@@ -37,10 +39,14 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 ARTIFACTS = ROOT.parent / "validation"
+# Least agreement with the reference predictions (see the note above).
+REFERENCE_MINIMUM = 0.99
 sys.path.insert(0, str(ROOT.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.append(str(Path.home() / ".qgis_aerial_lidar_classifier/venv_py3.12/Lib/site-packages"))
 import laspy
 import numpy as np
+import gpu_compare
 
 tasks = importlib.import_module(ROOT.name + ".workers.classifier_task")
 registry = importlib.import_module(ROOT.name + ".core.registry")
@@ -64,6 +70,9 @@ print("weights:", manager.get_model_path(), flush=True)
 
 xyz = np.load(ARTIFACTS / "mls_reference_input.npy")
 reference_predictions = np.load(ARTIFACTS / "mls_reference_predictions.npy")
+if xyz.ndim != 2 or xyz.shape[1] != 3 or reference_predictions.shape != (len(xyz),):
+    raise SystemExit(f"the reference sample does not hold one label per point: points "
+                     f"{xyz.shape}, predictions {reference_predictions.shape}")
 import atexit  # noqa: E402
 import shutil  # noqa: E402
 
@@ -149,19 +158,26 @@ try:
     direct = lookup[backend.predict(np.column_stack((readback.x, readback.y, readback.z)))]
 finally:
     backend.unload()
-direct_agreement = float((outputs["memory"] == direct).mean())
-results["direct_same_las_agreement"] = direct_agreement
-if direct_agreement < 0.9999:
-    raise SystemExit(f"task output differs from direct inference: {direct_agreement:.4%}")
-expected = lookup[reference_predictions]
-agreement = float((outputs["memory"] == expected).mean())
-results["reference_agreement"] = agreement
+# The file holds the points of the reference sample, in its order: the
+# reference predictions are compared by position.
+gpu_compare.same_points("LAS file written from the reference sample",
+                        np.column_stack((readback.x, readback.y, readback.z)), xyz, 1e-5)
 results["gpu"] = torch.cuda.get_device_name(0)
 results["torch"] = torch.__version__
 results["qgis"] = __import__("qgis.core", fromlist=["Qgis"]).Qgis.version()
-print(json.dumps(results, indent=1), flush=True)
-if agreement < 0.99:
-    raise SystemExit(f"agreement with the reference predictions is {agreement:.4%}")
+try:
+    # Exact: the same model on the same coordinates in this process.
+    results["direct_differing_points"] = gpu_compare.exact_match(
+        "task output and direct inference on the same LAS coordinates",
+        outputs["memory"], direct)
+    # A percentage: predictions made elsewhere on the unrounded coordinates.
+    agreement = gpu_compare.reference_agreement(
+        "task output and the reference predictions", outputs["memory"],
+        lookup[reference_predictions], REFERENCE_MINIMUM)
+    results["reference_agreement"] = agreement
+finally:
+    print(json.dumps(results, indent=1), flush=True)
 print(f"PASS real QGIS/CUDA classification: memory == streaming, source preserved, "
-      f"{direct_agreement:.4%} identical to direct inference, "
-      f"{agreement:.4%} to the reference predictions", flush=True)
+      f"0 of {n} points differ from direct inference, "
+      f"{agreement:.4%} agreement with the reference predictions "
+      f"(at least {REFERENCE_MINIMUM:.2%} required)", flush=True)

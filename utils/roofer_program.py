@@ -16,6 +16,9 @@ is not there yet:
 
 So a half-finished download or unpacking never looks like an installed
 program, and a second run finds the program without any network access.
+One installation runs at a time; a caller that waits for another one, or
+that was cancelled, stops at once: Cancel is looked at while waiting, again
+before the download starts and again before the path is returned.
 An expert may point the tool at another roofer (the tool's advanced
 parameter); that path is used as given and never modified.
 """
@@ -39,7 +42,9 @@ from ..core import roofer_config
 
 _LOG = logging.getLogger(__name__)
 _LOCK = threading.Lock()
+_LOCK_POLL_S = 0.1          # how often a caller waiting for the lock looks at Cancel
 _RECORD = "installed.json"
+_NOT_INSTALLED = "Cancelled: roofer was not installed."
 
 
 class RooferUnavailable(Exception):
@@ -192,58 +197,81 @@ def ensure(report: Callable[[str], None] = lambda _text: None,
     """Path of the pinned roofer, installing it first when needed.
 
     ``download(url, target, report, cancelled)`` replaces the network step
-    (tests). Raises RooferUnavailable with the reason and the way out."""
-    with _LOCK:
-        if is_installed():
-            return executable()
-        name, size, digest = asset()
-        root = root_dir()
-        root.mkdir(parents=True, exist_ok=True)
-        token = uuid.uuid4().hex[:10]
-        archive = root / f"{name}.{token}.part"
-        staging = root / f"v{roofer_config.VERSION}.{token}.partial"
-        final = install_dir()
-        url = roofer_config.RELEASE_URL + name
-        report(f"The 3D buildings tool runs {roofer_config.CREDIT}. It is downloaded once "
-               f"from its official release ({size / 1e6:.0f} MB) into {final}.")
-        try:
-            (download or _download)(url, archive, report, cancelled)
-            if cancelled():
-                raise RooferUnavailable("Cancelled: roofer was not installed.")
-            actual_size = archive.stat().st_size
-            actual = sha256_of(archive)
-            if actual_size != size or actual != digest:
-                raise RooferUnavailable(
-                    f"The file downloaded from {url} is not the published one (size "
-                    f"{actual_size} for {size}, SHA-256 {actual[:16]}... for {digest[:16]}...). "
-                    "It was deleted and nothing was installed. Run the tool again; if this "
-                    "repeats, a proxy or an antivirus is altering the download.")
-            report("Checksum verified; unpacking...")
-            unpack(archive, staging)
-            program = executable(staging)
-            if not program.is_file():
-                raise RooferUnavailable(
-                    "The roofer archive does not hold bin/roofer; nothing was installed.")
-            if sys.platform != "win32":
-                # The archive stores it without the execute bit. The folder is the
-                # user's own: the owner alone needs to run it.
-                os.chmod(program, stat.S_IRWXU)
-            (staging / _RECORD).write_text(json.dumps({
-                "version": roofer_config.VERSION, "archive": name, "sha256": digest,
-                "source": url}, indent=1), encoding="utf-8")
-            if final.exists():                  # an older, incomplete folder
-                shutil.rmtree(final, ignore_errors=True)
-            os.replace(staging, final)
-        finally:
-            for leftover in (archive,):
-                try:
-                    leftover.unlink()
-                except OSError:
-                    _LOG.debug("Ignored non-fatal error", exc_info=True)
-            if staging.exists():
-                shutil.rmtree(staging, ignore_errors=True)
-        report(f"roofer {roofer_config.VERSION} is installed.")
+    (tests). Raises RooferUnavailable with the reason and the way out, also
+    when ``cancelled()`` says to stop: while another installation is waited
+    for, before the download and before the path is returned."""
+    while not _LOCK.acquire(timeout=_LOCK_POLL_S):
+        if cancelled():
+            raise RooferUnavailable(_NOT_INSTALLED if not is_installed() else "Cancelled.")
+    try:
+        return _ensure_locked(report, cancelled, download)
+    finally:
+        _LOCK.release()
+
+
+def _ensure_locked(report, cancelled, download) -> Path:
+    """``ensure`` once the installation lock is held."""
+    if is_installed():
+        if cancelled():
+            raise RooferUnavailable("Cancelled.")
         return executable()
+    if cancelled():
+        raise RooferUnavailable(_NOT_INSTALLED)
+    name, size, digest = asset()
+    root = root_dir()
+    root.mkdir(parents=True, exist_ok=True)
+    token = uuid.uuid4().hex[:10]
+    archive = root / f"{name}.{token}.part"
+    staging = root / f"v{roofer_config.VERSION}.{token}.partial"
+    final = install_dir()
+    url = roofer_config.RELEASE_URL + name
+    report(f"The 3D buildings tool runs {roofer_config.CREDIT}. It is downloaded once "
+           f"from its official release ({size / 1e6:.0f} MB) into {final}.")
+    try:
+        if cancelled():
+            raise RooferUnavailable(_NOT_INSTALLED)
+        (download or _download)(url, archive, report, cancelled)
+        if cancelled():
+            raise RooferUnavailable(_NOT_INSTALLED)
+        actual_size = archive.stat().st_size
+        actual = sha256_of(archive)
+        if actual_size != size or actual != digest:
+            raise RooferUnavailable(
+                f"The file downloaded from {url} is not the published one (size "
+                f"{actual_size} for {size}, SHA-256 {actual[:16]}... for {digest[:16]}...). "
+                "It was deleted and nothing was installed. Run the tool again; if this "
+                "repeats, a proxy or an antivirus is altering the download.")
+        report("Checksum verified; unpacking...")
+        unpack(archive, staging)
+        program = executable(staging)
+        if not program.is_file():
+            raise RooferUnavailable(
+                "The roofer archive does not hold bin/roofer; nothing was installed.")
+        if sys.platform != "win32":
+            # The archive stores it without the execute bit. The folder is the
+            # user's own: the owner alone needs to run it.
+            os.chmod(program, stat.S_IRWXU)
+        (staging / _RECORD).write_text(json.dumps({
+            "version": roofer_config.VERSION, "archive": name, "sha256": digest,
+            "source": url}, indent=1), encoding="utf-8")
+        if cancelled():
+            raise RooferUnavailable(_NOT_INSTALLED)
+        if final.exists():                  # an older, incomplete folder
+            shutil.rmtree(final, ignore_errors=True)
+        os.replace(staging, final)
+    finally:
+        for leftover in (archive,):
+            try:
+                leftover.unlink()
+            except OSError:
+                _LOG.debug("Ignored non-fatal error", exc_info=True)
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+    report(f"roofer {roofer_config.VERSION} is installed.")
+    if cancelled():
+        # The program is complete and stays for the next run; this run stops.
+        raise RooferUnavailable("Cancelled.")
+    return executable()
 
 
 def program_environment(program: Path) -> Dict[str, str]:

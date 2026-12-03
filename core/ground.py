@@ -104,6 +104,24 @@ def _raster_mean(ix, iy, z, shape):
     return mean.reshape(shape), valid.reshape(shape)
 
 
+def _slope(dem: np.ndarray, cell: float) -> np.ndarray:
+    """Slope of the DEM (rise over run) in each cell.
+
+    A raster with a single row or column (a strip of points narrower than
+    one cell, or a cloud that fits in one cell) has no slope across that
+    dimension: the filter treats the raster edges as repeated (``nearest``
+    in every step), so one row stands for any number of identical rows,
+    whose gradient across is zero. ``numpy.gradient`` needs two cells along
+    an axis and is only called for the axes that have them; with two or more
+    rows and columns the result is the one ``numpy.gradient(dem, cell)``
+    gives.
+    """
+    rows, columns = dem.shape
+    gy = np.gradient(dem, cell, axis=0) if rows > 1 else np.zeros_like(dem)
+    gx = np.gradient(dem, cell, axis=1) if columns > 1 else np.zeros_like(dem)
+    return np.hypot(gx, gy)
+
+
 class GroundModel:
     """A DEM on a regular grid plus bilinear sampling of height above ground."""
 
@@ -111,8 +129,7 @@ class GroundModel:
         self.dem = np.asarray(dem, dtype=np.float64)
         self.origin = np.asarray(origin, dtype=np.float64).reshape(2)
         self.cell = float(cell)
-        gy, gx = np.gradient(self.dem, self.cell)
-        self.slope = np.hypot(gx, gy)
+        self.slope = _slope(self.dem, self.cell)
 
     def _fractional(self, xy):
         xy = np.asarray(xy, dtype=np.float64)

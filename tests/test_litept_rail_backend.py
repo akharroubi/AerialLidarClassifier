@@ -2,8 +2,11 @@
 
 Set ALC_RAIL_WEIGHTS to the released weights file to require the real model
 smoke test. Without it, the weights downloaded into the QGIS profile (or
-the maintainer's model_release folder) are used when present, and CUDA
-inference skips if this machine lacks CUDA/spconv or the weights.
+the maintainer's model_release folder) are used when present, and the CUDA
+inference tests are skipped if this machine lacks CUDA/spconv or the weights
+(a real pytest skip, which the release runner reports as not passed).
+ALC_RAIL_VALIDATION names the folder of the reference sample (the variable
+of qgis_rail_gpu.py); when it is set, a missing sample is a failure.
 """
 
 import os
@@ -12,6 +15,7 @@ import types
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _load import PLUGIN_ROOT, load_plugin_module
@@ -125,6 +129,8 @@ def _released_weights():
 
 
 def _cuda_ready(label):
+    """The released weights when the real model can run here; a pytest
+    skip otherwise (a failure when ALC_RAIL_WEIGHTS asks for the test)."""
     import torch
     explicit = os.environ.get("ALC_RAIL_WEIGHTS")
     weights = _released_weights()
@@ -135,20 +141,16 @@ def _cuda_ready(label):
     except ImportError:
         if explicit:
             raise
-        print(f"SKIP {label}: spconv unavailable")
-        return None
+        pytest.skip(f"{label}: spconv unavailable")
     if not torch.cuda.is_available() or weights is None:
         if explicit:
             raise AssertionError(f"CUDA unavailable for requested {label}")
-        print(f"SKIP {label}: CUDA or the released weights unavailable")
-        return None
+        pytest.skip(f"{label}: CUDA or the released weights unavailable")
     return weights
 
 
 def test_rail_real_cuda_model():
     weights = _cuda_ready("Railway CUDA smoke")
-    if weights is None:
-        return
     backend = load_plugin_module("core.backends.litept").LitePTBackend(CARD, weights, log=print)
     backend.load("cuda")
     try:
@@ -174,15 +176,16 @@ def test_rail_matches_reference_predictions():
     classified by the model's reference implementation. The data is not
     redistributed, so the check runs where the maintainer's validation folder exists.
     """
-    validation = PLUGIN_ROOT.parent / "validation"
+    explicit = os.environ.get("ALC_RAIL_VALIDATION")
+    validation = Path(explicit) if explicit else PLUGIN_ROOT.parent / "validation"
     xyz_path = validation / "rail_reference_input.npy"
     ref_path = validation / "rail_reference_predictions.npy"
     if not (xyz_path.is_file() and ref_path.is_file()):
-        print("SKIP railway reference: validation data not on this machine")
-        return
+        if explicit:
+            raise AssertionError("ALC_RAIL_VALIDATION does not hold the railway reference sample")
+        pytest.skip("railway reference: validation data not on this machine "
+                    "(ALC_RAIL_VALIDATION)")
     weights = _cuda_ready("railway reference")
-    if weights is None:
-        return
     xyz = np.load(xyz_path)
     reference = np.load(ref_path)
     backend = load_plugin_module("core.backends.litept").LitePTBackend(CARD, weights, log=print)
@@ -204,5 +207,9 @@ def test_rail_matches_reference_predictions():
 if __name__ == "__main__":
     for name, function in sorted(list(globals().items())):
         if name.startswith("test_") and callable(function):
-            function()
+            try:
+                function()
+            except pytest.skip.Exception as exc:
+                print(f"SKIP {name}: {exc}")
+                continue
             print(f"PASS {name}")

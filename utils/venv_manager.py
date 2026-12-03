@@ -1016,8 +1016,8 @@ def _verify_venv_python_runs(venv_dir: str) -> Tuple[bool, str]:
             "is missing at {path}. This almost always means an "
             "antivirus / endpoint-security product deleted or quarantined "
             "the file. Add {cache} to your AV's exclusion list, delete "
-            "the environment folder {venv} (only that one: {cache} also holds "
-            "the licence file of the members' models), and "
+            "the environment folder {venv} (only that folder: the rest of "
+            "{cache} is kept), and "
             "reinstall.".format(path=python_path, cache=CACHE_DIR, venv=venv_dir)
         )
 
@@ -1047,10 +1047,19 @@ def _verify_venv_python_runs(venv_dir: str) -> Tuple[bool, str]:
         # WinError 5 = access denied; OSError 0xC0000135 = missing DLL.
         msg = str(exc).lower()
         if "access" in msg or "denied" in msg:
+            # The refusal alone does not say why: permissions first, a
+            # security product as one possible cause (as for packages,
+            # see _format_access_denied_help).
             return False, (
                 "Virtual environment Python at {path} cannot be "
-                "launched: access denied. Add {cache} to your AV's "
-                "exclusion list and reinstall.".format(
+                "launched: the system refused access. Check that your "
+                "account can read and run files in {cache} (folder "
+                "permissions, or a policy of your organisation that "
+                "blocks programs there), or set "
+                "AERIAL_LIDAR_CLASSIFIER_CACHE_DIR to a folder where it "
+                "can. A security product (antivirus) that blocks the new "
+                "file is another possible cause: in that case add {cache} "
+                "to its exclusions. Then reinstall.".format(
                     path=python_path, cache=CACHE_DIR
                 )
             )
@@ -1526,57 +1535,139 @@ def _get_qgis_python() -> Optional[str]:
         return None
 
 
+# Why the last _get_linux_system_python() found nothing usable: the Python
+# versions it met ("found": [(path, "3.9.20"), ...]) and the paths whose
+# Python lacks the venv module ("no_venv").
+_last_linux_python_check: dict = {}
+
+
+def _linux_python_candidates() -> List[str]:
+    """Interpreters to try on Linux, the ones named after QGIS's own
+    Python version (python3.12) first."""
+    wanted = "python{}.{}".format(sys.version_info.major, sys.version_info.minor)
+    candidates: List[str] = []
+
+    def add(path: Optional[str]) -> None:
+        if path and path not in candidates:
+            candidates.append(path)
+
+    add(shutil.which(wanted))
+    for prefix in (getattr(sys, "base_exec_prefix", ""), sys.exec_prefix, "/usr", "/usr/local"):
+        path = os.path.join(prefix, "bin", wanted) if prefix else ""
+        if path and os.path.isfile(path):
+            add(path)
+    for name in ("python3", "python"):
+        add(shutil.which(name))
+    # QGIS's own executable only when it is a Python (sys.executable can be
+    # the QGIS program itself, which must not be started here).
+    if sys.executable and os.path.isfile(sys.executable):
+        real_path = os.path.realpath(sys.executable)
+        if _is_python_executable_name(real_path):
+            add(real_path)
+    return candidates
+
+
+def _linux_python_advice() -> str:
+    """What to install when no system Python can build the environment
+    (after _get_linux_system_python() returned None)."""
+    wanted = "{}.{}".format(sys.version_info.major, sys.version_info.minor)
+    found = _last_linux_python_check.get("found") or []
+    no_venv = _last_linux_python_check.get("no_venv") or []
+    install = (
+        "Install Python {v} with its venv module (for example: sudo apt install "
+        "python{v} python{v}-venv), or restore the internet access so that the "
+        "plugin can download its own Python, then click Install Dependencies "
+        "again.".format(v=wanted))
+    if found:
+        listed = ", ".join("{} ({})".format(version, path) for path, version in found)
+        return (
+            "QGIS runs Python {v}, and the Python found on this computer is "
+            "{listed}. The plugin's packages are loaded inside QGIS, so their "
+            "environment must be built with Python {v}: packages built for "
+            "another version cannot be loaded there. {install}".format(
+                v=wanted, listed=listed, install=install))
+    if no_venv:
+        return (
+            "The Python found on this computer ({paths}) has no venv module. "
+            "{install}".format(paths=", ".join(no_venv), install=install))
+    return "No Python {v} was found on this computer. {install}".format(
+        v=wanted, install=install)
+
+
 def _get_linux_system_python() -> Optional[str]:
     """Get a suitable system Python on Linux for creating venvs.
 
-    Searches for python3 on PATH, verifies version >= 3.9 and
-    that the venv module is available.
+    The environment's packages are imported by QGIS's running
+    interpreter, so the Python that builds it must have the same
+    major.minor version (compiled packages of another version do not
+    load). Tries ``python3.X`` by name first, then python3 / python on
+    PATH and QGIS's own executable, and checks the venv module.
 
     Returns:
-        Path to a suitable Python executable, or None if not found.
+        Path to a suitable Python executable, or None if not found
+        (``_linux_python_advice()`` then says what to install).
     """
     if sys.platform == "win32" or sys.platform == "darwin":
         return None
 
-    candidates = []
+    host = (sys.version_info.major, sys.version_info.minor)
+    _last_linux_python_check.clear()
+    found = _last_linux_python_check.setdefault("found", [])
+    no_venv = _last_linux_python_check.setdefault("no_venv", [])
 
-    for name in ("python3", "python"):
-        path = shutil.which(name)
-        if path and path not in candidates:
-            candidates.append(path)
-
-    if sys.executable and os.path.isfile(sys.executable):
-        real_path = os.path.realpath(sys.executable)
-        if real_path not in candidates:
-            candidates.append(real_path)
-
-    for candidate in candidates:
+    for candidate in _linux_python_candidates():
         try:
             env = _get_clean_env_for_venv()
             env["PYTHONIOENCODING"] = "utf-8"
             subprocess_kwargs = _get_subprocess_kwargs()
 
+            # The version first, the venv module after it: a Python of
+            # the right version without venv gets the precise advice.
             result = proc.run(
                 [
                     candidate,
                     "-c",
                     (
-                        "import sys, venv; "
+                        "import sys; "
                         "print(sys.version_info.major, "
                         "sys.version_info.minor, "
-                        "sys.version_info.micro)"
+                        "sys.version_info.micro); "
+                        "import venv"
                     ),
                 ],
                 timeout=15,
                 env=env,
                 **subprocess_kwargs,
             )
+            parts = result.stdout.strip().split()
+            if len(parts) != 3 or not all(part.isdigit() for part in parts):
+                _log(
+                    "System Python {} failed verification: {}".format(
+                        candidate, (result.stderr or result.stdout).strip()
+                    ),
+                    Qgis.MessageLevel.Warning,
+                )
+                continue
+            major, minor, micro = int(parts[0]), int(parts[1]), int(parts[2])
+            if (major, minor) != host:
+                found.append((candidate, "{}.{}.{}".format(major, minor, micro)))
+                _log(
+                    "System Python {} is version {}.{}.{}; QGIS runs Python "
+                    "{}.{}, and an environment built with another version "
+                    "cannot be loaded inside QGIS".format(
+                        candidate, major, minor, micro, host[0], host[1]
+                    ),
+                    Qgis.MessageLevel.Warning,
+                )
+                continue
             if result.returncode != 0:
                 stderr = result.stderr.strip()
                 if "No module named" in stderr and "venv" in stderr:
+                    no_venv.append(candidate)
                     _log(
                         "System Python {} lacks the venv module. "
-                        "Install it with: sudo apt install python3-venv".format(candidate),
+                        "Install it with: sudo apt install python{}.{}-venv".format(
+                            candidate, host[0], host[1]),
                         Qgis.MessageLevel.Warning,
                     )
                 else:
@@ -1587,36 +1678,13 @@ def _get_linux_system_python() -> Optional[str]:
                         Qgis.MessageLevel.Warning,
                     )
                 continue
-
-            parts = result.stdout.strip().split()
-            if len(parts) == 3:
-                major, minor, micro = int(
-                    parts[0]), int(
-                    parts[1]), int(
-                    parts[2])
-                if (major, minor) >= (3, 9):
-                    _log(
-                        "System Python verified: {} ({}.{}.{})".format(
-                            candidate, major, minor, micro
-                        ),
-                        Qgis.MessageLevel.Info,
-                    )
-                    return candidate
-                else:
-                    _log(
-                        "System Python {} version {}.{}.{} "
-                        "is too old (need >= 3.9)".format(
-                            candidate, major, minor, micro
-                        ),
-                        Qgis.MessageLevel.Warning,
-                    )
-            else:
-                _log(
-                    "Unexpected version output from {}: {}".format(
-                        candidate, result.stdout.strip()
-                    ),
-                    Qgis.MessageLevel.Warning,
-                )
+            _log(
+                "System Python verified: {} ({}.{}.{})".format(
+                    candidate, major, minor, micro
+                ),
+                Qgis.MessageLevel.Info,
+            )
+            return candidate
         except Exception as e:
             _log(
                 "Error checking system Python {}: {}".format(candidate, e),
@@ -1624,7 +1692,8 @@ def _get_linux_system_python() -> Optional[str]:
             )
             continue
 
-    _log("No suitable system Python found on Linux", Qgis.MessageLevel.Warning)
+    _log("No suitable system Python found on Linux: " + _linux_python_advice(),
+         Qgis.MessageLevel.Warning)
     return None
 
 
@@ -1672,8 +1741,7 @@ def _get_system_python() -> str:
     if sys.platform.startswith("linux"):
         raise RuntimeError(
             "Python standalone not installed and no suitable system Python found. "
-            "Please ensure python3 and python3-venv are installed "
-            "(e.g., sudo apt install python3-venv) and click 'Install Dependencies'.")
+            + _linux_python_advice())
     raise RuntimeError(
         "Python standalone not installed. "
         "Please click 'Install Dependencies' to download Python automatically."
@@ -3600,6 +3668,149 @@ def verify_venv(
 # ---------------------------------------------------------------------------
 
 
+# Install lock: one small file per environment, next to it, written while
+# create_venv_and_install() builds that environment and refreshed every
+# _INSTALL_LOCK_BEAT_S seconds. It tells the cleanup of another QGIS (with
+# another Python version, hence another environment) that the folder is
+# being built, although it has no install marker yet. A lock that was not
+# refreshed for _INSTALL_LOCK_STALE_S seconds belongs to a setup that
+# ended without removing it (QGIS closed or crashed) and no longer counts.
+_INSTALL_LOCK_BEAT_S = 15
+_INSTALL_LOCK_STALE_S = 120
+# An environment without an install marker that changed less than this
+# long ago may be a setup still running in a QGIS whose plugin version
+# writes no lock: it is left alone until it has been idle that long.
+_SIBLING_IDLE_BEFORE_REMOVAL_S = 6 * 3600
+
+
+def _install_lock_path(venv_dir: str) -> str:
+    name = os.path.basename(os.path.normpath(venv_dir))
+    return os.path.join(CACHE_DIR, ".install_{}.lock".format(name))
+
+
+def _read_install_lock(venv_dir: str) -> Optional[dict]:
+    """The live install lock of ``venv_dir`` ({"pid", "started_at", ...}),
+    or None when there is none or it is stale."""
+    import json
+
+    path = _install_lock_path(venv_dir)
+    try:
+        age = time.time() - os.stat(path).st_mtime
+    except OSError:
+        return None
+    if age > _INSTALL_LOCK_STALE_S:
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            info = json.load(f)
+    except Exception:
+        # Being written, or unreadable: recent, so it counts.
+        info = None
+    return info if isinstance(info, dict) else {}
+
+
+@contextlib.contextmanager
+def _install_lock(venv_dir: str):
+    """Hold the install lock of ``venv_dir`` for the duration of a setup.
+
+    Best effort: a lock that cannot be written is logged and the setup
+    goes on (the lock protects against another QGIS's cleanup only).
+    """
+    import json
+    import threading
+
+    path = _install_lock_path(venv_dir)
+    payload = {
+        "pid": os.getpid(),
+        "started_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "started_epoch": time.time(),
+        "environment": os.path.basename(os.path.normpath(venv_dir)),
+    }
+
+    def write() -> bool:
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(payload, f)
+            return True
+        except OSError as exc:
+            _log(f"Could not write the install lock {path}: {exc}",
+                 Qgis.MessageLevel.Warning)
+            return False
+
+    stop = threading.Event()
+
+    def beat() -> None:
+        while not stop.wait(_INSTALL_LOCK_BEAT_S):
+            try:
+                os.utime(path, None)
+            except OSError:
+                write()
+
+    written = write()
+    thread = threading.Thread(target=beat, name="alc-install-lock", daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join(timeout=5)
+        if written:
+            held = None
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    held = json.load(f)
+            except Exception:
+                _LOG.debug("Ignored non-fatal error", exc_info=True)
+            # Only this setup's own lock is removed (another QGIS with the
+            # same Python version may have started a setup meanwhile).
+            if not isinstance(held, dict) or held.get("pid") == payload["pid"]:
+                with contextlib.suppress(OSError):
+                    os.remove(path)
+
+
+def _last_change(path: str, depth: int = 3) -> float:
+    """Newest modification time of ``path``, its entries and its folders
+    down to ``depth`` levels (site-packages is at most three levels down:
+    adding a package there changes it)."""
+    newest = 0.0
+    stack = [(path, 0)]
+    while stack:
+        folder, level = stack.pop()
+        try:
+            newest = max(newest, os.stat(folder).st_mtime)
+            if level >= depth:
+                continue
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append((entry.path, level + 1))
+                    elif level == 0:
+                        newest = max(newest, entry.stat(follow_symlinks=False).st_mtime)
+        except OSError:
+            continue
+    return newest
+
+
+def _sibling_in_use(venv_dir: str, marker: Optional[dict]) -> str:
+    """Why the environment of another Python version must not be removed
+    now ("" when nothing shows that a setup is building it)."""
+    lock = _read_install_lock(venv_dir)
+    if lock is not None:
+        return "a setup is building it now (process {}, started {})".format(
+            lock.get("pid", "unknown"), lock.get("started_at", "at an unknown time"))
+    if marker is None:
+        try:
+            empty = not os.listdir(venv_dir)
+        except OSError:
+            empty = False
+        idle = time.time() - _last_change(venv_dir)
+        if not empty and idle < _SIBLING_IDLE_BEFORE_REMOVAL_S:
+            return ("it has no install marker and changed {:.0f} min ago: a setup may "
+                    "still be building it".format(max(idle, 0.0) / 60.0))
+    return ""
+
+
 def cleanup_old_venv_directories() -> List[str]:
     """Remove the stale environments of other Python versions.
 
@@ -3608,7 +3819,10 @@ def cleanup_old_venv_directories() -> List[str]:
     Python versions; each has its own ``venv_py3.X``. An environment with a
     current install marker is in use by such an install and is kept. Only
     environments without a marker or with an older install schema (built
-    by an earlier release, rebuilt anyway at their next use) are removed.
+    by an earlier release, rebuilt anyway at their next use) are removed,
+    and never while a setup may be building them: an environment with a
+    live install lock, or without a marker and changed in the last hours,
+    is kept (the cleanup of a later setup removes it once it is idle).
     Called after the current environment is ready, never before.
 
     Returns:
@@ -3635,10 +3849,17 @@ def cleanup_old_venv_directories() -> List[str]:
                          Qgis.MessageLevel.Info)
                     continue
                 if os.path.isdir(old_path):
+                    in_use = _sibling_in_use(old_path, marker)
+                    if in_use:
+                        _log(f"Kept the environment of another Python version: "
+                             f"{old_path} ({in_use})", Qgis.MessageLevel.Info)
+                        continue
                     try:
                         shutil.rmtree(old_path)
                         _log(f"Cleaned up old venv: {old_path}", Qgis.MessageLevel.Info)
                         removed.append(old_path)
+                        with contextlib.suppress(OSError):
+                            os.remove(_install_lock_path(old_path))
                     except Exception as e:
                         _log(
                             f"Failed to remove old venv {old_path}: {e}",
@@ -3911,14 +4132,17 @@ def missing_venv_packages(marker: Optional[dict] = None) -> List[str]:
 
 def spconv_retry_pending(marker: Optional[dict] = None) -> List[str]:
     """spconv build(s) whose installation failed in an earlier attempt
-    (``spconv_error`` in the marker), for a retry that only adds them."""
+    (``spconv_error`` in the marker), for a retry that only adds them.
+
+    The recorded error decides, not the list of packages: a build whose
+    distribution was installed but could not be imported is listed in
+    ``packages`` and still needs the retry (which removes it and installs
+    it again)."""
     if marker is None:
         marker = _read_install_marker()
     if not marker or marker.get("cuda_mode") != "cuda" or not marker.get("spconv_error"):
         return []
-    expected = _spconv_extra_for(marker.get("cuda_index"))
-    installed = {str(name).lower() for name in (marker.get("packages") or [])}
-    return [name for name in expected if name.lower() not in installed]
+    return list(_spconv_extra_for(marker.get("cuda_index")))
 
 
 def venv_completion_pending() -> bool:
@@ -4084,6 +4308,22 @@ def create_venv_and_install(
     cancel_check: Optional[Callable[[], bool]] = None,
     cuda_enabled: bool = False,
 ) -> Tuple[bool, str]:
+    """Complete installation (see ``_create_venv_and_install``), holding
+    the install lock of this environment so that the cleanup of another
+    QGIS, with another Python version, leaves it alone meanwhile."""
+    with _install_lock(VENV_DIR):
+        return _create_venv_and_install(
+            progress_callback=progress_callback,
+            cancel_check=cancel_check,
+            cuda_enabled=cuda_enabled,
+        )
+
+
+def _create_venv_and_install(
+    progress_callback: Optional[Callable[[int, str], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+    cuda_enabled: bool = False,
+) -> Tuple[bool, str]:
     """Complete installation: download Python + uv + create venv + install.
 
     Progress breakdown:
@@ -4183,9 +4423,8 @@ def create_venv_and_install(
                             10, "Using system Python (fallback)...")
                 else:
                     return False, ("Failed to download Python: {}\n"
-                                   "No suitable system Python found. Please ensure python3 "
-                                   "and python3-venv are installed "
-                                   "(e.g., sudo apt install python3-venv).").format(msg)
+                                   "No suitable system Python found. {}").format(
+                                       msg, _linux_python_advice())
             else:
                 return False, f"Failed to download Python: {msg}"
 

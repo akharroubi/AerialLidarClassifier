@@ -31,20 +31,27 @@ Columns: rank (1 = first), task_id, priority, kind, id (object id, or id of the 
 why (all reasons), hint (what to check, in words; never cut inside a word), score, area, status,
 note, and the geometry (wall footprint, or the outline / box of the rejected group).
 `task_id` is stable: it is made from the kind and the id, not from the rank. `status` (new tasks:
-"open") and `note` are the reviewer's: when BUNDLE.gpkg or an existing OUT.gpkg already holds a
-`review_queue`, status and note of the tasks with the same task_id are carried over, and tasks
-that no longer exist go to the layer `review_queue_closed` with the reason in `closed_why`, so a
-reviewer's notes are never deleted. The queue is written even when it is empty.
+"open") and `note` are the reviewer's: when BUNDLE.gpkg, a delivery given with --carry-from or
+an existing OUT.gpkg already holds a `review_queue`, status and note of the tasks with the same
+task_id are carried over, and tasks that no longer exist go to the layer `review_queue_closed`
+with the reason in `closed_why`, so a reviewer's notes are never deleted. A state is carried to
+the task of the same id at the same place only: when the points changed and another object,
+somewhere else, has the id now, its task starts open and the earlier state goes to
+`review_queue_closed` (its task_id followed by @ and the place it was written for). The queue is
+written even when it is empty. --carry-from PREVIOUS.gpkg is for a delivery that is built somewhere else
+before it replaces the earlier one (a set of tiles): PREVIOUS.gpkg is the earlier delivery; it
+is only read, and it must be in the CRS of the bundle.
 
 What goes in: a footprint delivery (tile or assembled mosaic;
 run this tool last, and again after anything changed). Its layers must carry the same projected
-CRS in metres. What comes out: OUT.gpkg = the bundle plus `review_queue` (and
+CRS in metres or in feet; `area` is in square metres in both cases. What comes out: OUT.gpkg = the bundle plus `review_queue` (and
 `review_queue_closed`); every other layer is copied unchanged. OUT.gpkg must not be BUNDLE.gpkg
 and is replaced only when the run succeeds. Before finishing the tool checks that every object
 with review = 1, a reason, or a registry cut is in the written queue, and fails otherwise.
 
 Usage: python scripts/review_queue.py BUNDLE.gpkg OUT.gpkg [--all-rejections]
                                       [--sample-unflagged FRACTION] [--seed N]
+                                      [--carry-from PREVIOUS.gpkg]
 Prints a summary: objects per priority, how many need no review, and for every rejection reason
 how many records were queued and how many were left in `rejected_groups` only.
 """
@@ -95,6 +102,9 @@ HINT_SAMPLE = ("Quality sample of the objects without a known issue (not a suspe
                "against the points and note what you find.")
 HINT_NO_STATE = "The review fields of this object are empty, so its state is unknown: check it."
 GONE, UNQUEUED = "object no longer in bundle", "no longer in the queue (object still in bundle)"
+# the id of an object is its tile and the number of its group of points: when the points change,
+# another object can get the id an earlier one had
+MOVED = "another object has this id now (the data changed): this state was written for an object elsewhere"
 
 
 def _txt(v) -> str:
@@ -207,16 +217,18 @@ def _frame(rows: list[dict], crs, columns=COLUMNS) -> gpd.GeoDataFrame:
 
 
 def build_queue(wall: gpd.GeoDataFrame, rejected: gpd.GeoDataFrame | None, all_rejections: bool = False,
-                sample_fraction: float = 0.0, seed: int = 0) -> gpd.GeoDataFrame:
+                sample_fraction: float = 0.0, seed: int = 0, unit: float = 1.0) -> gpd.GeoDataFrame:
+    """unit: the length in metres of the unit of the CRS of the layers; `area` is in square metres."""
     from footprints.io_out import REJECT_HINTS
     rows = []
+    sq = float(unit) * float(unit)
     if rejected is not None and len(rejected):
         for _, x in rejected.iterrows():
             reason, own = _txt(x.get("reason")), _txt(x.get("hint")).strip()
             own = "" if own in SUPERSEDED else own
             g = x.geometry                                # any polygon: a box, cells, an outline
             row = dict(id=_txt(x.get("id")), why=reason, score=np.nan, _score=-1.0, _size=0.0,
-                       area=float(g.area) if g is not None else np.nan, geometry=g)
+                       area=float(g.area) * sq if g is not None else np.nan, geometry=g)
             if reason in RULE_ALWAYS + RULE_MATERIAL + SMALL:
                 big, size = material(x)
                 if not (all_rejections or reason in RULE_ALWAYS or (reason in RULE_MATERIAL and big)):
@@ -247,7 +259,7 @@ def build_queue(wall: gpd.GeoDataFrame, rejected: gpd.GeoDataFrame | None, all_r
             w, p, h = "NO_REVIEW_STATE", 2, HINT_NO_STATE
         s = float(score[i]) if np.isfinite(score[i]) else np.nan
         rows.append(dict(priority=p, kind=K_BLD, id=bid[i], why=w, hint=h, score=s, _size=0.0,
-                         _score=-1.0 if np.isnan(s) else s, area=float(g.area), geometry=g))
+                         _score=-1.0 if np.isnan(s) else s, area=float(g.area) * sq, geometry=g))
         queued.add(i)
     if sample_fraction > 0:
         # review R4 (section 7): a risk sample of what no flag points at. Chosen by a hash of the
@@ -259,7 +271,7 @@ def build_queue(wall: gpd.GeoDataFrame, rejected: gpd.GeoDataFrame | None, all_r
             s = float(score[i]) if np.isfinite(score[i]) else np.nan
             g = wall.geometry[i]
             rows.append(dict(priority=P_SAMPLE, kind=K_SAMPLE, id=b, why="QUALITY_SAMPLE", hint=HINT_SAMPLE, score=s,
-                             _size=0.0, _score=-1.0 if np.isnan(s) else s, area=float(g.area), geometry=g))
+                             _size=0.0, _score=-1.0 if np.isnan(s) else s, area=float(g.area) * sq, geometry=g))
     q = _frame(rows, wall.crs, [c for c in COLUMNS if c not in ("rank", "task_id")] + ["_score", "_size"])
     q["status"], q["note"] = "open", ""
     q["task_id"] = task_ids(q)
@@ -303,8 +315,19 @@ def carry_state(q: gpd.GeoDataFrame, old_queues: list, old_closed: list, present
                 rows[t] = r
     q = q.copy()
     carried = 0
+    moved = {}
     for i, t in enumerate(q["task_id"]):
         if t in state:
+            # A state is carried to the task of the same id at the same place only. A task of
+            # that id somewhere else is about another object (the ids were given again after
+            # the data changed): it starts open, and the earlier state is kept, closed.
+            was, now = rows[t].get("geometry"), q.geometry.iloc[i]
+            if (was is not None and now is not None and not was.is_empty and not now.is_empty
+                    and not was.intersects(now)):
+                if _has_state(*state[t]):
+                    b = was.bounds
+                    moved[f"{t}@{(b[0] + b[2]) / 2:.0f}_{(b[1] + b[3]) / 2:.0f}"] = t
+                continue
             q.loc[q.index[i], ["status", "note"]] = state[t]
             carried += _has_state(*state[t])
     live = set(q["task_id"])
@@ -316,6 +339,9 @@ def carry_state(q: gpd.GeoDataFrame, old_queues: list, old_closed: list, present
         if not r["closed_why"]:
             r["closed_why"] = UNQUEUED if _txt(r.get("id")) in present else GONE
         out.append(r)
+    for new_id in sorted(moved):
+        t = moved[new_id]
+        out.append(dict(rows[t], task_id=new_id, status=state[t][0], note=state[t][1], closed_why=MOVED))
     cols = COLUMNS[:-1] + ["closed_why"]
     cols += sorted({k for r in out for k in r} - set(cols) - {"geometry"}) + ["geometry"]
     closed = _frame([{c: r.get(c) for c in cols} for r in out], q.crs, cols)
@@ -343,7 +369,7 @@ def _write(g: gpd.GeoDataFrame, path: Path, layer: str) -> None:
 
 def main(argv=None):
     from _bundle import (BundleError, fail, safe_bundle, copy_other_layers, verify_bundle, layer_names,
-                         check_bundle_crs, check_crs, layer_crs)
+                         check_bundle_crs, check_crs, layer_crs, metre_factor, _same)
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("bundle", metavar="BUNDLE.gpkg", help="the bundle to build the worklist for")
     ap.add_argument("out", metavar="OUT.gpkg", help="the bundle plus review_queue (must not be the input)")
@@ -352,27 +378,42 @@ def main(argv=None):
     ap.add_argument("--sample-unflagged", type=float, default=0.0, metavar="FRACTION",
                     help="add this fraction (0-1) of the objects that are not in the queue as a quality sample (default 0)")
     ap.add_argument("--seed", type=int, default=0, help="seed of the quality sample (default 0)")
+    ap.add_argument("--carry-from", metavar="PREVIOUS.gpkg",
+                    help="the earlier delivery this one replaces, when OUT.gpkg is written somewhere else first: "
+                         "status and note of its review_queue and review_queue_closed are carried over (read only)")
     a = ap.parse_args(argv)
     if not 0 <= a.sample_unflagged <= 1:
         ap.error("--sample-unflagged takes a fraction between 0 and 1")
     src, dst = Path(a.bundle), Path(a.out)
+    previous = Path(a.carry_from) if a.carry_from else None
     try:
         crs = check_bundle_crs(src)                       # roof, wall, rejected, old queue: one CRS (review R4-03)
         names = layer_names(src)
         old_q, old_c = [], []
-        for p in (src, dst):
+        if previous is not None:
+            if not previous.is_file():
+                raise BundleError(f"the earlier delivery {previous} (--carry-from) is not a file")
+            if _same(previous, src):
+                raise BundleError(f"--carry-from must be another file than the bundle ({src})")
+        # the bundle first, then the earlier delivery, then the existing output: the later one
+        # wins where both hold a state (carry_state)
+        sources = [(src, "")]
+        if previous is not None and not _same(previous, dst):
+            sources.append((previous, "earlier delivery"))
+        sources.append((dst, "existing output"))
+        for p, what in sources:
             if not p.exists():
                 continue
             try:
                 have = layer_names(p)
-            except Exception as e:                        # only the existing output can get here
-                raise BundleError(f"the existing output {p} cannot be read as a GeoPackage, so a review state in it "
+            except Exception as e:                        # only an earlier file can get here
+                raise BundleError(f"the {what} {p} cannot be read as a GeoPackage, so a review state in it "
                                   f"could not be carried over; move it away or choose another output ({e})")
             for lay, into in (("review_queue", old_q), ("review_queue_closed", old_c)):
                 if lay in have:
-                    if p is dst:                          # the file to be replaced must be about the same data
-                        check_crs([(f"{src}", crs), (f"{dst} [{lay}] (existing output, its review state is carried "
-                                                     f"over)", layer_crs(dst, lay))])
+                    if what:                              # the file to be replaced must be about the same data
+                        check_crs([(f"{src}", crs), (f"{p} [{lay}] ({what}, its review state is carried "
+                                                     f"over)", layer_crs(p, lay))])
                     into.append(gpd.read_file(p, layer=lay))
     except BundleError as e:
         fail(e)
@@ -382,7 +423,7 @@ def main(argv=None):
     if n_roof:
         print(f"NOTE: {n_roof} objects are sent to review by roof_outline only (the layers disagree): queued with "
               f"the roof layer's reasons")
-    q = build_queue(flagged, rej, a.all_rejections, a.sample_unflagged, a.seed)
+    q = build_queue(flagged, rej, a.all_rejections, a.sample_unflagged, a.seed, unit=metre_factor(crs))
     present = set(_str(wall, "bid")) | (set(_str(rej, "id")) if rej is not None else set())
     q, closed, carried = carry_state(q, old_q, old_c, present)
     with safe_bundle(dst, [src]) as tmp:

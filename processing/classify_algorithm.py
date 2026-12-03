@@ -96,9 +96,25 @@ class _ClassifyAlgorithmBase(QgsProcessingAlgorithm):
         "GPU (Apple MPS)",
     ]
 
+    # The GPU memory allocator mode of this run, taken when the run is
+    # prepared (prepareAlgorithm); None until then.
+    _allocator_mode = None
+
     def tr(self, text: str) -> str:
         from .. import tr
         return tr(text, context="ClassifyLidarAlgorithm")
+
+    def prepareAlgorithm(self, parameters, context, feedback):  # noqa: N802
+        """Called when the run is created, before it is queued: the allocator
+        choice is taken here, so a run that waits for another one, or for its
+        weights, does not pick up a value changed in the dock meanwhile."""
+        self._allocator_mode = self._allocator_snapshot()
+        return super().prepareAlgorithm(parameters, context, feedback)
+
+    @staticmethod
+    def _allocator_snapshot() -> str:
+        from ..core.cuda_allocator import preferred_mode
+        return preferred_mode()
 
     def group(self) -> str:
         return self.tr("Classification")
@@ -457,6 +473,10 @@ class _ClassifyAlgorithmBase(QgsProcessingAlgorithm):
     def processAlgorithm(self, parameters, context, feedback):  # noqa: N802
         from ..core.run_lock import exclusive_run
 
+        if self._allocator_mode is None:
+            # Run without its preparation step (a direct call): taken now,
+            # still before any wait.
+            self._allocator_mode = self._allocator_snapshot()
         # One run at a time in the session (the dock and Processing share
         # the GPU and the RAM the memory plan counts on).
         try:
@@ -611,12 +631,14 @@ class _ClassifyAlgorithmBase(QgsProcessingAlgorithm):
 
         from ..utils.output_safety import (validate_label_field, read_complete, checked_predictions,
                                            label_values, assign_labels, add_label_metadata, add_extra_dim_preserving_raw,
-                                           extra_dim_description)
+                                           extra_dim_description, promotion_crs_warning)
         # Created (not loaded) now: the plan needs to know whether the model
         # takes the height above ground, whose ground raster costs memory.
         backend = create_backend(
             spec, manager.get_model_path(), log=feedback.pushWarning,
         )
+        if self._allocator_mode is not None and hasattr(backend, "allocator_mode"):
+            backend.allocator_mode = self._allocator_mode
         ground_cell = ground_cell_of(backend)
         with laspy.open(str(input_path)) as reader:
             field_name = validate_label_field(reader.header.point_format, field_name, laspy)
@@ -628,8 +650,17 @@ class _ClassifyAlgorithmBase(QgsProcessingAlgorithm):
                 planned_units = resolve_units(reader.header, units_override)
             except ValueError:
                 planned_units = None
+            crs_warning = ""
+            if planned_units is not None and not planned_units.angular:
+                # Decided before any inference: a legacy file whose labels may
+                # need LAS 1.4 point formats 6 to 10 and whose CRS cannot be
+                # rewritten as the WKT these formats require. The run goes on.
+                crs_warning = promotion_crs_warning(
+                    reader.header, field_name, spec.class_mapping, input_path.name)
             ground_cells, ground_w, ground_h = ground_estimate(
                 reader.header, planned_units, ground_cell)
+        if crs_warning:
+            feedback.pushWarning(self.tr(crs_warning))
         conflict = planned_units.conflict if planned_units is not None else ""
         if conflict:
             feedback.pushWarning(self.tr(f"{input_path.name}: {conflict}"))
@@ -752,6 +783,7 @@ class _ClassifyAlgorithmBase(QgsProcessingAlgorithm):
                     info_callback=feedback.pushInfo,
                     warning_callback=feedback.pushWarning,
                     units_override=units_override,
+                    warn_crs=False,     # said above, before the plan
                 )
             except InterruptedError:
                 raise QgsProcessingException(self.tr("Cancelled."))
@@ -839,7 +871,8 @@ class _ClassifyAlgorithmBase(QgsProcessingAlgorithm):
                 max_code = 0
             las = _ensure_asprs_classification_capacity(
                 las, laspy, max_code,
-                preserve_legacy_angle=not supports_output_codes(spec))
+                preserve_legacy_angle=not supports_output_codes(spec),
+                info=lambda note: feedback.pushInfo(self.tr(note)))
             las.classification = asprs.astype(np.uint8)
             feedback.pushInfo(
                 self.tr(

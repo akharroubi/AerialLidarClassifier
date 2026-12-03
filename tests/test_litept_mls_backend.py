@@ -2,8 +2,9 @@
 
 Set ALC_MLS_WEIGHTS to the released weights file to require the real model
 smoke test. Without it, the weights downloaded into the QGIS profile (or
-the maintainer's model_release folder) are used when present, and CUDA
-inference skips if this machine lacks CUDA/spconv or the weights.
+the maintainer's model_release folder) are used when present, and the CUDA
+inference tests are skipped if this machine lacks CUDA/spconv or the weights
+(a real pytest skip, which the release runner reports as not passed).
 """
 
 import os
@@ -12,6 +13,7 @@ import types
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _load import PLUGIN_ROOT, load_plugin_module
@@ -104,13 +106,11 @@ def test_mls_real_cuda_model():
     except ImportError:
         if explicit:
             raise
-        print("SKIP Mobile Mapping CUDA smoke: spconv unavailable")
-        return
+        pytest.skip("Mobile Mapping CUDA smoke: spconv unavailable")
     if not torch.cuda.is_available() or weights is None:
         if explicit:
             raise AssertionError("CUDA unavailable for requested Mobile Mapping test")
-        print("SKIP Mobile Mapping CUDA smoke: CUDA or the released weights unavailable")
-        return
+        pytest.skip("Mobile Mapping CUDA smoke: CUDA or the released weights unavailable")
     backend = load_plugin_module("core.backends.litept").LitePTBackend(CARD, weights, log=print)
     backend.load("cuda")
     try:
@@ -156,16 +156,13 @@ def test_mls_matches_reference_predictions():
     ref_path = validation / "mls_reference_predictions.npy"
     weights = _released_weights()
     if not (xyz_path.is_file() and ref_path.is_file()) or weights is None:
-        print("SKIP held-out reference: validation data or weights not on this machine")
-        return
+        pytest.skip("held-out reference: validation data or weights not on this machine")
     try:
         import spconv.pytorch  # noqa: F401
     except ImportError:
-        print("SKIP held-out reference: spconv unavailable")
-        return
+        pytest.skip("held-out reference: spconv unavailable")
     if not torch.cuda.is_available():
-        print("SKIP held-out reference: CUDA unavailable")
-        return
+        pytest.skip("held-out reference: CUDA unavailable")
     xyz = np.load(xyz_path)
     reference = np.load(ref_path)
     backend = load_plugin_module("core.backends.litept").LitePTBackend(CARD, weights, log=print)
@@ -188,5 +185,9 @@ def test_mls_matches_reference_predictions():
 if __name__ == "__main__":
     for name, function in sorted(list(globals().items())):
         if name.startswith("test_") and callable(function):
-            function()
+            try:
+                function()
+            except pytest.skip.Exception as exc:
+                print(f"SKIP {name}: {exc}")
+                continue
             print(f"PASS {name}")

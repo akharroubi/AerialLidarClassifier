@@ -41,6 +41,34 @@ RAIL = registry.get_model('litept_l_rail_5cm')
 DAY = 86400.0
 
 
+def settle(dialog, timeout=90.0):
+    """Let the request of the licence window that is under way end: the window
+    asks the licence service in a task and shows the answer when the task ends
+    (Qt delivers it from the event loop)."""
+    end = time.monotonic() + timeout
+    while dialog.is_busy() and time.monotonic() < end:
+        app.processEvents()
+        time.sleep(0.005)
+    app.processEvents()
+    return not dialog.is_busy()
+
+
+def waiting_start(original):
+    """LicenceDialog._start that returns once the request (and one it starts in
+    turn) has ended, for the checks that read the window right after a click."""
+    def start(dialog, call, done, doing):
+        started = original(dialog, call, done, doing)
+        if not getattr(dialog, '_settling', False):
+            dialog._settling = True
+            try:
+                if not settle(dialog):
+                    raise AssertionError('the request of the licence window did not end')
+            finally:
+                dialog._settling = False
+        return started
+    return start
+
+
 class LicenceChecks(unittest.TestCase):
     def setUp(self):
         self.folder = Path(tempfile.mkdtemp(prefix='alc_licence_'))
@@ -63,8 +91,18 @@ class LicenceChecks(unittest.TestCase):
             module('dialogs.licence_dialog').LicenceDialog, '_confirm_removal',
             lambda dialog, entry: self.confirmed.append(entry['key']) or True)
         self._confirm.start()
+        dialog_class = module('dialogs.licence_dialog').LicenceDialog
+        # The window asks the licence service in a task: the checks that read
+        # the window right after a click wait for the answer (see _unwaited
+        # for those that look at the window during the request).
+        self._start = None
+        if hasattr(dialog_class, '_start'):
+            self._start = patch.object(dialog_class, '_start', waiting_start(dialog_class._start))
+            self._start.start()
 
     def tearDown(self):
+        if self._start is not None:
+            self._start.stop()
         self._confirm.stop()
         self.relay.stop()
         for name, value in self._saved.items():
@@ -568,11 +606,15 @@ class LicenceChecks(unittest.TestCase):
         stored = json.loads(licence.state_path().read_text(encoding='utf-8'))
         self.assertEqual(stored['version'], 2)
         self.assertEqual([entry['key'] for entry in stored['licences']], ['GOOD-KEY', 'POWER-ONLY'])
-        # A file that is not a licence file is no licence.
+        # A file that is not a licence file unlocks nothing in a QGIS that
+        # never read it whole, and is never taken for "no licence" (test_43).
         for junk in ('', '[]', '{"licences": "x"}', '{"licences": [{"status": "active"}]}', 'not json'):
             licence.state_path().write_text(junk, encoding='utf-8')
+            licence._LAST_READ.clear()
             self.assertEqual(licence.licences(), [], junk)
             self.assertTrue(registry.RAILWAY.locked)
+            self.assertEqual(licence.describe()[0], 'damaged', junk)
+            self.assertEqual(licence.state_path().read_text(encoding='utf-8'), junk)
 
     def test_13_each_model_has_its_own_purchase_page(self):
         notice_module = module('widgets.lock_overlay')
@@ -825,6 +867,10 @@ class LicenceChecks(unittest.TestCase):
         self.assertFalse(licence.state_path().exists())
 
     def test_20_the_days_of_grace_hold_online_too(self):
+        # A licence service that refuses every request from the end date on:
+        # the days of grace then hold on this computer by themselves. (The
+        # service that goes on serving activated installations: test_49.)
+        self.relay.serve_grace = False
         self.relay.add_key('ENDS-SOON', limit=1, entitlements=['railway'], expires_at=time.time() + 3600)
         licence.activate('ENDS-SOON')
 
@@ -850,7 +896,8 @@ class LicenceChecks(unittest.TestCase):
         licence.refresh()
         self.assertTrue(registry.RAILWAY.locked)
         self.assertEqual(licence.licences()[0]['status'], 'expired')
-        self.assertIn('end date', licence.describe()[1])
+        self.assertIn('This licence key ended on', licence.describe()[1])
+        self.assertIn('days of grace ended on', licence.describe()[1])
         # Extended by the author meanwhile: the same key works again by itself.
         self.relay.keys['ENDS-SOON']['expires_at'] = time.time() + 300 * DAY
         self.age_state(2)
@@ -965,7 +1012,7 @@ class LicenceChecks(unittest.TestCase):
 
             def full_disk(path, mode='r', *args, **kwargs):
                 handle = real_open(path, mode, *args, **kwargs)
-                if 'w' in mode and str(path).endswith('.part'):
+                if 'w' in mode and str(path).endswith('.resume'):
                     handle.close()
                     raise OSError(28, 'No space left on device')
                 return handle
@@ -975,6 +1022,7 @@ class LicenceChecks(unittest.TestCase):
             self.assertIn('Cannot write the model file', message)
             self.assertIn('MB free', message)
             self.assertEqual(list(manager.model_dir().glob('*.part')), [])
+            self.assertEqual(list(manager.model_dir().glob('*.resume')), [])
             # What a QGIS that was killed left behind is cleared at the next download.
             old = manager.model_dir() / 'weights-old.part'
             young = manager.model_dir() / 'weights-young.part'
@@ -1318,7 +1366,9 @@ class LicenceChecks(unittest.TestCase):
                     patch.object(licence.os, 'replace', side_effect=PermissionError(13, 'denied')):
                 self.assertEqual([entry['key'] for entry in licence.licences()], ['RAIL-ONLY'])
                 self.assertFalse(registry.RAILWAY.locked)
-            self.assertFalse(new.parent.exists())
+            # Nothing moved: the new file and the mark of a finished move are not there.
+            self.assertFalse(new.exists())
+            self.assertFalse((new.parent / 'licence.moved').exists())
             self.assertEqual(cache.read_text(encoding='utf-8'), text)
             # The old file cannot be read just now: nothing moves, nothing is removed.
             held, holding = self._hold_file(cache)
@@ -1327,12 +1377,14 @@ class LicenceChecks(unittest.TestCase):
                 with self.assertRaises(licence.LicenceError) as caught:
                     licence.activate('TWO-SEATS')
                 self.assertEqual(caught.exception.code, 'not_read')
-            self.assertFalse(new.parent.exists())
+            self.assertFalse(new.exists())
+            self.assertFalse((new.parent / 'licence.moved').exists())
             # Then it moves (here on a file system without hard links), once.
             with patch.object(licence.os, 'link', side_effect=OSError(1, 'no links here')):
                 self.assertEqual([entry['key'] for entry in licence.licences()], ['RAIL-ONLY'])
             self.assertEqual(new.read_text(encoding='utf-8'), text)
             self.assertFalse(cache.exists())
+            self.assertTrue((new.parent / 'licence.moved').exists())
             self.assertEqual(list(new.parent.glob('*.part')), [])
             # The cache folder is deleted: the licence stays.
             shutil.rmtree(cache.parent)
@@ -2093,6 +2145,883 @@ class LicenceChecks(unittest.TestCase):
             self.assertIn('has passed', dialog.state_label.text())
         finally:
             dialog.close()
+
+    # ------------------------------------------------------------------
+    # A damaged licence file, a removal that cannot be written, requests
+    # away from the QGIS window, the days of grace at the licence service.
+    # (Two processes on one licence file: qgis_licence_process_checks.py.)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _dialog_class():
+        return module('dialogs.licence_dialog').LicenceDialog
+
+    def _unwaited(self):
+        """The licence window as the user has it: a click returns at once and the
+        request goes on in a task (setUp makes the other checks wait for it)."""
+        if self._start is not None:
+            self._start.stop()
+            self._start = None
+
+    @staticmethod
+    def _busy(dialog):
+        return bool(getattr(dialog, 'is_busy', lambda: False)())
+
+    def _heartbeat(self, action, done, limit=60.0):
+        """Run ``action`` (a click), then let Qt work until ``done()``. Returns
+        (seconds before ``action`` returned, seconds in all, the times a 50 ms
+        timer of the QGIS window fired meanwhile, its longest silence)."""
+        from qgis.PyQt.QtCore import QTimer
+        ticks = []
+        timer = QTimer()
+        timer.setInterval(50)
+        timer.timeout.connect(lambda: ticks.append(time.monotonic()))
+        timer.start()
+        start = time.monotonic()
+        action()
+        returned = time.monotonic() - start
+        while not done() and time.monotonic() - start < limit:
+            app.processEvents()
+            time.sleep(0.005)
+        end = time.monotonic()
+        timer.stop()
+        moments = [start] + ticks + [end]
+        silence = max(later - earlier for earlier, later in zip(moments, moments[1:]))
+        return returned, end - start, ticks, silence
+
+    def _lock_wait_during_request(self):
+        """A thread that waits for the next request to reach the relay, then
+        takes the licence lock, as a second request would: returns the list its
+        wait (seconds) is put in, and the thread."""
+        waits = []
+        seen = len(self.relay.requests)
+
+        def contend():
+            end = time.monotonic() + 30
+            while len(self.relay.requests) == seen and time.monotonic() < end:
+                time.sleep(0.01)
+            start = time.monotonic()
+            with licence._LOCK:
+                waits.append(time.monotonic() - start)
+        thread = threading.Thread(target=contend, daemon=True)
+        thread.start()
+        return waits, thread
+
+    def test_43_a_damaged_licence_file_is_never_taken_for_no_licence(self):
+        """CL-07: a licence file cut short, or with a number where a list is
+        expected, is neither "no licence" nor a Python error. It is left as it
+        is, every change is refused, and the window says how to recover; the
+        user can put it aside (it is kept) and start again."""
+        licence.activate('RAIL-ONLY')
+        good = licence.state_path().read_text(encoding='utf-8')
+        seats = dict(self.relay.keys['RAIL-ONLY']['instances'])
+        damaged = {
+            'cut short': good[:len(good) // 2],
+            'a number for the keys': '{"version": 2, "instance_name": "QGIS a", "licences": 3}',
+            'a number for the removed keys': '{"licences": [], "leaving": 3}',
+            'a number for a key': '{"licences": [7]}',
+            'a list for a place': '{"licences": [{"key": "K", "instance_id": []}]}',
+            'empty': '',
+            'not a record': '[]',
+        }
+        for name, text in damaged.items():
+            with self.subTest(damage=name):
+                licence.state_path().write_text(text, encoding='utf-8')
+                # A QGIS that read the file before the damage goes on with what it read.
+                self.assertEqual([entry['key'] for entry in licence.licences()], ['RAIL-ONLY'])
+                self.assertFalse(registry.RAILWAY.locked)
+                self.assertIn('stay in use until QGIS is closed', licence.storage_problem()['text'])
+                # A QGIS started after the damage knows no key, and does not say "no licence".
+                licence._LAST_READ.clear()
+                self.assertEqual(licence.licences(), [])
+                self.assertEqual(licence.pending_removals(), 0)
+                kind, sentence = licence.describe()
+                self.assertEqual(kind, 'damaged')
+                self.assertNotIn('No licence', sentence)
+                problem = licence.storage_problem()
+                self.assertEqual(problem['kind'], 'damaged')
+                self.assertIn(str(licence.state_path()), problem['text'])
+                self.assertIn('backup', problem['text'])
+                self.assertIn("'Start again with an empty licence file'", problem['text'])
+                self.assertNotIn('—', problem['text'])
+                # Nothing is asked and nothing is written, whatever is tried.
+                before = len(self.relay.requests)
+                for call in (lambda: licence.activate('POWER-ONLY'), lambda: licence.deactivate('RAIL-ONLY'),
+                             licence.deactivate, lambda: licence.free_places('RAIL-ONLY'),
+                             lambda: licence.refresh(force=True)):
+                    with self.assertRaises(licence.LicenceError) as caught:
+                        call()
+                    self.assertEqual(caught.exception.code, 'damaged')
+                    self.assertIn('damaged', str(caught.exception))
+                licence.refresh()
+                licence.refresh_quietly()
+                self.assertIs(licence.free_pending_removals_quietly(), False)
+                self.assertFalse(licence.check_due())
+                self.assertEqual(len(self.relay.requests), before)
+                self.assertEqual(licence.state_path().read_text(encoding='utf-8'), text)
+                self.assertEqual(self.relay.keys['RAIL-ONLY']['instances'], seats)
+                licence.state_path().write_text(good, encoding='utf-8')
+                self.assertEqual([entry['key'] for entry in licence.licences()], ['RAIL-ONLY'])
+                self.assertIsNone(licence.storage_problem())
+        # A file that is fine is never put aside.
+        with self.assertRaises(licence.LicenceError) as caught:
+            licence.start_fresh()
+        self.assertEqual(caught.exception.code, 'not_damaged')
+        self.assertEqual(licence.state_path().read_text(encoding='utf-8'), good)
+        # The window: the damage, the ways to recover, and a button that asks first.
+        text = damaged['cut short']
+        licence.state_path().write_text(text, encoding='utf-8')
+        licence._LAST_READ.clear()
+        dialog = self._dialog_class()()
+        answers = [False, True]
+        asked = []
+        try:
+            with patch.object(self._dialog_class(), '_confirm_fresh',
+                              lambda window, path: asked.append(path) or answers.pop(0)):
+                self.assertFalse(dialog.problem_label.isHidden())
+                self.assertIn('damaged', dialog.problem_label.text())
+                self.assertIn('damaged', dialog.state_label.text())
+                self.assertNotIn('No licence', dialog.state_label.text())
+                self.assertFalse(dialog.fresh_button.isHidden())
+                self.assertTrue(dialog.fresh_button.isEnabled())
+                for control in (dialog.key_edit, dialog.activate_button, dialog.check_button,
+                                dialog.remove_button):
+                    self.assertFalse(control.isEnabled())
+                # "Cancel" in the confirmation: nothing moves.
+                dialog.fresh_button.click()
+                self.assertEqual(asked, [str(licence.state_path())])
+                self.assertIn('Nothing was changed', dialog.message.text())
+                self.assertEqual(licence.state_path().read_text(encoding='utf-8'), text)
+                # "Start again": the damaged file is kept under another name.
+                changes = []
+                dialog.changed.connect(lambda: changes.append(1))
+                dialog.fresh_button.click()
+                self.assertFalse(licence.state_path().exists())
+                kept = list(self.folder.glob('licence.damaged-*.json'))
+                self.assertEqual(len(kept), 1)
+                self.assertEqual(kept[0].read_text(encoding='utf-8'), text)
+                self.assertIn(str(kept[0]), dialog.message.text())
+                self.assertIn('enter each key again', dialog.message.text())
+                self.assertEqual(changes, [1])
+                self.assertTrue(dialog.problem_label.isHidden())
+                self.assertTrue(dialog.fresh_button.isHidden())
+                self.assertIn('No licence', dialog.state_label.text())
+                self.assertTrue(dialog.activate_button.isEnabled())
+                # The key is entered again: a new place (the label went with the file).
+                dialog.key_edit.setText('RAIL-ONLY')
+                dialog.activate_button.click()
+                self.assertIn('activated', dialog.message.text())
+                self.assertFalse(registry.RAILWAY.locked)
+                self.assertEqual(kept[0].read_text(encoding='utf-8'), text)
+        finally:
+            dialog.close()
+        # The confirmation itself: what is kept, what must be done again.
+        licence.state_path().write_text('{"licences": 3}', encoding='utf-8')
+        boxes = []
+
+        def answer(box):
+            boxes.append((box.text(), box.informativeText(), [b.text() for b in box.buttons()],
+                          box.escapeButton().text(), box.defaultButton().text()))
+            return 0                              # closed without a choice: the default
+        dialog = self._dialog_class()()
+        try:
+            with patch.object(module('dialogs.licence_dialog').QMessageBox, 'exec', answer):
+                dialog.fresh_button.click()
+        finally:
+            dialog.close()
+        self.assertEqual(len(boxes), 1)
+        question, details, buttons, escape, default = boxes[0]
+        self.assertIn('damaged licence file', question)
+        self.assertIn('nothing is deleted', details)
+        self.assertIn('entered again', details)
+        self.assertEqual(sorted(buttons), ['Cancel', 'Start again'])
+        self.assertEqual((escape, default), ('Cancel', 'Cancel'))
+        self.assertEqual(licence.state_path().read_text(encoding='utf-8'), '{"licences": 3}')
+
+    def test_44_a_key_that_cannot_be_removed_is_never_said_removed(self):
+        """CL-02: with a licence file that cannot be written (read-only), the
+        removal of a key, the last one included, fails and says so. The key
+        stays on this computer with its place: the relay is not asked, so a
+        key is never usable here while its place is free."""
+        import stat
+        for keys in (['RAIL-ONLY'], ['RAIL-ONLY', 'POWER-ONLY']):
+            with self.subTest(keys=keys):
+                for key in keys:
+                    licence.activate(key)
+                path = licence.state_path()
+                text = path.read_text(encoding='utf-8')
+                seats = dict(self.relay.keys['RAIL-ONLY']['instances'])
+                self.assertEqual(len(seats), 1)
+                path.chmod(stat.S_IREAD)
+                try:
+                    before = self.posts('/v1/deactivate')
+                    with self.assertRaises(licence.LicenceError) as caught:
+                        licence.deactivate('RAIL-ONLY')
+                    self.assertEqual(caught.exception.code, 'not_saved')
+                    self.assertIn('could not be removed', str(caught.exception))
+                    self.assertIn('Nothing was removed', str(caught.exception))
+                    self.assertIn('was not freed', str(caught.exception))
+                    self.assertIn(str(path), str(caught.exception))
+                    # Nothing changed anywhere: here, and at the relay.
+                    self.assertEqual(self.posts('/v1/deactivate'), before)
+                    self.assertEqual(path.read_text(encoding='utf-8'), text)
+                    self.assertEqual([entry['key'] for entry in licence.licences()], keys)
+                    self.assertTrue(licence.entitled('railway'))
+                    self.assertEqual(self.relay.keys['RAIL-ONLY']['instances'], seats)
+                    self.assertEqual(licence.pending_removals(), 0)
+                    # The window says the same, and reports nothing as removed or freed.
+                    dialog = self._dialog_class()()
+                    try:
+                        dialog.keys_list.setCurrentRow(0)
+                        self.assertEqual(dialog.selected_key(), 'RAIL-ONLY')
+                        dialog.remove_button.click()
+                        said = dialog.message.text()
+                        self.assertIn('could not be removed', said)
+                        self.assertIn('Nothing was removed', said)
+                        self.assertNotIn('was removed from this computer', said)
+                        self.assertNotIn('activated again', said)
+                        self.assertEqual(dialog.keys_list.count(), len(keys))
+                        self.assertTrue(dialog.waiting_label.isHidden())
+                    finally:
+                        dialog.close()
+                    self.assertEqual(self.posts('/v1/deactivate'), before)
+                    self.assertTrue(licence.entitled('railway'))
+                    self.assertEqual(self.relay.keys['RAIL-ONLY']['instances'], seats)
+                finally:
+                    path.chmod(stat.S_IWRITE | stat.S_IREAD)
+                # Writable again: the key leaves and its place is freed.
+                self.assertIs(licence.deactivate(), True)
+                self.assertEqual(licence.licences(), [])
+                self.assertFalse(path.exists())
+                for key in keys:
+                    self.assertEqual(self.relay.keys[key]['instances'], {})
+        # A licence file that cannot be removed for another reason than "not
+        # there": the last key still leaves it (an empty record is written),
+        # and a failure of both is an error, never a silent success.
+        licence.activate('RAIL-ONLY')
+        path = licence.state_path()
+        real_unlink = Path.unlink
+
+        def held(target, *args, **kwargs):
+            if str(target) == str(path):
+                raise PermissionError(13, 'held by another program')
+            return real_unlink(target, *args, **kwargs)
+        with patch.object(Path, 'unlink', held):
+            self.assertIs(licence.deactivate('RAIL-ONLY'), True)
+            self.assertEqual(json.loads(path.read_text(encoding='utf-8'))['licences'], [])
+        self.assertEqual(licence.licences(), [])
+        self.assertTrue(registry.RAILWAY.locked)
+        self.assertEqual(self.relay.keys['RAIL-ONLY']['instances'], {})
+
+    def test_45_check_now_never_says_checked_for_a_removal_that_did_not_reach_the_service(self):
+        """CL-06: the only thing to do is the freeing of a removed key's place,
+        and the licence service cannot be reached: 'Check now' says so and the
+        removal stays queued."""
+        licence.activate('GOOD-KEY')
+        self.relay.stop()
+        self.assertIs(licence.deactivate('GOOD-KEY'), False)
+        self.assertEqual(licence.pending_removals(), 1)
+        self.assertEqual(licence.licences(), [])
+        with self.assertRaises(licence.LicenceError) as caught:
+            licence.refresh(force=True)
+        self.assertEqual(caught.exception.code, 'removal_pending')
+        self.assertIn('still holds its place', str(caught.exception))
+        self.assertIn('could not be reached', str(caught.exception))
+        self.assertIn('stays queued', str(caught.exception))
+        self.assertEqual(licence.pending_removals(), 1)
+        licence.refresh()                                   # the quiet check says nothing
+        dialog = self._dialog_class()()
+        try:
+            self.assertFalse(dialog.check_button.isHidden())
+            dialog.check_button.click()
+            said = dialog.message.text()
+            self.assertNotIn('Checked just now', said)
+            self.assertIn('still holds its place', said)
+            self.assertIn('could not be reached', said)
+            self.assertFalse(dialog.waiting_label.isHidden())
+            self.assertEqual(licence.pending_removals(), 1)
+            self.assertEqual(len(self.relay.keys['GOOD-KEY']['instances']), 1)
+            # The service answers, but not for this ("not just now"): the same.
+            os.environ['ALC_LICENCE_RELAY'] = self.relay.start()
+            self.relay.busy = 1
+            dialog.check_button.click()
+            self.assertNotIn('Checked just now', dialog.message.text())
+            self.assertIn('did not free it', dialog.message.text())
+            self.assertEqual(licence.pending_removals(), 1)
+            # Reached at last: freed, and only now "Checked just now".
+            dialog.check_button.click()
+            self.assertEqual(dialog.message.text(), 'Checked just now.')
+            self.assertTrue(dialog.waiting_label.isHidden())
+            self.assertEqual(licence.pending_removals(), 0)
+            self.assertEqual(self.relay.keys['GOOD-KEY']['instances'], {})
+        finally:
+            dialog.close()
+        # A key to check and a removal to free, service out of reach: one
+        # message says both, and the key keeps its state.
+        licence.activate('RAIL-ONLY')
+        licence.activate('POWER-ONLY')
+        self.relay.stop()
+        self.assertIs(licence.deactivate('POWER-ONLY'), False)
+        with self.assertRaises(licence.LicenceUnreachable) as caught:
+            licence.refresh(force=True)
+        self.assertEqual(caught.exception.code, 'unreachable')
+        self.assertIn('still holds its place', str(caught.exception))
+        self.assertEqual(licence.pending_removals(), 1)
+        self.assertFalse(registry.RAILWAY.locked)
+
+    def test_46_the_window_stays_alive_during_a_slow_answer(self):
+        """RLY-03 / CL-04: a click in the licence window returns at once; the
+        request runs in a task, the timers of the QGIS window keep firing
+        during a reply that takes two seconds, and a second request does not
+        wait for the licence lock meanwhile."""
+        self._unwaited()
+        licence.activate('GOOD-KEY')
+        licence.activate('TWO-SEATS')
+        self.relay.add_key('FULL', limit=1)
+        self.relay.keys['FULL']['instances']['elsewhere'] = 'QGIS other001'
+        dialog_class = self._dialog_class()
+        dialog = dialog_class()
+        confirm_free = patch.object(dialog_class, '_confirm_free', lambda window, key: True)
+        confirm_free.start()
+        self.addCleanup(confirm_free.stop)
+        try:
+            dialog.key_edit.setText('FULL')
+            dialog.activate_button.click()
+            self.assertTrue(self._pump_until(lambda: not self._busy(dialog)))
+            self.assertFalse(dialog.free_button.isHidden())
+            self.relay.delay_s = 2.0
+            done = lambda: not self._busy(dialog)                   # noqa: E731
+            clicks = {
+                'free places': (dialog.free_button.click, 3.9),     # freed, then activated
+                'check now': (dialog.check_button.click, 5.9),      # three keys, 2 s each
+                'activate': (lambda: (dialog.key_edit.setText('POWER-ONLY'),
+                                      dialog.activate_button.click()), 1.9),
+                'remove': (lambda: (dialog.keys_list.setCurrentRow(0),
+                                    dialog.remove_button.click()), 1.9),
+            }
+            for name, (click, least) in clicks.items():
+                with self.subTest(action=name):
+                    waits, contender = self._lock_wait_during_request()
+                    states = []
+                    record = states.append
+                    if hasattr(dialog, 'busy_changed'):
+                        dialog.busy_changed.connect(record)
+                    returned, spent, ticks, silence = self._heartbeat(click, done)
+                    if hasattr(dialog, 'busy_changed'):
+                        dialog.busy_changed.disconnect(record)
+                    contender.join(10)
+                    print(f'RESULT heartbeat {name}: returned after {returned:.3f} s, answer after '
+                          f'{spent:.3f} s, {len(ticks)} ticks of 50 ms, longest silence '
+                          f'{silence:.3f} s, lock wait of a second thread {waits}')
+                    # Without a task the click returns after the answer (2 s or
+                    # more), no timer fires and the lock is held as long: the
+                    # limits leave room for a busy computer.
+                    self.assertLess(returned, 1.0)
+                    self.assertGreaterEqual(spent, least)
+                    self.assertGreaterEqual(len(ticks), int(spent / 0.05 * 0.3))
+                    self.assertLess(silence, 1.0)
+                    self.assertEqual(len(waits), 1)
+                    self.assertLess(waits[0], 1.0)
+                    self.assertEqual((states[:1], states[-1:]), ([True], [False]))
+        finally:
+            self.relay.delay_s = 0.0
+            dialog.close()
+        self.assertEqual(sorted(entry['key'] for entry in licence.licences()),
+                         ['FULL', 'POWER-ONLY', 'TWO-SEATS'])
+        self.assertEqual(self.relay.keys['GOOD-KEY']['instances'], {})
+
+    def test_47_the_window_shows_the_request_under_way_and_can_be_closed(self):
+        """RLY-03 / CL-04: while a request is under way the window says what is
+        asked, only the controls that would start another request are greyed
+        out, and the window can be closed: the request ends by itself, the
+        licence file gets its answer and the answer is handed on."""
+        self._unwaited()
+        self.relay.delay_s = 1.0
+        dialog = self._dialog_class()()
+        reported = []
+        changes = []
+        dialog.reported.connect(lambda text, error: reported.append((text, error)))
+        dialog.changed.connect(lambda: changes.append(1))
+        try:
+            dialog.show()
+            dialog.key_edit.setText('RAIL-ONLY')
+            dialog.activate_button.click()
+            self.assertTrue(dialog.is_busy())
+            self.assertFalse(dialog.busy_label.isHidden())
+            self.assertIn('activate', dialog.busy_label.text())
+            self.assertFalse(dialog.busy_bar.isHidden())
+            for control in (dialog.key_edit, dialog.activate_button, dialog.check_button,
+                            dialog.remove_button, dialog.free_button):
+                self.assertFalse(control.isEnabled())
+            # A second click starts nothing.
+            dialog._activate()
+            dialog._check()
+            self.assertTrue(self._pump_until(lambda: not dialog.is_busy()))
+            self.assertEqual(self.posts('/v1/activate'), 1)
+            self.assertEqual(self.posts('/v1/validate'), 0)
+            self.assertTrue(dialog.busy_label.isHidden())
+            self.assertTrue(dialog.busy_bar.isHidden())
+            self.assertTrue(dialog.activate_button.isEnabled())
+            self.assertTrue(dialog.check_button.isEnabled())
+            self.assertIn('activated', dialog.message.text())
+            self.assertEqual(reported, [])                         # shown in the window itself
+            self.assertEqual(changes, [1])
+            # Closed during a request: the key still leaves, and the answer is handed on.
+            dialog.keys_list.setCurrentRow(0)
+            dialog.remove_button.click()
+            self.assertTrue(dialog.is_busy())
+            dialog.close()
+            self.assertFalse(dialog.isVisible())
+            self.assertTrue(self._pump_until(lambda: not dialog.is_busy()))
+            self.assertEqual(licence.licences(), [])
+            self.assertEqual(self.relay.keys['RAIL-ONLY']['instances'], {})
+            self.assertEqual(len(reported), 1)
+            self.assertIn('was removed from this computer', reported[0][0])
+            self.assertIs(reported[0][1], False)
+            self.assertEqual(changes, [1, 1])
+            # The plugin shows it in the message bar and keeps the panels in step.
+            plugin_module = module('plugin')
+            pushed = []
+
+            class Bar:
+                def pushMessage(self, *args, **kwargs):
+                    pushed.append((args, kwargs))
+
+            class Iface:
+                def messageBar(self):
+                    return Bar()
+            plugin = plugin_module.AerialLidarClassifierPlugin(Iface())
+            refreshed = []
+            plugin.refresh_locks = lambda: refreshed.append(1)
+            plugin._on_licence_reported('The key was removed.', False)
+            plugin._on_licence_reported('The key could not be removed.', True)
+            self.assertEqual(refreshed, [1, 1])
+            self.assertEqual([args[1] for args, _kwargs in pushed],
+                             ['The key was removed.', 'The key could not be removed.'])
+            self.assertEqual(pushed[1][1]['duration'], 0)          # an error stays until closed
+            # The plugin unloaded during a request: the request ends, nothing is called back.
+            dialog.key_edit.setText('POWER-ONLY')
+            dialog._activate()
+            self.assertTrue(dialog.is_busy())
+            dialog.detach()
+            self.assertFalse(dialog.is_busy())
+            self.assertTrue(self._pump_until(lambda: len(licence.licences()) == 1))
+            self.assertTrue(self._pump_until(
+                lambda: not module('dialogs.licence_dialog')._TASKS))
+            self.assertEqual(len(reported), 1)
+            self.assertFalse(registry.POWER_LINES.locked)
+        finally:
+            self.relay.delay_s = 0.0
+            dialog.close()
+
+    def test_48_a_silent_licence_service_never_stops_the_window(self):
+        """CL-04: a licence service that takes the connection and never answers.
+        'Check now' ends with the time-out of a request, and meanwhile the
+        timers of the QGIS window keep firing."""
+        import socket
+        self._unwaited()
+        licence.activate('GOOD-KEY')
+        self.relay.stop()
+        listener = socket.socket()
+        listener.bind(('127.0.0.1', 0))
+        listener.listen(8)
+        held = []
+
+        def accept():
+            try:
+                while True:
+                    held.append(listener.accept()[0])       # taken, never answered
+            except OSError:
+                pass
+        threading.Thread(target=accept, daemon=True).start()
+        os.environ['ALC_LICENCE_RELAY'] = f'http://127.0.0.1:{listener.getsockname()[1]}'
+        dialog = self._dialog_class()()
+        try:
+            with patch.object(licence_config, 'REQUEST_TIMEOUT_MS', 4000):
+                returned, spent, ticks, silence = self._heartbeat(
+                    dialog.check_button.click, lambda: not self._busy(dialog))
+            print(f'RESULT heartbeat silent service, check now: returned after {returned:.3f} s, '
+                  f'answer after {spent:.3f} s, {len(ticks)} ticks of 50 ms, longest silence '
+                  f'{silence:.3f} s')
+            self.assertLess(returned, 1.0)
+            self.assertGreaterEqual(spent, 3.5)
+            self.assertGreaterEqual(len(ticks), int(spent / 0.05 * 0.3))
+            self.assertLess(silence, 1.0)
+            self.assertIn('could not be reached', dialog.message.text())
+            self.assertNotIn('Checked just now', dialog.message.text())
+            self.assertFalse(registry.RAILWAY.locked)          # no answer changes nothing
+        finally:
+            dialog.close()
+            listener.close()
+            for connection in held:
+                connection.close()
+
+    def test_49_in_its_days_of_grace_a_key_serves_the_installations_it_has(self):
+        """During the 14 days after the end date the licence service goes on
+        answering the installations activated before (checks and downloads);
+        a new installation is refused, and told that the key ended and until
+        when the installations already activated keep working."""
+        content = b'railway weights for the days of grace ' * 512
+        self.relay.add_model(RAIL.id, content, entitlement='railway')
+        sha = hashlib.sha256(content).hexdigest()
+        self.relay.add_key('ENDING', limit=2, entitlements=['railway'], expires_at=time.time() + 300 * DAY)
+        licence.activate('ENDING')
+        end = time.time() - 3 * DAY
+
+        def end_was(moment):
+            self.relay.keys['ENDING']['expires_at'] = moment
+        end_was(end)
+        ended = time.strftime('%d %B %Y', time.localtime(end))
+        until = time.strftime('%d %B %Y', time.localtime(end + 14 * DAY))
+        # This installation, activated before: checked and served as before.
+        licence.refresh(force=True)
+        entry = licence.licences()[0]
+        self.assertEqual(entry['status'], 'active')
+        self.assertAlmostEqual(entry['expires_at'], end, delta=1)
+        self.assertFalse(registry.RAILWAY.locked)
+        self.assertTrue(licence.in_grace(entry))
+        self.assertIn(f'usable until {until} (14 days of grace)', licence.describe()[1])
+        self.assertEqual(licence.model_download(RAIL.id, sha)['sha256'], sha)
+        # A new installation (another licence file): refused, with the dates.
+        self.use_state('second-computer.json')
+        with self.assertRaises(licence.LicenceError) as caught:
+            licence.activate('ENDING')
+        self.assertEqual(caught.exception.code, 'expired')
+        said = str(caught.exception)
+        self.assertIn(f'reached its end date on {ended}', said)
+        self.assertIn('can no longer be activated on a new installation', said)
+        self.assertIn(f'Installations activated before that date keep working until {until}', said)
+        self.assertIn('(14 days of grace)', said)
+        self.assertNotIn('—', said)
+        self.assertFalse(licence.state_path().exists())
+        self.assertEqual(len(self.relay.keys['ENDING']['instances']), 1)
+        with self.assertRaises(licence.LicenceError) as caught:
+            licence.free_places('ENDING')
+        self.assertEqual(caught.exception.code, 'expired')
+        self.assertIn('its places can no longer be freed', str(caught.exception))
+        self.assertEqual(len(self.relay.keys['ENDING']['instances']), 1)
+        # The window says the same.
+        dialog = self._dialog_class()()
+        try:
+            dialog.key_edit.setText('ENDING')
+            dialog.activate_button.click()
+            self.assertIn(f'keep working until {until}', dialog.message.text())
+            self.assertIn('No licence', dialog.state_label.text())
+        finally:
+            dialog.close()
+        # A relay that gives no end date with its refusal: said without dates.
+        real_post = licence._post
+
+        def no_date(path, payload, timeout_ms=None):
+            answer = real_post(path, payload, timeout_ms)
+            answer.pop('expires_at', None) if not answer.get('ok') else None
+            return answer
+        with patch.object(licence, '_post', no_date):
+            with self.assertRaises(licence.LicenceError) as caught:
+                licence.activate('ENDING')
+        self.assertIn('keep working for 14 days after it', str(caught.exception))
+        # After the days of grace: nothing is served, here as elsewhere.
+        self.use_state('licence.json')
+        end_was(time.time() - 15 * DAY)
+        with self.assertRaises(licence.LicenceError) as caught:
+            licence.model_download(RAIL.id, sha)
+        self.assertEqual(caught.exception.code, 'expired')
+        licence.refresh(force=True)
+        self.assertEqual(licence.licences()[0]['status'], 'expired')
+        self.assertTrue(registry.RAILWAY.locked)
+        self.use_state('second-computer.json')
+        with self.assertRaises(licence.LicenceError) as caught:
+            licence.activate('ENDING')
+        self.assertIn('days of grace are over', str(caught.exception))
+
+    def test_50_the_about_window_shows_the_terms_of_this_version(self):
+        """RLY-13: the link to the licence of the members' models names the
+        release tag of this version, and a button shows the copy shipped with
+        the plugin, without internet."""
+        about = module('dialogs.about_dialog')
+        version = config.PLUGIN_VERSION
+        self.assertEqual(
+            about.MEMBERS_LICENCE_URL,
+            f'https://github.com/akharroubi/AerialLidarClassifier/blob/v{version}/MEMBERS_MODELS_LICENCE.md')
+        self.assertNotIn('/main/', about.MEMBERS_LICENCE_URL)
+        shipped = about.members_licence_path()
+        self.assertEqual(shipped, base.ROOT / 'MEMBERS_MODELS_LICENCE.md')
+        self.assertTrue(shipped.is_file())
+        self.assertTrue((shipped.parent / 'metadata.txt').is_file())
+        from qgis.PyQt.QtWidgets import QLabel
+        dialog = about.AboutDialog()
+        try:
+            texts = ' '.join(label.text() for label in dialog.findChildren(QLabel))
+            self.assertIn(about.MEMBERS_LICENCE_URL, texts)
+            self.assertNotIn('blob/main/MEMBERS_MODELS_LICENCE.md', texts)
+            self.assertIn(f'of version {version}', texts)
+            self.assertIn('members', dialog.terms_button.text())
+            shown = []
+            with patch.object(about.MembersLicenceDialog, 'exec', lambda window: shown.append(window)):
+                dialog.terms_button.click()
+            self.assertEqual(len(shown), 1)
+            window = shown[0]
+            self.assertTrue(window.found)
+            self.assertIn(version, window.windowTitle())
+            words = shipped.read_text(encoding='utf-8')
+            first = next(line.lstrip('# ').strip() for line in words.splitlines() if line.strip())
+            self.assertIn(first, window.view.toPlainText())
+            self.assertGreater(len(window.view.toPlainText()), len(words) // 2)
+        finally:
+            dialog.close()
+        # The shipped file missing (a damaged installation): said, with the address.
+        with patch.object(about, 'members_licence_path', return_value=self.folder / 'missing.md'):
+            window = about.MembersLicenceDialog()
+            self.assertFalse(window.found)
+            self.assertIn(about.MEMBERS_LICENCE_URL, window.note.text())
+            window.close()
+
+    def test_51_the_requests_and_answers_of_the_licence_service_field_by_field(self):
+        """What the plugin sends and what the licence service answers, as its
+        contract lists them: the names of the fields, the codes, the times in
+        seconds. The stand-in answers like the service; the plugin reads the
+        end of the days of grace the service states."""
+        import re
+        uuid_shape = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
+        content = b'railway weights, contract ' * 256
+        self.relay.add_model(RAIL.id, content, entitlement='railway')
+        sha = hashlib.sha256(content).hexdigest()
+        self.relay.add_key('CONTRACT', limit=1, entitlements=['railway'],
+                           expires_at=time.time() + 100 * DAY)
+        exchanged = []
+        handle = self.relay.handle
+
+        def recorded(path, body):
+            answer = handle(path, body)
+            exchanged.append((path, dict(body), dict(answer)))
+            return answer
+        self.relay.handle = recorded
+
+        def last(path):
+            return next(item for item in reversed(exchanged) if item[0] == path)
+        granted = {'ok', 'expires_at', 'in_grace', 'grace_until', 'entitlements', 'holder',
+                   'models', 'proof'}
+        # Activation.
+        entry = licence.activate('CONTRACT')
+        _path, sent, answer = last('/v1/activate')
+        self.assertEqual(set(sent), {'key', 'instance_name'})
+        self.assertEqual(set(answer), granted | {'instance_id'})
+        self.assertRegex(answer['instance_id'], uuid_shape)
+        self.assertIs(answer['in_grace'], False)
+        self.assertAlmostEqual(answer['grace_until'] - answer['expires_at'], 14 * DAY, delta=1)
+        self.assertEqual(answer['models'][RAIL.id], {'sha256': sha, 'plugin': None})
+        self.assertEqual(entry['instance_id'], answer['instance_id'])
+        # Check: the proof of the activation goes with it; no holder comes back.
+        licence.refresh(force=True)
+        _path, sent, answer = last('/v1/validate')
+        self.assertEqual(set(sent), {'key', 'instance_id', 'proof'})
+        self.assertEqual(set(answer), granted)
+        self.assertEqual(answer['holder'], '')
+        self.assertEqual(licence.licences()[0]['holder'], 'Test Holder')
+        # Download: the model and the version this plugin carries.
+        address = licence.model_download(RAIL.id, sha)
+        _path, sent, answer = last('/v1/download')
+        self.assertEqual(set(sent), {'key', 'instance_id', 'proof', 'model', 'sha256'})
+        self.assertEqual(set(answer), {'ok', 'url', 'sha256', 'size', 'newest',
+                                       'in_grace', 'grace_until'})
+        self.assertIs(answer['in_grace'], False)
+        self.assertEqual((address['sha256'], address['size'], address['newest']), (sha, len(content), True))
+        # A key without end date: no dates.
+        self.relay.add_key('FOR-EVER', limit=1)
+        self.use_state('for-ever.json')
+        licence.activate('FOR-EVER')
+        answer = last('/v1/activate')[2]
+        self.assertEqual((answer['expires_at'], answer['in_grace'], answer['grace_until']),
+                         (None, False, None))
+        self.assertNotIn('grace_s', licence.licences()[0])
+        # Freeing the places, and its limit.
+        self.use_state('licence.json')
+        self.assertEqual(licence.free_places('CONTRACT'), {'freed': 1, 'frees_left': 1})
+        _path, sent, answer = last('/v1/free-places')
+        self.assertEqual(set(sent), {'key', 'instance_name'})
+        self.assertEqual(set(answer), {'ok', 'freed', 'frees_left'})
+        licence.activate('CONTRACT')
+        licence.free_places('CONTRACT')
+        licence.activate('CONTRACT')
+        with self.assertRaises(licence.LicenceError) as caught:
+            licence.free_places('CONTRACT')
+        self.assertEqual(caught.exception.code, 'free_limit')
+        answer = last('/v1/free-places')[2]
+        self.assertEqual(set(answer), {'ok', 'code', 'message', 'next_at'})
+        self.assertAlmostEqual(caught.exception.next_at, answer['next_at'])
+        self.assertGreater(answer['next_at'], time.time() + 364 * DAY)
+        # Removal.
+        seat = licence.licences()[0]['instance_id']
+        self.assertRegex(seat, uuid_shape)
+        # Past the end date, in the days of grace the service states (20 here,
+        # not the 14 the plugin assumes without an answer).
+        self.relay.GRACE_S = 20 * DAY
+        end = time.time() - 16 * DAY
+        self.relay.keys['CONTRACT']['expires_at'] = end
+        licence.refresh(force=True)
+        answer = last('/v1/validate')[2]
+        self.assertEqual(set(answer), granted)
+        self.assertIs(answer['in_grace'], True)
+        self.assertAlmostEqual(answer['grace_until'], end + 20 * DAY, delta=1)
+        stored = licence.licences()[0]
+        self.assertAlmostEqual(stored['grace_s'], 20 * DAY, delta=1)
+        self.assertFalse(registry.RAILWAY.locked)                 # day 16 of 20
+        self.assertTrue(licence.in_grace(stored))
+        self.assertEqual(licence.grace_days(stored), 20)
+        until = time.strftime('%d %B %Y', time.localtime(end + 20 * DAY))
+        self.assertIn(f'usable until {until} (20 days of grace)', licence.describe()[1])
+        self.assertTrue(licence.entitled('railway', now=end + 19 * DAY))
+        self.assertFalse(licence.entitled('railway', now=end + 21 * DAY))
+        # The same installation entering the key again is served (same place).
+        label = licence.load_state()['instance_name']
+        again = self.relay.handle('/v1/activate', {'key': 'CONTRACT', 'instance_name': label})
+        self.assertEqual((again['ok'], again['instance_id'], again['in_grace']), (True, seat, True))
+        # A new installation, and the freeing of the places: refused, with the dates.
+        self.use_state('another-computer.json')
+        for call, path in ((lambda: licence.activate('CONTRACT'), '/v1/activate'),
+                           (lambda: licence.free_places('CONTRACT'), '/v1/free-places')):
+            with self.assertRaises(licence.LicenceError) as caught:
+                call()
+            self.assertEqual(caught.exception.code, 'expired')
+            answer = last(path)[2]
+            self.assertEqual(set(answer), {'ok', 'code', 'message', 'expires_at', 'grace_until'})
+            self.assertAlmostEqual(answer['grace_until'] - answer['expires_at'], 20 * DAY, delta=1)
+            self.assertIn(f'keep working until {until} (20 days of grace)', str(caught.exception))
+        self.assertIn('places were left as they are', last('/v1/free-places')[2]['message'])
+        self.assertEqual(list(self.relay.keys['CONTRACT']['instances']), [seat])
+        # A check for a place the key does not hold, or for a key never seen:
+        # "this computer is not registered", whatever else the key says.
+        for key, instance in (('CONTRACT', '00000000-0000-4000-8000-000000000000'), ('NEVER-SEEN', seat)):
+            for path in ('/v1/validate', '/v1/download'):
+                answer = self.relay.handle(path, {'key': key, 'instance_id': instance, 'model': RAIL.id})
+                self.assertEqual(answer['code'], 'instance_unknown', (key, path))
+        self.assertEqual(self.relay.handle('/v1/activate', {'key': 'NEVER-SEEN', 'instance_name': 'x'})['code'],
+                         'invalid_key')
+        # After the days of grace: refused for the installation too, with both
+        # dates; the plugin takes them and ends the key.
+        self.use_state('licence.json')
+        self.relay.keys['CONTRACT']['expires_at'] = time.time() - 21 * DAY
+        licence.refresh(force=True)
+        answer = last('/v1/validate')[2]
+        self.assertEqual(set(answer), {'ok', 'code', 'message', 'expires_at', 'grace_until'})
+        stored = licence.licences()[0]
+        self.assertEqual(stored['status'], 'expired')
+        self.assertAlmostEqual(stored['expires_at'], answer['expires_at'], delta=1)
+        self.assertIn('days of grace ended on', stored['reason'])
+        self.assertTrue(registry.RAILWAY.locked)
+        # Removal: the key and the place, nothing else.
+        self.assertIs(licence.deactivate('CONTRACT'), True)
+        _path, sent, answer = last('/v1/deactivate')
+        self.assertEqual(set(sent), {'key', 'instance_id'})
+        self.assertEqual(answer, {'ok': True})
+        # Every time in an answer is in seconds (not milliseconds, not a text).
+        for _path, _sent, answer in exchanged:
+            for name in ('expires_at', 'grace_until', 'next_at', 'replaced_at'):
+                if answer.get(name) is not None:
+                    self.assertIsInstance(answer[name], (int, float), name)
+                    self.assertLess(abs(answer[name] - time.time()), 3 * 365 * DAY, name)
+
+    def test_52_a_key_replaced_in_the_store_says_so_and_leaves_with_the_new_one(self):
+        """The holder made a new key in the customer page of the store (a
+        rotation). The former key is refused from then on, with the reason;
+        the plugin says to enter the new key, keeps the former one in view
+        until then, and removes it when the new key is activated."""
+        stand_in = sys.modules[StandInRelay.__module__]
+        self.relay.add_key('POWER-OLD', limit=2, entitlements=['power_lines'])
+        licence.activate('RAIL-ONLY')
+        licence.activate('POWER-OLD')
+        self.assertFalse(registry.RAILWAY.locked)
+        self.relay.replace_key('RAIL-ONLY', 'RAIL-NEW')
+        self.relay.replace_key('POWER-OLD', 'POWER-NEW')
+        # The next check: refused as "disabled", with the reason "key_replaced".
+        answer = self.relay.handle('/v1/validate', {
+            'key': 'RAIL-ONLY', 'instance_id': licence.licences()[0]['instance_id']})
+        self.assertEqual(set(answer), {'ok', 'code', 'message', 'reason', 'replaced_at'})
+        self.assertEqual((answer['code'], answer['reason']), ('disabled', 'key_replaced'))
+        self.assertEqual(answer['message'], stand_in.REPLACED_TEXT)
+        licence.refresh(force=True)
+        rail, power = licence.licences()
+        self.assertEqual((rail['status'], rail['why']), ('disabled', 'key_replaced'))
+        self.assertEqual(rail['reason'], stand_in.REPLACED_TEXT)
+        self.assertEqual(rail['entitlements'], ['railway'])       # kept: what the key was for
+        self.assertTrue(registry.RAILWAY.locked)
+        self.assertTrue(registry.POWER_LINES.locked)
+        kind, sentence = licence.describe_entry(rail)
+        self.assertEqual(kind, 'ended')
+        self.assertIn('replaced by a new one', sentence)
+        self.assertIn('Enter the new key', sentence)
+        self.assertNotIn(chr(0x2014), sentence)
+        # The former key is refused everywhere, with the same words, and takes nothing.
+        self.use_state('another-computer.json')
+        for call in (lambda: licence.activate('RAIL-ONLY'), lambda: licence.free_places('RAIL-ONLY')):
+            with self.assertRaises(licence.LicenceError) as caught:
+                call()
+            self.assertEqual(caught.exception.code, 'disabled')
+            self.assertIn('Enter the new key', str(caught.exception))
+        self.assertFalse(licence.state_path().exists())
+        self.use_state('licence.json')
+        # A service that gives the reason without words: the plugin has its own.
+        real_post = licence._post
+
+        def wordless(path, payload, timeout_ms=None):
+            answer = real_post(path, payload, timeout_ms)
+            answer.pop('message', None) if not answer.get('ok') else None
+            return answer
+        with patch.object(licence, '_post', wordless):
+            licence.refresh(force=True)
+            self.assertIn('replaced by a new one in the customer page of the store',
+                          licence.licences()[0]['reason'])
+            self.assertIn('Enter the new key', licence.licences()[0]['reason'])
+        licence.refresh(force=True)
+        # The window: the former keys stay in view, each with what to do.
+        dialog = self._dialog_class()()
+        try:
+            self.assertEqual(dialog.keys_list.count(), 2)
+            self.assertIn('Railway classifier', dialog.keys_list.item(0).text())
+            self.assertIn('replaced by a new one', dialog.keys_list.item(0).text())
+            dialog.check_button.click()
+            self.assertEqual(dialog.message.text(), 'Checked just now.')
+            # The new Railway key is entered: activated, and the former Railway
+            # key leaves by itself. The former Power lines key stays: the new
+            # key is not for its model.
+            deactivations = self.posts('/v1/deactivate')
+            dialog.key_edit.setText('RAIL-NEW')
+            dialog.activate_button.click()
+            said = dialog.message.text()
+            self.assertIn('The key is activated on this computer.', said)
+            self.assertIn(f"The former key {licence.mask('RAIL-ONLY')}, which it replaces in the store, "
+                          'was removed from this computer.', said)
+            self.assertEqual([entry['key'] for entry in licence.licences()], ['POWER-OLD', 'RAIL-NEW'])
+            self.assertEqual(licence.pending_removals(), 0)
+            self.assertEqual(self.posts('/v1/deactivate'), deactivations)   # nothing to free
+            self.assertEqual(len(self.relay.keys['RAIL-NEW']['instances']), 1)
+            self.assertEqual(self.relay.keys['RAIL-ONLY']['instances'], {})
+            self.assertFalse(registry.RAILWAY.locked)
+            self.assertTrue(registry.POWER_LINES.locked)
+            self.assertEqual(dialog.keys_list.count(), 2)
+            self.assertIn('replaced by a new one', dialog.keys_list.item(0).text())
+            # The former Power lines key removed by hand: gone, nothing left to free.
+            dialog.keys_list.setCurrentRow(0)
+            dialog.remove_button.click()
+            self.assertIn('was removed from this computer', dialog.message.text())
+            self.assertEqual([entry['key'] for entry in licence.licences()], ['RAIL-NEW'])
+            self.assertEqual(licence.pending_removals(), 0)
+        finally:
+            dialog.close()
+        # A refund is not a replacement: said as such, and the key stays in
+        # view when another key of the same model is activated.
+        self.relay.add_key('RAIL-REFUNDED', limit=1, entitlements=['railway'])
+        self.use_state('refund.json')
+        licence.activate('RAIL-REFUNDED')
+        self.relay.keys['RAIL-REFUNDED'].update(status='disabled', reason='refund')
+        licence.refresh(force=True)
+        entry = licence.licences()[0]
+        self.assertEqual((entry['status'], entry['why']), ('disabled', 'refund'))
+        self.assertEqual(entry['reason'], stand_in.REFUND_TEXT)
+        licence.activate('RAIL-NEW')
+        self.assertEqual([item['key'] for item in licence.licences()], ['RAIL-REFUNDED', 'RAIL-NEW'])
+        # A key the author disabled says "revoked", with the general words.
+        self.assertEqual(self.relay.handle('/v1/activate', {'key': 'DISABLED', 'instance_name': 'x'})['reason'],
+                         'revoked')
 
 
 if __name__ == '__main__':

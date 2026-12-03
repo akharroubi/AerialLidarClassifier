@@ -2,11 +2,14 @@
 
 from contextlib import contextmanager
 import hashlib
+import logging
 import os
 from pathlib import Path
 import tempfile
 
 import numpy as np
+
+_LOG = logging.getLogger(__name__)
 
 
 def paths_alias(left, right):
@@ -272,13 +275,459 @@ def convert_points_preserving_fields(points, point_format, scales, offsets, lasp
     return result
 
 
+# ---------------------------------------------------------------------------
+# CRS of an output promoted to LAS 1.4 point formats 6 to 10
+# ---------------------------------------------------------------------------
+# LAS 1.4 requires the CRS of point formats 6 to 10 as an OGC WKT record
+# (LASF_Projection 2112) with the WKT bit of the global encoding set. PDAL,
+# and so QGIS, reads only that record in these formats: a promoted file that
+# kept the GeoTIFF records of its legacy source (34735, 34736, 34737) opens
+# without a CRS there, while laspy still finds it. The promotion therefore
+# rewrites the CRS as WKT. A CRS that cannot be rewritten faithfully never
+# stops a run: the output then keeps the CRS records of its source as they
+# are (what versions 1.2 to 1.3.5 wrote), and the user is warned visibly
+# before the classification starts (promotion_crs_warning).
+
+PROJECTION_USER_ID = "LASF_Projection"
+GEOTIFF_RECORD_IDS = (34735, 34736, 34737)
+WKT_RECORD_ID = 2112
+_VLR_PAYLOAD_LIMIT = 65535
+# GeoTIFF keys: model type, geographic and projected CRS codes, and the
+# vertical CRS, citation, datum and unit.
+_KEY_MODEL_TYPE, _KEY_GEOGRAPHIC, _KEY_PROJECTED = 1024, 2048, 3072
+_KEY_VERTICAL, _KEY_VERTICAL_CITATION = 4096, 4097
+_KEY_VERTICAL_DATUM, _KEY_VERTICAL_UNITS = 4098, 4099
+_KEY_UNDEFINED = (None, 0, 32767)
+
+
+class CrsConversionError(ValueError):
+    """The CRS a LAS header declares cannot be written as a WKT record."""
+
+
+def crs_not_rewritten_message(name, reason) -> str:
+    """The warning shown to the user (dock notices, Processing warnings)."""
+    return (
+        f"{name}: the CRS of this file could not be rewritten in the form LAS 1.4 requires "
+        f"({reason}). If the classified file needs LAS 1.4 (a class code above 31), it keeps "
+        "the CRS records of the input and QGIS may open it without a CRS. Assign the CRS to "
+        "the layer in QGIS (Layer properties, or Set CRS), or export the file again with a "
+        "standard CRS before classifying. The classification results are not affected.")
+
+
+def promotion_possible(point_format, field_name, class_mapping) -> bool:
+    """True when the labels of this run can force the LAS 1.4 upgrade: the
+    standard classification field of point formats 0 to 5 with a class
+    code above 31 in the mapping. The writers upgrade only when such a code
+    is actually assigned."""
+    field = (field_name or "classification").strip() or "classification"
+    if field.lower() != "classification" or int(point_format.id) >= 6:
+        return False
+    codes = [int(info.asprs_code) for info in class_mapping.values()]
+    return bool(codes) and max(codes) > 31
+
+
+def _projection_records(header) -> dict:
+    """``{record id: payload}`` of the LASF_Projection records of a header
+    (the first of each id; VLRs before EVLRs)."""
+    records = {}
+    for name in ("vlrs", "evlrs"):
+        for record in (getattr(header, name, None) or []):
+            if str(getattr(record, "user_id", "")).strip("\x00 ") != PROJECTION_USER_ID:
+                continue
+            record_id = int(record.record_id)
+            if record_id not in records:
+                records[record_id] = bytes(record.record_data_bytes())
+    return records
+
+
+def _geokey_entries(directory) -> list:
+    """``(key, location, count, value)`` of each key of a GeoKeyDirectory
+    payload (four unsigned shorts per entry after a header of four)."""
+    import struct
+    available = len(directory) // 8 - 1
+    if available < 0:
+        return []
+    declared = struct.unpack_from("<4H", directory, 0)[3]
+    return [struct.unpack_from("<4H", directory, 8 * (index + 1))
+            for index in range(min(available, declared))]
+
+
+def _short_geokeys(entries) -> dict:
+    """``{key: value}`` of the keys whose value is stored in the directory."""
+    return {key: value for key, location, _count, value in entries if location == 0}
+
+
+def _geotiff_with_keys(directory, doubles, ascii_params) -> bytes:
+    """A TIFF image of one pixel whose GeoKey tags are the three GeoTIFF
+    records of a LAS header (their payloads are those of the TIFF tags
+    34735, 34736 and 34737), for GDAL's GeoTIFF reader."""
+    import struct
+    entries = _geokey_entries(directory)
+    head = struct.unpack_from("<4H", directory, 0)
+    directory = struct.pack("<4H", head[0], head[1], head[2], len(entries)) + b"".join(
+        struct.pack("<4H", *entry) for entry in entries)
+    short, long, ascii_type, double = 3, 4, 2, 12
+    one = struct.pack("<H", 1)
+    tags = [(256, short, one), (257, short, one), (258, short, struct.pack("<H", 8)),
+            (259, short, one), (262, short, one), (273, long, None), (277, short, one),
+            (278, short, one), (279, long, struct.pack("<I", 1)), (34735, short, directory)]
+    if doubles:
+        tags.append((34736, double, doubles[:len(doubles) // 8 * 8]))
+    if ascii_params:
+        tags.append((34737, ascii_type,
+                     ascii_params if ascii_params.endswith(b"\x00") else ascii_params + b"\x00"))
+    width = {ascii_type: 1, short: 2, long: 4, double: 8}
+    data_start = 8 + 2 + 12 * len(tags) + 4
+    data = bytearray(b"\x00")  # the pixel, at data_start
+    ifd = bytearray(struct.pack("<H", len(tags)))
+    for tag, kind, value in tags:
+        if value is None:
+            value = struct.pack("<I", data_start)
+        if len(value) <= 4:
+            field = value.ljust(4, b"\x00")
+        else:
+            if len(data) % 2:
+                data += b"\x00"
+            field = struct.pack("<I", data_start + len(data))
+            data += value
+        ifd += struct.pack("<HHI", tag, kind, len(value) // width[kind]) + field
+    ifd += struct.pack("<I", 0)
+    return b"II" + struct.pack("<HI", 42, 8) + bytes(ifd) + bytes(data)
+
+
+def _wkt_from_geotiff_gdal(directory, doubles, ascii_params, local_unit=None):
+    """WKT of the CRS the GeoTIFF records declare, read by GDAL's GeoTIFF
+    driver (the reader PDAL, and so QGIS, uses for these keys), with its
+    vertical part. Returns ``(wkt, traits)`` where ``traits`` holds what GDAL
+    made of the keys ("projected", "local", "geographic", "geocentric",
+    "compound"); ``(None, frozenset())`` when GDAL reads no CRS from them.
+    ImportError when the GDAL Python module is missing.
+
+    GDAL gives a local coordinate system (keys that say "projected" without
+    a definition) in metres whatever the unit key says: ``local_unit``
+    (name, metres per unit) is the unit the keys state, set on it here.
+    """
+    import uuid
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        from osgeo import gdal, osr
+
+    option = "GTIFF_REPORT_COMPD_CS"
+    name = f"/vsimem/alc_crs_{uuid.uuid4().hex}.tif"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        previous = gdal.GetThreadLocalConfigOption(option)
+        gdal.PushErrorHandler("CPLQuietErrorHandler")
+        try:
+            gdal.SetThreadLocalConfigOption(option, "YES")
+            gdal.FileFromMemBuffer(name, _geotiff_with_keys(directory, doubles, ascii_params))
+            try:
+                dataset = gdal.OpenEx(name, allowed_drivers=["GTiff"])
+                srs = dataset.GetSpatialRef() if dataset is not None else None
+                srs = srs.Clone() if srs is not None else None
+                dataset = None
+            except RuntimeError:
+                srs = None
+            if srs is None:
+                return None, frozenset()
+            traits = frozenset(trait for trait, found in (
+                ("projected", srs.IsProjected()), ("local", srs.IsLocal()),
+                ("geographic", srs.IsGeographic()), ("geocentric", srs.IsGeocentric()),
+                ("compound", srs.IsCompound())) if found)
+            if "local" in traits and "compound" not in traits and local_unit is not None:
+                try:
+                    if abs(srs.GetLinearUnits() - local_unit[1]) > 1e-9:
+                        srs.SetLinearUnits(local_unit[0], local_unit[1])
+                except RuntimeError as exc:
+                    raise CrsConversionError(
+                        f"GDAL cannot give its local coordinate system the unit of its "
+                        f"GeoTIFF keys ({exc})") from None
+            for wkt_format in ("WKT1_GDAL", "WKT2_2019"):
+                try:
+                    text = srs.ExportToWkt([f"FORMAT={wkt_format}"])
+                    back = osr.SpatialReference()
+                    back.SetAxisMappingStrategy(srs.GetAxisMappingStrategy())
+                    if text and back.ImportFromWkt(text) == 0 and back.IsSame(srs):
+                        return text, traits
+                except RuntimeError:
+                    continue
+            raise CrsConversionError(
+                "GDAL reads the CRS of its GeoTIFF keys but cannot write it as WKT "
+                "without changing it")
+        finally:
+            gdal.SetThreadLocalConfigOption(option, previous)
+            try:
+                gdal.Unlink(name)
+            except RuntimeError:
+                _LOG.debug("In-memory GeoTIFF already gone", exc_info=True)
+            gdal.PopErrorHandler()
+
+
+def _wkt_from_epsg_codes_qgis(keys, vertical_unit=None, heights_without_code=False):
+    """The same through QGIS, for an installation whose Python has no GDAL
+    module: only for keys that name the projected CRS, and the vertical CRS
+    if any, by EPSG codes. ``vertical_unit`` (name, metres per unit): the
+    unit of a vertical unit key given without a vertical CRS;
+    ``heights_without_code``: the keys describe the heights by a datum or a
+    citation, which only GDAL reads. Returns ``(wkt, traits)``. ImportError
+    outside QGIS."""
+    from qgis.core import QgsCoordinateReferenceSystem
+    try:
+        from qgis.core import Qgis
+        variant = Qgis.CrsWktVariant.Wkt1Gdal
+    except (ImportError, AttributeError):
+        variant = QgsCoordinateReferenceSystem.WKT1_GDAL
+    without_gdal = "which needs the GDAL Python module of QGIS, and that module is not available"
+
+    def known(code, what):
+        crs = QgsCoordinateReferenceSystem(f"EPSG:{code}")
+        text = crs.toWkt(variant) if crs.isValid() else ""
+        if not text:
+            raise CrsConversionError(
+                f"QGIS does not know the {what} CRS EPSG:{code} of its GeoTIFF keys")
+        return crs, text
+
+    projected = keys.get(_KEY_PROJECTED)
+    if (keys.get(_KEY_MODEL_TYPE) != 1 or projected in _KEY_UNDEFINED
+            or not 1024 <= projected <= 32766):
+        raise CrsConversionError(
+            f"its GeoTIFF keys do not name a projected CRS by an EPSG code, {without_gdal}")
+    crs, text = known(projected, "projected")
+    if crs.isGeographic():
+        raise CrsConversionError(f"EPSG:{projected} of its GeoTIFF keys is not a projected CRS")
+    vertical = keys.get(_KEY_VERTICAL)
+    if vertical not in _KEY_UNDEFINED:
+        height, height_text = known(vertical, "vertical")
+        height_name = height.description()
+    elif heights_without_code:
+        raise CrsConversionError(
+            f"its GeoTIFF keys describe the heights without an EPSG code, {without_gdal}")
+    elif vertical_unit is not None:
+        height_name = "unknown"
+        height_text = (f'VERT_CS["unknown",VERT_DATUM["unknown",2005],'
+                       f'UNIT["{vertical_unit[0]}",{vertical_unit[1]!r}],AXIS["Up",UP]]')
+    else:
+        return text, frozenset(["projected"])
+    name = f"{crs.description()} + {height_name}".replace('"', "'")
+    text = f'COMPD_CS["{name}",{text},{height_text}]'
+    if not QgsCoordinateReferenceSystem.fromWkt(text).isValid():
+        raise CrsConversionError(
+            "QGIS cannot combine the projected and vertical CRS of its GeoTIFF keys")
+    return text, frozenset(["projected", "compound"])
+
+
+def _las_units():
+    """utils/las_units.py, also when this module was loaded by path."""
+    try:
+        from . import las_units
+        return las_units
+    except ImportError:
+        import importlib.util
+        import sys
+        name = "_alc_las_units"
+        if name in sys.modules:
+            return sys.modules[name]
+        spec = importlib.util.spec_from_file_location(
+            name, Path(__file__).with_name("las_units.py"))
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+        return module
+
+
+def _wkt_from_geotiff(directory, doubles, ascii_params):
+    """WKT that replaces the GeoTIFF records of a legacy header; None when
+    the keys declare no CRS. CrsConversionError when they declare one that
+    cannot be written faithfully.
+
+    The result is the CRS GDAL reads from the keys, vertical part included,
+    which is the CRS QGIS shows for the legacy file itself. It is refused
+    when it is not what the keys declare: another kind of CRS than their
+    model type, a projected CRS code that is not known, heights described
+    by the keys and missing from the result, or other linear units than the
+    ones the plugin reads from the keys (and used for the model).
+    """
+    entries = _geokey_entries(directory)
+    if not entries:
+        return None             # an empty or cut directory declares nothing
+    keys = _short_geokeys(entries)
+    present = {key for key, _location, _count, _value in entries}
+    vertical_unit_key = keys.get(_KEY_VERTICAL_UNITS) not in _KEY_UNDEFINED
+    heights = (vertical_unit_key or _KEY_VERTICAL_CITATION in present
+               or keys.get(_KEY_VERTICAL) not in _KEY_UNDEFINED
+               or keys.get(_KEY_VERTICAL_DATUM) not in _KEY_UNDEFINED)
+    units = _las_units()
+    try:
+        expected = units.units_from_geokeys(keys)
+    except ValueError:
+        expected = None
+    if expected is not None and expected.angular:
+        expected = None
+
+    def unit(factor):
+        return units.unit_label(factor), float(factor)
+
+    try:
+        text, traits = _wkt_from_geotiff_gdal(
+            directory, doubles, ascii_params,
+            local_unit=unit(expected.xy_to_m) if expected is not None else None)
+    except ImportError:
+        try:
+            text, traits = _wkt_from_epsg_codes_qgis(
+                keys,
+                vertical_unit=(unit(expected.z_to_m)
+                               if expected is not None and vertical_unit_key else None),
+                heights_without_code=(_KEY_VERTICAL_CITATION in present
+                                      or keys.get(_KEY_VERTICAL_DATUM) not in _KEY_UNDEFINED
+                                      or (vertical_unit_key and expected is None)))
+        except ImportError:
+            raise CrsConversionError(
+                "converting its GeoTIFF keys to WKT needs the GDAL Python module of QGIS, "
+                "which is not available") from None
+    model_type = keys.get(_KEY_MODEL_TYPE)
+    projected = keys.get(_KEY_PROJECTED)
+    if text is None:
+        declares = (model_type in (1, 2, 3)
+                    or any(keys.get(key) not in _KEY_UNDEFINED
+                           for key in (_KEY_GEOGRAPHIC, _KEY_PROJECTED, _KEY_VERTICAL)))
+        if declares:
+            raise CrsConversionError("GDAL reads no CRS from its GeoTIFF keys")
+        return None
+    wanted = {1: ("projected", "local"), 2: ("geographic",), 3: ("geocentric",)}.get(model_type)
+    if wanted is not None and not traits.intersection(wanted):
+        raise CrsConversionError(
+            "GDAL reads another kind of CRS from its GeoTIFF keys than the one they declare")
+    if "local" in traits and projected not in _KEY_UNDEFINED:
+        raise CrsConversionError(
+            f"the projected CRS code {projected} of its GeoTIFF keys is not a known EPSG code")
+    if heights and "compound" not in traits:
+        raise CrsConversionError(
+            "its GeoTIFF keys describe the heights (vertical CRS or unit), and that part "
+            "could not be read")
+    if len(text.encode("utf-8")) + 1 > _VLR_PAYLOAD_LIMIT:
+        raise CrsConversionError("its CRS written as WKT does not fit in a LAS record")
+    if expected is not None:
+        written = units.units_from_wkt(text)
+        if (written is None or written.angular
+                or abs(written.xy_to_m - expected.xy_to_m) > 1e-9
+                or abs(written.z_to_m - expected.z_to_m) > 1e-9):
+            raise CrsConversionError(
+                "the units of its GeoTIFF keys "
+                f"(XY {units.unit_label(expected.xy_to_m)}, Z {units.unit_label(expected.z_to_m)}) "
+                "are not those of the CRS read from the same keys")
+    return text
+
+
+def promoted_crs_wkt(header):
+    """The CRS of a legacy header (point formats 0 to 5) as the WKT its
+    promoted output must carry; None when the header declares no CRS.
+    CrsConversionError when it declares one that cannot be written as WKT.
+
+    The record that counts is the one the header's WKT bit names: the
+    GeoTIFF records when it is clear (always, before LAS 1.4), the WKT
+    record when it is set; the other one is used when that one is missing.
+    """
+    records = _projection_records(header)
+    wkt = records.get(WKT_RECORD_ID, b"").decode("utf-8", errors="replace").strip("\x00 \t\r\n")
+    directory = records.get(GEOTIFF_RECORD_IDS[0], b"")
+    wkt_first = bool(getattr(header.global_encoding, "wkt", False))
+    if wkt and (wkt_first or not directory):
+        return wkt
+    if directory:
+        try:
+            converted = _wkt_from_geotiff(directory, records.get(GEOTIFF_RECORD_IDS[1], b""),
+                                          records.get(GEOTIFF_RECORD_IDS[2], b""))
+        except CrsConversionError:
+            raise
+        except Exception as exc:
+            # Whatever a CRS library does with unusual keys is a conversion
+            # that failed, never a run that fails.
+            _LOG.debug("GeoTIFF CRS conversion failed", exc_info=True)
+            raise CrsConversionError(
+                f"the conversion of its GeoTIFF keys failed ({type(exc).__name__}: {exc})"
+            ) from None
+        if converted is not None:
+            return converted
+    return wkt or None
+
+
+def promotion_crs_warning(header, field_name, class_mapping, name) -> str:
+    """Before any inference: the warning for the user when this run can
+    promote the file ``name`` to LAS 1.4 point formats 6 to 10 and its CRS
+    cannot be rewritten as WKT (see crs_not_rewritten_message), else "".
+    Nothing is refused: the run goes on and the output keeps the CRS records
+    of the input."""
+    if not promotion_possible(header.point_format, field_name, class_mapping):
+        return ""
+    try:
+        promoted_crs_wkt(header)
+    except CrsConversionError as exc:
+        return crs_not_rewritten_message(name, exc)
+    return ""
+
+
+def promotion_crs_note(source_header, output_header) -> str:
+    """A line for the log when the promotion rewrote the CRS, else ""."""
+    before, after = _projection_records(source_header), _projection_records(output_header)
+    if (GEOTIFF_RECORD_IDS[0] in before and GEOTIFF_RECORD_IDS[0] not in after
+            and WKT_RECORD_ID in after):
+        return ("The CRS of the input is stored as GeoTIFF keys. The output is LAS 1.4 with point "
+                f"format {int(output_header.point_format.id)} (needed for class codes above 31) "
+                "and carries the same CRS as WKT, as LAS 1.4 requires.")
+    return ""
+
+
+def _use_wkt_crs(header, wkt, laspy_module) -> None:
+    """Give ``header`` (point formats 6 to 10) its CRS as LAS 1.4 requires:
+    one WKT record instead of the GeoTIFF records, and the WKT bit set. A
+    header without any CRS record only gets the bit. A header whose GeoTIFF
+    records declare no CRS keeps them, and its bit, as they are. Other
+    records are never touched."""
+    geotiff = any(record_id in _projection_records(header) for record_id in GEOTIFF_RECORD_IDS)
+    if not wkt:
+        if not geotiff:
+            header.global_encoding.wkt = True
+        return
+    replaced = GEOTIFF_RECORD_IDS + (WKT_RECORD_ID,)
+    for name in ("vlrs", "evlrs"):
+        container = getattr(header, name, None)
+        if not container:
+            continue
+        kept = [record for record in container
+                if str(getattr(record, "user_id", "")).strip("\x00 ") != PROJECTION_USER_ID
+                or int(record.record_id) not in replaced]
+        if len(kept) != len(container):
+            # In place: laspy's VLRList has the methods the writer calls.
+            container.clear()
+            container.extend(kept)
+    header.vlrs.append(laspy_module.vlrs.known.WktCoordinateSystemVlr(wkt))
+    header.global_encoding.wkt = True
+
+
 def upgrade_header_preserving_fields(header, laspy_module, preserve_legacy_angle=True):
+    """The header of ``header`` promoted to LAS 1.4 and the point format
+    that holds class codes up to 255, with its CRS as WKT (see
+    promoted_crs_wkt). When the CRS of a legacy header cannot be rewritten
+    as WKT, its CRS records and WKT bit are left exactly as the source has
+    them (the callers warn the user before the run, see
+    promotion_crs_warning)."""
     from copy import deepcopy
+    legacy = header.point_format.id < 6
+    rewrite = False
+    if legacy:
+        try:
+            wkt = promoted_crs_wkt(header)
+            rewrite = True
+        except CrsConversionError:
+            _LOG.debug("CRS records kept as in the source", exc_info=True)
     temporary = deepcopy(header)
     temporary.point_count = 0
     upgraded = laspy_module.convert(laspy_module.LasData(temporary),
                                     point_format_id=upgraded_point_format(header.point_format.id),
                                     file_version="1.4").header
+    if rewrite:
+        _use_wkt_crs(upgraded, wkt, laspy_module)
     if header.point_format.id < 6 and preserve_legacy_angle:
         upgraded.add_extra_dim(laspy_module.ExtraBytesParams(
             name="scan_angle_rank", type="int8", description="Original legacy scan angle"))

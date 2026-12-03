@@ -50,16 +50,35 @@ and the project follows [Semantic Versioning](https://semver.org/).
   with internet, or at once with "Check now". When both places of a key are
   taken by computers that no longer have it, "Free the places of my other
   computers" frees them (twice a year per key; beyond that, the window gives
-  the author's address). A refund ends the key.
+  the author's address). A full refund, or the withdrawal of the licence by
+  the store, ends the key at the plugin's next check.
 - The licence file is kept in the per-user configuration folder
   (`%LOCALAPPDATA%\LiDAR AI Classifier` on Windows,
   `~/Library/Application Support/LiDAR AI Classifier` on macOS,
   `$XDG_CONFIG_HOME/lidar-ai-classifier`, by default
   `~/.config/lidar-ai-classifier`, on Linux), apart from the environment
   folder that can be removed or moved; a file of a development build is
-  moved there by itself. A licence file that cannot be read for a moment is
-  never taken as "no licence", and two QGIS windows no longer undo each
-  other's licence changes.
+  moved there by itself, also when that move was interrupted. A licence file
+  that cannot be read for a moment is never taken as "no licence", and two
+  QGIS windows, or QGIS 3 and QGIS 4 running together, do not undo each
+  other's licence changes (the file is changed under a lock between
+  processes). A damaged licence file is never overwritten: the members'
+  classifiers stay locked, QGIS says so at start, and the licence window
+  gives the ways to recover, keeping the damaged file.
+- The licence service is asked in the background: QGIS stays usable during
+  an activation, a removal or a check, and the licence window can be closed
+  meanwhile. A removal that cannot be written to the licence file removes
+  nothing and says why; "Check now" says when a removed key still holds its
+  place. A download of a members' model goes on from where it stopped also
+  after QGIS was closed or killed. The About window shows the licence of
+  the members' models shipped with the installed version.
+- When the background licence check changes the lock of a members'
+  classifier, what is on screen follows by itself: the panel, the access
+  notice and the Setup panel, with a message that says the classifier was
+  unlocked or why its licence is no longer active. A key replaced by a new
+  one in the customer page of the store says so, with what to do, and
+  leaves the computer when the new key is activated. The days of grace
+  follow what the licence service states.
 - **Power lines classifier.** Its model now runs in the plugin (LitePT-L at
   20 cm, airborne or drone corridors, six classes, editable output codes,
   NVIDIA CUDA GPU). With "Tile large files" unticked a file is classified in
@@ -84,6 +103,78 @@ and the project follows [Semantic Versioning](https://semver.org/).
   the points another label with the LitePT-L models.
 
 ### Fixed
+- **Classified files keep their coordinate reference system in QGIS.** A
+  LAS 1.0 to 1.3 file that receives a class code above 31 (the default
+  codes 64 to 66 of Mobile mapping and Railway, or an edited code) is
+  written as LAS 1.4 with point format 6 to 10. Since 1.2 the output kept
+  the GeoTIFF CRS records of the source, which these formats do not allow:
+  QGIS and PDAL opened the classified file without a CRS. The CRS is now
+  written as WKT with the WKT flag set, vertical CRS and units included,
+  and the log says so. When the CRS of a file cannot be converted, the file
+  is classified as before, the output keeps the CRS records of the input,
+  and a warning says that QGIS may open it without a CRS and how to assign
+  it. Files classified with 1.2 to 1.3.5 keep the problem: classify the
+  original again, or assign the CRS to the layer in QGIS.
+- **A CRS with heights in another unit than the horizontal coordinates** (a
+  projected CRS with three axes, for example US survey feet and metres) is
+  read axis by axis. 1.3.5 used the horizontal unit for the heights.
+  Forcing one input unit on such a file is reported as a conflict.
+- A point cloud narrower than 1 m no longer stops Power lines with a NumPy
+  gradient error.
+- Repair dependencies retries spconv when an earlier setup installed it but
+  could not load it (RTX 50 series). Before, Repair offered nothing in that
+  case and the LitePT models stayed unavailable.
+- Linux: when the plugin's own Python cannot be downloaded, a system Python
+  is used only if it has the same version (major.minor) as the Python of
+  QGIS; otherwise the message gives the versions found and what to install.
+- The cleanup at the end of a setup leaves alone the environment that
+  another QGIS is building at that moment.
+- Setup messages: the missing-interpreter message no longer mentions a
+  licence file, and a refused access names folder permissions first, with
+  antivirus as another possible cause.
+- The GPU memory allocator choice can no longer be changed during a run. A
+  run applies the choice made when it was created, in the panel and in
+  Processing, so a run that waits for another one or downloads its weights
+  first no longer picks up a value changed meanwhile.
+- **Building footprints: heights of a file whose vertical CRS is in feet
+  were 3.28 times too large** (also in 1.3.5). Z is now converted to metres,
+  and the tool accepts files in feet (X and Y, Z, or both): coordinates are
+  converted to metres when read, the layers are written in the CRS of the
+  file, the attributes are in metres. Tiles of one survey may have their
+  heights in different units on one vertical datum; tiles on different
+  vertical datums are refused with the tiles named; tiles without a vertical
+  CRS next to tiles that have one give a warning naming them.
+- Building footprints: a LAS / LAZ file cut short was read without complaint
+  (also in 1.3.5); it is refused with the declared and the present number of
+  points.
+- Building footprints: a run of several tiles into the same folder lost the
+  reviewer's status and notes; they are kept, and tasks that no longer exist
+  go to `review_queue_closed`. A note is no longer given to another object
+  that took the same id after the points changed.
+- Building footprints: a second run into an output folder is refused while
+  the first is under way; Shapefile copies of an earlier run are removed
+  when a later run does not write them; a warning names tiles that leave a
+  place without points between them; the check of a large tile set no
+  longer grows with the square of the number of tiles (1,024 tiles: 14 s
+  before, under a second now).
+- **3D buildings: a point cloud with heights in feet gave buildings 3.28
+  times too high.** A point cloud in feet (horizontal, vertical or both) is
+  now modelled correctly: computed in metres on a private copy, delivered in
+  the units and the CRS of the file; the units used are in the log and the
+  run record.
+- 3D buildings: footprint identifiers such as "block" and "block-0" no
+  longer collide with the part names roofer makes; the result is checked
+  building by building (CityJSON against GeoPackage) before delivery. A
+  model without a roof or wall surface, or a building returned without an
+  outline, is delivered with a review flag (`INCOMPLETE_MODEL`,
+  `NO_OUTLINE`) and a warning.
+- 3D buildings: a cancelled or failed rerun keeps the raw output and the
+  result of the earlier run; the delivery is all or nothing, and a file in
+  use is named. Cancel stops a setup of roofer that waits for another one,
+  before any download.
+- Closing or reloading the plugin while a tool reports progress no longer
+  raises an error, and a tool whose task could not be started returns to
+  its idle state with a message.
 - **Class from polygons lost the records stored after the points of a LAS
   1.4 file** (extended records, EVLR). A coordinate reference system stored
   only there was lost with them, so the output had no CRS while the tool

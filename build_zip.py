@@ -20,7 +20,9 @@ containing binaries or weights, with any Bandit finding, Flake8
 syntax-class errors or long hex strings. These checks are project policy,
 stricter than the plugins.qgis.org scanner (where critical Bandit and
 detect-secrets findings block publication and Flake8 findings are
-informational), so that every upload scans clean.
+informational), so that every upload scans clean. Bandit and Flake8 are
+required: the build stops when one is not installed, does not start, or
+did not scan every Python file that is packed.
 """
 import argparse
 import re
@@ -91,8 +93,13 @@ def check_secrets_scanner(files) -> None:
             "'# pragma: allowlist secret' on the line):\n  " + "\n  ".join(problems))
 
 
-def check_bandit() -> None:
-    """Refuse to build unless Bandit reports nothing, with no config file.
+def _python_files(files) -> list:
+    return [path for path in files if path.suffix.lower() == ".py"]
+
+
+def check_bandit(files) -> None:
+    """Refuse to build unless Bandit scanned every packed Python file and
+    reports nothing, with no config file.
 
     plugins.qgis.org runs Bandit on every upload. Project policy: zero
     findings and no developer-supplied config (.bandit), so the version is
@@ -113,9 +120,19 @@ def check_bandit() -> None:
         raise SystemExit("Bandit is required to build: python -m pip install bandit")
     if result.returncode not in (0, 1):
         raise SystemExit(f"Bandit failed to run: {result.stderr}")
-    scan = json.loads(result.stdout or "{}")
-    if "results" not in scan or scan.get("errors"):
+    try:
+        scan = json.loads(result.stdout)
+    except ValueError:
+        scan = {}
+    if not isinstance(scan, dict) or "results" not in scan or "metrics" not in scan \
+            or scan.get("errors"):
         raise SystemExit("Bandit did not complete a full source scan: " + result.stderr)
+    scanned = {str(Path(name).resolve()).lower() for name in scan["metrics"] if name != "_totals"}
+    unscanned = [str(path.relative_to(ROOT)) for path in _python_files(files)
+                 if str(path.resolve()).lower() not in scanned]
+    if unscanned or not scanned:
+        raise SystemExit("Bandit did not scan every Python file that is packed "
+                         f"({len(scanned)} scanned); not scanned:\n  " + "\n  ".join(unscanned))
     findings = scan["results"]
     if findings:
         listed = [f"{f['test_id']} {Path(f['filename']).relative_to(ROOT)}:{f['line_number']}"
@@ -148,24 +165,37 @@ def check_metadata_parses() -> None:
                          "Write 'percent' instead of '%'.")
 
 
-def check_flake8_blockers() -> None:
+def check_flake8_blockers(files) -> None:
     """Refuse Flake8's syntax-class errors (project policy).
 
     E9 (syntax / IO errors), F821 (undefined name), F823 (local variable
     referenced before assignment) and F831 (duplicate argument name): real
     failures in any QGIS. plugins.qgis.org reports Flake8 findings as
-    information.
+    information. Flake8 must have processed every packed Python file.
     """
     import subprocess  # nosec B404 - build tool only, never shipped
     targets = [str(ROOT / name) for name in DIRS if (ROOT / name).is_dir()]
     targets += [str(ROOT / name) for name in FILES if name.endswith(".py")]
-    result = subprocess.run(  # nosec B603 - fixed argument list
-        [sys.executable, "-m", "flake8", "--isolated", "--select=E9,F821,F823,F831", *targets],
-        capture_output=True, text=True, check=False)
+    try:
+        result = subprocess.run(  # nosec B603 - fixed argument list
+            [sys.executable, "-m", "flake8", "--isolated", "--benchmark",
+             "--select=E9,F821,F823,F831", *targets],
+            capture_output=True, text=True, check=False)
+    except OSError as exc:
+        raise SystemExit(f"Could not run Flake8: {exc}")
     if "No module named flake8" in result.stderr:
         raise SystemExit("Flake8 is required to build: python -m pip install flake8")
-    if result.returncode != 0:
-        raise SystemExit("Flake8 blocking errors:\n" + (result.stdout or result.stderr))
+    counted = re.search(r"^\s*(\d+)\s+total files processed", result.stdout, re.MULTILINE)
+    if result.returncode not in (0, 1) or counted is None:
+        raise SystemExit("Flake8 failed to run: " + (result.stderr or result.stdout))
+    findings = [line for line in result.stdout.splitlines()
+                if re.match(r".+:\d+:\d+: [A-Z]\d+ ", line)]
+    if result.returncode != 0 or findings:
+        raise SystemExit("Flake8 blocking errors:\n" + ("\n".join(findings) or result.stderr))
+    expected = len(_python_files(files))
+    if int(counted.group(1)) != expected:
+        raise SystemExit(f"Flake8 processed {counted.group(1)} files for {expected} Python "
+                         "files that are packed.")
 
 
 def build(destination: Path) -> str:
@@ -173,8 +203,8 @@ def build(destination: Path) -> str:
     check_metadata_parses()
     check_no_binaries(files)
     check_secrets_scanner(files)
-    check_bandit()
-    check_flake8_blockers()
+    check_bandit(files)
+    check_flake8_blockers(files)
     destination.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(destination, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
         for path in files:

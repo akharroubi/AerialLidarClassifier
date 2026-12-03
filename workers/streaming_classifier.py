@@ -35,6 +35,7 @@ Algorithm (4 passes):
         Open the input again as a reader and the output via
         ``laspy.open(..., mode='w')`` with a fully resolved output
         header (point format upgraded to LAS 1.4 / a compatible point format when needed,
+        with the CRS rewritten as the WKT record these formats require,
         custom extra-byte field added when requested, COPC VLRs
         stripped). For each input chunk we construct a fresh point
         record matching the *output* schema, copy every common
@@ -78,7 +79,7 @@ from ..utils.output_safety import (atomic_output_path, validate_output_paths, va
                                    checked_predictions, label_values, assign_labels, add_label_metadata,
                                    upgrade_header_preserving_fields, convert_points_preserving_fields,
                                    extra_dim_description, file_signature, output_record_length,
-                                   require_unchanged)
+                                   promotion_crs_note, promotion_crs_warning, require_unchanged)
 import logging
 
 _LOG = logging.getLogger(__name__)
@@ -154,6 +155,7 @@ def streaming_tiled_classify(
     units_override: str | None = None,
     field_description: str = "AI classification",
     model_spec=None,
+    warn_crs: bool = True,
 ) -> Path | None:
     """Run a streaming tiled classification of ``input_path`` to ``output_path``.
 
@@ -213,6 +215,14 @@ def streaming_tiled_classify(
                 "(for example to the local UTM zone) and run again."
             )
         emit_info(f"Coordinate units: {units.describe()}")
+        # Before the passes over the file: a legacy file whose labels may
+        # need LAS 1.4 point formats 6 to 10 and whose CRS cannot be
+        # rewritten as the WKT these formats require. The run goes on; the
+        # panel task and Processing say it themselves (warn_crs False).
+        crs_warning = promotion_crs_warning(
+            header, field, class_mapping, input_path.name) if warn_crs else ""
+        if crs_warning:
+            emit_warning(crs_warning)
         xmin = float(header.mins[0]) * units.xy_to_m
         ymin = float(header.mins[1]) * units.xy_to_m
         xmax = float(header.maxs[0]) * units.xy_to_m
@@ -939,6 +949,9 @@ def _pass4_write(
             field_description=field_description,
             preserve_legacy_angle=preserve_legacy_angle,
         )
+        note = promotion_crs_note(reader.header, out_header) if needs_pf_upgrade else ""
+        if note:
+            emit_info(note)
         if model_spec is not None:
             add_label_metadata(out_header, model_spec, field_name)
         out_pf = out_header.point_format

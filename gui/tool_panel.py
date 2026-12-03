@@ -696,7 +696,9 @@ class ToolDock(QDockWidget):
             return
         feedback = _Feedback()
         feedback.message.connect(self._on_message)
-        feedback.progressChanged.connect(lambda value: self.progress.setValue(int(value)))
+        # A method of the panel, not a closure: shutdown() disconnects it, so
+        # a progress report that arrives after the panel is gone touches nothing.
+        feedback.progressChanged.connect(self._on_progress)
         self._context, self._feedback, self._parameters = context, feedback, values
         self._algorithm_run = algorithm
         self._warnings = []
@@ -719,9 +721,49 @@ class ToolDock(QDockWidget):
         self._started = time.monotonic()
         task = QgsProcessingAlgRunnerTask(algorithm, values, context, feedback)
         task.executed.connect(self._on_executed)
-        _Run(task, context, feedback, algorithm)
+        run = _Run(task, context, feedback, algorithm)
         self._task = task
-        QgsApplication.taskManager().addTask(task)
+        if not QgsApplication.taskManager().addTask(task):
+            # QGIS did not take the task: nothing runs, the panel goes back
+            # to its idle state and says so.
+            run.release()
+            self._run_not_started("QGIS did not accept the task. Nothing was run. Try again.")
+
+    def _run_not_started(self, reason: str):
+        """The task could not be queued: back to the idle state, with the reason."""
+        task, feedback = self._task, self._feedback
+        self._task = None
+        if task is not None:
+            try:
+                task.executed.disconnect(self._on_executed)
+            except (TypeError, RuntimeError):
+                _LOG.debug("Ignored non-fatal error", exc_info=True)
+        self._disconnect_feedback(feedback)
+        self._feedback = None
+        self.run_button.setEnabled(True)
+        self.cancel_button.setEnabled(False)
+        self.progress.hide()
+        self._append("error", reason)
+        self._set_status(reason, "#c62828")
+        self._push_failure(reason)
+
+    def _on_progress(self, value):
+        try:
+            self.progress.setValue(int(value))
+        except RuntimeError:
+            # The panel was deleted (plugin unloaded) while the task reported.
+            _LOG.debug("Progress for a panel that no longer exists", exc_info=True)
+
+    def _disconnect_feedback(self, feedback) -> None:
+        """Stop listening to the feedback of a run (its messages and progress)."""
+        if feedback is None:
+            return
+        for signal, slot in ((feedback.message, self._on_message),
+                             (feedback.progressChanged, self._on_progress)):
+            try:
+                signal.disconnect(slot)
+            except (TypeError, RuntimeError):
+                _LOG.debug("Ignored non-fatal error", exc_info=True)
 
     @staticmethod
     def _parameter_problem(algorithm, values, context, message) -> str:
@@ -849,11 +891,10 @@ class ToolDock(QDockWidget):
     def shutdown(self):
         """Stop a running task (the plugin is being unloaded)."""
         self._cancel()
-        if self._feedback is not None:
-            try:
-                self._feedback.message.disconnect(self._on_message)
-            except (TypeError, RuntimeError):
-                _LOG.debug("Ignored non-fatal error", exc_info=True)
+        # Messages and progress: a task that reports after this point (it
+        # finishes the step under way first) no longer reaches the panel,
+        # whose widgets are about to be deleted.
+        self._disconnect_feedback(self._feedback)
         if self._task is not None:
             try:
                 self._task.executed.disconnect(self._on_executed)

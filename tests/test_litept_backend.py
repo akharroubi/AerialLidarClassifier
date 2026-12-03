@@ -1,6 +1,7 @@
 """Smoke test of the LitePT-L backend (needs CUDA, spconv and the weights).
 
-Skips cleanly when any of them is missing. Weights are looked up in
+The tests that need them are skipped when any is missing (a real pytest
+skip, which the release runner reports as not passed). Weights are looked up in
 ``$ALC_LITEPT_WEIGHTS``, the QGIS default profile, and the repository's
 ``v1.1/model_release`` folder. Run with the plugin venv Python.
 """
@@ -10,6 +11,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _load import PLUGIN_ROOT, load_plugin_module  # noqa: E402
@@ -80,8 +82,7 @@ def test_backend_refuses_cpu():
 def test_backend_predicts_synthetic_cloud():
     ok, why = _ready()
     if not ok:
-        print(f"SKIP ({why})")
-        return
+        pytest.skip(why)
     litept = load_plugin_module("core.backends.litept")
     backend = litept.LitePTBackend(
         PLUGIN_ROOT / "core" / "litept_l_dales_10cm.json", _find_weights(), log=print,
@@ -141,8 +142,7 @@ def test_compile_spconv_kernels_runs_the_inference_path():
     native kernels, where it must simply run and report its duration."""
     ok, why = _ready()
     if not ok:
-        print(f"SKIP ({why})")
-        return
+        pytest.skip(why)
     import torch
     litept = load_plugin_module("core.backends.litept")
     messages = []
@@ -364,6 +364,8 @@ if __name__ == "__main__":
             try:
                 fn()
                 print(f"PASS  {name}")
+            except pytest.skip.Exception as exc:
+                print(f"SKIP  {name}: {exc}")
             except AssertionError as exc:
                 failures += 1
                 print(f"FAIL  {name}: {exc}")

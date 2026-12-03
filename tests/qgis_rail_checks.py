@@ -498,8 +498,15 @@ class RailChecks(unittest.TestCase):
         registry_ = QgsApplication.processingRegistry()
         if registry_.providerById(provider.id()) is None:
             registry_.addProvider(provider)
-        cases = [('aeriallidar:classify_lidar', 'MODEL', index) for index in range(4)]
-        cases += [('aeriallidar:classify_point_cloud', 'CLASSIFIER', index) for index in range(4)]
+        # Every entry of both lists, Power lines included (the fifth model of
+        # the legacy algorithm, the fourth classifier).
+        self.assertEqual(registry.MODELS[4].id, 'litept_l_power_20cm')
+        self.assertEqual(registry.CLASSIFIERS[3].id, 'power_lines')
+        cases = [('aeriallidar:classify_lidar', 'MODEL', index)
+                 for index in range(len(registry.MODELS))]
+        cases += [('aeriallidar:classify_point_cloud', 'CLASSIFIER', index)
+                  for index in range(len(registry.CLASSIFIERS))]
+        self.assertEqual(len(cases), 9)
         for algorithm_id, name, index in cases:
             with self.subTest(algorithm=algorithm_id, value=index):
                 algorithm = registry_.algorithmById(algorithm_id)

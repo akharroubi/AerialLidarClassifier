@@ -108,6 +108,45 @@ class _FreePlacesTask(QgsTask):
                 _LOG.debug("Ignored non-fatal error", exc_info=True)
 
 
+def _running_check_tasks() -> set:
+    """Running _QuietCheckTask objects, kept for the QGIS session like
+    ``_running_places_tasks``."""
+    from .core.run_lock import session_object
+    return session_object("licence_check_tasks_v1", set)
+
+
+_CHECK_TASKS = _running_check_tasks()
+
+
+class _QuietCheckTask(QgsTask):
+    """The quiet check of the licence (utils.licence.refresh_quietly, which
+    never raises), in a thread of the QGIS task manager: the QGIS window
+    never waits for the licence service when a members' classifier is
+    opened. Then calls ``done()`` in the QGIS window, unless it was set to
+    None."""
+
+    def __init__(self):
+        super().__init__("Check the licence of the members' models", _task_flags())
+        self.done = None
+
+    def run(self):
+        try:
+            from .utils import licence
+            licence.refresh_quietly()
+        except Exception:
+            _LOG.debug("Ignored non-fatal error", exc_info=True)
+        return True
+
+    def finished(self, _result):
+        _CHECK_TASKS.discard(self)
+        done, self.done = self.done, None
+        if done is not None:
+            try:
+                done()
+            except Exception:
+                _LOG.debug("Ignored non-fatal error", exc_info=True)
+
+
 class AerialLidarClassifierPlugin:
     """QGIS plugin entry point."""
 
@@ -143,6 +182,13 @@ class AerialLidarClassifierPlugin:
         # The task that frees the licence places of keys removed without
         # internet (_free_licence_places); None when none runs for us.
         self._places_task = None
+        # The task of the quiet licence check (_check_licence_quietly), and
+        # the licence window (kept while one of its requests is under way).
+        self._check_task = None
+        self._licence_dialog = None
+        # The access notice of a locked members' classifier while it is on
+        # screen (_show_access_dialog); None otherwise.
+        self._access_notice = None
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -241,6 +287,10 @@ class AerialLidarClassifierPlugin:
             self._free_licence_places()
         except Exception:
             _LOG.debug("Ignored non-fatal error", exc_info=True)
+        try:
+            self._warn_damaged_licence_file()
+        except Exception:
+            _LOG.debug("Ignored non-fatal error", exc_info=True)
 
     def initProcessing(self):  # noqa: N802 - QGIS headless entry point
         if self.provider is not None:
@@ -256,6 +306,16 @@ class AerialLidarClassifierPlugin:
         if self._places_task is not None:
             self._places_task.done = None
             self._places_task = None
+        # The same for a quiet check and for a request of the licence window.
+        if self._check_task is not None:
+            self._check_task.done = None
+            self._check_task = None
+        self._drop_licence_dialog()
+        if self._access_notice is not None:
+            try:
+                self._access_notice["dialog"].reject()
+            except RuntimeError:
+                _LOG.debug("The access notice no longer exists", exc_info=True)
 
         if self._palette_watcher is not None:
             try:
@@ -371,27 +431,160 @@ class AerialLidarClassifierPlugin:
 
         classifier = get_classifier(classifier_id) if classifier_id else None
         if classifier is not None and classifier.access:
-            # A members' classifier: the daily check of the licence, if one is due.
-            from .utils import licence
-            before = [item.locked for item in CLASSIFIERS]
-            licence.refresh_quietly()
-            if [item.locked for item in CLASSIFIERS] != before:
-                # The check may have changed another classifier's key too.
-                self.refresh_locks()
-            self._tell_model_updates(classifier.id)
+            # A members' classifier: the daily check of the licence, if one is
+            # due, in a task. The panel opens at once on what the licence file
+            # says now, and follows the answer when it comes.
+            self._check_licence_quietly(classifier.id)
         if not self._deps_ready():
             if classifier is not None and classifier.locked:
                 # Nothing of a members-only classifier runs here: installing
                 # PyTorch first would only delay the same notice.
                 self._sync_actions()
-                self._show_access_dialog(classifier)
-                return
+                if not self._show_access_dialog(classifier):
+                    return
+                # Unlocked while the notice was on screen (the quiet check
+                # found the key extended, or a key was entered): the click
+                # goes on by itself, as for an unlocked classifier.
             self._pending_open = ("classifier", classifier_id)
             self._ensure_dependencies()
             self._sync_actions()
             return
 
         self._show_classifier(classifier_id)
+
+    def _check_licence_quietly(self, classifier_id):
+        """Start the quiet check of the licence when one is due (about once a
+        month, see utils.licence), away from the QGIS window: a licence
+        service that answers slowly, or not at all, never holds the window.
+        When the answer changes what is unlocked, the buttons, menu and panel
+        follow (the check may have changed another classifier's key too)."""
+        self._tell_model_updates(classifier_id)
+        from .utils import licence
+        if not licence.check_due():
+            return
+        # One check at a time, also across a reload of the plugin.
+        task = next(iter(_CHECK_TASKS), None)
+        before = [item.locked for item in CLASSIFIERS]
+        if task is None:
+            task = _QuietCheckTask()
+            _CHECK_TASKS.add(task)
+            task.done = lambda: self._on_licence_checked(before, classifier_id)
+            if not QgsApplication.taskManager().addTask(task):
+                _CHECK_TASKS.discard(task)
+                task.done = None
+                return
+        else:
+            task.done = lambda: self._on_licence_checked(before, classifier_id)
+        self._check_task = task
+
+    def _on_licence_checked(self, before, classifier_id):
+        """In the QGIS window (QgsTask.finished), after the quiet check."""
+        self._check_task = None
+        locked_before = dict(zip((item.id for item in CLASSIFIERS), before))
+        changed = [item.locked for item in CLASSIFIERS] != before
+        if changed:
+            # Buttons, menu and the classification panel (which redraws the
+            # classifier it shows: lock screen, header, status, Run button).
+            # Nothing is raised or brought in front.
+            self.refresh_locks()
+        self._refresh_access_notice(checked=True)
+        self._tell_model_updates(classifier_id)
+        if changed:
+            self._say_lock_change(classifier_id, locked_before.get(classifier_id))
+            self._follow_lock_in_setup()
+
+    def _refresh_access_notice(self, checked=False):
+        """The access notice on screen follows the licence: it goes by itself
+        when its classifier is unlocked (the click that opened it then goes
+        on, see open_classifier), and shows the classifier again otherwise.
+        ``checked``: the quiet check has ended."""
+        shown = self._access_notice
+        if shown is None:
+            return
+        try:
+            classifier = get_classifier(shown["classifier_id"])
+            if checked:
+                shown["checking"].hide()
+            if classifier.locked:
+                shown["notice"].set_classifier(classifier)
+            else:
+                shown["unlocked"] = True
+                shown["dialog"].accept()
+        except RuntimeError:
+            _LOG.debug("The access notice no longer exists", exc_info=True)
+
+    def _say_lock_change(self, classifier_id, was_locked):
+        """The quiet check changed the lock of the classifier it was started
+        for: said in the QGIS message bar, with the reason when the licence
+        ended (the lock screen says where a key is obtained, not why this one
+        stopped)."""
+        try:
+            classifier = get_classifier(classifier_id)
+        except KeyError:
+            return
+        if was_locked is None or classifier.locked == was_locked:
+            return
+        if not classifier.locked:
+            self.iface.messageBar().pushMessage(
+                PLUGIN_NAME,
+                tr("The {name} is unlocked: its licence was checked with the licence "
+                   "service just now.").format(name=classifier.display_name),
+                level=Qgis.MessageLevel.Info, duration=12)
+            return
+        from .utils import licence
+        reason = ""
+        for entry in licence.licences():
+            if classifier_id in (entry.get("entitlements") or []):
+                kind, sentence = licence.describe_entry(entry)
+                if kind != "active":
+                    reason = " " + sentence
+                    break
+        self.iface.messageBar().pushMessage(
+            PLUGIN_NAME,
+            tr("The licence of the {name} is no longer active on this computer.{reason} Its "
+               "state is in Plugins > LiDAR AI Classifier > Licence of the members' "
+               "models.").format(name=classifier.display_name, reason=reason),
+            level=Qgis.MessageLevel.Warning, duration=0)
+
+    def _follow_lock_in_setup(self):
+        """The Setup panel was opened for a members' classifier that the quiet
+        check has now locked: it gives way to the access notice, as a click
+        on a locked classifier does (installing PyTorch first would only
+        delay the same notice). Not while an installation runs, and not when
+        the user has gone on to something else (another classifier asked for,
+        the Setup panel closed)."""
+        pending = self._pending_open
+        if not pending or pending[0] != "classifier" or not pending[1]:
+            return
+        try:
+            classifier = get_classifier(pending[1])
+        except KeyError:
+            return
+        if not classifier.locked:
+            return
+        installing = bool(self._deps_worker and self._deps_worker.isRunning())
+        dock = self._deps_dock
+        try:
+            showing = dock is not None and dock.isVisible()
+        except RuntimeError:
+            showing = False
+        if installing or not showing:
+            return
+        self._pending_open = None
+        self._close_deps_dock()
+        self._sync_actions()
+        # Once this call (the end of the check task) has returned.
+        from qgis.PyQt.QtCore import QTimer
+        QTimer.singleShot(0, lambda: self._show_access_if_still_locked(classifier.id))
+
+    def _show_access_if_still_locked(self, classifier_id):
+        try:
+            classifier = get_classifier(classifier_id)
+            if classifier.locked and self._access_notice is None and self.toolbar is not None:
+                if self._show_access_dialog(classifier):
+                    self.open_classifier(classifier_id)
+        except Exception:
+            _LOG.debug("Ignored non-fatal error", exc_info=True)
 
     def _tell_model_updates(self, classifier_id):
         """Say, once per session, that the licence service holds a newer model
@@ -447,6 +640,9 @@ class AerialLidarClassifierPlugin:
                               f"{tr(self._classifier_tip(classifier))}")
         if self.dock is not None:
             self.dock.refresh_lock()
+        # An access notice on screen (a locked classifier clicked before the
+        # environment is installed) follows too.
+        self._refresh_access_notice()
 
     def _refresh_icons(self, *_args):
         """The theme changed the ink: every toolbar and menu button of the
@@ -529,14 +725,81 @@ class AerialLidarClassifierPlugin:
         from .dialogs.licence_dialog import LicenceDialog
         if not isinstance(classifier_id, str):        # a menu action passes its "checked" flag
             classifier_id = None
-        dialog = LicenceDialog(self.iface.mainWindow(), classifier_id=classifier_id)
-        dialog.changed.connect(self.refresh_locks)
+        dialog = self._licence_dialog
+        if dialog is not None:
+            # The window was closed while one of its requests was under way:
+            # the same window comes back, with that request still shown.
+            try:
+                busy = dialog.is_busy()
+            except RuntimeError:
+                busy = False
+            if not busy:
+                self._drop_licence_dialog()
+                dialog = None
+        if dialog is None:
+            dialog = LicenceDialog(self.iface.mainWindow(), classifier_id=classifier_id)
+            dialog.changed.connect(self.refresh_locks)
+            dialog.reported.connect(self._on_licence_reported)
+            self._licence_dialog = dialog
         dialog.exec()
         self.refresh_locks()
 
-    def _show_access_dialog(self, classifier):
-        """The access notice of a members-only classifier, without the panel."""
-        from qgis.PyQt.QtWidgets import QDialog, QDialogButtonBox, QVBoxLayout
+    def _on_licence_reported(self, text, is_error):
+        """A request of the licence window ended after the window was closed:
+        its answer is shown in the QGIS message bar, so that it is not lost."""
+        self.refresh_locks()
+        if text:
+            self.iface.messageBar().pushMessage(
+                PLUGIN_NAME, text,
+                level=Qgis.MessageLevel.Warning if is_error else Qgis.MessageLevel.Info,
+                duration=0 if is_error else 12)
+
+    def _drop_licence_dialog(self):
+        """Let go of the licence window (a request it started goes on and
+        writes its answer to the licence file)."""
+        dialog, self._licence_dialog = self._licence_dialog, None
+        if dialog is None:
+            return
+        try:
+            dialog.changed.disconnect(self.refresh_locks)
+            dialog.reported.disconnect(self._on_licence_reported)
+        except (TypeError, RuntimeError):
+            _LOG.debug("Ignored non-fatal error", exc_info=True)
+        try:
+            dialog.detach()
+            dialog.close()
+            dialog.deleteLater()
+        except RuntimeError:
+            _LOG.debug("The licence window no longer exists", exc_info=True)
+
+    def _warn_damaged_licence_file(self):
+        """At start, from the licence file alone (nothing is contacted): a
+        damaged licence file locks the members' models, which is said in
+        plain view with where to recover."""
+        from .core import licence_config
+        from .utils import licence
+        if not licence_config.available():
+            return
+        problem = licence.storage_problem()
+        if problem is None or problem["kind"] != "damaged":
+            return
+        self.iface.messageBar().pushMessage(
+            PLUGIN_NAME,
+            tr("The licence file of the members' models is damaged, so the Railway and Power "
+               "lines classifiers stay locked. Open Plugins > LiDAR AI Classifier > Licence of "
+               "the members' models for the ways to recover."),
+            level=Qgis.MessageLevel.Warning, duration=0)
+
+    def _show_access_dialog(self, classifier) -> bool:
+        """The access notice of a members-only classifier, without the panel.
+
+        While the quiet check of the licence is under way the notice says so,
+        and it follows the answer (_refresh_access_notice): a key found
+        extended closes it. Returns True when the classifier is unlocked by
+        the time the notice goes (by that check, or by a key entered from
+        the notice): the caller then goes on as for an unlocked classifier,
+        without a second click."""
+        from qgis.PyQt.QtWidgets import QDialog, QDialogButtonBox, QLabel, QVBoxLayout
         from qgis.PyQt.QtCore import Qt
         from .widgets.lock_overlay import LockNotice
         dialog = QDialog(self.iface.mainWindow())
@@ -544,6 +807,11 @@ class AerialLidarClassifierPlugin:
         layout = QVBoxLayout(dialog)
         layout.setContentsMargins(24, 20, 24, 16)
         layout.setSpacing(16)
+        checking = QLabel(tr("Checking the licence of this computer with the licence service..."))
+        checking.setWordWrap(True)
+        checking.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        layout.addWidget(checking)
+        checking.setVisible(self._check_task is not None)
         notice = LockNotice(parent=dialog)
         notice.set_classifier(classifier)
         key_wanted = []
@@ -554,9 +822,20 @@ class AerialLidarClassifierPlugin:
         buttons.accepted.connect(dialog.accept)
         layout.addWidget(buttons)
         dialog.setMinimumWidth(360)
-        dialog.exec()
+        shown = {"dialog": dialog, "classifier_id": classifier.id, "notice": notice,
+                 "checking": checking, "unlocked": False}
+        self._access_notice = shown
+        try:
+            dialog.exec()
+        finally:
+            self._access_notice = None
         if key_wanted:
             self.open_licence_dialog(classifier.id)
+        try:
+            dialog.deleteLater()
+        except RuntimeError:
+            _LOG.debug("The access notice no longer exists", exc_info=True)
+        return bool(shown["unlocked"] or key_wanted) and not classifier.locked
 
     # ------------------------------------------------------------------
     # Tool buttons (one panel each)

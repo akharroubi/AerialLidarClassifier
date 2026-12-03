@@ -89,6 +89,14 @@ changelog=
           reconstruction is done by roofer 1.0.0 (3DBAG, 3DGI and TU Delft,
           GPL version 3), downloaded from its official release at the
           first run and run as a separate program.
+        - Point clouds in feet: Building footprints and 3D buildings accept
+          files in feet (horizontal, vertical or both) and deliver in the
+          CRS of the file; heights of files with a vertical CRS in feet
+          were 3.28 times too large in Building footprints 1.3.5.
+        - Classified files keep their coordinate reference system: a LAS
+          1.0 to 1.3 file written as LAS 1.4 for class codes above 31
+          (Mobile mapping, Railway) now carries its CRS as WKT. Since 1.2
+          QGIS opened such outputs without a CRS.
         - Fixes: classification on Python 3.9 QGIS builds, input files on
           Linux FAT drives no longer refused as changed, downloads that stop
           go on at the next run, cancel during setup is immediate, icons

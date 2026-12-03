@@ -7,8 +7,10 @@ never leaves truncated weights in place of the model, every candidate URL
 is tried in order, and the SHA-256 declared in the registry is verified
 before the file is accepted. ``import_file`` does the same for a file the
 user already has (an offline machine, or a release that is not published
-yet). A members' model download that stops is kept apart
-(``weights-<sha>.resume``) so the next run goes on from it.
+yet). A members' model download is written part by part into a file of its
+own (``weights-<sha>.resume``), each part put on disk as soon as it is
+received, so the next run goes on from it however the previous one ended:
+an error, a cancel, QGIS closed, or QGIS killed.
 """
 
 import hashlib
@@ -357,14 +359,22 @@ class ModelManager:
     PART_BYTES = 16 * 1024 * 1024
     PART_TRIES = 4                    # failures in a row before giving up
     PART_WAITS_S = (1.0, 3.0, 6.0)    # pause before the 2nd, 3rd and 4th try
-    # A download that stopped (connection lost, run cancelled, QGIS closed
-    # after the error) is kept between runs as ``weights-<sha>.resume`` in
-    # the model's folder, named after the SHA-256 of the weights it belongs
-    # to. The next run goes on from its size. When the file completed from
-    # it fails the SHA-256 check, it is discarded and the whole file is
-    # downloaded once more from its first byte, in the same run. It is
-    # removed when the plugin carries other weights (another SHA-256), and
-    # when nothing was added to it for this many days.
+    # The download is written into ``weights-<sha>.resume`` in the model's
+    # folder, named after the SHA-256 of the weights it belongs to, and each
+    # part is put on disk (flushed and synced) as soon as it is received.
+    # A download that stopped, in whatever way (connection lost, run
+    # cancelled, QGIS closed, QGIS killed, power cut), therefore leaves the
+    # parts it completed, and the next run goes on from the size of that
+    # file. When the file completed from it fails the SHA-256 check, it is
+    # discarded and the whole file is downloaded once more from its first
+    # byte, in the same run. It is removed when the plugin carries other
+    # weights (another SHA-256), and when nothing was added to it for this
+    # many days.
+    #
+    # One run at a time writes it: the run holds a lock file next to it
+    # (``weights-<sha>.resume.lock``, a lock of the operating system, gone
+    # with the process that held it). A second QGIS window that downloads
+    # the same weights at the same time writes a file of its own.
     RESUME_KEEP_DAYS = 30
 
     def _resume_path(self) -> Path:
@@ -389,6 +399,54 @@ class ModelManager:
                              f"no longer of use ({path.name}).")
             except OSError:
                 _LOG.debug("Ignored non-fatal error", exc_info=True)
+        try:
+            # The lock files of other weights (one held by a download under
+            # way cannot be removed on Windows, and is left).
+            for lock in keep.parent.glob("weights-*.resume.lock"):
+                if lock != self._resume_lock_path():
+                    lock.unlink()
+        except OSError:
+            _LOG.debug("Ignored non-fatal error", exc_info=True)
+
+    def _resume_lock_path(self) -> Path:
+        resume = self._resume_path()
+        return resume.with_name(resume.name + ".lock")
+
+    def _hold_resume(self):
+        """Take, for this run, the right to write ``weights-<sha>.resume``.
+        Returns ``(lock, locks_work)``: ``lock`` is to be given to
+        ``_release_resume``, and is None when another QGIS window (or
+        another task of this one) is downloading the same weights just now,
+        or when the folder has no file locks (``locks_work`` False)."""
+        from .licence import NoFileLocks, hold_file_lock
+        try:
+            return hold_file_lock(self._resume_lock_path(), 0.0), True
+        except NoFileLocks:
+            return None, False
+        except OSError:
+            # The lock file cannot be made: the download says the same of its own file.
+            _LOG.debug("Could not make the lock file of the download", exc_info=True)
+            return None, False
+
+    def _release_resume(self, lock, tidy: bool = True) -> None:
+        """Give the lock back and remove its file. Removed while still held
+        where the system allows it (a process that opened it meanwhile sees
+        that it is gone and makes a new one); on Windows after it is closed,
+        where a file another process has open cannot be removed."""
+        import os
+        from .licence import release_file_lock
+        path = self._resume_lock_path()
+
+        def remove():
+            try:
+                path.unlink()
+            except OSError:
+                _LOG.debug("Ignored non-fatal error", exc_info=True)
+        if tidy and os.name != "nt":
+            remove()
+        release_file_lock(lock)
+        if tidy and os.name == "nt":
+            remove()
 
     def _keep_for_resume(self, tmp_path: Path) -> None:
         """Keep what ``tmp_path`` received for the next run, or remove it."""
@@ -417,27 +475,43 @@ class ModelManager:
         """Fetch this members' model through the licence service, verify it
         and put it in place. Returns ``(success, message)``.
 
-        What a previous run received is taken back (see RESUME_KEEP_DAYS)
-        and what this run receives is kept when it stops before the end."""
+        The model is written into ``weights-<sha>.resume``, held by this run
+        (``_hold_resume``), from the size that file already has: what an
+        earlier run received is taken back, and what this run receives stays
+        there when it stops before the end, however it stops. When another
+        QGIS window holds that file, this run writes a file of its own."""
         import os
         final_path = self._cache_path()
         self._clear_old_parts(final_path.parent)
         self._clear_stale_resumes()
-        try:
-            fd, name = tempfile.mkstemp(prefix="weights-", suffix=".part", dir=str(final_path.parent))
-            os.close(fd)
-        except OSError as exc:
-            return False, f"Cannot write the model file in {final_path.parent} ({exc})"
-        tmp_path = Path(name)
+        resume = self._resume_path()
+        lock, locks_work = self._hold_resume()
+        direct = lock is not None
         resume_from = 0
-        try:
-            # A rename is atomic: two windows never take the same stopped download.
-            os.replace(str(self._resume_path()), str(tmp_path))
-            resume_from = tmp_path.stat().st_size
-        except FileNotFoundError:
-            pass
-        except OSError:
-            _LOG.debug("Could not take back the partial download", exc_info=True)
+        if direct:
+            tmp_path = resume
+            try:
+                resume_from = resume.stat().st_size
+            except OSError:
+                resume_from = 0
+        else:
+            try:
+                fd, name = tempfile.mkstemp(prefix="weights-", suffix=".part",
+                                            dir=str(final_path.parent))
+                os.close(fd)
+            except OSError as exc:
+                return False, f"Cannot write the model file in {final_path.parent} ({exc})"
+            tmp_path = Path(name)
+            if not locks_work:
+                # A folder without file locks: the stopped download is taken by
+                # a rename, which is atomic, so two windows never take the same.
+                try:
+                    os.replace(str(resume), str(tmp_path))
+                    resume_from = tmp_path.stat().st_size
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    _LOG.debug("Could not take back the partial download", exc_info=True)
         try:
             if resume_from:
                 log_info(f"Downloading {self.spec.short_name} weights through the licence service, "
@@ -467,7 +541,34 @@ class ModelManager:
                             "discarded; downloading the whole file again from the beginning.")
                 resume_from = 0
         finally:
-            self._keep_for_resume(tmp_path)
+            if direct:
+                self._say_kept(tmp_path)
+                self._release_resume(lock)
+            elif locks_work:
+                # Another window was writing the stopped download when this
+                # run began: what this run received replaces it only when that
+                # window is done and this part is the longer one.
+                lock, _works = self._hold_resume()
+                if lock is not None:
+                    self._keep_for_resume(tmp_path)
+                    self._release_resume(lock)
+                else:
+                    tmp_path.unlink(missing_ok=True)
+            else:
+                self._keep_for_resume(tmp_path)
+
+    def _say_kept(self, path: Path) -> None:
+        """After a run that wrote ``weights-<sha>.resume`` itself: an empty
+        file is removed, a part received is said to be kept."""
+        try:
+            size = path.stat().st_size if path.exists() else 0
+            if size <= 0:
+                path.unlink(missing_ok=True)
+            else:
+                log_info(f"{self.spec.short_name}: {size / 1e6:.0f} MB received are kept; the next "
+                         "run goes on from there.")
+        except OSError:
+            _LOG.debug("Ignored non-fatal error", exc_info=True)
 
     @staticmethod
     def _clear_old_parts(folder: Path) -> None:
@@ -551,7 +652,21 @@ class ModelManager:
         plain = False
         # Bounds the work whatever the network does (parts cut short, addresses renewed).
         budget = 6 * ((total or self.PART_BYTES) // self.PART_BYTES + 1) + 40
-        with open(str(tmp_path), "r+b" if offset else "wb") as handle:
+        import os
+
+        def on_disk(handle):
+            """A part received is on disk before the next one is asked for:
+            a QGIS that is killed, or a computer that loses power, keeps it."""
+            handle.flush()
+            os.fsync(handle.fileno())
+
+        try:
+            handle = open(str(tmp_path), "r+b" if offset else "wb")
+        except FileNotFoundError:
+            # The kept part went away meanwhile: from the first byte.
+            offset = fetched["kept_bytes"] = 0
+            handle = open(str(tmp_path), "wb")
+        with handle:
             if offset:
                 handle.seek(offset)
                 handle.truncate()
@@ -581,11 +696,13 @@ class ModelManager:
                     handle.seek(0)
                     handle.truncate()
                     handle.write(data)
+                    on_disk(handle)
                     offset = total = len(data)
                     fetched["kept_bytes"] = 0
                     break
                 if kind == "part" and data:
                     handle.write(data)
+                    on_disk(handle)
                     offset += len(data)
                     total = whole or total
                     if not detail:             # a complete part: the line is fine again

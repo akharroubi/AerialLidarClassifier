@@ -42,8 +42,25 @@ The rules, for each key (generous on purpose: the internet is needed once):
 - a licence file that cannot be read for a moment (another program holds
   it) is never taken for "no licence": what was last read stands, a check
   writes nothing, and adding or removing a key is refused with a message;
-- several QGIS windows share the file: each request puts on the file as it
-  is now only what it changed itself (``_merged``);
+- a licence file that is damaged (cut short, or not the layout below) is
+  never taken for "no licence" either and never written over: every
+  change is refused until the user starts again from the licence window
+  (``start_fresh``), which keeps the damaged file under another name;
+- several QGIS windows share the file, and so do QGIS 3 and QGIS 4 running
+  together: each request puts on the file as it is now only what it
+  changed itself (``_merged``), and the file is read again, merged and
+  written under a lock that holds between processes (``_transaction``: a
+  lock file next to the licence file, held for the time of the read and
+  the write, never during a request to the relay);
+- no request to the relay is made while a lock is held: a request reads
+  the file under the lock, asks the relay without it, and puts the answer
+  on the file under it again, so a slow relay never makes another request
+  or the QGIS window wait;
+- a key leaves this computer before its place is freed: it is first moved
+  to ``leaving`` on disk (it unlocks nothing from then on), then the relay
+  is asked. When the file cannot be written, nothing is removed and the
+  relay is not asked, so a key is never usable here while its place is
+  free, and a place is never lost;
 - a key is never written to a log (``mask``).
 
 The relay's answers are JSON objects: ``{"ok": true, ...}`` or
@@ -51,8 +68,12 @@ The relay's answers are JSON objects: ``{"ok": true, ...}`` or
 
 The file: ``{"version": 2, "instance_name": "QGIS a1b2c3d4", "licences":
 [{"key", "instance_id", "status", "expires_at", "entitlements", "holder",
-"validated_at", "activated_at", "asked_at"?, "models"?, "proof"?, "reason"?},
-...], "leaving"?: [{"key", "instance_id", "since"}]}``. ``leaving`` lists
+"validated_at", "activated_at", "asked_at"?, "models"?, "proof"?, "reason"?,
+"grace_s"?, "why"?}, ...], "leaving"?: [{"key", "instance_id", "since"}]}``.
+``grace_s`` is the length of the days of grace as the relay gave it (its
+"grace_until" less the end date; without it they last ``RENEWAL_GRACE_S``);
+``why`` is the relay's reason for a disabled key ("key_replaced", "refund",
+"revoked"). ``leaving`` lists
 the keys removed from this computer whose place the relay has not freed
 yet (it could not be reached); they unlock nothing. ``asked_at`` is the time of the last attempt to reach the relay,
 answered or not; ``models`` what the relay said about the newest version
@@ -61,7 +82,9 @@ signed for this computer, sent back with each request (the relay can
 rebuild its record of the key from it). The first layout (one key at the top level) is read
 as a list of one.
 """
+import contextlib
 import copy
+import errno
 import json
 import logging
 import os
@@ -90,21 +113,39 @@ def _new_shared():
 # start-up freeing, a check from Processing) may still be running with the
 # module it imported. Both must use the same lock and the same records.
 _SHARED = session_object("licence_v1", _new_shared)
-# Held while the licence file is read and written, and by the actions of the
-# licence window during their requests. Never held during a request by
-# ``refresh`` or ``free_pending_removals_quietly``: they may run in a task
-# thread, where a request can wait for the QGIS window (a proxy that asks for
-# a password, a certificate to accept), and the QGIS window may be waiting
-# for this lock.
+for _name, _make in (("activating", set), ("file_locks", dict), ("no_file_locks", set)):
+    # Records added after the first layout: a copy of this module imported
+    # earlier in the session may have made the object without them.
+    if not hasattr(_SHARED, _name):
+        setattr(_SHARED, _name, _make())
+# Held while the licence file is read and written. Never held during a
+# request to the relay, by any function: a request can take seconds, and it
+# may run in a task thread, where it can wait for the QGIS window (a proxy
+# that asks for a password, a certificate to accept) while the QGIS window
+# waits for this lock.
 _LOCK = _SHARED.lock
-# Held only while a licence file of an earlier version is moved (never
-# during a request to the relay, so that reading the state never waits).
+# Not used any more (the move of an old licence file is done under _LOCK and
+# the lock file); kept for a copy of this module imported earlier.
 _MOVE_LOCK = _SHARED.move_lock
 # The places of removed keys being freed at the relay just now, and the keys
 # being asked about by a check, as (key, instance_id): changed under _LOCK.
 _FREEING = _SHARED.freeing
 _ASKING = _SHARED.asking
+# The keys being activated just now by this QGIS: changed under _LOCK.
+_ACTIVATING = _SHARED.activating
+# The lock files held by this process, as {path: [depth, open file]}:
+# changed under _LOCK (see _transaction).
+_FILE_LOCKS = _SHARED.file_locks
+# The folders whose file system has no locks (said once in the log).
+_NO_FILE_LOCKS = _SHARED.no_file_locks
 _STATE_FILE = "licence.json"
+# Next to the licence file: the lock between processes, and the mark that an
+# earlier version's licence file was dealt with (see state_path).
+_LOCK_SUFFIX = ".lock"
+_MOVED_MARK = "licence.moved"
+# How long a change waits for another QGIS that is writing the licence file
+# (it holds the lock for the time of one read and one write).
+_FILE_LOCK_WAIT_S = 10.0
 # The per-user configuration folder: "LiDAR AI Classifier" on Windows and
 # macOS, "lidar-ai-classifier" on Linux (the usual spelling there).
 _CONFIG_FOLDER = "LiDAR AI Classifier"
@@ -117,8 +158,16 @@ _UNREADABLE = object()
 _LAST_READ = _SHARED.last_read
 _NOT_READ_TEXT = ("The licence file of this computer could not be read just now ({path}): "
                   "another program may be holding it. Nothing was changed. Try again in a moment.")
+_DAMAGED_TEXT = ("The licence file of this computer is damaged ({path}: {reason}). Nothing was "
+                 "changed and the file was left as it is. Open the licence window (Plugins > "
+                 "LiDAR AI Classifier > Licence of the members' models) for the ways to recover.")
+_BUSY_FILE_TEXT = ("the licence file is in use by another QGIS window, which did not release "
+                   "it within {seconds:.0f} seconds ({path})")
 _ENTRY_FIELDS = ("key", "instance_id", "status", "expires_at", "entitlements", "holder",
-                 "validated_at", "activated_at", "asked_at", "models", "proof", "reason")
+                 "validated_at", "activated_at", "asked_at", "models", "proof", "reason",
+                 "grace_s", "why")
+# What the relay says in "reason" for a key replaced by a new one in the store.
+_KEY_REPLACED = "key_replaced"
 
 # Refusals that end a licence on this computer (the others, such as a
 # network failure or a busy relay, change nothing).
@@ -146,6 +195,163 @@ class LicenceUnreachable(LicenceError):
 def mask(key: str) -> str:
     key = str(key or "")
     return key if len(key) <= 8 else f"{key[:4]}...{key[-4:]}"
+
+
+class NoFileLocks(Exception):
+    """The file system of a folder has no locks between processes."""
+
+
+class LicenceFileBusy(OSError):
+    """Another QGIS held the lock of the licence file for too long."""
+
+
+class LicenceFileDamaged(OSError):
+    """The licence file is damaged: it is never written over."""
+
+
+def _errors(*names) -> tuple:
+    return tuple(getattr(errno, name) for name in names if hasattr(errno, name))
+
+
+# The lock is held by another process; the file system has no locks.
+_HELD_ERRORS = _errors("EACCES", "EAGAIN", "EDEADLK", "EWOULDBLOCK")
+_NO_LOCK_ERRORS = _errors("ENOLCK", "ENOSYS", "ENOTSUP", "EOPNOTSUPP")
+
+
+def _try_file_lock(handle) -> bool:
+    """Take the lock of the open lock file ``handle`` without waiting: True
+    when taken, False when another process (or another open file of this
+    one) holds it. The system releases it when the file is closed and when
+    the process ends, however it ends, so a lock is never left behind."""
+    try:
+        if os.name == "nt":
+            import msvcrt
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError as error:
+        if error.errno in _HELD_ERRORS:
+            return False
+        if error.errno in _NO_LOCK_ERRORS:
+            raise NoFileLocks(str(error)) from error
+        raise
+
+
+def release_file_lock(handle) -> None:
+    """Give back a lock taken by ``hold_file_lock`` (None is accepted)."""
+    if handle is None:
+        return
+    try:
+        if os.name == "nt":
+            import msvcrt
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    except (OSError, ValueError):
+        _LOG.debug("Ignored non-fatal error", exc_info=True)
+    finally:
+        try:
+            handle.close()
+        except OSError:
+            _LOG.debug("Ignored non-fatal error", exc_info=True)
+
+
+def _still_there(handle, path: Path) -> bool:
+    """Is the open lock file still the file at ``path`` (it may have been
+    removed and made again between the opening and the locking)?"""
+    try:
+        there = os.stat(str(path))
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    try:
+        mine = os.fstat(handle.fileno())
+    except OSError:
+        return True
+    return (mine.st_dev, mine.st_ino) == (there.st_dev, there.st_ino)
+
+
+def hold_file_lock(path: Path, wait_s: float = 0.0):
+    """Take the lock file ``path`` (made when it is not there), waiting up
+    to ``wait_s`` seconds while another process holds it. Returns the open
+    file, to give to ``release_file_lock``; None when it is still held
+    after the wait. Raises OSError when the lock file cannot be made (a
+    folder that cannot be written) and NoFileLocks when the file system has
+    no locks. The lock holds between processes and between threads."""
+    deadline = time.monotonic() + max(0.0, float(wait_s))
+    while True:
+        handle = open(str(path), "a+b")
+        try:
+            taken = _try_file_lock(handle)
+        except BaseException:
+            handle.close()
+            raise
+        if taken:
+            if _still_there(handle, path):
+                return handle
+            release_file_lock(handle)
+            continue
+        handle.close()
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(0.02)
+
+
+def _lock_path(path: Path) -> Path:
+    """The lock file of the licence file ``path``, next to it."""
+    return path.with_name(path.name + _LOCK_SUFFIX)
+
+
+@contextlib.contextmanager
+def _transaction(path: Optional[Path] = None):
+    """Hold _LOCK and the lock file of the licence file (``path``, the one of
+    ``state_path`` when None) for the block: what reads the file again,
+    merges and writes it, so that two QGIS (two windows, QGIS 3 and QGIS 4)
+    never write over each other's change. May be entered again by the
+    thread that holds it. Never held during a request to the relay.
+
+    Raises OSError when the lock file cannot be made (the folder cannot be
+    written: the licence file could not be written either) and
+    LicenceFileBusy when another QGIS still holds it after
+    ``_FILE_LOCK_WAIT_S``. On a file system without locks the block runs
+    under _LOCK alone, as versions before this one did."""
+    with _LOCK:
+        target = _lock_path(state_path() if path is None else path)
+        name = str(target)
+        held = _FILE_LOCKS.get(name)
+        if held is not None:
+            held[0] += 1
+            try:
+                yield
+            finally:
+                held[0] -= 1
+            return
+        handle = None
+        folder = str(target.parent)
+        if folder not in _NO_FILE_LOCKS:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                handle = hold_file_lock(target, _FILE_LOCK_WAIT_S)
+            except NoFileLocks:
+                _NO_FILE_LOCKS.add(folder)
+                _LOG.warning("The folder %s has no file locks: two QGIS that change the licence "
+                             "at the same instant are not kept apart there.", folder)
+            else:
+                if handle is None:
+                    raise LicenceFileBusy(_BUSY_FILE_TEXT.format(
+                        seconds=_FILE_LOCK_WAIT_S, path=target))
+        _FILE_LOCKS[name] = [1, handle]
+        try:
+            yield
+        finally:
+            _FILE_LOCKS.pop(name, None)
+            release_file_lock(handle)
 
 
 def _windows_folder(variable: str, default: str) -> Path:
@@ -212,19 +418,60 @@ def state_path() -> Path:
     (``ALC_LICENCE_STATE`` names another file, for tests and development).
     A licence file left by an earlier version in the plugin's cache folder,
     or by a development build in the roaming folder of Windows, is moved
-    here once, the first time this folder is needed."""
+    here once, the first time this folder is needed.
+
+    The move is over when the mark ``licence.moved`` is in the folder, not
+    when the folder exists: a move that stopped half-way (QGIS closed, the
+    computer switched off) is done again at the next start, and no key is
+    lost. Once the mark is there an old file is never read again, so a key
+    removed on purpose never comes back from an old place."""
     override = os.environ.get("ALC_LICENCE_STATE")
     if override:
         return Path(override)
     path = config_dir() / _STATE_FILE
     try:
-        if path.parent.is_dir():
-            # Moved already, or written here first: an old file found later is
-            # a leftover (its keys may have been removed since) and stays unread.
+        if (path.parent / _MOVED_MARK).exists():
             return path
     except OSError:
         return path
     return _move_old_file(path)
+
+
+def _write_mark(folder: Path) -> None:
+    """Leave the mark that the old licence files were dealt with (best effort)."""
+    try:
+        mark = folder / _MOVED_MARK
+        if not mark.exists():
+            mark.write_text("The licence file of this folder is the one in use. A licence file "
+                            "of an earlier version of the plugin is not read again.\n",
+                            encoding="utf-8")
+    except OSError:
+        _LOG.debug("Ignored non-fatal error", exc_info=True)
+
+
+def _mark_if_default(path: Path) -> None:
+    """The mark next to the licence file of ``config_dir`` (never next to a
+    file named by ``ALC_LICENCE_STATE``)."""
+    try:
+        if not os.environ.get("ALC_LICENCE_STATE") and path == config_dir() / _STATE_FILE:
+            _write_mark(path.parent)
+    except OSError:
+        _LOG.debug("Ignored non-fatal error", exc_info=True)
+
+
+def _clear_stale_parts(path: Path) -> None:
+    """Remove what a write of the licence file ``path`` that was cut short
+    left next to it (``licence.json.<8 characters>.part``, older than ten
+    minutes: a write lasts an instant). Called under the lock of the file."""
+    try:
+        for leftover in path.parent.glob(f"{path.name}.*.part"):
+            try:
+                if time.time() - leftover.stat().st_mtime > 600:
+                    leftover.unlink()
+            except OSError:
+                _LOG.debug("Ignored non-fatal error", exc_info=True)
+    except OSError:
+        _LOG.debug("Ignored non-fatal error", exc_info=True)
 
 
 def _move_old_file(path: Path) -> Path:
@@ -232,29 +479,91 @@ def _move_old_file(path: Path) -> Path:
     is removed only once the new one holds the same text; until the move
     succeeds the old file is used where it is, so no key is ever lost.
     Returns the file to use now."""
-    with _MOVE_LOCK:
+    try:
+        olds = [old for old in _old_state_paths() if old != path and old.is_file()]
+        if not olds:
+            if path.is_file():
+                # Written here first (or by a build that left no mark).
+                _write_mark(path.parent)
+            # Nothing is made on a computer that never had a licence.
+            return path
+    except OSError:
+        _LOG.debug("Ignored non-fatal error", exc_info=True)
+        return path
+    try:
+        with _transaction(path):
+            return _move_locked(path, olds)
+    except OSError as error:
+        _LOG.warning("The licence file could not be moved to %s (%s); it is used where it "
+                     "is and moved at the next start.", path.parent, error)
         try:
-            if path.parent.is_dir():
-                return path
-            olds = [old for old in _old_state_paths() if old != path and old.is_file()]
+            return path if path.is_file() else olds[0]
         except OSError:
-            _LOG.debug("Ignored non-fatal error", exc_info=True)
-            return path
-        found = []
-        for old in olds:
-            text = _read_text(old)
-            if text is _UNREADABLE:
-                return old                   # tried again at the next read
-            if text is not None:
-                found.append((old, text))
-        if not found:
-            return path
-        if len(found) == 1:
-            content = found[0][1]
+            return olds[0]
+
+
+def _remove_old_files(olds: List[Path], path: Path) -> None:
+    roaming = _roaming_state_path()
+    for old in olds:
+        try:
+            old.unlink()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            # Left as it is: never read again, since the mark is written.
+            _LOG.warning("The old licence file %s could not be removed after it was moved "
+                         "to %s.", old, path)
+            continue
+        if old == roaming:
+            # The roaming folder held nothing else of the plugin: removed
+            # when it is empty now, left as it is otherwise.
+            try:
+                old.parent.rmdir()
+            except OSError:
+                _LOG.debug("Ignored non-fatal error", exc_info=True)
+
+
+def _move_locked(path: Path, olds: List[Path]) -> Path:
+    """Under ``_transaction(path)``: the move itself. Every step can be done
+    again after a stop: the new file is put in place in one step and never
+    over a file already there, the old files are removed after that, and
+    the mark is written last."""
+    if (path.parent / _MOVED_MARK).exists():
+        return path                          # another QGIS did it meanwhile
+    if path.is_file():
+        # The new file is there and the mark is not: a move that stopped
+        # after its copy. The new file is the one in use since then; the old
+        # ones are leftovers.
+        _remove_old_files(olds, path)
+        _write_mark(path.parent)
+        return path
+    found = []
+    for old in olds:
+        text = _read_text(old)
+        if text is _UNREADABLE:
+            return old                       # tried again at the next read
+        if text is not None:
+            found.append((old, text))
+    if not found:
+        return path
+    moved = [old for old, _text in found]
+    if len(found) == 1:
+        content = found[0][1]
+    else:
+        # A file in the cache folder in use and one in the default folder:
+        # the keys of both are kept, the label of the folder in use first.
+        # A damaged one is left where it is and not read.
+        parts = []
+        moved = []
+        for old, text in found:
+            try:
+                parts.append(_parse(text))
+                moved.append(old)
+            except _Damaged:
+                _LOG.warning("The old licence file %s is damaged; it is left where it is.", old)
+        if not parts:
+            content, moved = found[0][1], [found[0][0]]
         else:
-            # A file in the cache folder in use and one in the default folder:
-            # the keys of both are kept, the label of the folder in use first.
-            parts = [_parse(text) for _old, text in found]
             merged = {"version": 2, "instance_name": next(
                 (part["instance_name"] for part in parts if part["instance_name"]), ""),
                 "licences": [], "leaving": []}
@@ -265,66 +574,35 @@ def _move_old_file(path: Path) -> Path:
             if not merged["leaving"]:
                 merged.pop("leaving")
             content = json.dumps(merged, indent=1)
-        created = False
-        temporary = path.with_name(f"{path.name}.{uuid.uuid4().hex[:8]}.part")
+    temporary = path.with_name(f"{path.name}.{uuid.uuid4().hex[:8]}.part")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary.write_text(content, encoding="utf-8")
         try:
-            try:
-                path.parent.mkdir(parents=True)
-                created = True
-            except FileExistsError:
-                # Another QGIS window is moving it at this moment: the new file
-                # if it is there already, else the old one, which it still is.
-                return path if path.exists() else found[0][0]
-            temporary.write_text(content, encoding="utf-8")
-            try:
-                os.link(temporary, path)     # in one step, and never over a file already there
-            except FileExistsError:
-                pass
-            except OSError:
-                # A file system without hard links.
-                if not path.exists():
-                    os.replace(temporary, path)
-            if _read_text(path) != content:
-                raise OSError(f"{path} does not hold the moved licence")
-        except OSError as error:
-            _LOG.warning("The licence file could not be moved to %s (%s); it is used where it "
-                         "is and moved at the next start.", path.parent, error)
-            if created:
-                # The folder is this call's own (made just above): emptied and
-                # removed, so that the move is tried again next time.
-                for leftover in (temporary, path, path.parent):
-                    try:
-                        if leftover.is_dir():
-                            leftover.rmdir()
-                        elif leftover.exists():
-                            leftover.unlink()
-                    except OSError:
-                        _LOG.debug("Ignored non-fatal error", exc_info=True)
-            return found[0][0]
-        finally:
-            try:
-                if temporary.exists():
-                    temporary.unlink()
-            except OSError:
-                _LOG.debug("Ignored non-fatal error", exc_info=True)
-        roaming = _roaming_state_path()
-        for old, _text in found:
-            try:
-                old.unlink()
-            except OSError:
-                # Left as it is: never read again, since the new folder exists.
-                _LOG.warning("The old licence file %s could not be removed after it was moved "
-                             "to %s.", old, path)
-                continue
-            if old == roaming:
-                # The roaming folder held nothing else of the plugin: removed
-                # when it is empty now, left as it is otherwise.
-                try:
-                    old.parent.rmdir()
-                except OSError:
-                    _LOG.debug("Ignored non-fatal error", exc_info=True)
-        _LOG.info("Licence file moved to %s.", path)
-        return path
+            os.link(temporary, path)         # in one step, and never over a file already there
+        except FileExistsError:
+            pass
+        except OSError:
+            # A file system without hard links.
+            if not path.exists():
+                os.replace(temporary, path)
+        if _read_text(path) != content:
+            raise OSError(f"{path} does not hold the moved licence")
+    except OSError as error:
+        _LOG.warning("The licence file could not be moved to %s (%s); it is used where it "
+                     "is and moved at the next start.", path.parent, error)
+        return found[0][0]
+    finally:
+        try:
+            if temporary.exists():
+                temporary.unlink()
+        except OSError:
+            _LOG.debug("Ignored non-fatal error", exc_info=True)
+    _remove_old_files(moved, path)
+    _write_mark(path.parent)
+    _clear_stale_parts(path)
+    _LOG.info("Licence file moved to %s.", path)
+    return path
 
 
 def _number(value) -> Optional[float]:
@@ -364,30 +642,50 @@ def _ident(item: dict) -> tuple:
     return (item.get("key"), item.get("instance_id"))
 
 
-def _load() -> Optional[dict]:
-    """Everything the file holds (see ``_parse``); None when the file is
-    there but cannot be read just now."""
+class _Damaged(ValueError):
+    """The text is not a licence file: cut short, or not its layout."""
+
+
+def _load_checked() -> Tuple[Optional[dict], Optional[Tuple[str, str]]]:
+    """(everything the file holds, None), see ``_parse``; or (None, problem)
+    when the file is there but cannot be used: ``("unreadable", "")`` when it
+    cannot be read just now, ``("damaged", what is wrong)`` when its text is
+    not a licence file."""
     path = state_path()
     text = _read_text(path)
     if text is _UNREADABLE:
-        return None
-    state = _parse(text)
+        return None, ("unreadable", "")
+    try:
+        state = _parse(text)
+    except _Damaged as damage:
+        _LOG.debug("The licence file %s is damaged: %s", path, damage)
+        return None, ("damaged", str(damage))
     _LAST_READ[str(path)] = copy.deepcopy(state)
-    return state
+    return state, None
+
+
+def _load() -> Optional[dict]:
+    """Everything the file holds (see ``_parse``); None when the file is
+    there but cannot be read just now, or is damaged."""
+    return _load_checked()[0]
 
 
 def _load_for_change() -> dict:
-    """The file, for a request that changes it: refused when it cannot be read."""
-    state = _load()
+    """The file, for a request that changes it: refused when it cannot be
+    read or is damaged (it is then never written over)."""
+    state, problem = _load_checked()
     if state is None:
+        if problem and problem[0] == "damaged":
+            raise LicenceError(_DAMAGED_TEXT.format(path=state_path(), reason=problem[1]),
+                               "damaged")
         raise LicenceError(_NOT_READ_TEXT.format(path=state_path()), "not_read")
     return state
 
 
 def _read_file() -> dict:
     """Everything the file holds: ``{"instance_name", "licences", "leaving"}``
-    (empty values when there is no file). While the file cannot be read,
-    what was last read from it stands."""
+    (empty values when there is no file). While the file cannot be read or
+    is damaged, what was last read from it stands."""
     state = _load()
     if state is None:
         last = _LAST_READ.get(str(state_path()))
@@ -397,19 +695,36 @@ def _read_file() -> dict:
 
 def _parse(text: Optional[str]) -> dict:
     """The state held by the text of a licence file (empty values for no
-    text or a text that is not a licence file)."""
+    file). Raises _Damaged, with what is wrong in a few words, for a text
+    that is not a licence file: cut short, or with something else where a
+    list or a text is expected. Single values inside a key (a date, the
+    list of what it covers) are put right instead."""
+    if text is None:
+        return {"version": 2, "instance_name": "", "licences": [], "leaving": []}
     try:
-        state = json.loads(text or "null")
-    except ValueError:
-        state = None
+        state = json.loads(text)
+    except (ValueError, RecursionError):
+        raise _Damaged("it is empty, cut short or not a licence file") from None
     if not isinstance(state, dict):
-        state = {}
+        raise _Damaged("it does not hold a licence record")
     if state.get("key"):                 # the first layout: one key at the top level
         entry = {name: state[name] for name in _ENTRY_FIELDS if name in state}
         state = {"instance_name": state.get("instance_name") or "", "licences": [entry]}
-    entries = [entry for entry in (state.get("licences") or [])
-               if isinstance(entry, dict) and entry.get("key") and isinstance(entry.get("key"), str)]
+    label = state.get("instance_name")
+    if label is not None and not isinstance(label, str):
+        raise _Damaged("the label of this installation is not a text")
+    entries = state.get("licences")
+    entries = [] if entries is None else entries
+    leaving = state.get("leaving")
+    leaving = [] if leaving is None else leaving
+    if not isinstance(entries, list):
+        raise _Damaged("its list of keys is not a list")
+    if not isinstance(leaving, list):
+        raise _Damaged("its list of removed keys is not a list")
     for entry in entries:
+        if (not isinstance(entry, dict) or not entry.get("key") or not isinstance(entry["key"], str)
+                or not isinstance(entry.get("instance_id", ""), str)):
+            raise _Damaged("an entry of its list of keys is not a key")
         # Times are plain numbers or nothing, whatever the file says.
         entry["expires_at"] = _number(entry.get("expires_at"))
         for name in ("validated_at", "asked_at", "activated_at"):
@@ -417,10 +732,74 @@ def _parse(text: Optional[str]) -> dict:
                 entry[name] = _number(entry.get(name)) or 0.0
         if not isinstance(entry.get("entitlements"), list):
             entry["entitlements"] = []
-    leaving = [item for item in (state.get("leaving") or [])
-               if isinstance(item, dict) and item.get("key") and item.get("instance_id")]
-    return {"version": 2, "instance_name": str(state.get("instance_name") or ""),
-            "licences": entries, "leaving": leaving}
+        if not isinstance(entry.get("models") or {}, dict):
+            entry["models"] = {}
+    for item in leaving:
+        if (not isinstance(item, dict) or not item.get("key") or not isinstance(item["key"], str)
+                or not item.get("instance_id") or not isinstance(item["instance_id"], str)):
+            raise _Damaged("an entry of its list of removed keys is not a key")
+    return {"version": 2, "instance_name": label or "", "licences": entries, "leaving": leaving}
+
+
+def storage_problem() -> Optional[dict]:
+    """None when the licence file is fine or absent. Otherwise what is wrong
+    with it, for the licence window: ``{"kind": "damaged" or "unreadable",
+    "path": the file, "text": a sentence for the user}``. A damaged file
+    refuses every change until ``start_fresh``."""
+    state, problem = _load_checked()
+    if state is not None or not problem:
+        return None
+    path = state_path()
+    if problem[0] != "damaged":
+        return {"kind": "unreadable", "path": str(path), "text": _NOT_READ_TEXT.format(path=path)}
+    known = _LAST_READ.get(str(path))
+    still = (" The keys read before the damage stay in use until QGIS is closed."
+             if known and known.get("licences") else
+             " The keys it held cannot be read, so the members' models stay locked.")
+    return {"kind": "damaged", "path": str(path), "text": (
+        f"The licence file of this computer is damaged ({problem[1]}).{still} The file is "
+        f"left as it is: {path}. To recover, close every QGIS window and put a copy of this "
+        "file back from a backup. Without a backup, press 'Start again with an empty licence "
+        "file' and enter each key again: the damaged file is then kept next to the new one. "
+        "If a key is then refused because all its places are taken, 'Free the places of my "
+        "other computers' frees them.")}
+
+
+def start_fresh() -> Path:
+    """Put the damaged licence file aside, under another name in the same
+    folder, so that the keys can be entered again; returns where it is kept.
+    Only a damaged file is put aside (LicenceError "not_damaged" otherwise),
+    and only when the user asked for it in the licence window. The places
+    its keys held at the relay stay taken: the same keys entered again take
+    new ones, and ``free_places`` frees the old ones."""
+    def damaged() -> bool:
+        state, problem = _load_checked()
+        return state is None and bool(problem) and problem[0] == "damaged"
+
+    not_damaged = LicenceError("The licence file of this computer is not damaged: nothing "
+                               "was changed.", "not_damaged")
+    if not damaged():
+        raise not_damaged                    # before anything is made (the lock file)
+    try:
+        with _transaction():
+            path = state_path()
+            if not damaged():
+                raise not_damaged
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            kept = path.with_name(f"{path.stem}.damaged-{stamp}{path.suffix}")
+            number = 2
+            while kept.exists():
+                kept = path.with_name(f"{path.stem}.damaged-{stamp}-{number}{path.suffix}")
+                number += 1
+            os.replace(str(path), str(kept))
+            _LAST_READ.pop(str(path), None)
+            _mark_if_default(path)
+            _LOG.info("Damaged licence file kept as %s.", kept)
+            return kept
+    except OSError as error:
+        raise LicenceError(
+            f"The damaged licence file could not be put aside ({error}). Check that the "
+            f"folder {state_path().parent} can be written, then try again.", "not_saved") from error
 
 
 def load_state() -> dict:
@@ -446,17 +825,25 @@ def pending_removals() -> int:
 def _save_state(state: dict, keep_label: bool = False) -> None:
     """Write the file. A file with no key and no place to free is removed,
     unless ``keep_label`` (an activation is under way: its label must outlive
-    a lost answer)."""
+    a lost answer). For what read the file before: called under
+    ``_transaction``. Raises OSError when the file cannot be written or
+    removed: the caller then says that nothing was changed."""
     if not state.get("licences") and not state.get("leaving") and not (
             keep_label and state.get("instance_name")):
-        _forget_state()
+        _forget_state(str(state.get("instance_name") or ""))
         return
-    path = state_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
     content = {"version": 2, "instance_name": str(state.get("instance_name") or ""),
                "licences": list(state.get("licences") or [])}
     if state.get("leaving"):
         content["leaving"] = list(state["leaving"])
+    _write_file(state_path(), content)
+
+
+def _write_file(path: Path, content: dict) -> None:
+    """Put ``content`` in place of the licence file ``path``, in one step."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _mark_if_default(path)
+    _clear_stale_parts(path)
     temporary = path.with_name(f"{path.name}.{uuid.uuid4().hex[:8]}.part")
     try:
         temporary.write_text(json.dumps(content, indent=1), encoding="utf-8")
@@ -477,11 +864,30 @@ def _save_state(state: dict, keep_label: bool = False) -> None:
             _LOG.debug("Ignored non-fatal error", exc_info=True)
 
 
-def _forget_state() -> None:
+def _forget_state(label: str = "") -> None:
+    """Remove the licence file: no key and no place to free are left. A file
+    that is not there is fine. One that cannot be removed gets an empty
+    licence record instead, which says the same; when that cannot be
+    written either, the error is raised (never "removed" for a file that
+    still holds a key)."""
+    path = state_path()
+    failure = None
+    for attempt in range(8):
+        try:
+            path.unlink()
+            _mark_if_default(path)
+            return
+        except FileNotFoundError:
+            return
+        except OSError as error:
+            # Windows: the file is open in another QGIS window for an instant.
+            failure = error
+            if attempt < 7:
+                time.sleep(0.04 * (attempt + 1))
     try:
-        state_path().unlink()
+        _write_file(path, {"version": 2, "instance_name": label, "licences": []})
     except OSError:
-        _LOG.debug("Ignored non-fatal error", exc_info=True)
+        raise failure from None
 
 
 def _merged(base: dict, mine: dict, latest: dict, prefer_mine: bool) -> dict:
@@ -527,13 +933,18 @@ def _merged(base: dict, mine: dict, latest: dict, prefer_mine: bool) -> dict:
 
 def _commit(base: dict, mine: dict, prefer_mine: bool = True, keep_label: bool = False) -> dict:
     """Save what this request changed (``base`` -> ``mine``) on the file as it
-    is now; returns what was written. A file that cannot be read again just
-    now gets ``mine`` (itself read in full at the start of the request)."""
-    latest = _load()
-    state = mine if latest is None else _merged(base, mine, latest, prefer_mine)
-    _save_state(state, keep_label=keep_label)
-    _LAST_READ[str(state_path())] = copy.deepcopy(state)
-    return state
+    is now, read again under the lock between processes; returns what was
+    written. A file that cannot be read again just now gets ``mine`` (itself
+    read in full at the start of the request); a file found damaged is left
+    as it is (LicenceFileDamaged). Raises OSError when nothing was written."""
+    with _transaction():
+        latest, problem = _load_checked()
+        if latest is None and problem and problem[0] == "damaged":
+            raise LicenceFileDamaged(f"the licence file is damaged: {problem[1]}")
+        state = mine if latest is None else _merged(base, mine, latest, prefer_mine)
+        _save_state(state, keep_label=keep_label)
+        _LAST_READ[str(state_path())] = copy.deepcopy(state)
+        return state
 
 
 def _commit_quietly(base: dict, mine: dict, keep_label: bool = False) -> None:
@@ -557,20 +968,40 @@ def _expired(entry: dict, now: float, grace: float = 0.0) -> bool:
     return end is not None and now >= end + grace
 
 
+def _stated_grace(answer: dict) -> Optional[float]:
+    """The length of the days of grace an answer of the relay states: its
+    "grace_until" less its "expires_at", in seconds. None when it states
+    none, or one that is not a sensible time after the end date."""
+    end = _number(answer.get("expires_at"))
+    until = _number(answer.get("grace_until"))
+    if end is None or until is None or not 0 <= until - end <= 3660 * 86400:
+        return None
+    return until - end
+
+
+def _grace_s(entry: dict) -> float:
+    """The days of grace of a key, in seconds: as the relay stated them with
+    its last answer (``grace_s``), ``RENEWAL_GRACE_S`` when it stated none."""
+    stated = _number(entry.get("grace_s"))
+    if stated is None or not 0 <= stated <= 3660 * 86400:
+        return float(licence_config.RENEWAL_GRACE_S)
+    return stated
+
+
 def _kind(entry: dict, now: float) -> str:
     """"active", "check_needed" (too long without an answer) or "ended".
-    A key just past its end date stays active for ``RENEWAL_GRACE_S``: a
-    renewed subscription has a new end date, which the next answer brings.
-    Without an answer a key stays active ``OFFLINE_GRACE_S`` after the last
-    one, or until its end date and its days of grace when that is later (a
-    key checked only on the day of its purchase keeps its whole year, and
-    its days of grace, offline)."""
-    if entry.get("status") != "active" or _expired(entry, now, licence_config.RENEWAL_GRACE_S):
+    A key just past its end date stays active for its days of grace
+    (``_grace_s``): a renewed subscription has a new end date, which the
+    next answer brings. Without an answer a key stays active
+    ``OFFLINE_GRACE_S`` after the last one, or until its end date and its
+    days of grace when that is later (a key checked only on the day of its
+    purchase keeps its whole year, and its days of grace, offline)."""
+    if entry.get("status") != "active" or _expired(entry, now, _grace_s(entry)):
         return "ended"
     limit = (_number(entry.get("validated_at")) or 0.0) + licence_config.OFFLINE_GRACE_S
     end = _number(entry.get("expires_at"))
     if end is not None:
-        limit = max(limit, end + licence_config.RENEWAL_GRACE_S)
+        limit = max(limit, end + _grace_s(entry))
     if now > limit:
         return "check_needed"
     return "active"
@@ -592,9 +1023,11 @@ def end_date_text(entry: dict) -> str:
     return _date_text(entry.get("expires_at"))
 
 
-def grace_days() -> int:
-    """The days of grace after the end date of a key (``RENEWAL_GRACE_S``)."""
-    return int(licence_config.RENEWAL_GRACE_S // 86400)
+def grace_days(entry: Optional[dict] = None) -> int:
+    """The days of grace after the end date of a key: those of ``entry`` as
+    the relay gave them, ``RENEWAL_GRACE_S`` without an entry."""
+    seconds = licence_config.RENEWAL_GRACE_S if entry is None else _grace_s(entry)
+    return int(round(seconds / 86400))
 
 
 def in_grace(entry: dict, now: Optional[float] = None) -> bool:
@@ -606,7 +1039,7 @@ def in_grace(entry: dict, now: Optional[float] = None) -> bool:
 def grace_end_text(entry: dict) -> str:
     """"15 December 2027": the last day a key past its end date stays usable."""
     end = _number(entry.get("expires_at"))
-    return "" if end is None else _date_text(end + licence_config.RENEWAL_GRACE_S)
+    return "" if end is None else _date_text(end + _grace_s(entry))
 
 
 def entitled(classifier_id: str, now: Optional[float] = None) -> bool:
@@ -641,17 +1074,23 @@ def describe_entry(entry: dict, now: Optional[float] = None) -> Tuple[str, str]:
         return kind, (
             f"Licence active on this computer.{holder} Its end date, {end_date_text(entry)}, "
             f"has passed: the key stays usable until {grace_end_text(entry)} "
-            f"({grace_days()} days of grace). If it was extended, connect this computer to "
+            f"({grace_days(entry)} days of grace). If it was extended, connect this computer to "
             "the internet and press 'Check now'.")
     until = f" Valid until {end_date_text(entry)}." if end_date_text(entry) else ""
     return kind, f"Licence active on this computer.{holder}{until}"
 
 
 def describe(now: Optional[float] = None) -> Tuple[str, str]:
-    """(state, sentence for the user) of this computer: "none", or the state
-    of its best key ("active", then "check_needed", then "ended")."""
+    """(state, sentence for the user) of this computer: "none", "damaged"
+    (a licence file that cannot be used and no key known from before), or
+    the state of its best key ("active", then "check_needed", then "ended")."""
     entries = licences()
     if not entries:
+        problem = storage_problem()
+        if problem is not None and problem["kind"] == "damaged":
+            # Never "no licence" for a file that may hold keys.
+            return "damaged", ("The licence file of this computer is damaged: the keys it "
+                               "held cannot be read.")
         return "none", "No licence on this computer."
     now = time.time() if now is None else now
     described = [describe_entry(entry, now) for entry in entries]
@@ -701,9 +1140,23 @@ def _post(path: str, payload: dict, timeout_ms: Optional[int] = None) -> dict:
     return answer
 
 
+_REASON_TEXTS = {
+    _KEY_REPLACED: ("This licence key was replaced by a new one in the customer page of the "
+                    "store, and stopped working at that moment. Enter the new key (shown there, "
+                    "with the purchase) to activate this computer again."),
+    "refund": ("This licence key has ended: its order was refunded in full, or its licence was "
+               "withdrawn by the store."),
+}
+
+
+def _refusal_text(answer: dict) -> str:
+    """The message of a refusal: the relay's own, else one for its reason."""
+    return str(answer.get("message") or _REASON_TEXTS.get(str(answer.get("reason") or ""))
+               or "The licence service refused the request.")
+
+
 def _refusal(answer: dict) -> LicenceError:
-    return LicenceError(str(answer.get("message") or "The licence service refused the request."),
-                        str(answer.get("code") or "refused"))
+    return LicenceError(_refusal_text(answer), str(answer.get("code") or "refused"))
 
 
 def _complete(answer: dict) -> bool:
@@ -727,8 +1180,26 @@ def _apply(entry: dict, answer: dict, now: float) -> dict:
     })
     if answer.get("proof"):
         entry["proof"] = str(answer["proof"])
+    # The length of the days of grace, when the relay says where they end.
+    stated = _stated_grace(answer)
+    if stated is None:
+        entry.pop("grace_s", None)
+    else:
+        entry["grace_s"] = stated
     entry.pop("reason", None)
+    entry.pop("why", None)
     return entry
+
+
+def _replaced_by(old: dict, new: dict) -> bool:
+    """Is ``old`` a key the store replaced, for a model the key ``new`` now
+    unlocks? Its entry then leaves this computer with the activation of
+    ``new``: the relay refuses the former key for good and holds no place
+    for it (the places did not move to the new key), so nothing is left to
+    free and nothing to keep."""
+    return (old.get("key") != new.get("key") and old.get("status") != "active"
+            and old.get("why") == _KEY_REPLACED
+            and bool(set(old.get("entitlements") or []) & set(new.get("entitlements") or [])))
 
 
 def _seat(entry: dict) -> dict:
@@ -769,115 +1240,184 @@ def _due(entry: dict, now: float) -> bool:
     return now - validated >= licence_config.VALIDATE_EVERY_S
 
 
+def _ended_key_refusal(answer: dict, freeing: bool = False) -> LicenceError:
+    """The error of a key refused because it reached its end date, for a
+    request only a key in its paid year can make (a new installation, the
+    freeing of its places). The relay keeps serving the installations
+    activated before the end date for the days of grace: said here, with
+    the dates when the relay gives the end date (``expires_at``)."""
+    end = _number(answer.get("expires_at"))
+    # The days of grace as the relay states them ("grace_until"), else this plugin's.
+    grace = _grace_s({"grace_s": _stated_grace(answer)})
+    days = int(round(grace / 86400))
+    what = ("its places can no longer be freed" if freeing else
+            "it can no longer be activated on a new installation")
+    now = time.time()
+    if end is not None and _date_text(end) and now < end + grace:
+        text = (f"This key reached its end date on {_date_text(end)}, so {what}. Installations "
+                f"activated before that date keep working until "
+                f"{_date_text(end + grace)} ({days} days of grace).")
+    elif end is not None and _date_text(end):
+        text = (f"This key reached its end date on {_date_text(end)} and its {days} days of "
+                f"grace are over, so {what}.")
+    else:
+        text = (f"This key has reached its end date, so {what}. Installations activated before "
+                f"the end date keep working for {days} days after it.")
+    return LicenceError(text, "expired")
+
+
+def _not_saved(error, accepted: bool = False) -> LicenceError:
+    """The error of a key that could not be written on this computer."""
+    start = ("The key was accepted, but it could not be saved on this computer" if accepted else
+             "The key could not be saved on this computer")
+    return LicenceError(
+        f"{start} ({error}). Check that the folder {state_path().parent} can be written, "
+        "then enter the key again.", "not_saved")
+
+
 def activate(key: str) -> dict:
     """Activate ``key`` on this computer, next to the keys already here.
     Returns its stored entry; raises LicenceError with the relay's message
-    when it is refused. A key that ended here can be activated again."""
+    when it is refused. A key that ended here can be activated again.
+
+    The file is read (and the label of this installation saved) under the
+    lock, the relay is asked without it, and the answer is put on the file
+    under it again: a slow relay holds nothing else back. Safe from any
+    thread; meant for a task thread, never for the QGIS window."""
     key = str(key or "").strip()
     if not key:
         raise LicenceError("Enter the licence key.", "bad_request")
     if not licence_config.available():
         raise LicenceError("This version of the plugin has no licence service.", "unavailable")
     with _LOCK:
-        # A file that cannot be read just now is never taken for "no key here":
-        # the other keys and the label of this installation would be lost.
-        base = _load_for_change()
-        now = time.time()
-        if any(_kind(entry, now) != "ended" for entry in base["licences"] if entry.get("key") == key):
-            raise LicenceError("This key is already on this computer.", "already_here")
-        if any(item[0] == key for item in _FREEING):
-            # The relay gives this computer the same place again: freed by the
-            # request under way after this activation, it would be lost.
+        if key in _ACTIVATING:
             raise LicenceError(
-                "The place this key held on this computer is being freed at the licence "
-                "service just now. Try again in a few seconds.", "busy")
-        if not base["instance_name"]:
-            # Saved before anything is asked: if the answer is lost on the way,
-            # the next attempt carries the same label and the relay gives it the
-            # same place, so no place is ever taken for nothing.
-            state = copy.deepcopy(base)
-            state["instance_name"] = f"QGIS {uuid.uuid4().hex[:8]}"
-            try:
+                "This key is being activated on this computer just now. Wait for the answer "
+                "of the licence service.", "busy")
+        _ACTIVATING.add(key)
+    try:
+        return _activate(key)
+    finally:
+        with _LOCK:
+            _ACTIVATING.discard(key)
+
+
+def _activate(key: str) -> dict:
+    now = time.time()
+    try:
+        with _transaction():
+            # A file that cannot be read just now is never taken for "no key here":
+            # the other keys and the label of this installation would be lost.
+            base = _load_for_change()
+            if any(_kind(entry, now) != "ended" for entry in base["licences"]
+                   if entry.get("key") == key):
+                raise LicenceError("This key is already on this computer.", "already_here")
+            if any(item[0] == key for item in _FREEING):
+                # The relay gives this computer the same place again: freed by the
+                # request under way after this activation, it would be lost.
+                raise LicenceError(
+                    "The place this key held on this computer is being freed at the licence "
+                    "service just now. Try again in a few seconds.", "busy")
+            if not base["instance_name"]:
+                # Saved before anything is asked: if the answer is lost on the way,
+                # the next attempt carries the same label and the relay gives it the
+                # same place, so no place is ever taken for nothing. Another QGIS
+                # that made a label at the same instant wins: its label is used.
+                state = copy.deepcopy(base)
+                state["instance_name"] = f"QGIS {uuid.uuid4().hex[:8]}"
                 base = _commit(base, state, keep_label=True)
-            except OSError as error:
-                # Nothing was asked yet: no place is taken for a key that could
-                # not be kept on this computer.
-                raise LicenceError(
-                    "The key could not be saved on this computer "
-                    f"({error}). Check that the folder {state_path().parent} can be written, "
-                    "then enter the key again.", "not_saved")
-        state = copy.deepcopy(base)
-        label = state["instance_name"]
-        same = [entry for entry in state["licences"] if entry.get("key") == key]
-        again = None
-        try:
-            # A place to give back comes first (one a task is freeing just now
-            # is left to it).
-            _free_places(state, now, quiet=False, skip=set(_FREEING))
-            # The same key ended here and still names a place: that place is
-            # checked first, so that entering the key again never takes a second one.
-            for known in same:
-                if not known.get("instance_id"):
-                    continue
-                answer = _post("/v1/validate", _seat(known))
-                if _complete(answer):
-                    again = _apply(known, answer, now)
-                    break
-                if answer.get("ok") or answer.get("code") != "instance_unknown":
-                    raise _refusal(answer) if not answer.get("ok") else LicenceUnreachable(
-                        "The licence service gave an incomplete answer. Try again in a moment.",
-                        "bad_answer")
+            # The places to give back first are this request's from here on
+            # (one a task is freeing just now is left to it).
+            giving = {_ident(item) for item in base["leaving"]} - _FREEING
+            _FREEING.update(giving)
+    except OSError as error:
+        # Nothing was asked yet: no place is taken for a key that could not be
+        # kept on this computer.
+        raise _not_saved(error) from error
+    try:
+        return _activate_at_relay(key, base, giving, now)
+    finally:
+        with _LOCK:
+            _FREEING.difference_update(giving)
+
+
+def _activate_at_relay(key: str, base: dict, giving: set, now: float) -> dict:
+    """The requests of an activation, made without any lock, and their
+    answers put on the file (``_commit``, under the lock)."""
+    state = copy.deepcopy(base)
+    label = state["instance_name"]
+    same = [entry for entry in state["licences"] if entry.get("key") == key]
+    again = None
+    try:
+        # A place to give back comes first.
+        _free_places(state, now, quiet=False,
+                     skip={_ident(item) for item in state["leaving"]} - giving)
+        # The same key ended here and still names a place: that place is
+        # checked first, so that entering the key again never takes a second one.
+        for known in same:
+            if not known.get("instance_id"):
+                continue
+            answer = _post("/v1/validate", _seat(known))
+            if _complete(answer):
+                again = _apply(known, answer, now)
                 break
-            if again is None:
-                answer = _post("/v1/activate", {"key": key, "instance_name": label})
-        except LicenceUnreachable:
-            # The label stays: the next attempt keeps its place. A place freed
-            # meanwhile is not freed twice.
-            _commit_quietly(base, state, keep_label=True)
-            raise
-        except LicenceError:
-            _commit_quietly(base, state)     # refused: nothing of this key is kept
-            raise
-        if again is not None:
-            _forget_leaving(state, key, again["instance_id"])
-            try:
-                _commit(base, state)
-            except OSError as error:
-                # The place was this computer's already: it stays taken at the
-                # relay, and entering the key again finds it.
-                raise LicenceError(
-                    "The key was accepted, but it could not be saved on this computer "
-                    f"({error}). Check that the folder {state_path().parent} can be "
-                    "written, then enter the key again.", "not_saved") from error
-            _LOG.info("Licence %s active again on this computer.", mask(key))
-            return dict(again, instance_name=label)
-        if not answer.get("ok"):
-            _commit_quietly(base, state)
-            raise _refusal(answer)
-        instance = str(answer.get("instance_id") or "")
-        entry = _apply({"key": key, "instance_id": instance, "activated_at": now}, answer, now)
-        if not instance or not _complete(answer):
-            _give_back(key, instance)
-            _commit_quietly(base, state)
-            raise LicenceUnreachable(
-                "The licence service gave an incomplete answer. Try again in a moment.", "bad_answer")
-        state["licences"] = [other for other in state["licences"] if other.get("key") != key]
-        state["licences"].append(entry)
-        # The relay may give back the place of this key removed here without
-        # internet: it is this computer's again, never to be freed later.
-        _forget_leaving(state, key, instance)
+            if answer.get("ok") or answer.get("code") != "instance_unknown":
+                raise _refusal(answer) if not answer.get("ok") else LicenceUnreachable(
+                    "The licence service gave an incomplete answer. Try again in a moment.",
+                    "bad_answer")
+            break
+        if again is None:
+            answer = _post("/v1/activate", {"key": key, "instance_name": label})
+    except LicenceUnreachable:
+        # The label stays: the next attempt keeps its place. A place freed
+        # meanwhile is not freed twice.
+        _commit_quietly(base, state, keep_label=True)
+        raise
+    except LicenceError:
+        _commit_quietly(base, state)     # refused: nothing of this key is kept
+        raise
+    if again is not None:
+        _forget_leaving(state, key, again["instance_id"])
         try:
             _commit(base, state)
         except OSError as error:
-            # Accepted by the relay but not written here: the place is given back,
-            # so that it is not lost, and the user is told why.
-            _give_back(key, instance)
-            raise LicenceError(
-                "The key was accepted, but it could not be saved on this computer "
-                f"({error}). Check that the folder {state_path().parent} can be written, "
-                "then enter the key again.", "not_saved")
-        _LOG.info("Licence %s activated on this computer.", mask(key))
-        return dict(entry, instance_name=label)
+            # The place was this computer's already: it stays taken at the
+            # relay, and entering the key again finds it.
+            raise _not_saved(error, accepted=True) from error
+        _LOG.info("Licence %s active again on this computer.", mask(key))
+        return dict(again, instance_name=label)
+    if not answer.get("ok"):
+        _commit_quietly(base, state)
+        if answer.get("code") == "expired":
+            raise _ended_key_refusal(answer)
+        raise _refusal(answer)
+    instance = str(answer.get("instance_id") or "")
+    entry = _apply({"key": key, "instance_id": instance, "activated_at": now}, answer, now)
+    if not instance or not _complete(answer):
+        _give_back(key, instance)
+        _commit_quietly(base, state)
+        raise LicenceUnreachable(
+            "The licence service gave an incomplete answer. Try again in a moment.", "bad_answer")
+    # A former key the store replaced by this one leaves with it.
+    replaced = [other["key"] for other in state["licences"] if _replaced_by(other, entry)]
+    state["licences"] = [other for other in state["licences"]
+                         if other.get("key") != key and other.get("key") not in replaced]
+    state["licences"].append(entry)
+    # The relay may give back the place of this key removed here without
+    # internet: it is this computer's again, never to be freed later.
+    _forget_leaving(state, key, instance)
+    try:
+        _commit(base, state)
+    except OSError as error:
+        # Accepted by the relay but not written here: the place is given back,
+        # so that it is not lost, and the user is told why.
+        _give_back(key, instance)
+        raise _not_saved(error, accepted=True) from error
+    _LOG.info("Licence %s activated on this computer.", mask(key))
+    for former in replaced:
+        _LOG.info("Licence %s, replaced in the store, removed from this computer.", mask(former))
+    # "replaced_keys" is for the caller's message: it is not stored.
+    return dict(entry, instance_name=label, replaced_keys=replaced)
 
 
 def _give_back(key: str, instance: str) -> None:
@@ -890,15 +1430,21 @@ def _give_back(key: str, instance: str) -> None:
         _LOG.debug("Ignored non-fatal error", exc_info=True)
 
 
-def _free_places(state: dict, now: float, quiet: bool = True, skip=()) -> bool:
+def _free_places(state: dict, now: float, quiet: bool = True, skip=(),
+                 report: Optional[dict] = None) -> bool:
     """Ask the relay to free the place of each key removed from this computer
     while it could not be reached, except those named in ``skip`` (as
-    ``_ident``), kept as they are. Returns True when ``state`` changed."""
+    ``_ident``), kept as they are. Returns True when ``state`` changed.
+    Called without any lock. ``report`` (a dict), when given, receives
+    ``unresolved`` (how many places were asked for and are still held) and
+    ``error`` (the first failure, a LicenceError, or None)."""
+    if report is not None:
+        report.update(unresolved=0, error=None)
     leaving = list(state.get("leaving") or [])
     if not leaving:
         return False
     kept = []
-    reachable = True
+    unreachable = None
     for item in leaving:
         if _ident(item) in skip:
             kept.append(item)
@@ -906,17 +1452,23 @@ def _free_places(state: dict, now: float, quiet: bool = True, skip=()) -> bool:
         if now - (_number(item.get("since")) or now) > _LEAVING_KEPT_S:
             continue                         # the key's year is over: nothing left to free
         freed = False
-        if reachable:
+        failure = unreachable
+        if unreachable is None:
             try:
                 answer = _post("/v1/deactivate", {"key": item["key"], "instance_id": item["instance_id"]},
                                licence_config.BACKGROUND_TIMEOUT_MS if quiet else None)
                 freed = bool(answer.get("ok"))
-            except LicenceUnreachable:
-                reachable = False            # no answer for one: none for the others either
-            except LicenceError:
-                freed = False
+                if not freed:
+                    failure = _refusal(answer)
+            except LicenceUnreachable as error:
+                unreachable = failure = error   # no answer for one: none for the others either
+            except LicenceError as error:
+                failure = error
         if not freed:
             kept.append(item)
+            if report is not None:
+                report["unresolved"] += 1
+                report["error"] = report["error"] or failure
     state["leaving"] = kept
     return len(kept) != len(leaving)
 
@@ -927,27 +1479,33 @@ def _put_answers(base: dict, state: dict) -> dict:
     removed or activated again a key meanwhile: only what was asked is
     changed, and a change made meanwhile to the same key wins. Returns the
     state to use now."""
-    latest = _load()
-    if latest is None:
-        # Cannot be read again just now: nothing is written (writing what this
-        # check holds could undo another window's work). What was learnt is
-        # used now and asked again at the next check.
-        _LOG.info("The licence file could not be read again; the answers of this "
-                  "check are not saved.")
-        return state
-    merged = _merged(base, state, latest, prefer_mine=False)
     try:
-        _save_state(merged)
-        _LAST_READ[str(state_path())] = copy.deepcopy(merged)
+        with _transaction():
+            latest = _load()
+            if latest is None:
+                # Cannot be read again just now, or damaged: nothing is written
+                # (writing what this check holds could undo another window's
+                # work). What was learnt is used now and asked again at the
+                # next check.
+                _LOG.info("The licence file could not be read again; the answers of this "
+                          "check are not saved.")
+                return state
+            merged = _merged(base, state, latest, prefer_mine=False)
+            _save_state(merged)
+            _LAST_READ[str(state_path())] = copy.deepcopy(merged)
+            return merged
     except OSError:
+        # Not written (the file or its lock): used now, asked again next time.
         _LOG.debug("Ignored non-fatal error", exc_info=True)
-    return merged
+        return state
 
 
-def _ask_relay(state: dict, force: bool, freeing: set, asking: set):
+def _ask_relay(state: dict, force: bool, freeing: set, asking: set,
+               report: Optional[dict] = None):
     """The requests of ``refresh``, made without _LOCK: free the places named
     in ``freeing``, ask about the keys named in ``asking``. Changes ``state``;
-    returns (failure or None, True when ``state`` changed)."""
+    returns (failure or None, True when ``state`` changed). ``report``: see
+    ``_free_places`` (the places asked for that are still held)."""
     failure = None
     changed = False
     if freeing:
@@ -957,7 +1515,7 @@ def _ask_relay(state: dict, force: bool, freeing: set, asking: set):
         for item in state["leaving"]:
             if _ident(item) in freeing:
                 item["asked"] = now
-        _free_places(state, now, quiet=not force, skip=others)
+        _free_places(state, now, quiet=not force, skip=others, report=report)
         changed = True
     for entry in state["licences"]:
         if _ident(entry) not in asking:
@@ -978,6 +1536,13 @@ def _ask_relay(state: dict, force: bool, freeing: set, asking: set):
                 if _ident(other) in asking:
                     other["asked_at"] = now
             break
+        if answer.get("code") == "expired" and _number(answer.get("expires_at")) is not None:
+            # The relay gives the end date with this refusal, and the end of
+            # the days of grace: they are counted from it, not from an older
+            # date kept here.
+            entry["expires_at"] = _number(answer.get("expires_at"))
+            if _stated_grace(answer) is not None:
+                entry["grace_s"] = _stated_grace(answer)
         if _complete(answer):
             _apply(entry, answer, now)
         elif answer.get("ok"):
@@ -985,13 +1550,20 @@ def _ask_relay(state: dict, force: bool, freeing: set, asking: set):
             failure = failure or LicenceUnreachable(
                 "The licence service gave an incomplete answer. Try again in a moment.", "bad_answer")
         elif (answer.get("code") == "expired" and entry.get("status") == "active"
-              and not _expired(entry, now, licence_config.RENEWAL_GRACE_S)):
+              and not _expired(entry, now, _grace_s(entry))):
             # Just past its end date: the days of grace hold online as they do
             # offline. The relay is asked again tomorrow; nothing ends today.
             _LOG.info("Licence %s: past its end date, in its days of grace.", mask(entry["key"]))
         elif answer.get("code") in _ENDING_CODES:
             entry["status"] = str(answer.get("code"))
-            entry["reason"] = str(answer.get("message") or "The licence is no longer active.")
+            entry["reason"] = (_refusal_text(answer) if answer.get("message") or answer.get("reason")
+                               else "The licence is no longer active.")
+            # Why a key is disabled, when the relay says it (a key replaced
+            # in the store leaves with the activation of the new one).
+            if answer.get("reason"):
+                entry["why"] = str(answer["reason"])
+            else:
+                entry.pop("why", None)
             entry["validated_at"] = now
             _LOG.info("Licence %s: %s", mask(entry["key"]), entry["status"])
         elif failure is None:
@@ -1011,7 +1583,11 @@ def refresh(force: bool = False) -> List[dict]:
     at this moment is left to it. With ``force`` ("Check now"), a check or a
     freeing under way is waited for first (it ends within its own timeout),
     then every key and place is asked again, so "Checked just now" is always
-    the answer of this request."""
+    the answer of this request. With ``force``, a place of a removed key
+    that the relay did not free is an error too (LicenceError
+    "removal_pending", or the failure of the keys with it said as well): the
+    removal stays queued, and the caller never reports a check that did not
+    reach the relay as done."""
     if force:
         deadline = time.monotonic() + 2.0 * licence_config.BACKGROUND_TIMEOUT_MS / 1000.0 + 2.0
         while time.monotonic() < deadline:
@@ -1022,10 +1598,11 @@ def refresh(force: bool = False) -> List[dict]:
     with _LOCK:
         base = _load()
         if base is None:
-            # The file cannot be read just now: what was last read stands, and
-            # nothing is asked or written (a check never empties the file).
+            # The file cannot be read just now, or is damaged: what was last
+            # read stands, and nothing is asked or written (a check never
+            # empties the file).
             if force:
-                raise LicenceError(_NOT_READ_TEXT.format(path=state_path()), "not_read")
+                _load_for_change()           # raises, with the reason
             return list(_read_file()["licences"])
         state = copy.deepcopy(base)
         if not licence_config.available() or not (state["licences"] or state["leaving"]):
@@ -1043,8 +1620,9 @@ def refresh(force: bool = False) -> List[dict]:
         _FREEING.update(freeing)
         _ASKING.update(asking)
     done = False
+    report = {}
     try:
-        failure, changed = _ask_relay(state, force, freeing, asking)
+        failure, changed = _ask_relay(state, force, freeing, asking, report)
         done = True
     finally:
         with _LOCK:
@@ -1054,9 +1632,54 @@ def refresh(force: bool = False) -> List[dict]:
             finally:
                 _FREEING.difference_update(freeing)
                 _ASKING.difference_update(asking)
-    if force and failure is not None:
-        raise failure
+    if force:
+        failure = _with_unfreed_places(failure, report)
+        if failure is not None:
+            raise failure
     return list(state["licences"])
+
+
+def _with_unfreed_places(failure: Optional[LicenceError], report: dict) -> Optional[LicenceError]:
+    """The failure of an explicit check, with the places of removed keys the
+    relay did not free said too (None when there is nothing to say)."""
+    count = int(report.get("unresolved") or 0)
+    if not count:
+        return failure
+    held = ("A key removed from this computer still holds its place at the licence service"
+            if count == 1 else
+            f"{count} keys removed from this computer still hold their place at the licence "
+            "service")
+    queued = ("The removal stays queued: it is tried again at the next start of QGIS and at "
+              "the next 'Check now'.")
+    if failure is not None:
+        # The same failure, most often: said once, with what it leaves undone.
+        combined = type(failure)(f"{failure} {held}. {queued}", failure.code)
+        combined.next_at = failure.next_at
+        return combined
+    reason = str(report.get("error") or "").strip()
+    if reason and reason[-1] not in ".!?":
+        reason += "."
+    them = "it" if count == 1 else "them"
+    why = f", which did not free {them}: {reason}" if reason else f", which did not free {them}."
+    return LicenceError(f"{held}{why} {queued}", "removal_pending")
+
+
+def check_due(now: Optional[float] = None) -> bool:
+    """Would ``refresh`` (the quiet check) contact the relay now? Read from
+    the file alone, so a caller can skip starting a task when nothing is due."""
+    if not licence_config.available():
+        return False
+    try:
+        state = _read_file()
+        now = time.time() if now is None else now
+        if any(_due(entry, now) for entry in state["licences"]):
+            return True
+        leaving = state["leaving"]
+        return bool(leaving) and (now - (_number(leaving[0].get("asked")) or 0.0)
+                                  >= licence_config.RETRY_AFTER_S)
+    except Exception:
+        _LOG.debug("Ignored non-fatal error", exc_info=True)
+        return False
 
 
 def refresh_quietly() -> None:
@@ -1104,15 +1727,16 @@ def free_pending_removals_quietly() -> bool:
             with _LOCK:
                 try:
                     if changed:
-                        latest = _load()
-                        if latest is None:
-                            # Freed at the relay but not written here: asked again
-                            # next time, which the relay answers as freed.
-                            changed = False
-                        else:
-                            merged = _merged(base, state, latest, prefer_mine=False)
-                            _save_state(merged)
-                            _LAST_READ[str(state_path())] = copy.deepcopy(merged)
+                        with _transaction():
+                            latest = _load()
+                            if latest is None:
+                                # Freed at the relay but not written here: asked again
+                                # next time, which the relay answers as freed.
+                                changed = False
+                            else:
+                                merged = _merged(base, state, latest, prefer_mine=False)
+                                _save_state(merged)
+                                _LAST_READ[str(state_path())] = copy.deepcopy(merged)
                 finally:
                     _FREEING.difference_update(freeing)
         if changed:
@@ -1126,45 +1750,98 @@ def free_pending_removals_quietly() -> bool:
 
 def deactivate(key: Optional[str] = None) -> bool:
     """Remove ``key`` (every key when None) from this computer and free its
-    place at the relay. The key leaves this computer in every case. Returns
-    True when the relay freed every place; False when it could not be reached
-    for some: those are kept in ``leaving`` and freed at the next contact
-    (``free_pending_removals_quietly`` at the next start, ``refresh``), so
-    that a place is never lost. A licence file that cannot be read just now
-    raises LicenceError ("not_read"): nothing is removed."""
-    with _LOCK:
-        base = _load_for_change()
-        state = copy.deepcopy(base)
-        leaving = [entry for entry in state["licences"] if key is None or entry.get("key") == key]
-        if not leaving:
-            return True
-        state["licences"] = [entry for entry in state["licences"] if entry not in leaving]
-        now = time.time()
-        freed_all = True
-        try:
-            for entry in leaving:
-                if not entry.get("instance_id"):
-                    continue
-                freed = False
-                try:
-                    answer = _post("/v1/deactivate", {"key": entry["key"],
-                                                      "instance_id": entry.get("instance_id", "")})
-                    freed = bool(answer.get("ok"))
-                except LicenceError:
-                    _LOG.debug("Ignored non-fatal error", exc_info=True)
-                if not freed and licence_config.available():
-                    freed_all = False
-                    state["leaving"].append({"key": entry["key"], "instance_id": entry["instance_id"],
-                                             "since": now, "asked": now})
-        finally:
+    place at the relay. Returns True when the relay freed every place; False
+    when it did not for some: those are kept in ``leaving`` and freed at the
+    next contact (``free_pending_removals_quietly`` at the next start,
+    ``refresh``), so that a place is never lost.
+
+    In two steps, so that a key is never usable here while its place is
+    free. First the key is moved to ``leaving`` in the licence file, under
+    the lock: from then on it unlocks nothing on this computer. When that
+    cannot be written (a read-only file, a folder that cannot be written),
+    LicenceError "not_saved" is raised, nothing is removed and the relay is
+    not asked: the key stays usable here and keeps its place. Then the relay
+    is asked, without any lock, and the places it freed leave ``leaving``.
+    A licence file that cannot be read just now ("not_read") or is damaged
+    ("damaged") raises LicenceError too: nothing is removed."""
+    def chosen(state):
+        return [entry for entry in state["licences"] if key is None or entry.get("key") == key]
+
+    if not chosen(_load_for_change()):
+        return True
+    now = time.time()
+    try:
+        with _transaction():
+            base = _load_for_change()
+            state = copy.deepcopy(base)
+            leaving = chosen(state)
+            if not leaving:
+                return True
+            state["licences"] = [entry for entry in state["licences"] if entry not in leaving]
+            asked = []
+            if licence_config.available():
+                for entry in leaving:
+                    if not entry.get("instance_id"):
+                        continue
+                    item = {"key": entry["key"], "instance_id": entry["instance_id"],
+                            "since": now, "asked": now}
+                    state["leaving"] = [other for other in state["leaving"]
+                                        if _ident(other) != _ident(item)] + [item]
+                    asked.append(item)
+            _commit(base, state)
+            # A place another request is freeing just now is left to it.
+            mine = {_ident(item) for item in asked} - _FREEING
+            _FREEING.update(mine)
+    except OSError as error:
+        raise LicenceError(
+            f"The key could not be removed from this computer: the licence file could not be "
+            f"written ({error}). Nothing was removed, and this computer's place for the key "
+            f"was not freed. Check that the file {state_path()} is not read-only and that "
+            "its folder can be written, then try again.", "not_saved") from error
+    freed = set()
+    try:
+        reachable = True
+        for item in asked:
+            if _ident(item) not in mine or not reachable:
+                continue
             try:
-                _commit(base, state)
-            except OSError as error:
-                raise LicenceError(
-                    f"The licence file of this computer could not be written ({error}). Check "
-                    f"that the folder {state_path().parent} can be written, then try again.",
-                    "not_saved") from error
-        return freed_all
+                answer = _post("/v1/deactivate", {"key": item["key"],
+                                                  "instance_id": item["instance_id"]})
+                if answer.get("ok"):
+                    freed.add(_ident(item))
+            except LicenceUnreachable:
+                reachable = False            # no answer for one: none for the others either
+                _LOG.debug("Ignored non-fatal error", exc_info=True)
+            except LicenceError:
+                _LOG.debug("Ignored non-fatal error", exc_info=True)
+    finally:
+        with _LOCK:
+            try:
+                if freed:
+                    _drop_freed(freed)
+            finally:
+                _FREEING.difference_update(mine)
+    for entry in leaving:
+        _LOG.info("Licence %s removed from this computer.", mask(entry["key"]))
+    return len(freed) == len(asked)
+
+
+def _drop_freed(freed: set) -> None:
+    """The places the relay freed leave ``leaving`` in the licence file. When
+    that cannot be written they stay listed and are asked again at the next
+    start, which the relay answers as freed: nothing is lost."""
+    try:
+        with _transaction():
+            latest = _load()
+            if latest is None:
+                return
+            state = copy.deepcopy(latest)
+            state["leaving"] = [item for item in state["leaving"] if _ident(item) not in freed]
+            _save_state(state)
+            _LAST_READ[str(state_path())] = copy.deepcopy(state)
+    except OSError:
+        _LOG.info("The licence file could not be written after a place was freed; it is "
+                  "tidied at the next start.")
 
 
 def moment_text(seconds) -> str:
@@ -1215,52 +1892,52 @@ def free_places(key: str) -> dict:
         raise LicenceError("Enter the licence key.", "bad_request")
     if not licence_config.available():
         raise LicenceError("This version of the plugin has no licence service.", "unavailable")
-    with _LOCK:
-        base = _load_for_change()
-        made_label = not base["instance_name"]
-        if made_label:
-            # The label of this installation, kept for the activation that follows.
-            state = copy.deepcopy(base)
-            state["instance_name"] = f"QGIS {uuid.uuid4().hex[:8]}"
-            try:
-                base = _commit(base, state, keep_label=True)
-            except OSError as error:
-                raise LicenceError(
-                    "The licence file of this computer could not be written "
-                    f"({error}). Check that the folder {state_path().parent} can be written, "
-                    "then try again.", "not_saved") from error
-        state = copy.deepcopy(base)
-
-        def drop_new_label():
-            # Nothing was freed: a label made just above is not kept alone in a file.
+    try:
+        with _transaction():
+            base = _load_for_change()
+            made_label = not base["instance_name"]
             if made_label:
-                _commit_quietly(base, state)
-        try:
-            answer = _post("/v1/free-places", {"key": key, "instance_name": state["instance_name"]})
-        except LicenceError:
-            drop_new_label()
-            raise
-        if not answer.get("ok"):
-            drop_new_label()
-            raise _free_refusal(answer)
-        freed = _number(answer.get("freed"))
-        if freed is None or freed < 0 or freed != int(freed):
-            drop_new_label()
-            raise LicenceUnreachable(
-                "The licence service gave an incomplete answer. Try again in a moment.", "bad_answer")
-        left = _number(answer.get("frees_left"))
-        if freed:
-            # Every place of the key is gone at the relay, this computer's too.
-            state["licences"] = [entry for entry in state["licences"] if entry.get("key") != key]
-            state["leaving"] = [item for item in state["leaving"] if item.get("key") != key]
-            try:
-                _commit(base, state, keep_label=True)
-            except OSError:
-                # Not written: an entry of this key left here is found unknown
-                # at its next check, and an activation replaces it.
-                _LOG.debug("Ignored non-fatal error", exc_info=True)
-        _LOG.info("Licence %s: %d place(s) freed at the licence service.", mask(key), int(freed))
-        return {"freed": int(freed), "frees_left": None if left is None else max(0, int(left))}
+                # The label of this installation, kept for the activation that follows.
+                state = copy.deepcopy(base)
+                state["instance_name"] = f"QGIS {uuid.uuid4().hex[:8]}"
+                base = _commit(base, state, keep_label=True)
+    except OSError as error:
+        raise LicenceError(
+            "The licence file of this computer could not be written "
+            f"({error}). Check that the folder {state_path().parent} can be written, "
+            "then try again.", "not_saved") from error
+    state = copy.deepcopy(base)
+
+    def drop_new_label():
+        # Nothing was freed: a label made just above is not kept alone in a file.
+        if made_label:
+            _commit_quietly(base, state)
+    # Asked without any lock: the answer can take seconds.
+    try:
+        answer = _post("/v1/free-places", {"key": key, "instance_name": state["instance_name"]})
+    except LicenceError:
+        drop_new_label()
+        raise
+    if not answer.get("ok"):
+        drop_new_label()
+        if answer.get("code") == "expired":
+            raise _ended_key_refusal(answer, freeing=True)
+        raise _free_refusal(answer)
+    freed = _number(answer.get("freed"))
+    if freed is None or freed < 0 or freed != int(freed):
+        drop_new_label()
+        raise LicenceUnreachable(
+            "The licence service gave an incomplete answer. Try again in a moment.", "bad_answer")
+    left = _number(answer.get("frees_left"))
+    if freed:
+        # Every place of the key is gone at the relay, this computer's too.
+        state["licences"] = [entry for entry in state["licences"] if entry.get("key") != key]
+        state["leaving"] = [item for item in state["leaving"] if item.get("key") != key]
+        # Not written: an entry of this key left here is found unknown at its
+        # next check, and an activation replaces it.
+        _commit_quietly(base, state, keep_label=True)
+    _LOG.info("Licence %s: %d place(s) freed at the licence service.", mask(key), int(freed))
+    return {"freed": int(freed), "frees_left": None if left is None else max(0, int(left))}
 
 
 def _classifiers_of(model_id: str) -> List[str]:
