@@ -14,7 +14,7 @@ run against it: users never get a version the plugin was not tested with.
 The sizes and checksums are those GitHub publishes for the release files.
 """
 
-VERSION = "1.0.0"
+VERSION = "1.1.0-beta.2"
 HOMEPAGE = "https://github.com/3DBAG/roofer"
 LICENSE = "GPL-3.0"
 CREDIT = ("roofer {version}, the building reconstruction program of 3DBAG "
@@ -24,14 +24,14 @@ RELEASE_URL = f"{HOMEPAGE}/releases/download/v{VERSION}/"
 # (system, machine) -> (file name, size in bytes, SHA-256)
 ASSETS = {
     ("windows", "x86_64"): (
-        f"roofer-windows-x86_64-v{VERSION}.zip", 13272038,
-        "143413f13f347138dae731b345b8bcdc70f66e3f8bf77da260068f577b40ae7f"),  # noqa: E501  # pragma: allowlist secret
+        f"roofer-windows-x86_64-v{VERSION}.zip", 17001081,
+        "b56b6ac9dfbfbdf8d07aa2ae20a2b50d9143225ff39da4cdcb69ba13e93db394"),  # noqa: E501  # pragma: allowlist secret
     ("linux", "x86_64"): (
-        f"roofer-linux-x86_64-v{VERSION}.tar.gz", 20291139,
-        "85834b289467b0e583e2b9c59a725c97ef39dc03c0c0a12417a8a0666e1aa0a1"),  # noqa: E501  # pragma: allowlist secret
+        f"roofer-linux-x86_64-v{VERSION}.tar.gz", 25409104,
+        "d9535d349c20ec87e2b7525e9bbe48b84a5913d67c65e77005a855eecb1b17a1"),  # noqa: E501  # pragma: allowlist secret
     ("macos", "arm64"): (
-        f"roofer-macOS-arm64-v{VERSION}.tar.gz", 15639798,
-        "a157661dcc410584940a77fc03f39edee083f5cd2e7b4ac5814a32099f6abc18"),  # noqa: E501  # pragma: allowlist secret
+        f"roofer-macOS-arm64-v{VERSION}.tar.gz", 19702478,
+        "32e4acc6734a128baa6021c1f230b9500f9cfcf9615e999f1b5aa4d1cbaffe5a"),  # noqa: E501  # pragma: allowlist secret
 }
 
 # Class codes roofer is told to read (ASPRS standard).
