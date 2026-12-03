@@ -32,6 +32,7 @@ QGIS_SCRIPTS = ("qgis_release_checks.py", "qgis_mls_checks.py", "qgis_rail_check
                 "qgis_tools_checks.py",
                 # Building footprints on a set of tiles (1.4.0)
                 "qgis_footprints_mosaic_checks.py",
+                "qgis_tool_panel_message_checks.py",
                 # licence of the members' models, against a stand-in service on this computer
                 "qgis_licence_checks.py")
 GPU_SCRIPTS = ("qgis_mls_gpu.py", "qgis_rail_gpu.py", "qgis_power_gpu.py")

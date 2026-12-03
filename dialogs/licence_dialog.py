@@ -16,17 +16,18 @@ frees the places of every computer that has it (after a confirmation that
 says what that means), then activates it on this computer at once.
 """
 
-from qgis.PyQt.QtCore import Qt, QUrl, pyqtSignal
+from qgis.PyQt.QtCore import QSize, Qt, QTimer, QUrl, pyqtSignal
 from qgis.PyQt.QtGui import QDesktopServices
 from qgis.PyQt.QtWidgets import (
-    QAbstractItemView, QApplication, QDialog, QHBoxLayout, QLabel, QLineEdit, QListWidget,
-    QListWidgetItem, QMessageBox, QPushButton, QVBoxLayout,
+    QAbstractItemView, QApplication, QDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
+    QListWidget, QListWidgetItem, QMessageBox, QPushButton, QScrollArea, QVBoxLayout, QWidget,
 )
 
 from ..core import licence_config
 from ..utils import licence
 
 _KEY_ROLE = Qt.ItemDataRole.UserRole
+_MIN_WIDTH = 480
 
 
 class LicenceDialog(QDialog):
@@ -42,8 +43,20 @@ class LicenceDialog(QDialog):
         # "Free the places of my other computers" acts on.
         self._full_key = None
         self.setWindowTitle("Licence of the members' models")
-        self.setMinimumWidth(480)
-        layout = QVBoxLayout(self)
+        self.setMinimumWidth(_MIN_WIDTH)
+        # The content is in a scroll area without a frame: the window grows
+        # with a long message (refusal, removal without internet) as far as
+        # the screen allows (_fit), and scrolls past that, so that no line is
+        # ever cut off.
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        self._scroll = QScrollArea()
+        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        outer.addWidget(self._scroll)
+        body = QWidget()
+        layout = QVBoxLayout(body)
         layout.setContentsMargins(18, 16, 18, 14)
         layout.setSpacing(10)
 
@@ -167,8 +180,100 @@ class LicenceDialog(QDialog):
         small.setPointSizeF(max(7.0, small.pointSizeF() * 0.9))
         note.setFont(small)
         layout.addWidget(note)
+        self._scroll.setWidget(body)
         self._show_state(select=self._key_covering(classifier_id))
         self._say_what_covers(classifier_id)
+
+    # ------------------------------------------------------------------
+    def sizeHint(self):  # noqa: N802 - Qt API
+        """The whole content without scrolling, at the width of the window:
+        QScrollArea alone would propose a small fixed height."""
+        hint = super().sizeHint()
+        width = max(hint.width(), self.minimumWidth())
+        return hint.expandedTo(QSize(width, self._content_height(width)))
+
+    def _content_height(self, width) -> int:
+        """Height of the window that shows the whole content at ``width``."""
+        scroll = getattr(self, "_scroll", None)
+        body = scroll.widget() if scroll is not None else None
+        if body is None:
+            return 0
+        # Measured as if the vertical scroll bar took its width: at full width
+        # the text can just fit, and one pixel less wraps it to a scroll bar.
+        inner = max(body.minimumSizeHint().width(),
+                    width - 2 * scroll.frameWidth() - scroll.verticalScrollBar().sizeHint().width())
+        # The scroll area gives the content at least its minimum height, which
+        # can exceed its height for the width.
+        height = max(body.heightForWidth(inner), body.minimumSizeHint().height())
+        margins = self.layout().contentsMargins()
+        return height + margins.top() + margins.bottom() + 2 * scroll.frameWidth()
+
+    def _available(self):
+        """The part of the screen the window may use (its own screen)."""
+        screen = None
+        try:
+            screen = self.screen()
+        except AttributeError:          # Qt before 5.14
+            screen = None
+        if screen is None:
+            screen = QApplication.primaryScreen()
+        return screen.availableGeometry() if screen is not None else None
+
+    def _room(self) -> int:
+        """The tallest the inside of the window can be on its screen."""
+        available = self._available()
+        if available is None:
+            return 1 << 20
+        # The title bar and borders, once the window has them (about 40 px before).
+        title_bar = self.frameGeometry().height() - self.geometry().height()
+        return max(200, available.height() - (title_bar if title_bar > 0 else 40))
+
+    def _fit(self):
+        """Every line in view: the window grows to its content (within the
+        screen); what is still too tall scrolls, the message kept in view."""
+        body = self._scroll.widget()
+        body.layout().activate()
+        # Never scrolled sideways: the window is at least as wide as the content
+        # needs (with room for the vertical scroll bar).
+        # (The window's own minimum width is set here: Qt leaves a minimum
+        # width set by hand as it is.)
+        margins = self.layout().contentsMargins()
+        least = (body.minimumSizeHint().width() + 2 * self._scroll.frameWidth()
+                 + self._scroll.verticalScrollBar().sizeHint().width()
+                 + margins.left() + margins.right())
+        self.setMinimumWidth(max(_MIN_WIDTH, least))
+        if not self.isVisible():
+            return                      # the height is done by showEvent
+        room = self._room()
+        width = max(self.width(), self.minimumWidth())
+        wanted = min(self._content_height(width), room)
+        if wanted > self.height() or self.height() > room or width > self.width():
+            self.resize(width, max(wanted, min(self.height(), room)))
+        available = self._available()
+        if available is not None:
+            frame = self.frameGeometry()
+            if frame.bottom() > available.bottom():
+                self.move(frame.x(), max(available.top(),
+                                         frame.y() - (frame.bottom() - available.bottom())))
+        if self.message.text():
+            # Once the new size is laid out (Qt does it from its event loop).
+            QTimer.singleShot(0, self._show_message)
+
+    def _show_message(self):
+        try:
+            self._scroll.widget().layout().activate()
+            self._scroll.ensureWidgetVisible(self.message, 0, 0)
+        except RuntimeError:            # the window was closed meanwhile
+            pass
+
+    def showEvent(self, event):  # noqa: N802 - Qt API
+        super().showEvent(event)
+        self._fit()
+
+    def _say(self, text):
+        """Show ``text`` under the key field, in full."""
+        self.message.setText(text)
+        self._fit()
 
     # ------------------------------------------------------------------
     def selected_key(self):
@@ -199,7 +304,7 @@ class LicenceDialog(QDialog):
         if not classifier.access:
             return
         others = " The keys listed here are for other models." if licence.licences() else ""
-        self.message.setText(
+        self._say(
             f"No key on this computer unlocks the {classifier.display_name}.{others} "
             "Enter its key in the field above.")
 
@@ -277,6 +382,7 @@ class LicenceDialog(QDialog):
              "QGIS starts with internet access; 'Check now' does it at once."))
         self.waiting_label.setVisible(bool(waiting))
         self._selection_changed()
+        self._fit()
 
     def _manage(self):
         url = licence_config.manage_url()
@@ -342,7 +448,7 @@ class LicenceDialog(QDialog):
         if not error:
             self.key_edit.clear()
         said = error or "The key is activated on this computer."
-        self.message.setText(f"{before}\n{said}" if before else said)
+        self._say(f"{before}\n{said}" if before else said)
         self._show_state(select=None if error else key)
         if not error:
             self.changed.emit()
@@ -371,14 +477,14 @@ class LicenceDialog(QDialog):
         if not key:
             return
         if not self._confirm_free(key):
-            self.message.setText("Nothing was freed.")
+            self._say("Nothing was freed.")
             return
         result = []
         error = self._busy(lambda: result.append(licence.free_places(key)))
         if error:
             if self._error_code == "free_limit" and self._contact():
                 error += f" If you need it sooner, write to {self._contact()}."
-            self.message.setText(error)
+            self._say(error)
             self._show_state()
             return
         freed = result[0]["freed"]
@@ -400,7 +506,7 @@ class LicenceDialog(QDialog):
 
     def _check(self):
         error = self._busy(lambda: licence.refresh(force=True))
-        self.message.setText(error or "Checked just now.")
+        self._say(error or "Checked just now.")
         self._show_state()
         self.changed.emit()
 
@@ -430,20 +536,20 @@ class LicenceDialog(QDialog):
         if entry is None:
             return
         if not self._confirm_removal(entry):
-            self.message.setText("Nothing was removed.")
+            self._say("Nothing was removed.")
             return
         unlocked = self._unlocked_by(entry)
         freed = []
         error = self._busy(lambda: freed.append(licence.deactivate(key)))
         removed = f"The key {licence.mask(key)} ({unlocked}) was removed from this computer."
         if error:
-            self.message.setText(error)
+            self._say(error)
         elif freed and freed[0]:
-            self.message.setText(removed + " It can be activated again here or on another computer.")
+            self._say(removed + " It can be activated again here or on another computer.")
         else:
             # Never said to be free when it is not: the service did not confirm.
             # The line under the message says how the place is freed.
-            self.message.setText(
+            self._say(
                 removed + " The licence service could not be reached, so this computer's place "
                 "for the key is not free yet.")
         self._show_state()

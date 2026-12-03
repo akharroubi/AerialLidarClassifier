@@ -450,13 +450,24 @@ class AerialLidarClassifierPlugin:
 
     def _refresh_icons(self, *_args):
         """The theme changed the ink: every toolbar and menu button of the
-        plugin, and the header of every tool panel, gets its icon again.
-        The classification panel redraws its own header."""
+        plugin, the header of the classification panel and the header of
+        every tool panel get their icon again, all in the same ink.
+
+        The classification panel also listens for palette changes itself,
+        but only to its own palette: a panel that keeps an older palette
+        (QGIS 3 when the application palette is replaced while a UI theme
+        style sheet is applied) hears nothing, so its header is redrawn from
+        here, like the toolbar."""
         from .gui.icons import classifier_icon, tool_icon
         for classifier in CLASSIFIERS:
             action = self.classifier_actions.get(classifier.id)
             if action is not None:
                 action.setIcon(classifier_icon(classifier))
+        if self.dock is not None:
+            try:
+                self.dock.refresh_header()
+            except RuntimeError:
+                _LOG.debug("The classification panel no longer exists", exc_info=True)
         icon_names = {key: icon for key, _title, icon, _algorithm, _tip in TOOLS}
         for key, action in self.tool_actions.items():
             action.setIcon(tool_icon(icon_names[key]))
