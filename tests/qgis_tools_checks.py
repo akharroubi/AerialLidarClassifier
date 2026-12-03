@@ -2521,9 +2521,12 @@ class ToolChecks(unittest.TestCase):
             city, wanted = got["city"], reference["city"]
             if exact:
                 self.assertEqual(city["vertices"], wanted["vertices"], label)
+            # roofer 1.1 writes a scale of 0.0001 (1.0.0 wrote 0.001).
+            self.assertEqual(wanted["transform"]["scale"], [0.0001] * 3, label)
             for axis, length in enumerate((fx, fx, fz)):
-                self.assertAlmostEqual(city["transform"]["scale"][axis] * length, 0.001,
-                                       delta=1e-15, msg=label)
+                self.assertAlmostEqual(city["transform"]["scale"][axis] * length,
+                                       wanted["transform"]["scale"][axis],
+                                       delta=1e-16, msg=label)
                 self.assertAlmostEqual(city["transform"]["translate"][axis] * length,
                                        wanted["transform"]["translate"][axis], delta=limit,
                                        msg=label)
