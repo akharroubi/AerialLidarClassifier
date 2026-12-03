@@ -748,17 +748,26 @@ def extract_layers(city, id_field, units=None, footprints=None):
         modelled = parts > 0
         mode = attributes.get("rf_extrusion_mode")
         roof_type = attributes.get("rf_roof_type")
-        if not modelled and attributes.get("rf_success") is False:
+        # Without a model: roofer failed, or it went through the detailed
+        # reconstruction (mode "standard", roof planes found) and returned
+        # no solid: both are a reconstruction error. Otherwise it skipped the
+        # building: its own reason ("no points", "no planes"), or too few
+        # points when it gives none.
+        if not modelled and (attributes.get("rf_success") is False or mode == "standard"):
             roof_type = "reconstruction error"
         elif not modelled and roof_type in (None, "unknown") and attributes.get("rf_pointcloud_unusable"):
             roof_type = "too few points"
         ground = number(attributes.get("rf_h_ground"))
         h70 = number(attributes.get("rf_h_roof_70p")) if modelled else None
         h_max = number(attributes.get("rf_h_roof_max")) if modelled else None
+        # roofer writes a volume of 0 (and an RMSE) for some buildings it
+        # returns without a model: only a model has them.
         volume = next((v for v in (number(attributes.get(f"rf_volume_lod{n}"))
-                                   for n in ("22", "13", "12")) if v is not None), None)
+                                   for n in ("22", "13", "12")) if v is not None),
+                      None) if modelled else None
         rmse = next((v for v in (number(attributes.get(f"rf_rmse_lod{n}"))
-                                 for n in ("22", "13", "12")) if v is not None), None)
+                                 for n in ("22", "13", "12")) if v is not None),
+                    None) if modelled else None
         nodata = number(attributes.get("rf_nodata_frac"))
         height = None if h70 is None or ground is None else h70 - ground
         # The outline: the one roofer returned (level of detail 0), else the

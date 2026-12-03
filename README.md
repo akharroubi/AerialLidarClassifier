@@ -540,15 +540,18 @@ building footprints, and writes a CityJSON file and a GeoPackage. The result
 is a **draft for expert review**: every building carries a review flag and the
 reason for it.
 
-The reconstruction is done by [roofer](https://github.com/3DBAG/roofer) 1.0.0,
-the building reconstruction program of the 3DBAG project, developed by 3DGI and
-the 3D geoinformation group of TU Delft and published under the GNU GPL
-version 3. roofer is not part of the plugin. Its official release for your
-system is downloaded once, at the first run of the tool (13 to 20 MB), its
+The reconstruction is done by [roofer](https://github.com/3DBAG/roofer)
+1.1.0-beta.2, the building reconstruction program of the 3DBAG project,
+developed by 3DGI and the 3D geoinformation group of TU Delft and published
+under the GNU GPL version 3. This beta release of roofer 1.1.0 is used rather
+than roofer 1.0.0 because it corrects faults of 1.0.0 that changed the result
+from one run to the next and left solids with geometry errors (see *Limits to
+know*). roofer is not part of the plugin. Its official release for your
+system is downloaded once, at the first run of the tool (17 to 26 MB), its
 SHA-256 is checked against the published one, and it is kept in the plugin's
-per-user folder (`roofer/v1.0.0`). It runs as a separate program. The plugin
-pins this one version: a newer roofer arrives with a new version of the
-plugin, after the tool has been checked against it.
+per-user folder (`roofer/v1.1.0-beta.2`). It runs as a separate program. The
+plugin pins this one version: a newer roofer arrives with a new version of
+the plugin, after the tool has been checked against it.
 
 **What it needs**
 
@@ -603,12 +606,16 @@ degrees. The run record states the units and their lengths.
 **Reading the result**
 
 - `modelled = 0`: no 3D model could be built; `roof_type` says why (no points,
-  no planes, too few points). These buildings stay in the layer, hatched in
-  red, and are counted in the message at the end of the run.
+  no planes, too few points, or reconstruction error when roofer found roof
+  planes but returned no solid). These buildings stay in the layer, hatched in
+  red, and are counted in the message at the end of the run. They have no
+  volume.
 - `review = 1`: check the model. `review_why` gives the reason: `NOT_MODELLED`,
   `SIMPLE_EXTRUSION` (the detailed model was replaced by a block), `HIGH_RMSE`
   (more than 1 m from the roof points), `FEW_POINTS` (more than half of the
-  outline has no points), `INVALID_SOLID`, `GLASS_ROOF`, `INCOMPLETE_MODEL`
+  outline has no points), `INVALID_SOLID` (given only by a roofer built with
+  its val3dity option: the official builds do not validate their solids),
+  `GLASS_ROOF`, `INCOMPLETE_MODEL`
   (the 3D model has no roof surface or no wall surface; it is delivered as
   roofer made it and counted with the modelled buildings), `NO_OUTLINE`
   (roofer returned no outline; the footprint given for the building is shown
@@ -624,16 +631,19 @@ degrees. The run record states the units and their lengths.
 - roofer's official builds exist for 64-bit Windows, Linux x86_64 and macOS on
   Apple silicon. On another system the tool says so; an expert can give the
   path of a roofer built there.
-- Two runs on the same data are not strictly identical. On a tile of 1,070
-  buildings, two ordinary runs differed on 116 buildings, in volume only
-  (median 0.25 m3). About one run in six gave a second result with the same
-  buildings modelled: the height differed on 374 buildings (median 0.01 m,
-  14 by more than 0.1 m, at most 0.70 m), the volume by more than 5 percent
-  on 16, the roof type on 20, the review flag on 11 and the number of parts
-  on 44. The cause is in roofer 1.0.0: the step that adds the ground points
-  around each building does not always run. It is corrected in roofer's
-  development version, which a later version of the plugin will pin once it
-  is released and checked.
+- Two runs on the same data give the same result. On test data of about
+  2,400 buildings (a tile of 1,070 buildings, a dense block of 1,299 attached
+  buildings and a file in feet), five runs of each gave identical models and
+  attributes, to the millimetre. With roofer 1.0.0 they did not: in some runs
+  the ground points around the buildings were left out, which changed the
+  height of 374 of the 1,070 buildings, and on the dense block they were left
+  out in every run. roofer 1.0.0 also left about 4 percent of the solids with
+  geometry errors, gave four buildings a height of about -47 m and four a
+  volume far from that of their solid; checks of the same kind found none of
+  these with 1.1.0-beta.2.
+- A building in which roofer finds roof planes but for which it returns no
+  solid is delivered without a model (`roof_type` reconstruction error). It
+  happened to 9 of these 2,400 buildings.
 - A result whose layers are loaded in QGIS cannot be replaced on Windows: the
   tool says so before it runs. Remove the layers or choose another folder.
 - The result replaces an earlier one as a whole or not at all. The metric
