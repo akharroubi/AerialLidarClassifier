@@ -1679,6 +1679,8 @@ def roofer_command(program, cloud, footprints, raw, lods, jobs, options) -> list
         flag = "lod" + lod.replace(".", "")
         cmd.append(f"--{flag}" if lod in lods else f"--no-{flag}")
     cmd += ["--id-attribute", "bid", "--polygon-source-layer", "footprints"]
+    if options.get("roof_fallback"):
+        cmd += ["--h-roof-attribute", str(options["roof_fallback"])]
     if options.get("srs"):
         cmd += ["--srs", str(options["srs"])]
     cmd += ["--complexity-factor", repr(float(options["complexity"]))]
@@ -2423,10 +2425,16 @@ class Buildings3DAlgorithm(QgsProcessingAlgorithm):
             wkt = cloud_crs.toWkt()
             # The footprints of a metric twin are scaled like it and carry no
             # CRS: the CRS of the file would state the wrong unit for them.
+            # Each footprint also gets the roof elevation of the LoD 1.1 block
+            # roofer builds when it finds no roof plane (tools/buildings3d.py,
+            # ROOF_FALLBACK_FIELD), read from the point cloud roofer reads.
             prepared = self._tool(python, "footprints", {
                 "items": items, "bounds": [bounds[0], bounds[1], bounds[3], bounds[4]],
                 "crs_wkt": wkt if units["metric"] else None, "epsg": None,
-                "xy_factor": units["fx"], "out": str(footprints)},
+                "xy_factor": units["fx"], "out": str(footprints),
+                "cloud": str(cloud_for_roofer),
+                "building_class": roofer_config.BUILDING_CLASS,
+                "ground_class": roofer_config.GROUND_CLASS},
                 raw, feedback, "The preparation of the footprints")
             feedback.pushInfo(f"Footprints given to roofer: {prepared['written']:,}.")
             if prepared.get("outside"):
@@ -2459,6 +2467,13 @@ class Buildings3DAlgorithm(QgsProcessingAlgorithm):
                 "srs": (roofer_srs(cloud_crs)
                         if origin == "CRS parameter" and units["metric"] else ""),
             }
+            if prepared.get("fallback_heights") is not None:
+                options["roof_fallback"] = roofer_config.ROOF_FALLBACK_FIELD
+                feedback.pushInfo(
+                    f"Roof elevation for a simple block (LoD 1.1), used where roofer finds "
+                    f"no roof plane: read for {int(prepared['fallback_heights']):,} of "
+                    f"{prepared['written']:,} footprints (the others have fewer than "
+                    "1 building point per m2).")
             results = raw / "out"
             results.mkdir(exist_ok=True)
             options["legacy"] = legacy_options(version)

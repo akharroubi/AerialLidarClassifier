@@ -19,8 +19,12 @@ point cloud (min x, min y, max x, max y), ``crs_wkt`` / ``epsg``,
 ``xy_factor`` (the length in metres of the horizontal unit of the point
 cloud, 1 when absent: the outlines are written multiplied by it, for the
 metric twin of a point cloud that is not in metres, and then without CRS),
-``out`` (the GeoPackage to write). It ends with a line ``RESULT
-{"written": n, "outside": n, "invalid": n, "split": n}``.
+``out`` (the GeoPackage to write), and optionally ``cloud`` (the point cloud
+roofer reads, in metres) with ``building_class`` and ``ground_class``: each
+outline then gets the roof elevation of a LoD 1.1 block in a third field
+(see ROOF_FALLBACK_FIELD). It ends with a line ``RESULT {"written": n,
+"outside": n, "invalid": n, "split": n}``, with ``"fallback_heights": n``
+(outlines that got a roof elevation) when ``cloud`` is given.
 
 ``finish``: roofer writes one CityJSON feature per building, as lines of
 text (CityJSONSeq). This step makes of them:
@@ -99,6 +103,19 @@ import numpy as np
 
 ID_FIELD = "bid"                    # the identifier roofer works with: one of this tool
 USER_ID_FIELD = "footprint_id"      # the identifier of the user, put back on the result
+ROOF_FALLBACK_FIELD = "fallback_h_roof"     # roof elevation of a LoD 1.1 block (see below)
+# roofer gives a building no model when it finds no roof plane in its points
+# (since roofer 1.1 always; roofer 1.0.0 built a LoD 1.1 block instead when
+# its time limit stopped the plane detection, which made the result depend on
+# the load of the computer). It builds a LoD 1.1 block for such a building
+# only from a roof elevation read in the footprints (--h-roof-attribute). The
+# footprints step computes it the way roofer computes h_roof_70p: the 70th
+# percentile of the highest point of each 0.5 m cell of the outline (building
+# and ground points). An outline with fewer building points than roofer's
+# minimum density gets none: roofer leaves it without model.
+FALLBACK_CELL_M = 0.5
+FALLBACK_PERCENTILE = 0.7
+FALLBACK_MIN_DENSITY = 1.0          # building points per square metre
 RMSE_REVIEW_M = 1.0        # a model further than this from its points is flagged
 NODATA_REVIEW = 0.5        # so is a building half of whose outline has no points
 
@@ -284,8 +301,12 @@ def merge_cityjsonseq(files, names=None):
                     if extent is not None and not any(extent):
                         del city_object["geographicalExtent"]     # zeros of a building without model
                     delivered = renamed.get(identifier, identifier)
+                    attributes = city_object.get("attributes")
+                    if isinstance(attributes, dict):
+                        # roofer copies the fields of the footprints: the roof
+                        # elevation of the footprints step is not delivered.
+                        attributes.pop(ROOF_FALLBACK_FIELD, None)
                     if names:
-                        attributes = city_object.get("attributes")
                         if isinstance(attributes, dict) and identifier in names:
                             attributes.pop(USER_ID_FIELD, None)
                             if ID_FIELD in attributes:
@@ -887,6 +908,72 @@ def write_geopackage(path, buildings, surfaces, crs):
               promote_to_multi=False)
 
 
+def roof_fallback_heights(cloud, outlines, building_class, ground_class,
+                          cell=FALLBACK_CELL_M, chunk=5_000_000):
+    """For each outline (shapely polygons in the coordinates of the point
+    cloud ``cloud``, in metres): the roof elevation of the LoD 1.1 block
+    roofer builds when it finds no roof plane (see ROOF_FALLBACK_FIELD), or
+    None when the outline holds fewer than FALLBACK_MIN_DENSITY building
+    points per square metre. Only the building and ground points inside the
+    extent of the outlines are kept, as one highest elevation per cell."""
+    import laspy
+    import shapely
+
+    outlines = np.asarray(outlines, dtype=object)
+    heights = [None] * len(outlines)
+    if not len(outlines):
+        return heights
+    x0, y0, x1, y1 = (float(value) for value in shapely.total_bounds(outlines))
+    columns = int(math.floor((x1 - x0) / cell)) + 1
+    keys, tops, counts = [], [], []
+
+    def reduce(key, top, count):
+        order = np.argsort(key, kind="stable")
+        key, top, count = key[order], top[order], count[order]
+        first = np.flatnonzero(np.r_[True, key[1:] != key[:-1]])
+        return key[first], np.maximum.reduceat(top, first), np.add.reduceat(count, first)
+
+    with laspy.open(str(cloud)) as reader:
+        for points in reader.chunk_iterator(chunk):
+            kind = np.asarray(points.classification)
+            building = kind == int(building_class)
+            wanted = building | (kind == int(ground_class))
+            if not wanted.any():
+                continue
+            x = np.asarray(points.x)[wanted]
+            y = np.asarray(points.y)[wanted]
+            inside = (x >= x0) & (x <= x1) & (y >= y0) & (y <= y1)
+            if not inside.any():
+                continue
+            column = np.floor((x[inside] - x0) / cell).astype(np.int64)
+            row = np.floor((y[inside] - y0) / cell).astype(np.int64)
+            key, top, count = reduce(row * columns + column,
+                                     np.asarray(points.z)[wanted][inside].astype(np.float64),
+                                     building[wanted][inside].astype(np.int64))
+            keys.append(key)
+            tops.append(top)
+            counts.append(count)
+    if not keys:
+        return heights
+    key, top, count = reduce(np.concatenate(keys), np.concatenate(tops),
+                             np.concatenate(counts))
+    centres = shapely.points(x0 + (key % columns + 0.5) * cell,
+                             y0 + (key // columns + 0.5) * cell)
+    cell_index, outline_index = shapely.STRtree(outlines).query(centres, predicate="within")
+    order = np.argsort(outline_index, kind="stable")
+    cell_index, outline_index = cell_index[order], outline_index[order]
+    starts = np.flatnonzero(np.r_[True, outline_index[1:] != outline_index[:-1]])
+    for start, end in zip(starts, np.r_[starts[1:], len(outline_index)]):
+        position = int(outline_index[start])
+        cells = cell_index[start:end]
+        area = float(shapely.area(outlines[position]))
+        if area <= 0 or count[cells].sum() < FALLBACK_MIN_DENSITY * area:
+            continue
+        values = np.sort(top[cells])
+        heights[position] = float(values[int(len(values) * FALLBACK_PERCENTILE)])
+    return heights
+
+
 def prepare_footprints(job):
     """Write the footprint layer roofer reads; returns the counts."""
     import shapely
@@ -935,13 +1022,28 @@ def prepare_footprints(job):
     if factor != 1.0:
         # For the metric twin of a point cloud that is not in metres.
         outlines = shapely.transform(outlines, lambda coordinates: coordinates * factor)
+    names = [ID_FIELD, USER_ID_FIELD]
+    values = [np.array(internal, dtype=object), np.array(identifiers, dtype=object)]
+    masks = [np.zeros(len(internal), dtype=bool), np.zeros(len(internal), dtype=bool)]
+    fallback = None
+    if job.get("cloud"):
+        say("Reading the roof elevation of each footprint from the point cloud...")
+        heights = roof_fallback_heights(job["cloud"], outlines, job["building_class"],
+                                        job["ground_class"])
+        fallback = sum(value is not None for value in heights)
+        names.append(ROOF_FALLBACK_FIELD)
+        values.append(np.array([np.nan if value is None else value for value in heights],
+                               dtype=np.float64))
+        masks.append(np.array([value is None for value in heights], dtype=bool))
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")     # a layer without CRS is meant (metric twin)
-        write(str(target), shapely.to_wkb(outlines, output_dimension=2),
-              [np.array(internal, dtype=object), np.array(identifiers, dtype=object)],
-              [ID_FIELD, USER_ID_FIELD], layer="footprints", driver="GPKG",
-              geometry_type="Polygon", crs=crs, promote_to_multi=False)
-    return {"written": len(polygons), "outside": outside, "invalid": invalid, "split": split}
+        write(str(target), shapely.to_wkb(outlines, output_dimension=2), values, names,
+              field_mask=masks, layer="footprints", driver="GPKG", geometry_type="Polygon",
+              crs=crs, promote_to_multi=False)
+    result = {"written": len(polygons), "outside": outside, "invalid": invalid, "split": split}
+    if fallback is not None:
+        result["fallback_heights"] = fallback
+    return result
 
 
 def _part(path):

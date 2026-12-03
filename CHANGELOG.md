@@ -22,7 +22,9 @@ and the project follows [Semantic Versioning](https://semver.org/).
   1.0.0 changed results between runs (the ground around the buildings was
   sometimes left out) and left about 4 percent of the solids with errors.
   The plane detection values reach roofer through a configuration file, as
-  roofer 1.1 expects.
+  roofer 1.1 expects. A building in which roofer finds no roof plane gets a
+  simple block (LoD 1.1, flagged for review) from a roof elevation the tool
+  reads from the point cloud, so it is modelled in every run.
 
 - **Building footprints: several tiles in one run.** Add the other tiles of a
   survey (loaded layers or files, new parameter `TILES`) and get one delivery
