@@ -644,6 +644,12 @@ degrees. The run record states the units and their lengths.
 - A building in which roofer finds roof planes but for which it returns no
   solid is delivered without a model (`roof_type` reconstruction error). It
   happened to 9 of these 2,400 buildings.
+- A building in whose points roofer finds no roof plane gets a simple block
+  (LoD 1.1, flagged `SIMPLE_EXTRUSION`). Its roof is the 70th percentile of
+  the highest point of each 0.5 m cell of the outline, which the tool reads
+  from the point cloud before roofer runs (about a tenth of the run time). An
+  outline with fewer than 1 building point per square metre stays without a
+  model.
 - A result whose layers are loaded in QGIS cannot be replaced on Windows: the
   tool says so before it runs. Remove the layers or choose another folder.
 - The result replaces an earlier one as a whole or not at all. The metric

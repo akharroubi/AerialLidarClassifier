@@ -38,6 +38,11 @@ ASSETS = {
 GROUND_CLASS = 2
 BUILDING_CLASS = 6
 
+# Field of the footprints that gives roofer the roof elevation of a LoD 1.1
+# block for a building in which it finds no roof plane (--h-roof-attribute);
+# the same name as ROOF_FALLBACK_FIELD in tools/buildings3d.py.
+ROOF_FALLBACK_FIELD = "fallback_h_roof"
+
 # Packages of the step that turns roofer's output into the delivery
 # (tools/buildings3d_finish.py), on top of the base set of the tools
 # environment: (import name, requirement).

@@ -2062,6 +2062,55 @@ class ToolChecks(unittest.TestCase):
         self.assertEqual((record["modelled"], record["not_modelled"]), (1, 2))
         self.assertEqual(record["roof_types"].get("reconstruction error"), 1, record["roof_types"])
 
+    def test_55d_footprints_carry_the_roof_elevation_of_a_block(self):
+        """The footprints step gives each outline the roof elevation of the
+        LoD 1.1 block roofer builds when it finds no roof plane: about 6 m on
+        the roof of the scene, none on bare ground (no building point). The
+        field does not reach the delivery."""
+        proc = module("utils.proc")
+        buildings3d = module("tools.buildings3d")
+        roofer_config = module("core.roofer_config")
+        self.assertEqual(buildings3d.ROOF_FALLBACK_FIELD, roofer_config.ROOF_FALLBACK_FIELD)
+        x0, y0, _x1, _y1 = self.roof
+        boxes = [box_wkt(*self.roof), box_wkt(x0, y0 - 14, x0 + 8, y0 - 6)]
+        folder = self.out / "footprints_fallback"
+        folder.mkdir()
+        target = folder / "footprints.gpkg"
+        job = folder / "job.json"
+        job.write_text(json.dumps({
+            "items": [{"wkb": QgsGeometry.fromWkt(wkt).asWkb().data().hex(), "id": name}
+                      for wkt, name in zip(boxes, ("roof", "ground"))],
+            "bounds": [X0 - 100, Y0 - 100, X0 + 100, Y0 + 100], "crs_wkt": None,
+            "epsg": None, "xy_factor": 1.0, "out": str(target), "cloud": str(SOURCE),
+            "building_class": roofer_config.BUILDING_CLASS,
+            "ground_class": roofer_config.GROUND_CLASS}), encoding="utf-8")
+        done = proc.run([tools_env.tools_python(), str(ROOT / "tools" / "buildings3d.py"),
+                         "footprints", str(job)], timeout=600,
+                        env=module("utils.tool_process").tool_environment())
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn('"fallback_heights": 1', done.stdout)
+        layer = QgsVectorLayer(f"{target}|layername=footprints", "footprints", "ogr")
+        self.assertTrue(layer.isValid())
+        found = {feature["footprint_id"]: feature[roofer_config.ROOF_FALLBACK_FIELD]
+                 for feature in layer.getFeatures()}
+        del layer
+        self.assertAlmostEqual(float(found["roof"]), 6.0, delta=0.3)
+        self.assertTrue(found["ground"] is None or str(found["ground"]) == "NULL", found)
+        # roofer copies the fields of the footprints into its output: the
+        # finish step leaves this one out of the delivery.
+        feature = stand_in_feature("f0000001")
+        feature["CityObjects"]["f0000001"]["attributes"][roofer_config.ROOF_FALLBACK_FIELD] = 6.0
+        program = stand_in_roofer(self.out / "stand_in_fallback_field", [feature])
+        result, feedback = run("aeriallidar:buildings3d", {
+            "INPUT": str(SOURCE), "FOOTPRINTS": identified_layer(boxes[:1], ["roof"]),
+            "ID_FIELD": "bid", "OUTPUT": str(self.out / "buildings3d_fallback_field"),
+            "ROOFER": str(program), "LOAD_AS_LAYER": False})
+        self.assertTrue(any("read for 1 of 1 footprints" in line for line in feedback.infos),
+                        feedback.infos[-8:])
+        city = json.loads(Path(result["CITYJSON"]).read_text(encoding="utf-8"))
+        self.assertNotIn(roofer_config.ROOF_FALLBACK_FIELD,
+                         city["CityObjects"]["roof"]["attributes"])
+
     def test_56_kept_raw_output_survives_a_run_that_does_not_end(self):
         """With 'Keep the raw output of roofer', a rerun that is cancelled or
         fails leaves the raw output of the earlier run, and its result, as
