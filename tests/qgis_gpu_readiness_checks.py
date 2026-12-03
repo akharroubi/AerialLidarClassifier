@@ -248,6 +248,62 @@ class GpuReadiness(unittest.TestCase):
         finally:
             dock.deleteLater()
 
+    def test_repair_retries_a_recorded_spconv_failure_installed_or_not(self):
+        """Repair dependencies on a real marker file, for the two markers a
+        failed spconv leaves: the distribution is missing, or it is
+        installed but cannot be imported. Both get the in-place retry."""
+        import json
+        import tempfile
+        plugin_module = module("plugin")
+        worker_module = module("workers.deps_install_worker")
+        base = dict(self.CU128_MARKER_131, plugin_version="1.3.5", spconv_build="cu126",
+                    spconv_fallback=True)
+        cases = {
+            "missing distribution": dict(base, spconv_version=None,
+                                         spconv_error="No solution found"),
+            "installed but broken": dict(
+                base, packages=base["packages"] + ["spconv-cu126"], spconv_version="2.3.8",
+                spconv_error="the package was installed but failed to import (see the Setup log)"),
+        }
+        for name, marker in cases.items():
+            with self.subTest(marker=name), tempfile.TemporaryDirectory() as folder:
+                with open(os.path.join(folder, venv._INSTALL_MARKER_FILENAME), "w",
+                          encoding="utf-8") as f:
+                    json.dump(marker, f)
+                shown, results = [], []
+                host = types.SimpleNamespace(
+                    _show_deps_dock=lambda: None,
+                    _deps_dock=types.SimpleNamespace(show_completion_ui=shown.append))
+                imported = types.SimpleNamespace(returncode=0, stdout="2.3.8", stderr="")
+                with patch.object(venv, "VENV_DIR", folder),                      patch.object(venv, "_install_spconv", return_value=(True, "")) as install,                      patch.object(venv.proc, "run", return_value=imported),                      patch.object(venv, "_get_installed_versions",
+                                  return_value={"spconv-cu126": "2.3.8"}),                      patch.object(venv, "create_venv_and_install") as rebuild,                      patch.object(uv, "uv_exists", return_value=True),                      patch.object(uv, "get_uv_path", return_value="uv"):
+                    # The menu action Repair dependencies: it offers the retry.
+                    plugin_module.AerialLidarClassifierPlugin._repair_dependencies(host)
+                    self.assertEqual(len(shown), 1, "Repair dependencies offered nothing")
+                    self.assertIn("spconv-cu126", shown[0])
+                    self.assertIn("try again", shown[0])
+                    self.assertEqual(venv.spconv_retry_pending(), ["spconv-cu126"])
+                    self.assertEqual(venv.missing_venv_packages(), [])
+                    # The button of the dock: spconv alone, nothing rebuilt.
+                    worker = worker_module.DepsInstallWorker(cuda_enabled=True)
+                    worker.completed.connect(lambda ok, message: results.append((ok, message)))
+                    with patch.object(worker, "_download_weights",
+                                      side_effect=lambda message: message):
+                        worker.run()
+                    rebuild.assert_not_called()
+                    self.assertEqual(install.call_count, 1)
+                    self.assertEqual(install.call_args.args[3], "cu126")
+                    self.assertEqual(results, [(True, "Virtual environment ready")])
+                    after = venv._read_install_marker()
+                    self.assertIsNone(after["spconv_error"])
+                    self.assertEqual(after["packages"].count("spconv-cu126"), 1)
+                    self.assertEqual(after["spconv_version"], "2.3.8")
+                    self.assertEqual(after["install_schema_version"], venv._INSTALL_SCHEMA_VERSION)
+                    self.assertFalse(venv.venv_completion_pending())
+                    # Repaired: the action has nothing more to offer.
+                    plugin_module.AerialLidarClassifierPlugin._repair_dependencies(host)
+                    self.assertEqual(len(shown), 1)
+
     def test_allocator_setting_round_trips_through_the_dock_and_the_backend(self):
         panel_module = module("gui.main_panel")
         allocator = module("core.cuda_allocator")

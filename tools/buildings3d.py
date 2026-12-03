@@ -4,15 +4,23 @@
     python buildings3d.py finish JOB.json         after roofer
 
 ``footprints`` writes the outlines roofer will read: one GeoPackage with a
-single layer of plain polygons and one text field, ``bid``, the identifier
-of each building. The QGIS side sends the polygons already in the
-coordinates of the point cloud. A multi-part outline becomes one building
-per part; an outline that cannot be repaired, or that lies outside the
-point cloud, is left out and counted. Its job file: ``items`` (list of
-{"wkb": hex, "id": text}), ``bounds`` of the point cloud (min x, min y,
-max x, max y), ``crs_wkt`` / ``epsg``, ``out`` (the GeoPackage to write).
-It ends with a line ``RESULT {"written": n, "outside": n, "invalid": n,
-"split": n}``.
+single layer of plain polygons and two text fields. ``bid`` is the
+identifier roofer works with: a number of this tool (f0000001, f0000002...),
+never the user's text. roofer names the parts of a building after it
+(f0000001-0), and a user's identifier such as "block-0" would otherwise be
+taken for the part of the building "block". ``footprint_id`` is the
+identifier of the user (or the one made from the feature number); the
+``finish`` step puts it back on every object it delivers. The QGIS side
+sends the polygons already in the coordinates of the point cloud. A
+multi-part outline becomes one building per part; an outline that cannot be
+repaired, or that lies outside the point cloud, is left out and counted. Its
+job file: ``items`` (list of {"wkb": hex, "id": text}), ``bounds`` of the
+point cloud (min x, min y, max x, max y), ``crs_wkt`` / ``epsg``,
+``xy_factor`` (the length in metres of the horizontal unit of the point
+cloud, 1 when absent: the outlines are written multiplied by it, for the
+metric twin of a point cloud that is not in metres, and then without CRS),
+``out`` (the GeoPackage to write). It ends with a line ``RESULT
+{"written": n, "outside": n, "invalid": n, "split": n}``.
 
 ``finish``: roofer writes one CityJSON feature per building, as lines of
 text (CityJSONSeq). This step makes of them:
@@ -25,6 +33,17 @@ text (CityJSONSeq). This step makes of them:
                                per roof, wall and ground surface, with the
                                slope and aspect of the roof planes;
   <name>_buildings_run.json    what was run and what came out.
+
+Before anything takes its final name the result is checked. What proves a
+fault of the programs stops the step with the reason, and nothing is
+delivered: an identifier written twice by roofer, a building whose part is
+not a part of its own, a GeoPackage that does not hold, building by
+building, what the CityJSON file holds, counts that differ. What is only an
+odd building never does: a model without a roof surface or without a wall
+surface is delivered as roofer made it with the flag INCOMPLETE_MODEL, and
+a building roofer returned without an outline stays in the layer
+``buildings`` with the footprint it was given and the flag NO_OUTLINE. Both
+are counted in the result and in the run record.
 
 Each file is written under a temporary name and takes its final name only
 when complete, so a failure never leaves a half-written file that looks
@@ -46,6 +65,17 @@ The job file (JSON):
     final_names  their names there, by kind (default: from ``name``)
     name       base name of the outputs
     id_field   attribute of the footprints used as building identifier
+    footprints the GeoPackage the ``footprints`` step wrote: its two fields
+               give back to every building the identifier of the user
+               (when absent, the identifiers of roofer are delivered as
+               they are)
+    units      the units of the point cloud: ``fx`` and ``fz``, the lengths
+               in metres of its horizontal unit and of the unit of its
+               heights, with their names. roofer worked in metres (on a
+               metric twin when they are not 1); the result is brought back
+               to the units of the file: see ``to_file_units``
+    reference_system  the CityJSON reference system of the point cloud, set
+               when roofer wrote none (it ran on a twin without CRS)
     crs_wkt    CRS of the point cloud (WKT), or null
     epsg       its EPSG code, or null
     source     name of the point cloud (for the metadata)
@@ -62,10 +92,13 @@ import math
 import os
 import sys
 import time
+import warnings
 from pathlib import Path
 
 import numpy as np
 
+ID_FIELD = "bid"                    # the identifier roofer works with: one of this tool
+USER_ID_FIELD = "footprint_id"      # the identifier of the user, put back on the result
 RMSE_REVIEW_M = 1.0        # a model further than this from its points is flagged
 NODATA_REVIEW = 0.5        # so is a building half of whose outline has no points
 
@@ -76,7 +109,12 @@ REASONS = {
     "FEW_POINTS": "More than half of the outline has no points: the roof is partly guessed.",
     "INVALID_SOLID": "The solid has geometry errors (val3dity codes in the CityJSON).",
     "GLASS_ROOF": "A glass roof was detected: laser returns on glass are unreliable.",
+    "INCOMPLETE_MODEL": "The 3D model has no roof surface or no wall surface: it is "
+                        "delivered as roofer made it.",
+    "NO_OUTLINE": "roofer returned no outline for this building: the footprint it was "
+                  "given is shown instead.",
 }
+LISTED_IDENTIFIERS = 20     # identifiers of odd buildings named in the result
 
 
 def say(text):
@@ -90,15 +128,110 @@ def _shift(indices, offset):
     return indices + offset if indices is not None else None
 
 
-def merge_cityjsonseq(files):
+def internal_identifier(position):
+    """The identifier roofer is given for the footprint number ``position``
+    (from 1): letters and digits only, so that the names roofer makes from
+    it for the parts (f0000001-0) can never be another footprint's."""
+    return f"f{int(position):07d}"
+
+
+def footprint_names(path):
+    """{identifier given to roofer: identifier of the user}, read from the
+    GeoPackage of the ``footprints`` step; None when the file does not
+    carry both (it was not written by that step)."""
+    from pyogrio.raw import read
+
+    meta, _fids, _geometry, columns = read(
+        str(path), layer="footprints", columns=[ID_FIELD, USER_ID_FIELD], read_geometry=False)
+    fields = [str(name) for name in meta["fields"]]
+    if ID_FIELD not in fields or USER_ID_FIELD not in fields:
+        return None
+    internal = columns[fields.index(ID_FIELD)]
+    users = columns[fields.index(USER_ID_FIELD)]
+    names = {str(key): str(value) for key, value in zip(internal, users)}
+    if len(names) != len(internal) or len(set(names.values())) != len(names):
+        raise RuntimeError(
+            "The footprints prepared for roofer carry the same identifier twice; nothing was "
+            "delivered. Run the tool again.")
+    return names
+
+
+def footprint_outlines(path):
+    """{identifier of the user: polygon (shapely)} of the footprints roofer
+    was given, in the coordinates it was given them (metric): for a
+    building roofer returned without an outline."""
+    import shapely
+    from pyogrio.raw import read
+
+    meta, _fids, geometry, columns = read(str(path), layer="footprints",
+                                          columns=[USER_ID_FIELD])
+    fields = [str(name) for name in meta["fields"]]
+    users = columns[fields.index(USER_ID_FIELD)]
+    return {str(user): polygon
+            for user, polygon in zip(users, shapely.from_wkb(geometry))
+            if polygon is not None and polygon.geom_type == "Polygon" and not polygon.is_empty}
+
+
+def _repeated(identifier, first, second, names):
+    """The refusal of an identifier roofer wrote for two objects."""
+    text = (f"roofer wrote the identifier '{identifier}' for two objects (a {first} and a "
+            f"{second}). One would replace the other in the result, so nothing was delivered. ")
+    if names is None:
+        return text + (
+            "roofer names the parts of a building after its identifier (name-0, name-1...): "
+            "give every footprint an identifier of its own that is not the identifier of "
+            "another footprint followed by such a number, then run the tool again.")
+    return text + (
+        "The identifiers of your footprints are not the cause: roofer is given numbers of "
+        "this tool. Run the tool again; if the message repeats, report it with the version "
+        "of roofer shown in the log.")
+
+
+def _delivered_identifiers(objects, names, reserved, taken):
+    """{identifier of roofer: identifier delivered} for the objects of one
+    feature. A building takes back the identifier of the user; its parts
+    are named after it as roofer does (name-0, name-1...). A part whose
+    name is already the identifier of a building (the user's "block-0" next
+    to the part 0 of "block") gets the ending _part."""
+    renamed = {}
+    for identifier, city_object in objects.items():
+        if city_object.get("type") == "Building" and identifier in names:
+            renamed[identifier] = names[identifier]
+    for identifier, city_object in objects.items():
+        if identifier in renamed:
+            continue
+        wanted = identifier
+        for parent in city_object.get("parents") or []:
+            if parent in names and identifier.startswith(parent):
+                wanted = names[parent] + identifier[len(parent):]
+                break
+        if wanted != identifier and (wanted in reserved or wanted in taken):
+            wanted += "_part"
+            while wanted in reserved or wanted in taken:
+                wanted += "_"
+        renamed[identifier] = wanted
+        taken.add(wanted)
+    return renamed
+
+
+def merge_cityjsonseq(files, names=None):
     """One CityJSON object from roofer's CityJSONSeq files.
 
     Every feature has its own vertex list (integers, to read with the
     ``transform`` of the first line of its file). They are appended to one
     list and the indices of the geometries shifted accordingly; a file with
-    another transform is brought into the first one."""
+    another transform is brought into the first one.
+
+    ``names`` ({identifier given to roofer: identifier of the user}, see
+    footprint_names) gives every building back the identifier of the user,
+    in its key, in its ``bid`` attribute and in the references between a
+    building and its parts. An identifier roofer wrote twice is refused:
+    the second object would silently replace the first."""
     city = None
     vertices = []
+    names = names if names else None
+    reserved = set(names.values()) if names else set()
+    taken, kinds, delivered_names = set(), {}, {}
     for path in files:
         with open(path, encoding="utf-8") as stream:
             header = None
@@ -133,16 +266,44 @@ def merge_cityjsonseq(files):
                     real = np.asarray(local, dtype=np.float64).reshape(-1, 3) * s0 + t0
                     local = np.rint((real - t1) / s1).astype(np.int64).tolist()
                 vertices.extend(local)
-                for identifier, city_object in item.get("CityObjects", {}).items():
+                objects = item.get("CityObjects", {})
+                for identifier, city_object in objects.items():
+                    if identifier in kinds:
+                        raise RuntimeError(_repeated(
+                            identifier, kinds[identifier], city_object.get("type"), names))
+                    kinds[identifier] = city_object.get("type")
+                renamed = {}
+                if names:
+                    renamed = _delivered_identifiers(objects, names, reserved, taken)
+                    delivered_names.update(renamed)
+                for identifier, city_object in objects.items():
                     for geometry in city_object.get("geometry") or []:
                         if "boundaries" in geometry:
                             geometry["boundaries"] = _shift(geometry["boundaries"], offset)
                     extent = city_object.get("geographicalExtent")
                     if extent is not None and not any(extent):
                         del city_object["geographicalExtent"]     # zeros of a building without model
-                    city["CityObjects"][identifier] = city_object
+                    delivered = renamed.get(identifier, identifier)
+                    if names:
+                        attributes = city_object.get("attributes")
+                        if isinstance(attributes, dict) and identifier in names:
+                            attributes.pop(USER_ID_FIELD, None)
+                            if ID_FIELD in attributes:
+                                attributes[ID_FIELD] = delivered
+                    if delivered in city["CityObjects"]:
+                        raise RuntimeError(_repeated(
+                            delivered, city["CityObjects"][delivered].get("type"),
+                            city_object.get("type"), names))
+                    city["CityObjects"][delivered] = city_object
     if city is None:
         raise RuntimeError("roofer wrote no CityJSON feature.")
+    # The references between buildings and parts, once every name is known
+    # (a building may name an object that another feature holds).
+    for city_object in city["CityObjects"].values() if delivered_names else ():
+        for key in ("children", "parents"):
+            if city_object.get(key):
+                city_object[key] = [delivered_names.get(name, name)
+                                    for name in city_object[key]]
     city["vertices"] = vertices
     if vertices:
         table = np.asarray(vertices, dtype=np.float64)
@@ -154,6 +315,204 @@ def merge_cityjsonseq(files):
     else:
         city["metadata"].pop("geographicalExtent", None)
     return city
+
+
+def _listed(problems, limit=3):
+    """The first problems of a list as one sentence part."""
+    text = "; ".join(problems[:limit])
+    if len(problems) > limit:
+        text += f"; and {len(problems) - limit} more"
+    return text
+
+
+def check_structure(city):
+    """Refuse a CityJSON object in which a building and its parts do not
+    name each other: every child of a building must be a BuildingPart
+    whose only parent is that building, and every part must have one."""
+    objects = city["CityObjects"]
+    problems = []
+    for identifier, city_object in objects.items():
+        kind = city_object.get("type")
+        if kind == "Building":
+            children = city_object.get("children") or []
+            if len(set(children)) != len(children):
+                problems.append(f"building '{identifier}' names the same part twice")
+            for child in children:
+                part = objects.get(child)
+                if part is None:
+                    problems.append(f"building '{identifier}' names the part '{child}', which "
+                                    "roofer did not write")
+                elif part.get("type") != "BuildingPart":
+                    problems.append(f"building '{identifier}' names '{child}' as its part, and "
+                                    f"that object is a {part.get('type')}")
+                elif (part.get("parents") or []) != [identifier]:
+                    problems.append(f"the part '{child}' named by building '{identifier}' "
+                                    "belongs to another building")
+        elif kind == "BuildingPart":
+            parents = city_object.get("parents") or []
+            parent = objects.get(parents[0]) if len(parents) == 1 else None
+            if (parent is None or parent.get("type") != "Building"
+                    or identifier not in (parent.get("children") or [])):
+                problems.append(f"the part '{identifier}' has no building of its own")
+    if problems:
+        raise RuntimeError(
+            f"The output of roofer is not consistent: {_listed(problems)}. Nothing was "
+            "delivered. Run the tool again; if the message repeats, report it with the "
+            "version of roofer shown in the log.")
+
+
+def _counted(geometry):
+    """Number of surfaces of each semantic type in one geometry (the
+    surfaces that have at least one ring of three vertices)."""
+    counts = {}
+    kinds = (geometry.get("semantics") or {}).get("surfaces") or []
+    for index, surface in _surfaces(geometry):
+        if not any(len(ring) >= 3 for ring in surface):
+            continue
+        semantic = kinds[index] if index is not None and index < len(kinds) else {}
+        kind = semantic.get("type", "")
+        counts[kind] = counts.get(kind, 0) + 1
+    return counts
+
+
+def has_outline(city_object):
+    """True when the building has a 2D outline (a geometry of level of
+    detail 0 with at least one ring of three vertices)."""
+    outline = next((g for g in (city_object.get("geometry") or [])
+                    if str(g.get("lod")).startswith("0")), None)
+    if outline is None:
+        return False
+    return any(len(ring) >= 3 for surface in outline.get("boundaries") or []
+               for ring in surface)
+
+
+def is_incomplete(parts, counts):
+    """True for a 3D model without a roof surface or without a wall surface."""
+    return bool(parts) and not (counts.get("RoofSurface") and counts.get("WallSurface"))
+
+
+def city_counts(city):
+    """{building: (parts with a model, {surface type: number})}, counted
+    from the CityJSON object alone (its highest level of detail)."""
+    objects = city["CityObjects"]
+    found = {}
+    for identifier, city_object in objects.items():
+        if city_object.get("type") != "Building":
+            continue
+        parts, counts = 0, {}
+        for child in city_object.get("children") or []:
+            part = objects.get(child) or {}
+            if part.get("type") != "BuildingPart":
+                continue
+            solids = [g for g in (part.get("geometry") or [])
+                      if g.get("type") in ("Solid", "MultiSurface", "CompositeSurface")]
+            if not solids:
+                continue
+            parts += 1
+            for kind, number in _counted(max(solids, key=_lod_rank)).items():
+                counts[kind] = counts.get(kind, 0) + number
+        found[identifier] = (parts, counts)
+    return found
+
+
+def geopackage_counts(path):
+    """What the GeoPackage at ``path`` holds, read back from the file:
+    {building: (modelled, parts, review codes)} of the layer ``buildings``,
+    and {building: {surface type: number}} and {part: building} of
+    ``surfaces_3d``."""
+    from pyogrio.raw import read
+
+    def columns(layer, wanted):
+        meta, _fids, _geometry, data = read(str(path), layer=layer, columns=wanted,
+                                            read_geometry=False)
+        fields = [str(name) for name in meta["fields"]]
+        return [data[fields.index(name)] for name in wanted]
+
+    buildings = {}
+    for identifier, modelled, parts, why in zip(
+            *columns("buildings", ["id", "modelled", "parts", "review_why"])):
+        entry = (int(modelled), int(parts),
+                 tuple(code for code in str(why or "").split(";") if code))
+        if buildings.setdefault(str(identifier), entry) != entry:
+            raise RuntimeError(
+                f"The GeoPackage holds building '{identifier}' twice with different values; "
+                "nothing was delivered. Run the tool again.")
+    surfaces, owners = {}, {}
+    for building, part, kind in zip(*columns("surfaces_3d", ["building", "part", "type"])):
+        counts = surfaces.setdefault(str(building), {})
+        counts[str(kind)] = counts.get(str(kind), 0) + 1
+        if owners.setdefault(str(part), str(building)) != str(building):
+            raise RuntimeError(
+                f"The GeoPackage gives the part '{part}' to two buildings; nothing was "
+                "delivered. Run the tool again.")
+    return buildings, surfaces, owners
+
+
+def check_delivery(city, geopackage, result):
+    """Refuse a result whose files contradict each other: the GeoPackage,
+    read back from the file, must hold for every building what the CityJSON
+    object holds (its parts, its surfaces by type, the flag of a model
+    without roof or wall and of a missing outline), and the counts of the
+    run must be those of the files. A contradiction is a fault of this
+    program or of roofer's output, never of the user's data: an odd building
+    alone (an incomplete model, no outline) is delivered with its flag."""
+    expected = city_counts(city)
+    buildings, surfaces, owners = geopackage_counts(geopackage)
+    objects = city["CityObjects"]
+    problems = []
+    for identifier in expected:
+        if identifier not in buildings:
+            problems.append(f"building '{identifier}' is not in the layer 'buildings'")
+    for identifier in buildings:
+        if identifier not in expected:
+            problems.append(f"the layer 'buildings' holds '{identifier}', which is not a "
+                            "building of the CityJSON file")
+    incomplete = without_outline = 0
+    for identifier, (parts, counts) in expected.items():
+        odd_model = is_incomplete(parts, counts)
+        no_outline = not has_outline(objects[identifier])
+        incomplete += odd_model
+        without_outline += no_outline
+        if identifier not in buildings:
+            continue
+        modelled, written_parts, codes = buildings[identifier]
+        if modelled != int(parts > 0) or written_parts != parts:
+            problems.append(f"building '{identifier}' has {parts} part(s) with a model in the "
+                            f"CityJSON file and {written_parts} in the GeoPackage")
+        if surfaces.get(identifier, {}) != counts:
+            problems.append(
+                f"building '{identifier}' has {sum(counts.values())} surface(s) in the "
+                f"CityJSON file and {sum(surfaces.get(identifier, {}).values())} in the "
+                "GeoPackage")
+        if ("INCOMPLETE_MODEL" in codes) != odd_model or ("NO_OUTLINE" in codes) != no_outline:
+            problems.append(f"building '{identifier}' does not carry in the GeoPackage the "
+                            "flags its model has in the CityJSON file")
+    for identifier in surfaces:
+        if identifier not in expected:
+            problems.append(f"the layer 'surfaces_3d' holds surfaces of '{identifier}', which "
+                            "is not a building of the CityJSON file")
+    for part, building in owners.items():
+        if part not in (objects.get(building, {}).get("children") or []):
+            problems.append(f"the layer 'surfaces_3d' gives the part '{part}' to building "
+                            f"'{building}', which does not have it")
+    modelled = sum(1 for parts, _counts in expected.values() if parts)
+    totals = {kind: sum(counts.get(kind, 0) for _parts, counts in expected.values())
+              for kind in ("RoofSurface", "WallSurface")}
+    if (result["buildings"] != len(expected) or result["modelled"] != modelled
+            or result["roof_surfaces"] != totals["RoofSurface"]
+            or result["wall_surfaces"] != totals["WallSurface"]
+            or result["incomplete_models"] != incomplete
+            or result["without_outline"] != without_outline):
+        problems.append(
+            f"the counts of the run ({result['buildings']} buildings, {result['modelled']} "
+            f"with a model, {result['incomplete_models']} incomplete, "
+            f"{result['without_outline']} without outline) are not those of the CityJSON "
+            f"file ({len(expected)}, {modelled}, {incomplete}, {without_outline})")
+    if problems:
+        raise RuntimeError(
+            f"The CityJSON file and the GeoPackage do not agree: {_listed(problems)}. Nothing "
+            "was delivered. Run the tool again; if the message repeats, report it with the "
+            "version of roofer shown in the log.")
 
 
 def newell_normal(ring):
@@ -217,7 +576,7 @@ def _lod_rank(geometry):
         return 0.0
 
 
-def review_of(modelled, mode, rmse, nodata, attributes):
+def review_of(modelled, mode, rmse, nodata, attributes, incomplete=False, no_outline=False):
     """(1 or 0, reason codes, what to check) for one building."""
     codes = []
     if not modelled:
@@ -234,28 +593,117 @@ def review_of(modelled, mode, rmse, nodata, attributes):
         codes.append("INVALID_SOLID")
     if modelled and attributes.get("rf_is_glass_roof") is True:
         codes.append("GLASS_ROOF")
+    if incomplete:
+        codes.append("INCOMPLETE_MODEL")
+    if no_outline:
+        codes.append("NO_OUTLINE")
     return (1 if codes else 0), ";".join(codes), " ".join(REASONS[code] for code in codes)
 
 
-def extract_layers(city, id_field):
-    """Rows of the two GeoPackage layers and the counts of the run."""
+def unit_lengths(units):
+    """(fx, fx, fz): the lengths in metres of the units of x, y and z."""
+    units = units or {}
+    fx, fz = float(units.get("fx") or 1.0), float(units.get("fz") or 1.0)
+    return np.array([fx, fx, fz], dtype=np.float64)
+
+
+def file_transform(transform, units):
+    """(scale, translate) of the CityJSON transform that gives the vertices
+    in the units of the point cloud, from the metric one roofer wrote: both
+    divided by the length of the unit of each axis. The integer vertices are
+    the same, so nothing is rounded."""
+    lengths = unit_lengths(units)
+    return (np.asarray(transform["scale"], dtype=np.float64) / lengths,
+            np.asarray(transform["translate"], dtype=np.float64) / lengths)
+
+
+def _elevation(value, fz):
+    """A metric elevation in the unit of the heights of the point cloud."""
+    return None if value is None else value / fz
+
+
+def to_file_units(city, units):
+    """Bring the CityJSON object of roofer (metric) to the units of the
+    point cloud, in place. Positions and elevations change: the transform
+    (see file_transform), the extent of the file and of every object, and
+    the elevation attributes of roofer (every ``rf_h_...`` of a building and
+    of a roof surface: floor, roof percentiles, ridge). Measures stay as
+    roofer wrote them: volumes in cubic metres, RMSE and nodata radius in
+    metres, point density per square metre, slope and azimuth in degrees."""
+    lengths = unit_lengths(units)
+    if np.all(lengths == 1.0):
+        return
+    scale, translate = file_transform(city["transform"], units)
+    city["transform"] = {"scale": scale.tolist(), "translate": translate.tolist()}
+    extent = city["metadata"].get("geographicalExtent")
+    if extent and city["vertices"]:
+        table = np.asarray(city["vertices"], dtype=np.float64)
+        low = table.min(axis=0) * scale + translate
+        high = table.max(axis=0) * scale + translate
+        city["metadata"]["geographicalExtent"] = [round(float(v), 3) for v in (*low, *high)]
+    fz = float(lengths[2])
+
+    def elevations(attributes):
+        for key, value in attributes.items():
+            if key.startswith("rf_h_") and number(value) is not None:
+                attributes[key] = value / fz
+
+    for city_object in city["CityObjects"].values():
+        extent = city_object.get("geographicalExtent")
+        if extent and len(extent) == 6:
+            city_object["geographicalExtent"] = [
+                float(value) / float(lengths[position % 3])
+                for position, value in enumerate(extent)]
+        if isinstance(city_object.get("attributes"), dict):
+            elevations(city_object["attributes"])
+        for geometry in city_object.get("geometry") or []:
+            for surface in (geometry.get("semantics") or {}).get("surfaces") or []:
+                if isinstance(surface, dict):
+                    elevations(surface)
+
+
+def extract_layers(city, id_field, units=None, footprints=None):
+    """Rows of the two GeoPackage layers and the counts of the run, from the
+    metric CityJSON object of roofer (before to_file_units). The geometries
+    and the elevations (h_ground, h_roof_*, h_ridge, z_min, z_max) are given
+    in the units of the point cloud (``units``); the measures are computed
+    in metres whatever these units: height, height_max and rmse in metres,
+    area in square metres, volume in cubic metres, slope and aspect in
+    degrees of the true (metric) shape.
+
+    Every building has its row in ``buildings``. One that roofer returned
+    without an outline takes the footprint it was given (``footprints``: a
+    function returning {identifier: polygon}, called only then; without it
+    the row has no geometry) and the flag NO_OUTLINE. A model without a roof
+    surface or without a wall surface counts as a model (its surfaces are
+    delivered) and takes the flag INCOMPLETE_MODEL."""
     scale = np.asarray(city["transform"]["scale"], dtype=np.float64)
     translate = np.asarray(city["transform"]["translate"], dtype=np.float64)
-    points = np.asarray(city["vertices"], dtype=np.float64).reshape(-1, 3) * scale + translate
+    table = np.asarray(city["vertices"], dtype=np.float64).reshape(-1, 3)
+    points = table * scale + translate
+    lengths = unit_lengths(units)
+    fz = float(lengths[2])
+    given = None                    # the footprints, read when one is needed
+    if np.all(lengths == 1.0):
+        placed = points
+    else:
+        file_scale, file_translate = file_transform(city["transform"], units)
+        placed = table * file_scale + file_translate
     objects = city["CityObjects"]
     buildings, surfaces = [], []
     stats = {"buildings": 0, "modelled": 0, "review": 0, "reasons": {}, "roof_types": {},
              "heights": [], "volume": 0.0, "roof_area": 0.0, "roof_surfaces": 0,
-             "wall_surfaces": 0}
+             "wall_surfaces": 0, "incomplete": [], "no_outline": []}
     for identifier, city_object in objects.items():
         if city_object.get("type") != "Building":
             continue
         stats["buildings"] += 1
         attributes = city_object.get("attributes") or {}
         lod_used, parts = None, 0
+        roofs = walls = 0
         for part_id in city_object.get("children") or []:
             part = objects.get(part_id)
-            if not part:
+            if not part or part.get("type") != "BuildingPart":
                 continue
             solids = [g for g in (part.get("geometry") or [])
                       if g.get("type") in ("Solid", "MultiSurface", "CompositeSurface")]
@@ -268,9 +716,10 @@ def extract_layers(city, id_field):
             for index, surface in _surfaces(geometry):
                 semantic = kinds[index] if index is not None and index < len(kinds) else {}
                 kind = semantic.get("type", "")
-                rings = [points[np.asarray(ring, dtype=np.int64)] for ring in surface if len(ring) >= 3]
-                if not rings:
+                kept = [np.asarray(ring, dtype=np.int64) for ring in surface if len(ring) >= 3]
+                if not kept:
                     continue
+                rings = [points[ring] for ring in kept]         # metric: the measures
                 normal = newell_normal(rings[0])
                 area = 0.5 * float(np.linalg.norm(normal))
                 for hole in rings[1:]:
@@ -281,8 +730,11 @@ def extract_layers(city, id_field):
                     slope, aspect = slope_aspect(normal)
                     stats["roof_surfaces"] += 1
                     stats["roof_area"] += area
+                    roofs += 1
                 elif kind == "WallSurface":
                     stats["wall_surfaces"] += 1
+                    walls += 1
+                rings = [placed[ring] for ring in kept]         # as delivered
                 z = np.concatenate([ring[:, 2] for ring in rings])
                 outer = semantic.get("on_footprint_edge")
                 surfaces.append({
@@ -309,7 +761,35 @@ def extract_layers(city, id_field):
                                  for n in ("22", "13", "12")) if v is not None), None)
         nodata = number(attributes.get("rf_nodata_frac"))
         height = None if h70 is None or ground is None else h70 - ground
-        flag, why, hint = review_of(modelled, mode, rmse, nodata, attributes)
+        # The outline: the one roofer returned (level of detail 0), else the
+        # footprint roofer was given for this building.
+        outline = next((g for g in (city_object.get("geometry") or [])
+                        if str(g.get("lod")).startswith("0")), None)
+        outlines = []               # (area in square metres or None, rings as delivered)
+        for surface in (outline or {}).get("boundaries") or []:
+            kept = [np.asarray(ring, dtype=np.int64) for ring in surface if len(ring) >= 3]
+            if not kept:
+                continue
+            rings = [points[ring][:, :2] for ring in kept]      # metric: the area
+            area = area_2d(rings[0]) - sum(area_2d(hole) for hole in rings[1:])
+            outlines.append((area, [placed[ring][:, :2] for ring in kept]))
+        no_outline = not outlines
+        if no_outline:
+            if given is None:
+                given = footprints() if footprints is not None else {}
+            polygon = given.get(identifier)
+            if polygon is None:
+                outlines.append((None, []))
+            else:
+                rings = [np.asarray(ring.coords, dtype=np.float64)[:, :2]
+                         for ring in (polygon.exterior, *polygon.interiors)]
+                outlines.append((float(polygon.area), [ring / lengths[:2] for ring in rings]))
+            stats["no_outline"].append(identifier)
+        incomplete = modelled and not (roofs and walls)
+        if incomplete:
+            stats["incomplete"].append(identifier)
+        flag, why, hint = review_of(modelled, mode, rmse, nodata, attributes, incomplete,
+                                    no_outline)
         if modelled:
             stats["modelled"] += 1
             if height is not None:
@@ -321,29 +801,24 @@ def extract_layers(city, id_field):
             stats["review"] += 1
             for code in why.split(";"):
                 stats["reasons"][code] = stats["reasons"].get(code, 0) + 1
-        outline = next((g for g in (city_object.get("geometry") or [])
-                        if str(g.get("lod")).startswith("0")), None)
-        if outline is None:
-            continue
         planes = attributes.get("rf_roof_planes", attributes.get("rf_roof_n_planes"))
-        for surface in outline["boundaries"]:
-            rings = [points[np.asarray(ring, dtype=np.int64)][:, :2] for ring in surface if len(ring) >= 3]
-            if not rings:
-                continue
-            area = area_2d(rings[0]) - sum(area_2d(hole) for hole in rings[1:])
+        for area, rings in outlines:
             buildings.append({
                 "rings": rings, "id": identifier, "modelled": int(modelled),
                 "review": flag, "review_why": why, "review_hint": hint,
                 "mode": mode, "roof_type": roof_type, "lod": lod_used, "parts": parts,
-                "h_ground": ground,
-                "h_roof_min": number(attributes.get("rf_h_roof_min")) if modelled else None,
-                "h_roof_50p": number(attributes.get("rf_h_roof_50p")) if modelled else None,
-                "h_roof_70p": h70, "h_roof_max": h_max,
-                "h_ridge": number(attributes.get("rf_h_roof_ridge")) if modelled else None,
+                "h_ground": _elevation(ground, fz),
+                "h_roof_min": _elevation(
+                    number(attributes.get("rf_h_roof_min")) if modelled else None, fz),
+                "h_roof_50p": _elevation(
+                    number(attributes.get("rf_h_roof_50p")) if modelled else None, fz),
+                "h_roof_70p": _elevation(h70, fz), "h_roof_max": _elevation(h_max, fz),
+                "h_ridge": _elevation(
+                    number(attributes.get("rf_h_roof_ridge")) if modelled else None, fz),
                 "height": None if height is None else round(height, 2),
                 "height_max": None if h_max is None or ground is None else round(h_max - ground, 2),
                 "volume": None if volume is None else round(volume, 1),
-                "area": round(area, 1),
+                "area": None if area is None else round(area, 1),
                 "roof_planes": planes if isinstance(planes, int) and not isinstance(planes, bool) else None,
                 "pt_density": number(attributes.get("rf_pt_density")),
                 "nodata_frac": nodata, "rmse": rmse})
@@ -390,7 +865,8 @@ def write_geopackage(path, buildings, surfaces, crs):
         made = []
         for row in rows:
             rings = [np.asarray(ring, dtype=np.float64) for ring in row["rings"]]
-            made.append(shapely.Polygon(rings[0], rings[1:]))
+            # No ring: a building without outline whose footprint is not known.
+            made.append(shapely.Polygon(rings[0], rings[1:]) if rings else None)
         return shapely.to_wkb(np.array(made, dtype=object), output_dimension=dimension)
 
     for layer, rows, fields, kind, dimension in (
@@ -409,7 +885,7 @@ def prepare_footprints(job):
 
     x0, y0, x1, y1 = (float(value) for value in job["bounds"])
     extent = shapely.box(x0, y0, x1, y1)
-    polygons, identifiers, used = [], [], set()
+    polygons, identifiers, internal, used = [], [], [], set()
     outside = invalid = split = 0
     for item in job["items"]:
         try:
@@ -438,15 +914,24 @@ def prepare_footprints(job):
             used.add(identifier)
             polygons.append(part)
             identifiers.append(identifier)
+            internal.append(internal_identifier(len(polygons)))
     if not polygons:
         raise RuntimeError(
             "No footprint lies on the point cloud. Check that the footprint layer covers "
             "the area of the file and that its coordinate reference system is right.")
     target = Path(job["out"])
     crs = job.get("crs_wkt") or (f"EPSG:{int(job['epsg'])}" if job.get("epsg") else None)
-    write(str(target), shapely.to_wkb(np.array(polygons, dtype=object), output_dimension=2),
-          [np.array(identifiers, dtype=object)], ["bid"], layer="footprints", driver="GPKG",
-          geometry_type="Polygon", crs=crs, promote_to_multi=False)
+    outlines = np.array(polygons, dtype=object)
+    factor = float(job.get("xy_factor") or 1.0)
+    if factor != 1.0:
+        # For the metric twin of a point cloud that is not in metres.
+        outlines = shapely.transform(outlines, lambda coordinates: coordinates * factor)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")     # a layer without CRS is meant (metric twin)
+        write(str(target), shapely.to_wkb(outlines, output_dimension=2),
+              [np.array(internal, dtype=object), np.array(identifiers, dtype=object)],
+              [ID_FIELD, USER_ID_FIELD], layer="footprints", driver="GPKG",
+              geometry_type="Polygon", crs=crs, promote_to_multi=False)
     return {"written": len(polygons), "outside": outside, "invalid": invalid, "split": split}
 
 
@@ -470,10 +955,15 @@ def run(job):
     if not files:
         raise RuntimeError(f"roofer wrote no building model (no *.city.jsonl in {raw}).")
     say(f"Merging {len(files)} CityJSONSeq file(s) of roofer...")
-    city = merge_cityjsonseq(files)
+    names = footprint_names(job["footprints"]) if job.get("footprints") else None
+    city = merge_cityjsonseq(files, names)
+    check_structure(city)
     if not city["metadata"].get("referenceSystem") and job.get("epsg"):
         city["metadata"]["referenceSystem"] = (
             f"https://www.opengis.net/def/crs/EPSG/0/{int(job['epsg'])}")
+    if not city["metadata"].get("referenceSystem") and job.get("reference_system"):
+        city["metadata"]["referenceSystem"] = str(job["reference_system"])
+    units = job.get("units") or {}
     city["metadata"]["title"] = f"Buildings reconstructed from {job.get('source') or name}"
 
     # The files are written under the names the job gives (short names in a
@@ -491,10 +981,15 @@ def run(job):
     city_tmp = _part(city_final)
     gpkg_tmp = _part(gpkg_final)
     try:
+        # The layers are read from the metric object of roofer (their measures
+        # are metric); the object is then brought to the units of the file.
+        buildings, surfaces, stats = extract_layers(
+            city, job.get("id_field") or "", units,
+            (lambda: footprint_outlines(job["footprints"])) if names else None)
+        to_file_units(city, units)
         with open(city_tmp, "w", encoding="utf-8") as stream:
             json.dump(city, stream, separators=(",", ":"), ensure_ascii=False)
         say(f"CityJSON: {len(city['CityObjects'])} objects, {len(city['vertices'])} vertices.")
-        buildings, surfaces, stats = extract_layers(city, job.get("id_field") or "")
         if not buildings:
             raise RuntimeError("roofer returned no building outline; nothing was written.")
         crs = job.get("crs_wkt") or (f"EPSG:{int(job['epsg'])}" if job.get("epsg") else None)
@@ -508,14 +1003,43 @@ def run(job):
             "roof_area_m2": round(stats["roof_area"], 1), "volume_m3": round(stats["volume"], 1),
             "height_median_m": round(float(np.median(heights)), 2) if len(heights) else None,
             "height_max_m": round(float(heights.max()), 2) if len(heights) else None,
+            # Odd buildings, delivered with their flag: a model without a roof
+            # or a wall surface (counted in "modelled"), and a building roofer
+            # returned without an outline (shown with its footprint).
+            "incomplete_models": len(stats["incomplete"]),
+            "incomplete_identifiers": stats["incomplete"][:LISTED_IDENTIFIERS],
+            "without_outline": len(stats["no_outline"]),
+            "without_outline_identifiers": stats["no_outline"][:LISTED_IDENTIFIERS],
             "cityjson": str(final_dir / final_names["cityjson"]),
             "geopackage": str(final_dir / final_names["geopackage"]),
         }
+        check_delivery(city, gpkg_tmp, result)
         record = dict(result, tool="3D buildings", roofer=job.get("roofer"),
                       lods=job.get("lods"), source=job.get("source"),
                       roofer_seconds=job.get("seconds"),
                       finish_seconds=round(time.time() - started, 1),
                       parameters=job.get("parameters") or {})
+        if units:
+            metric = float(units.get("fx") or 1.0) == 1.0 and float(units.get("fz") or 1.0) == 1.0
+            record["units"] = {
+                "horizontal": {"name": units.get("horizontal"),
+                               "metres": float(units.get("fx") or 1.0)},
+                "vertical": {"name": units.get("vertical"),
+                             "metres": float(units.get("fz") or 1.0),
+                             "declared": bool(units.get("vertical_declared")),
+                             "source": units.get("vertical_from")},
+                "computed_in": "metres" if metric else
+                               "metres, on a metric copy of the point cloud and the footprints",
+                "positions_and_elevations": (
+                    "in the units of the point cloud: geometry of both files; h_ground, "
+                    "h_roof_min, h_roof_50p, h_roof_70p, h_roof_max, h_ridge, z_min, z_max "
+                    "(GeoPackage); geographicalExtent and every rf_h_ attribute (CityJSON)"),
+                "measures": (
+                    "metric whatever the units of the point cloud: height, height_max, rmse, "
+                    "rf_rmse_, rf_nodata_r in metres; area in square metres; volume and "
+                    "rf_volume_ in cubic metres; pt_density in points per square metre; "
+                    "slope, aspect, rf_slope, rf_azimuth in degrees"),
+            }
         # Both files change together or not at all: a file of an earlier run
         # that is open elsewhere (Windows) stops the replacement before it starts.
         for existing in (city_final, gpkg_final):

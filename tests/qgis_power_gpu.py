@@ -12,6 +12,10 @@ data is not redistributed. The check runs when these are set, and says
     ALC_POWER_REFERENCE  (optional) the same cloud with the reference labels
                          of the model in an extra dimension ``litept_class``
 
+A variable that names a file that does not exist is a failure, never a
+skip. With ALC_REQUIRE_REFERENCES=1 (a release run) the three are
+required: a missing one fails the check.
+
 What it does, with a stand-in licence service on this computer
 (licence_stand_in.py) and a models folder of its own, so that no QGIS
 profile and no real licence is touched:
@@ -26,8 +30,10 @@ profile and no real licence is touched:
   the whole-file ground is computed there too, and the labels equal those
   of the panel's tiled and streamed runs;
 - the results are identical (the tiles of a file share one ground),
-  identical to a direct inference on the same coordinates, and agree with
-  the reference labels when they are given.
+  identical to a direct inference on the same coordinates (zero differing
+  points), and agree with the reference labels when they are given (a
+  percentage with its own minimum; the reference cloud must hold the same
+  points in the same order). The comparisons are in gpu_compare.py.
 """
 import os
 import sys
@@ -50,13 +56,21 @@ sys.path.insert(0, str(ROOT.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.append(str(Path.home() / ".qgis_aerial_lidar_classifier/venv_py3.12/Lib/site-packages"))
 
-WEIGHTS = os.environ.get("ALC_POWER_WEIGHTS", "")
-CLOUD = os.environ.get("ALC_POWER_CLOUD", "")
-REFERENCE = os.environ.get("ALC_POWER_REFERENCE", "")
-if not (WEIGHTS and CLOUD and Path(WEIGHTS).is_file() and Path(CLOUD).is_file()):
-    print("SKIPPED: set ALC_POWER_WEIGHTS and ALC_POWER_CLOUD to run the Power lines check "
-          "(a members' model: neither is in the repository)", flush=True)
-    raise SystemExit(0)
+import gpu_compare  # noqa: E402
+
+# Least agreement with the reference labels (made in another process).
+REFERENCE_MINIMUM = 0.999
+WEIGHTS = gpu_compare.given_file(os.environ.get("ALC_POWER_WEIGHTS", ""), "ALC_POWER_WEIGHTS")
+CLOUD = gpu_compare.given_file(os.environ.get("ALC_POWER_CLOUD", ""), "ALC_POWER_CLOUD")
+REFERENCE = gpu_compare.given_file(os.environ.get("ALC_POWER_REFERENCE", ""),
+                                   "ALC_POWER_REFERENCE")
+if WEIGHTS is None or CLOUD is None:
+    gpu_compare.skip_or_fail(
+        "set ALC_POWER_WEIGHTS and ALC_POWER_CLOUD to run the Power lines check "
+        "(a members' model: neither is in the repository)")
+if REFERENCE is None and gpu_compare.references_required():
+    raise SystemExit("REQUIRED DATA MISSING (ALC_REQUIRE_REFERENCES is set): set "
+                     "ALC_POWER_REFERENCE to the cloud with the reference labels")
 
 import laspy
 import numpy as np
@@ -212,16 +226,29 @@ try:
             direct = lookup[backend.predict(np.column_stack((original.x, original.y, original.z)))]
         finally:
             backend.unload()
-        direct_agreement = float((outputs["memory"] == direct).mean())
-        results["direct_same_las_agreement"] = direct_agreement
-        if direct_agreement < 0.9999:
-            raise SystemExit(f"task output differs from direct inference: {direct_agreement:.4%}")
-        if REFERENCE and Path(REFERENCE).is_file():
-            expected = lookup[np.asarray(laspy.read(REFERENCE)["litept_class"]).astype(np.int64) + 1]
-            agreement = float((outputs["memory"] == expected).mean())
+        # Exact: the same model on the same coordinates in this process.
+        results["direct_differing_points"] = gpu_compare.exact_match(
+            "untiled output and direct inference on the same coordinates",
+            outputs["memory"], direct)
+        reference_note = "no reference labels given"
+        if REFERENCE is not None:
+            reference = laspy.read(REFERENCE)
+            if "litept_class" not in set(reference.point_format.dimension_names):
+                raise SystemExit("ALC_POWER_REFERENCE has no litept_class dimension")
+            # Labels are compared by position: same points, same order.
+            step = float(max(*original.header.scales, *reference.header.scales))
+            gpu_compare.same_points(
+                "reference cloud and classified cloud",
+                np.column_stack((reference.x, reference.y, reference.z)),
+                np.column_stack((original.x, original.y, original.z)), step)
+            expected = lookup[np.asarray(reference["litept_class"]).astype(np.int64) + 1]
+            # A percentage: labels made elsewhere, in another process.
+            agreement = gpu_compare.reference_agreement(
+                "untiled output and the reference labels", outputs["memory"], expected,
+                REFERENCE_MINIMUM)
             results["reference_agreement"] = agreement
-            if agreement < 0.999:
-                raise SystemExit(f"agreement with the reference labels is {agreement:.4%}")
+            reference_note = (f"{agreement:.4%} agreement with the reference labels "
+                              f"(at least {REFERENCE_MINIMUM:.2%} required)")
         licence.deactivate()
         if not registry.POWER_LINES.locked:
             raise SystemExit("removing the key did not lock the classifier again")
@@ -230,6 +257,7 @@ try:
     results["qgis"] = __import__("qgis.core", fromlist=["Qgis"]).Qgis.version()
     print(json.dumps(results, indent=1), flush=True)
     print("PASS real QGIS/CUDA Power lines classification: licence, weights through the service, "
-          "memory == tiled == streaming, source preserved", flush=True)
+          f"memory == tiled == streaming, source preserved, 0 of {n} points differ from "
+          f"direct inference, {reference_note}", flush=True)
 finally:
     relay.stop()

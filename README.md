@@ -45,25 +45,36 @@ controls are greyed out under a veil, with a padlock, an *About the licence*
 button that opens the page of that licence in the browser (what it includes,
 its terms and its price) and an *I have a licence key* link.
 
-- A licence is one payment for one year and for two installations (one
-  installation is one user account on one computer). Nothing renews
-  by itself and nothing more is charged.
+- A licence is one payment for one year, counted from the purchase, and for
+  two installations (one installation is normally one user account on one
+  computer; see the licence folder below). Nothing renews by itself and
+  nothing more is charged.
 - The key is entered once, in *Plugins > LiDAR AI Classifier > Licence of the
   members' models* (or from the lock screen). The model then downloads by
   itself at the first run, and its SHA-256 is verified.
 - The internet is needed to activate the key and for the first run of the
   model in each QGIS profile (its download, about 172 MB; a download that
-  stops goes on from where it stopped at the next run, and the model file can
-  also be imported from another profile with the folder button). After that
+  stops goes on from where it stopped at the next run, also when QGIS was
+  closed or killed during it, and the model file can also be imported from
+  another profile with the folder button). After that
   the licence works for a year without any contact. When the internet is
-  there, the plugin asks the licence service about once a month, quietly. A
-  key stays usable for 14 days past its end date.
+  there, the plugin asks the licence service about once a month, quietly,
+  when a members' classifier is opened or run. A key stays usable for 14 days
+  past its end date on the installations already activated, which can still
+  download the model during those days; a new installation cannot be
+  activated after the end date.
 - The licence window lists the keys of the computer with what each unlocks.
   *Remove this key from this computer* frees the computer's place for the
   selected key, after a confirmation, so that the key can be activated on
   another computer. Without internet the key still leaves the computer, and
   its place is freed the next time QGIS starts with internet (*Check now* in
-  the licence window does it at once); the window says so.
+  the licence window does it at once, and says so when the service still
+  could not be reached); the window says so. If the licence file cannot be
+  written (a read-only file, for example), nothing is removed: the key stays
+  usable on this computer, keeps its place, and the window says why.
+- The licence service is asked in the background: QGIS stays usable during
+  an activation, a removal or a check, and the licence window can be closed
+  meanwhile (the answer then appears in the QGIS message bar).
 - When a computer that had the key is lost, replaced or reinstalled without
   removing it, its place stays taken. If the key is then refused because both
   places are taken, the licence window offers *Free the places of my other
@@ -78,11 +89,29 @@ its terms and its price) and an *I have a licence key* link.
   moving that folder leaves the licence in place. Each of these folders is
   one installation for the licence: two user accounts, or a Flathub and a
   native QGIS on one Linux computer, take two places.
+- QGIS 3 and QGIS 4, or two QGIS windows, can be open together. They share
+  the licence file, and each change is written under a lock
+  (`licence.json.lock` next to the file), so a key added in one is never lost
+  by a change made in the other at the same moment. The folder also holds
+  `licence.moved`, the mark that an older licence file was moved there.
+- A damaged licence file is never treated as "no licence" and never
+  overwritten. The members' classifiers stay locked, QGIS says so at start,
+  and the licence window gives the ways to recover: put the file back from a
+  backup, or press *Start again with an empty licence file* and enter each
+  key again. The damaged file is kept in the same folder as
+  `licence.damaged-<date>.json`.
+- If you make a new key in the customer page of the store (key rotation),
+  the former key stops working at once on every computer. Enter the new key
+  on each of them: the plugin says so on the former key and removes it when
+  the new key is activated.
 - The Railway and Power lines weights come with the key under the
-  [licence of the members' models](MEMBERS_MODELS_LICENCE.md): any use,
-  commercial work included, on the key's computers for its year; the weights
-  file may not be passed on. Results stay yours after the key ends. A refund
-  ends the key.
+  [licence of the members' models](MEMBERS_MODELS_LICENCE.md): any use
+  through the plugin, commercial work included, on the key's installations
+  for its year; the weights file may not be passed on. *About* shows the
+  terms shipped with the installed version and links the same file at its
+  release tag. Results stay yours after the key ends. A full refund, or the withdrawal of the licence by the
+  store, ends the key: the plugin applies it at its next check with the
+  licence service.
 - Sent to the licence service of the plugin author: the key (with the proof
   of its activation on this computer), a random label for the installation
   (for example "QGIS a1b2c3d4"), and the name and version of the model to
@@ -448,8 +477,20 @@ Things to know before relying on the result:
   On one airborne tile, the footprints obtained from the plugin's own
   classification were compared with those from the classification delivered
   with the data; the figures are in the release notes of 1.3.5.
-- **The file must be in a projected CRS in metres.** The CRS is read from the
-  file; nothing is reprojected. A CRS that contradicts the file is refused.
+- **The file must be in a projected CRS, in metres or in feet.** The CRS is
+  read from the file; nothing is reprojected. A CRS that contradicts the file
+  is refused, and so are coordinates in degrees.
+- **Files in feet.** The extraction measures in metres. Coordinates in US
+  survey feet or international feet (X and Y, Z, or both) are converted when
+  the file is read; the log and the run record give the units found and the
+  factors. The layers are written in the CRS of the file, in its own unit.
+  The attributes are in metres whatever the unit of the file: areas in square
+  metres, lengths and heights in metres, `z_*` elevations in metres above the
+  vertical datum of the file. A file whose CRS says nothing about Z has Z in
+  the unit of X and Y. A unit that is declared but cannot be determined is
+  refused.
+- A LAS / LAZ file that holds fewer points than its header declares is
+  refused, with both numbers.
 - **Several tiles (since 1.4).** Give every tile of the area, as loaded layers
   or files. Each tile is extracted with the points of its neighbours, so a
   building on a tile edge or in an overlap between tiles is completed and
@@ -457,18 +498,32 @@ Things to know before relying on the result:
   middle. The tiles' results are then assembled into one
   `<first tile>_mosaic_delivery.gpkg`, and the audit and the worklist cover
   the whole set; the run records of each tile are kept in
-  `<first tile>_mosaic_tiles`. The tiles must be in one CRS and lie side by
-  side in rows and columns, with or without overlap; where tiles overlap,
-  their data must end at the same line along the outer edge of the area. A
-  tile given twice is used once; a copy of a tile, a tile lying mostly
-  inside another, tiles in different CRSs and irregular overlaps are refused,
-  with the tiles named. Buildings cut by the outer edge of the area are
-  flagged `TILE_EDGE` for review. Cancel, or an error, leaves the previous
-  result as it was. `CORE` (one tile of a mosaic given with its own margin)
-  is for one file only.
+  `<first tile>_mosaic_tiles`. The tiles must be in one horizontal CRS and
+  lie side by side in rows and columns, with or without overlap; where tiles
+  overlap, their data must end at the same line along the outer edge of the
+  area. A tile given twice is used once; a copy of a tile, a tile lying
+  mostly inside another, tiles in different CRSs and irregular overlaps are
+  refused, with the tiles named. Buildings cut by the outer edge of the area
+  are flagged `TILE_EDGE` for review. Tiles that leave a place without points
+  between them are extracted, with a warning naming them. Cancel, or an
+  error, leaves the previous result as it was. `CORE` (one tile of a mosaic
+  given with its own margin) is for one file only.
+- **Heights of several tiles.** The heights of the tiles may be in different
+  units (metres in one tile, feet in another) on one vertical datum: each
+  tile is read with its own unit. Tiles without a vertical CRS, next to tiles
+  that have one, are read in the unit of their X and Y and taken to be on the
+  same vertical datum, with a warning naming them. Tiles on different
+  vertical datums are refused with the tiles named, since heights are not
+  brought from one datum to another; when the vertical CRS written in a file
+  is wrong, give `CRS` with `CRS_OVERRIDE`.
 - **Running again into the same folder.** Remove the layers of the previous
   result from the project first: a file still loaded in QGIS cannot be
   replaced, and the run then stops before it starts, with nothing written.
+  The `status` and `note` written in `review_queue` are kept for the tasks
+  that still exist; tasks that no longer exist go to `review_queue_closed`
+  with their notes. Shapefile copies of an earlier run are removed when the
+  new run does not write them. One run at a time writes into an output
+  folder.
 - **Time and memory.** A dense 1 km tile takes minutes to more than an hour.
   Each worker can use several GB. On the tile measured for 1.3.5 (25.9 million
   points, 650 buildings) the whole run takes 81 s with 8 workers, and 12 or 16
@@ -498,8 +553,14 @@ plugin, after the tool has been checked against it.
 **What it needs**
 
 - A LAS / LAZ file with ground points in class 2 and building points in class
-  6 (ASPRS codes), in a projected CRS in metres. Classify it first with the
-  Airborne classifier if it is not.
+  6 (ASPRS codes), in a projected CRS in metres or in feet. Classify it first
+  with the Airborne classifier if it is not.
+- A point cloud in feet (horizontal, vertical or both) is modelled in metres
+  on a private copy whose header alone is changed, and the result is
+  delivered in the units and the CRS of the file. When the file declares no
+  unit for its heights, they are taken as metres for a CRS in metres and as
+  the horizontal unit otherwise; the log says which. A unit of length that is
+  declared but not known is refused.
 - A polygon layer with one outline per building: the *wall footprint* or the
   *roof outline* of the Building footprints tool, a cadastre, or any other
   source. Footprints in another CRS are reprojected to the point cloud; a
@@ -519,7 +580,7 @@ plugin, after the tool has been checked against it.
 | `COMPLEXITY`, `PLANE_EPSILON`, `PLANE_MIN_POINTS`, `DENSITY_CAP`, `CLIP_TERRAIN` (advanced) | Reconstruction settings of roofer, at its defaults. |
 | `CRS` (advanced) | Only for a point cloud that has no CRS. |
 | `ROOFER` (advanced) | Another roofer program to run instead of the pinned one. |
-| `KEEP_RAW` (advanced) | Keeps roofer's own output (CityJSONSeq). |
+| `KEEP_RAW` (advanced) | Keeps roofer's own output (CityJSONSeq) in `<name>_roofer_raw`. It is replaced only by a run that succeeds; a cancelled or failed run leaves the earlier one. roofer works with numbers of the tool (`f0000001`...); `footprints.gpkg` there gives your identifier next to each. For a point cloud in feet this raw output is in metres and has no CRS. |
 
 **What it writes** (output folder, names from the input file)
 
@@ -532,6 +593,13 @@ plugin, after the tool has been checked against it.
   polygon, with `slope` and `aspect` for the roof planes.
 - `<name>_buildings_run.json`: what was run and what came out.
 
+**Units.** The geometry and the elevations (`h_ground`, `h_roof_*`,
+`h_ridge`, `z_min`, `z_max`, every `rf_h_*` of the CityJSON) are in the units
+of the point cloud. The measures are metric whatever these units: `height`,
+`height_max`, `rmse` in metres, `area` in square metres, `volume` in cubic
+metres, `pt_density` in points per square metre, `slope` and `aspect` in
+degrees. The run record states the units and their lengths.
+
 **Reading the result**
 
 - `modelled = 0`: no 3D model could be built; `roof_type` says why (no points,
@@ -540,7 +608,13 @@ plugin, after the tool has been checked against it.
 - `review = 1`: check the model. `review_why` gives the reason: `NOT_MODELLED`,
   `SIMPLE_EXTRUSION` (the detailed model was replaced by a block), `HIGH_RMSE`
   (more than 1 m from the roof points), `FEW_POINTS` (more than half of the
-  outline has no points), `INVALID_SOLID`, `GLASS_ROOF`.
+  outline has no points), `INVALID_SOLID`, `GLASS_ROOF`, `INCOMPLETE_MODEL`
+  (the 3D model has no roof surface or no wall surface; it is delivered as
+  roofer made it and counted with the modelled buildings), `NO_OUTLINE`
+  (roofer returned no outline; the footprint given for the building is shown
+  instead).
+- One odd building never stops the run: it is delivered with its flag,
+  counted in the run record and named in a warning at the end.
 - The other buildings have no automatic flag. They are **not verified**.
 
 **Limits to know**
@@ -550,12 +624,21 @@ plugin, after the tool has been checked against it.
 - roofer's official builds exist for 64-bit Windows, Linux x86_64 and macOS on
   Apple silicon. On another system the tool says so; an expert can give the
   path of a roofer built there.
-- Two runs on the same data are not strictly identical: roofer works on
-  several threads. On a tile of 650 buildings run twice, the flags, the roof
-  types and the heights were the same for every building; the model of 53
-  buildings differed slightly (their volume by up to 125 m3).
+- Two runs on the same data are not strictly identical. On a tile of 1,070
+  buildings, two ordinary runs differed on 116 buildings, in volume only
+  (median 0.25 m3). About one run in six gave a second result with the same
+  buildings modelled: the height differed on 374 buildings (median 0.01 m,
+  14 by more than 0.1 m, at most 0.70 m), the volume by more than 5 percent
+  on 16, the roof type on 20, the review flag on 11 and the number of parts
+  on 44. The cause is in roofer 1.0.0: the step that adds the ground points
+  around each building does not always run. It is corrected in roofer's
+  development version, which a later version of the plugin will pin once it
+  is released and checked.
 - A result whose layers are loaded in QGIS cannot be replaced on Windows: the
   tool says so before it runs. Remove the layers or choose another folder.
+- The result replaces an earlier one as a whole or not at all. The metric
+  copy of a point cloud in feet needs free space of the size of the file in
+  the plugin's work folder during the run.
 - The tool was tested on Windows with QGIS 3.44.10 and 4.2.2.
 
 ### The tools' own Python environment
@@ -722,6 +805,10 @@ What the output keeps:
   angle becomes the LAS 1.4 scan angle (rounded to at most 0.003 degrees); the
   mobile mapping and railway classifiers add no extra dimension, the airborne
   classifier also keeps the original value in a `scan_angle_rank` extra field.
+  When a legacy file needs LAS 1.4 for class codes above 31, its CRS is
+  rewritten from GeoTIFF keys to WKT, as LAS 1.4 requires, and the log says
+  so. A CRS that cannot be rewritten stays as the input has it, and a warning
+  says that QGIS may open the result without a CRS and how to assign it.
 
 A small VLR (`AerialLiDAR`, record 1) records the model, its weights hash, the
 field and the class mapping. Files that carry waveform packets are refused
@@ -759,6 +846,8 @@ tile.las: coordinate units: XY in US survey foot, Z in US survey foot
 The output keeps the original coordinates, scales and CRS.
 
 - Without a CRS in the header, metres are assumed and the log says so.
+- The unit of each axis is read on its own: a CRS with horizontal
+  coordinates in feet and heights in metres is converted axis by axis.
 - When the CRS has no vertical part, Z is assumed to share the horizontal unit.
 - Geographic files (degrees) are refused, even with a units override: reproject
   them first, for example to the local UTM zone.
@@ -1113,7 +1202,7 @@ And, optionally, the plugin itself:
                   railway LiDAR point clouds},
   year         = {2026},
   url          = {https://github.com/akharroubi/AerialLidarClassifier},
-  version      = {1.3.0},
+  version      = {1.4.0},
   note         = {GPL-3.0-or-later}
 }
 ```

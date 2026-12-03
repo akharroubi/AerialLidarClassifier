@@ -5,16 +5,36 @@ It answers the six requests of the relay contract the plugin uses
 service, from a table of keys held in memory:
 
     POST /v1/activate     {"key", "instance_name"}
-    POST /v1/validate     {"key", "instance_id"}
+    POST /v1/validate     {"key", "instance_id", "proof"?}
     POST /v1/deactivate   {"key", "instance_id"}
     POST /v1/free-places  {"key", "instance_name"}
-    POST /v1/download     {"key", "instance_id", "model", "sha256"?}
+    POST /v1/download     {"key", "instance_id", "model", "sha256"?, "proof"?}
     GET  /v1/models/<model>?token=...     (whole, or a part with a Range header)
+
+A granted download also carries ``in_grace`` and ``grace_until``.
+A granted answer (activate, validate) is ``{"ok": true, "expires_at",
+"in_grace", "grace_until", "entitlements", "holder", "models", "proof"}``,
+with ``"instance_id"`` for an activation. Times are in seconds since 1970
+(``null`` for a key without end date). ``in_grace`` is true when the key
+is past its end date and the installation is served in its days of grace,
+which last until ``grace_until``. The identifier of an installation is a
+UUID.
 
 Refusals carry ``{"ok": false, "code", "message"}`` with the codes
 invalid_key, wrong_product, disabled, expired, limit_reached,
 instance_unknown, unknown_model, unknown_version, not_entitled, bad_request,
-bad_token, and free_limit (status 429, with ``next_at``).
+bad_token, and free_limit (status 429, with ``next_at``). A "disabled"
+refusal says why in ``reason``: "revoked" (by the author), "refund" (a full
+refund, or the licence withdrawn by the store) or "key_replaced" (the
+holder made a new key in the customer page of the store: the former key
+is refused from then on, on every request, with ``replaced_at``; the new
+key must be entered, and each computer activated again with it). An
+"expired" refusal says ``expires_at`` and ``grace_until``.
+
+A check or a download names an installation: one the key does not hold
+(a key never seen, a computer removed) is answered instance_unknown,
+whatever else the key says. A key never seen is "invalid_key" only where
+the store is asked about it (an activation, a freeing of the places).
 
 ``/v1/free-places`` removes every place of the key (they go to the key's
 ``removed`` list, so those computers get instance_unknown at their next
@@ -24,12 +44,25 @@ seconds: one more answers free_limit with ``next_at``, when one is
 possible again. A key with no place answers ok with freed 0 and does not
 count.
 
+A key past its end date is in its days of grace for ``GRACE_S`` seconds
+(14 days). During them the installations activated before the end date
+are still served: ``/v1/validate`` and ``/v1/download`` answer as before
+for a place the key holds, and so does ``/v1/activate`` for the label of
+an installation that holds a place (the key entered again on the same
+computer). A new activation and the freeing of the places are refused
+with "expired" from the end date on. After the days of grace every
+request is refused. ``serve_grace = False`` plays a relay that refuses
+everything from the end date on.
+
+``replace_key(old, new)`` plays the rotation of a key in the store.
+
 A model may have several versions (``add_model`` again puts a newer one
 in front); a download names the wanted one by its SHA-256. Bad networks
 are played with ``cuts`` (send only so many bytes of the next answers,
 then drop the connection), ``failures`` (answer 500 to the next GETs),
 ``ignore_range`` and ``after_get`` (called after each GET, for example to
-end the download addresses).
+end the download addresses). ``delay_s`` makes every POST answer after
+that many seconds (a slow service).
 
     relay = StandInRelay()
     relay.add_key("KEY-1", limit=1, entitlements=["railway"])
@@ -63,16 +96,36 @@ MESSAGES = {
     "unknown_version": "This version of the model is not distributed by the licence service. "
                        "Update the plugin (Plugins > Manage and Install Plugins).",
     "not_entitled": "This licence does not cover this model.",
+    "test_key": "This is a test key. It does not unlock the models.",
     "bad_request": "The request is incomplete.",
     "bad_token": "The download link is no longer valid.",
-    "free_limit": "The places of this key were already freed twice in the last 365 days.",
+    "not_configured": "The licence service is not configured yet.",
+    "free_limit": "The computers of this key were already removed twice in the last 365 days. "
+                  "This becomes possible again 365 days after the earlier of those two removals.",
 }
+# What a "disabled" refusal says for a key replaced in the store, and for a refund.
+REPLACED_TEXT = (
+    "This licence key was replaced by a new one: its holder made a new key in the customer page "
+    "of the store (Polar, key rotation), and the former key stopped working at that moment. "
+    "Enter the new key (shown in the customer page of the store, with the purchase) to activate "
+    "this computer again.")
+REFUND_TEXT = ("This licence key has ended: a full refund of its order, or the withdrawal of "
+               "its licence benefit, ends the key.")
+_MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September",
+           "October", "November", "December")
+
+
+def date_text(at):
+    """"3 December 2027" (the day in UTC), as the relay writes a date."""
+    moment = time.gmtime(float(at))
+    return f"{moment.tm_mday} {_MONTHS[moment.tm_mon - 1]} {moment.tm_year}"
 
 
 class StandInRelay:
     TOKEN_SECONDS = 600
     FREES_PER_YEAR = 2
     FREE_WINDOW_S = 365 * 86400
+    GRACE_S = 14 * 86400
 
     def __init__(self):
         self.keys = {}
@@ -87,6 +140,8 @@ class StandInRelay:
         self.failures = 0           # GETs to answer with a 500
         self.ignore_range = False   # answer a part request with the whole file
         self.busy = 0               # POSTs to answer "not just now" (503), as the relay does
+        self.serve_grace = True     # activated installations are served in the days of grace
+        self.delay_s = 0.0          # every POST answers after this long (a slow service)
         self.after_get = None       # called with this relay after each GET
         self._server = None
         self._thread = None
@@ -94,10 +149,24 @@ class StandInRelay:
 
     # ---- test set-up ---------------------------------------------------
     def add_key(self, key, limit=2, entitlements=("railway", "power_lines"), holder="Test Holder",
-                expires_at=None, status="active", product_ok=True):
+                expires_at=None, status="active", product_ok=True, reason=""):
+        """``reason``: why a key whose status is "disabled" is so ("revoked"
+        when not given, or "refund")."""
         self.keys[key] = {"limit": int(limit), "entitlements": list(entitlements), "holder": holder,
                           "expires_at": expires_at, "status": status, "product_ok": product_ok,
+                          "reason": reason, "replaced": None,
                           "instances": {}, "frees": [], "removed": []}
+
+    def replace_key(self, old, new, at=None):
+        """The holder of ``old`` made a new key in the customer page of the
+        store. The licence (what it unlocks, its end date, its number of
+        computers, its frees) goes to ``new``. The computers do not: each
+        must be activated again with the new key. ``old`` is refused from
+        now on, with the reason."""
+        former = self.keys[old]
+        self.keys[new] = dict(former, instances={}, removed=[], frees=list(former["frees"]),
+                              replaced=None)
+        former.update(instances={}, replaced={"at": int(time.time() if at is None else at), "to": new})
 
     def add_model(self, model_id, content: bytes, entitlement, plugin=""):
         """A model, or a newer version of one already here (``plugin``: the
@@ -116,25 +185,58 @@ class StandInRelay:
     def refuse(code):
         return {"ok": False, "code": code, "message": MESSAGES[code]}
 
-    def _usable(self, key):
-        record = self.keys.get(key)
-        if record is None:
-            return None, self.refuse("invalid_key")
-        if not record["product_ok"]:
-            return None, self.refuse("wrong_product")
+    def _refusal(self, record, seated):
+        """Why a key gives nothing to a request (None when it does), as the
+        relay decides it on its record. ``seated``: the request comes from an
+        installation that holds a place of the key."""
+        if record["replaced"]:
+            return dict(self.refuse("disabled"), reason="key_replaced",
+                        replaced_at=record["replaced"]["at"], message=REPLACED_TEXT)
         if record["status"] == "disabled":
-            return None, self.refuse("disabled")
-        if record["status"] == "expired" or (
-                record["expires_at"] is not None and time.time() >= record["expires_at"]):
-            return None, self.refuse("expired")
-        return record, None
+            said = dict(self.refuse("disabled"), reason=record.get("reason") or "revoked")
+            if said["reason"] == "refund":
+                said["message"] = REFUND_TEXT
+            return said
+        if record["status"] == "expired":
+            return self.refuse("expired")
+        end = record["expires_at"]
+        now = time.time()
+        if end is not None and now >= end:
+            # Past its end date. In the days of grace, an installation activated
+            # before is still served; nothing else is.
+            if not (seated and self.serve_grace and now < end + self.GRACE_S):
+                return self._expired(record)
+        if not record["product_ok"]:
+            return self.refuse("wrong_product")
+        return None
+
+    def _expired(self, record, freeing=False):
+        """The "expired" refusal of a key with an end date: the dates, and a
+        message that names them."""
+        end = record["expires_at"]
+        until = end + self.GRACE_S
+        day, last = date_text(end), date_text(until)
+        if freeing and time.time() < until:
+            message = (f"This licence key ended on {day}. Its installations keep working until "
+                       f"{last}, and a computer removed now could not be activated again, so the "
+                       "places were left as they are.")
+        elif time.time() < until:
+            message = (f"This licence key ended on {day}. Installations already activated keep "
+                       f"working until {last}. A new activation needs a new licence key.")
+        else:
+            message = (f"This licence key ended on {day}, and its {int(self.GRACE_S // 86400)} days "
+                       f"of grace ended on {last}.")
+        return dict(self.refuse("expired"), expires_at=end, grace_until=until, message=message)
 
     def _granted(self, record):
         newest = {model_id: {"sha256": model["versions"][0]["sha256"],
                              "plugin": model["versions"][0]["plugin"] or None}
                   for model_id, model in self.models.items()
                   if model["entitlement"] in record["entitlements"]}
-        return {"ok": True, "expires_at": record["expires_at"],
+        end = record["expires_at"]
+        return {"ok": True, "expires_at": end,
+                "in_grace": end is not None and time.time() >= end,
+                "grace_until": None if end is None else end + self.GRACE_S,
                 "entitlements": list(record["entitlements"]), "holder": record["holder"],
                 "models": newest}
 
@@ -153,25 +255,35 @@ class StandInRelay:
             return {"ok": True}
         if path == "/v1/free-places":
             self.free_requests.append(dict(body))
-        record, refusal = self._usable(key)
+        instance = str(body.get("instance_id") or "")
+        label = str(body.get("instance_name") or "")
+        record = self.keys.get(key)
+        named = path in ("/v1/validate", "/v1/download")      # the request names an installation
+        if record is None:
+            # A key never seen: the store says "not known" where it is asked
+            # (activation, freeing); a check names a place nobody holds.
+            return self.refuse("instance_unknown" if named else "invalid_key")
+        if named and not record["replaced"] and instance not in record["instances"]:
+            return self.refuse("instance_unknown")
+        again = None
+        if path == "/v1/activate":
+            again = next((seat for seat, name in record["instances"].items() if label and name == label), None)
+        refusal = self._refusal(record, seated=named or again is not None)
+        if refusal and path == "/v1/free-places" and refusal["code"] == "expired" and "expires_at" in refusal:
+            refusal = self._expired(record, freeing=True)
         if refusal:
             return refusal
         if path == "/v1/free-places":
             return self._free_places(record)
-        instance = str(body.get("instance_id") or "")
         if path == "/v1/activate":
-            label = str(body.get("instance_name") or "")
-            again = next((seat for seat, name in record["instances"].items() if label and name == label), None)
             if again is not None:
                 # The same installation asking again keeps its place.
                 return dict(self._granted(record), instance_id=again, proof=f"proof-of-{key}-{again}")
             if len(record["instances"]) >= record["limit"]:
                 return self.refuse("limit_reached")
-            instance = uuid.uuid4().hex
-            record["instances"][instance] = str(body.get("instance_name") or "")
+            instance = str(uuid.uuid4())
+            record["instances"][instance] = label
             return dict(self._granted(record), instance_id=instance, proof=f"proof-of-{key}-{instance}")
-        if instance not in record["instances"]:
-            return self.refuse("instance_unknown")
         if path == "/v1/validate":
             self.checks.append(dict(body))
             # As the relay does: the holder's name comes with the first activation only.
@@ -194,9 +306,13 @@ class StandInRelay:
                 return self.refuse("unknown_version")
             token = uuid.uuid4().hex
             self.tokens[token] = (str(body["model"]), contents[index], time.time() + self.TOKEN_SECONDS)
+            end = record["expires_at"]
+            # As the relay does: a download granted in the days of grace says so.
             return {"ok": True, "url": f"{self.base}/v1/models/{body['model']}?token={token}",
                     "sha256": versions[index]["sha256"], "size": len(contents[index]),
-                    "newest": index == 0}
+                    "newest": index == 0,
+                    "in_grace": end is not None and time.time() >= end,
+                    "grace_until": None if end is None else end + self.GRACE_S}
         return self.refuse("bad_request")
 
     def _free_places(self, record):
@@ -246,6 +362,8 @@ class StandInRelay:
                     body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
                 except ValueError:
                     body = {}
+                if relay.delay_s:
+                    time.sleep(relay.delay_s)
                 answer = relay.handle(urlparse(self.path).path, body if isinstance(body, dict) else {})
                 # The relay's own status codes.
                 status = 200 if answer.get("ok") else {

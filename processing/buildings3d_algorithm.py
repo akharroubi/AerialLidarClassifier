@@ -17,9 +17,13 @@ What is kept, as in the other tools:
   2. no input is modified, and nothing in the output folder is replaced
      unless this tool wrote it;
   3. the CRS comes from the point cloud; footprints in another CRS are
-     reprojected to it, the points are never moved;
+     reprojected to it, the points are never moved; a point cloud in feet
+     is modelled in metres and the result is delivered in its own units
+     (see "Units" below);
   4. every building gets a review flag with its reason, and buildings
-     without a model are kept in the result and counted;
+     without a model are kept in the result and counted; so is a building
+     whose model is incomplete or that roofer returned without an outline:
+     one odd building never costs the run;
   5. Cancel stops roofer at once.
 
 Where roofer works. On Windows roofer opens its files with the narrow
@@ -34,7 +38,34 @@ the user account (no other account can list, read or add files in it),
 and a folder above it that another account created is refused. The point
 cloud is given to roofer as a hard link, or as a copy when the link is
 not possible, its data files likewise. Elsewhere, and on Linux and
-macOS, roofer works in ``<name>_roofer_raw`` in the output folder.
+macOS, roofer works in a hidden folder of the run in the output folder
+(``.b3d`` and eight characters), removed at the end like the other.
+
+Units. roofer's settings are in metres and it reads no unit from a file: a
+point cloud with heights in feet would give buildings 3.28 times too high.
+The unit of the horizontal coordinates comes from the CRS, the unit of the
+heights from its vertical CRS or third axis (when it declares none: the
+metre for a CRS in metres, the horizontal unit otherwise, and the log says
+so). When either is not the metre, roofer runs on a metric twin of the
+inputs in the private work folder: a copy of the point cloud whose header
+alone is changed (scale factors, offsets and extent multiplied by the
+length of the unit; the point records are the same bytes, so nothing is
+rounded), and footprints scaled alike. The twin and the footprints carry no
+CRS, because the records of the file would state the wrong unit for them;
+roofer needs none. The result is then brought back to the units of the
+file, exactly (the integer vertices of the CityJSON are kept and its
+transform divided by the same lengths), and gets the CRS of the file.
+Positions and elevations are delivered in the units of the file; measures
+(height, area, volume, RMSE, density, slope) in metres, square metres,
+cubic metres, points per square metre and degrees. A unit that is declared
+but whose length is not known is refused.
+
+The output folder changes only at the very end, and as a whole: the three
+files of the result, and the raw output of roofer when it is kept
+(``<name>_roofer_raw``), replace those of an earlier run together. The
+earlier ones are first set aside under hidden names and put back, all of
+them, if anything fails; a run that is cancelled or fails before that
+leaves the earlier result, its kept raw output included, as it was.
 
 QGIS on Windows is not long path aware: it cannot open a path longer
 than 259 characters. The delivery is therefore written under short fixed
@@ -50,16 +81,21 @@ import logging
 import os
 import re
 import shutil
+import sqlite3
 import stat
+import struct
 import sys
 import time
 import uuid
 from pathlib import Path
 
 from qgis.core import (
+    Qgis,
+    QgsCoordinateReferenceSystem,
     QgsCoordinateTransform,
     QgsFeatureRequest,
     QgsFillSymbol,
+    QgsProjUtils,
     QgsProcessing,
     QgsProcessingAlgorithm,
     QgsProcessingContext,
@@ -77,6 +113,7 @@ from qgis.core import (
     QgsProcessingParameterFolderDestination,
     QgsProcessingParameterNumber,
     QgsRuleBasedRenderer,
+    QgsUnitTypes,
     QgsVectorLayer,
 )
 
@@ -144,6 +181,480 @@ def declared_crs_problem(crs) -> str:
             "cloud has a CRS of its own.")
 
 
+# ---- the unit of the heights -----------------------------------------------
+# roofer's settings (plane tolerance, point density...) are in metres and it
+# reads no unit: heights in feet would give buildings 3.28 times too high.
+# The units of a point cloud are read here, from the CRS records of its
+# header (no tools environment is needed for that); a file that is not in
+# metres is given to roofer as a metric twin (see the module docstring).
+_WKT_PIECE = re.compile(r'\s*("(?:[^"]|"")*"|[\[\](),]|[^\[\](),"]+)')
+_VERTICAL_NODES = ("VERT_CS", "VERTCS", "VERTCRS", "VERTICALCRS")
+_UNIT_NODES = ("UNIT", "LENGTHUNIT")
+# Parts of a CRS definition that describe another CRS than the one the
+# coordinates are in.
+_OTHER_CRS_NODES = ("TARGETCRS", "ABRIDGEDTRANSFORMATION", "GEOIDMODEL", "BASEVERTCRS",
+                    "DERIVINGCONVERSION", "CONVERSION")
+# EPSG codes of units of length a GeoTIFF key may name, for a QGIS whose
+# PROJ database cannot be found (every other code is read from that database).
+_UNIT_CODES = {9001: ("metre", 1.0), 9002: ("foot", 0.3048),
+               9003: ("US survey foot", 1200.0 / 3937.0)}
+_PROJ_UNITS = {}            # {EPSG code: (name, kind, size) or None}, as read
+_PROJ_DATABASE = []         # [path or None] once looked for
+_METRE_NAMES = ("metre", "meter", "metres", "meters", "m")
+_HORIZONTAL_NODES = ("PROJCRS", "PROJECTEDCRS", "PROJCS", "ENGCRS", "ENGINEERINGCRS", "LOCAL_CS")
+_EXACT_LENGTHS = (1.0, 0.3048, 1200.0 / 3937.0)     # metre, foot, US survey foot
+_TWIN_RECORD_USER = b"unit twin no crs"             # 16 bytes: a record no reader takes for a CRS
+_HIDDEN_RECORD_USERS = (b"LASF_Projection", b"copc")
+_PROJECTION_USER = b"LASF_Projection"
+_WKT_RECORD, _GEOKEY_RECORD = 2112, 34735
+_LARGEST_CRS_RECORD = 16 * 1024 * 1024
+
+
+class _Word(str):
+    """A WKT word outside quotes (a keyword, a number, an axis direction)."""
+
+
+def parse_wkt(text):
+    """A CRS in WKT (version 1 or 2, square or round brackets) as nested
+    lists [KEYWORD, argument...]; a quoted text is a str, a word outside
+    quotes a _Word, a KEYWORD[...] a list. None when ``text`` is not WKT."""
+    top = []
+    stack = [top]
+    for piece in _WKT_PIECE.findall(text or ""):
+        if piece in ("[", "("):
+            if not stack[-1] or not isinstance(stack[-1][-1], _Word):
+                return None
+            node = [stack[-1].pop().upper()]
+            stack[-1].append(node)
+            stack.append(node)
+        elif piece in ("]", ")"):
+            if len(stack) == 1:
+                return None
+            stack.pop()
+        elif piece.startswith('"'):
+            stack[-1].append(piece[1:-1].replace('""', '"'))
+        elif piece.strip(", "):
+            stack[-1].append(_Word(piece.strip()))
+    if len(stack) != 1 or not top or not all(isinstance(item, list) for item in top):
+        return None
+    # The Esri spelling writes a compound CRS as two definitions in a row.
+    return top[0] if len(top) == 1 else ["", *top]
+
+
+def _nodes(node, keywords) -> list:
+    return [item for item in node[1:] if isinstance(item, list) and item[0] in keywords]
+
+
+def _name(node) -> str:
+    return next((item for item in node[1:]
+                 if isinstance(item, str) and not isinstance(item, _Word)), "")
+
+
+def _length_unit(node):
+    """(name, metres per unit or None) of the unit written directly in ``node``."""
+    for unit in _nodes(node, _UNIT_NODES):
+        metres = None
+        for item in unit[1:]:
+            if isinstance(item, _Word):
+                try:
+                    metres = float(item)
+                except ValueError:
+                    continue
+                break
+        if metres is not None and not (metres > 0 and metres < float("inf")):
+            metres = None
+        return _name(unit), metres
+    return None
+
+
+def _walk(node):
+    """``node`` and the nodes below it, in the order of the text, without
+    the parts that describe another CRS."""
+    yield node
+    for item in node[1:]:
+        if isinstance(item, list) and item[0] not in _OTHER_CRS_NODES:
+            yield from _walk(item)
+
+
+def wkt_vertical_unit(text):
+    """(unit name, metres per unit or None, name of what declares it) of the
+    heights of the CRS ``text`` (WKT): the unit of its vertical CRS, else of
+    the vertical axis of a CRS with three axes. None when the CRS says
+    nothing about heights or is not readable."""
+    tree = parse_wkt(text)
+    if tree is None:
+        return None
+    for node in _walk(tree):
+        if node[0] not in _VERTICAL_NODES:
+            continue
+        for holder in _nodes(node, ("AXIS",)) + [node]:
+            unit = _length_unit(holder)
+            if unit is not None:
+                return unit[0], unit[1], f"vertical CRS '{_name(node)}'"
+    for node in _walk(tree):
+        systems = _nodes(node, ("CS",))
+        if not systems or "3" not in [str(item) for item in systems[0][1:]]:
+            continue
+        for axis in _nodes(node, ("AXIS",)):
+            direction = [str(item).lower() for item in axis[1:] if isinstance(item, _Word)]
+            if "up" in direction or "down" in direction:
+                unit = _length_unit(axis) or _length_unit(node)
+                if unit is not None:
+                    return unit[0], unit[1], f"third axis of the CRS '{_name(node)}'"
+    return None
+
+
+def wkt_horizontal_unit(text):
+    """(unit name, metres per unit or None) of the horizontal coordinates of
+    the projected CRS ``text`` (WKT), or None."""
+    tree = parse_wkt(text)
+    if tree is None:
+        return None
+    for node in _walk(tree):
+        if node[0] not in _HORIZONTAL_NODES:
+            continue
+        for axis in _nodes(node, ("AXIS",)):
+            direction = [str(item).lower() for item in axis[1:] if isinstance(item, _Word)]
+            if "up" not in direction and "down" not in direction:
+                unit = _length_unit(axis) or _length_unit(node)
+                if unit is not None:
+                    return unit
+        unit = _length_unit(node)
+        if unit is not None:
+            return unit
+    return None
+
+
+def unit_metres(unit):
+    """The length in metres of a unit (name, metres per unit or None, ...):
+    its number, the exact value of the foot and the US survey foot when the
+    number is one of them to twelve digits, 1 for a metre known by name
+    alone, None when the length is not known."""
+    if unit[1] is None:
+        return 1.0 if str(unit[0]).strip().lower() in _METRE_NAMES else None
+    metres = float(unit[1])
+    for exact in _EXACT_LENGTHS:
+        if abs(metres - exact) <= 1e-12 * exact:
+            return exact
+    return metres
+
+
+def is_metre(unit) -> bool:
+    """True when the unit (name, metres per unit or None, ...) is the metre."""
+    return unit_metres(unit) == 1.0
+
+
+def proj_database():
+    """The database of PROJ (proj.db) this QGIS reads its CRS and units
+    from, or None: in the folders PROJ searches, then in those the
+    environment names."""
+    if not _PROJ_DATABASE:
+        folders = []
+        try:
+            folders += [str(folder) for folder in QgsProjUtils.searchPaths()]
+        except Exception:
+            _LOG.debug("Ignored non-fatal error", exc_info=True)
+        for variable in ("PROJ_DATA", "PROJ_LIB"):
+            folders += [folder for folder in os.environ.get(variable, "").split(os.pathsep)
+                        if folder]
+        found = None
+        for folder in folders:
+            candidate = Path(folder) / "proj.db"
+            try:
+                if candidate.is_file():
+                    found = candidate
+                    break
+            except OSError:
+                continue
+        _PROJ_DATABASE.append(found)
+    return _PROJ_DATABASE[0]
+
+
+def epsg_unit(code):
+    """(name, kind, size) of the unit of measure with the EPSG code ``code``
+    in PROJ's database: kind is 'length', 'angle', 'scale'..., size the
+    length in metres of a unit of length. None when the code is not there.
+    Raises LookupError when the database cannot be found or read."""
+    code = int(code)
+    if code not in _PROJ_UNITS:
+        database = proj_database()
+        if database is None:
+            raise LookupError("PROJ's database was not found")
+        try:
+            connection = sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)
+            try:
+                row = connection.execute(
+                    "SELECT name, type, conv_factor FROM unit_of_measure "
+                    "WHERE auth_name = 'EPSG' AND code = ?", (code,)).fetchone()
+            finally:
+                connection.close()
+        except (sqlite3.Error, OSError, ValueError) as exc:
+            raise LookupError(f"PROJ's database could not be read ({exc})") from exc
+        _PROJ_UNITS[code] = None if row is None else (
+            str(row[0]), str(row[1]), None if row[2] is None else float(row[2]))
+    return _PROJ_UNITS[code]
+
+
+def length_unit_of_code(code) -> tuple:
+    """(unit name, metres per unit or None) of the EPSG unit code a GeoTIFF
+    key names: any unit of length of PROJ's database (foot, Clarke's foot,
+    kilometre...); the metre, the foot and the US survey foot when that
+    database is not found. The length is None, and the name says why, for a
+    code that is not a unit of length there or that is not known."""
+    code = int(code)
+    try:
+        known = epsg_unit(code)
+    except LookupError:
+        return _UNIT_CODES.get(code, (f"unit EPSG:{code}", None))
+    if known is None:
+        return f"unit EPSG:{code}", None
+    name, kind, size = known
+    if kind != "length" or size is None or not 0 < size < float("inf"):
+        return f"{name} (EPSG:{code}, a unit of {kind}, not of length)", None
+    return name, size
+
+
+def las_crs_records(path) -> tuple:
+    """(WKT text or None, {GeoTIFF key: value}) of the CRS records in the
+    header of the LAS / LAZ file ``path``, read from its bytes: the records
+    after the header and, in LAS 1.4, those after the points. Raises
+    ValueError when the file is not a LAS file, OSError when unreadable."""
+    wkt, keys = None, {}
+
+    def take(user, record, data):
+        nonlocal wkt
+        if user.split(b"\x00")[0].strip() != _PROJECTION_USER:
+            return
+        if record == _WKT_RECORD:
+            text = data.decode("utf-8", errors="ignore").strip("\x00 \r\n\t")
+            if text:
+                wkt = text
+        elif record == _GEOKEY_RECORD and not keys and len(data) >= 8:
+            count = min(struct.unpack_from("<H", data, 6)[0], (len(data) - 8) // 8)
+            for position in range(count):
+                key, location, _count, value = struct.unpack_from("<4H", data, 8 + 8 * position)
+                if location == 0:
+                    keys[int(key)] = int(value)
+
+    with open(path, "rb") as stream:
+        head = stream.read(375)
+        if len(head) < 227 or head[:4] != b"LASF":
+            raise ValueError("not a LAS file")
+        version = (head[24], head[25])
+        header_size = struct.unpack_from("<H", head, 94)[0]
+        records = struct.unpack_from("<I", head, 100)[0]
+        stream.seek(header_size)
+        for _number in range(records):
+            entry = stream.read(54)
+            if len(entry) < 54:
+                break
+            record, length = struct.unpack_from("<HH", entry, 18)
+            if record in (_WKT_RECORD, _GEOKEY_RECORD):
+                take(entry[2:18], record, stream.read(length))
+            else:
+                stream.seek(length, os.SEEK_CUR)
+        if version >= (1, 4) and header_size >= 247 and len(head) >= 247:
+            start, records = struct.unpack_from("<QI", head, 235)
+            if start and records:
+                stream.seek(start)
+                for _number in range(records):
+                    entry = stream.read(60)
+                    if len(entry) < 60:
+                        break
+                    record = struct.unpack_from("<H", entry, 18)[0]
+                    length = struct.unpack_from("<Q", entry, 20)[0]
+                    if record in (_WKT_RECORD, _GEOKEY_RECORD) and length <= _LARGEST_CRS_RECORD:
+                        take(entry[2:18], record, stream.read(length))
+                    else:
+                        stream.seek(length, os.SEEK_CUR)
+    return wkt, keys
+
+
+def _wkt2(crs) -> str:
+    """``crs`` as WKT 2 (2019), which keeps a vertical CRS and the unit of
+    every axis."""
+    try:
+        variant = Qgis.CrsWktVariant.Wkt2_2019
+    except AttributeError:               # QGIS before 3.36
+        variant = QgsCoordinateReferenceSystem.WKT2_2019
+    return crs.toWkt(variant)
+
+
+def crs_vertical_unit(crs):
+    """The unit of the heights of a QGIS CRS (see wkt_vertical_unit), or None."""
+    if crs is None or not crs.isValid():
+        return None
+    return wkt_vertical_unit(_wkt2(crs))
+
+
+def declared_vertical_unit(wkt, keys, declared=None):
+    """(unit name, metres per unit or None, where it is declared) of the
+    heights of a point cloud whose header holds the CRS records ``wkt`` and
+    ``keys`` (see las_crs_records), or None when nothing says in which unit
+    the heights are. ``declared`` (the CRS parameter) counts only for a file
+    without any CRS record. When several records speak, the first of this
+    order is believed: the WKT record as PROJ reads it, the same record read
+    as text (a QGIS that keeps only the horizontal part), the vertical unit
+    key, the vertical CRS key."""
+    found = []
+    if wkt:
+        unit = crs_vertical_unit(QgsCoordinateReferenceSystem.fromWkt(wkt))
+        if unit is not None:
+            found.append((unit[0], unit[1], f"{unit[2]} in the CRS of the file"))
+        unit = wkt_vertical_unit(wkt)
+        if unit is not None:
+            found.append((unit[0], unit[1], f"{unit[2]} in the CRS of the file"))
+    code = keys.get(4099)                   # VerticalUnitsGeoKey
+    if code not in (None, 0, 32767):
+        name, metres = length_unit_of_code(code)
+        found.append((name, metres, "vertical unit key in the header of the file"))
+    code = keys.get(4096)                   # VerticalCSTypeGeoKey: an EPSG vertical CRS
+    if code not in (None, 0, 32767):
+        unit = crs_vertical_unit(QgsCoordinateReferenceSystem(f"EPSG:{int(code)}"))
+        if unit is not None:
+            found.append((unit[0], unit[1],
+                          f"{unit[2]} (EPSG:{int(code)}) in the header of the file"))
+    if not wkt and not keys and declared is not None and declared.isValid():
+        unit = crs_vertical_unit(declared)
+        if unit is not None:
+            found.append((unit[0], unit[1], f"{unit[2]} given in the CRS parameter"))
+    return found[0] if found else None
+
+
+def vertical_unit_problem(unit) -> str:
+    """Why a point cloud that declares its heights in ``unit`` cannot be
+    modelled: '' unless the length of the unit is not known."""
+    if unit is None or unit_metres(unit) is not None:
+        return ""
+    name, _metres, where = unit
+    return (f"The point cloud gives the unit of its heights as '{name}' ({where}), and the "
+            "length of that unit in metres is not known to this tool, so the heights cannot "
+            "be converted safely. Write into the file a vertical CRS whose unit is a unit of "
+            "length (metre, foot, US survey foot...), or remove the wrong record, then run "
+            "the tool again. Nothing was written.")
+
+
+def horizontal_unit(crs):
+    """(unit name, metres per unit or None) of the horizontal coordinates of
+    the projected CRS ``crs``: from its definition, else from what QGIS
+    knows of its unit."""
+    unit = wkt_horizontal_unit(_wkt2(crs))
+    if unit is not None and unit_metres(unit) is not None:
+        return unit[0], unit_metres(unit)
+    kind = crs.mapUnits()
+    name = QgsUnitTypes.toString(kind) or (unit[0] if unit else "unknown unit")
+    try:
+        unknown = Qgis.DistanceUnit.Unknown
+    except AttributeError:               # QGIS before 3.30
+        unknown = QgsUnitTypes.DistanceUnknownUnit
+    if kind == unknown:
+        return name, None
+    metres = float(QgsUnitTypes.fromUnitToUnitFactor(kind, _METERS))
+    return name, unit_metres((name, metres)) if metres > 0 else None
+
+
+def cloud_units(crs, vertical) -> dict:
+    """The units of a point cloud in the projected CRS ``crs`` whose header
+    declares the heights in ``vertical`` (see declared_vertical_unit; None:
+    nothing declared). ``fx`` and ``fz`` are the lengths in metres of the
+    horizontal unit and of the unit of the heights. Heights without a
+    declared unit are in metres when the CRS is in metres, else in the
+    horizontal unit of the CRS. Raises QgsProcessingException when a unit
+    has no known length."""
+    name, fx = horizontal_unit(crs)
+    if fx is None:
+        raise QgsProcessingException(
+            f"The point cloud is in {crs.authid() or crs.description()}, whose unit of "
+            f"length ('{name}') has no length in metres known to this tool, so the "
+            "coordinates cannot be converted safely. Reproject the file to a CRS in metres "
+            "first (Processing > Point cloud data management > Reproject).")
+    problem = vertical_unit_problem(vertical)
+    if problem:
+        raise QgsProcessingException(problem)
+    if vertical is None:
+        fz, vertical_name = fx, name
+        origin = ("not declared by the point cloud (no vertical CRS, no vertical unit): "
+                  + ("taken as metres" if fx == 1.0 else
+                     "taken as the unit of the horizontal coordinates"))
+    else:
+        fz, vertical_name = unit_metres(vertical), vertical[0]
+        origin = f"from the {vertical[2]}"
+    return {"fx": fx, "fz": fz, "horizontal": name, "vertical": vertical_name,
+            "vertical_declared": vertical is not None, "vertical_from": origin,
+            "metric": fx == 1.0 and fz == 1.0}
+
+
+def units_text(units) -> str:
+    """The units of a point cloud in one sentence part, for the log."""
+    def length(name, metres):
+        return name if metres == 1.0 else f"{name} of {metres:.10g} m"
+    return (f"horizontal unit: {length(units['horizontal'], units['fx'])}; unit of the "
+            f"heights: {length(units['vertical'], units['fz'])}, {units['vertical_from']}")
+
+
+def patch_las_units(path, fx, fz) -> None:
+    """Make the LAS / LAZ file ``path`` (a private copy) metric by its header
+    alone: the scale factors, the offsets and the extent are multiplied by
+    the length of the unit (``fx`` for x and y, ``fz`` for z). The point
+    records hold integers that the reader multiplies by the scale factors,
+    and are not touched: every coordinate of the copy is the coordinate of
+    the original times the length of its unit, with no rounding. In a LAZ
+    file the header is not compressed, so the same change applies.
+
+    The CRS records of the copy would now state the wrong unit (and the
+    octree records of a COPC file the old extent): their user id is
+    overwritten, in the records after the header and after the points, so
+    that a reader which finds a record by its user id (PDAL, laspy, QGIS)
+    does not take them for what they were: for these the copy has no CRS and
+    reads as a plain LAS / LAZ file. roofer 1.0.0 finds a WKT record by its
+    record number alone and still reads this one; it transforms nothing with
+    it, and runs with the WKT in feet and in metres gave the same model."""
+    with open(path, "r+b") as stream:
+        head = stream.read(375)
+        if len(head) < 227 or head[:4] != b"LASF":
+            raise ValueError("not a LAS file")
+        values = struct.unpack_from("<12d", head, 131)
+        by_axis = (fx, fx, fz)
+        # scale x y z, offset x y z, then max x, min x, max y, min y, max z, min z
+        changed = [values[axis] * by_axis[axis] for axis in range(3)]
+        changed += [values[3 + axis] * by_axis[axis] for axis in range(3)]
+        changed += [values[6 + index] * by_axis[index // 2] for index in range(6)]
+        stream.seek(131)
+        stream.write(struct.pack("<12d", *changed))
+        header_size = struct.unpack_from("<H", head, 94)[0]
+        records = struct.unpack_from("<I", head, 100)[0]
+        position = header_size
+        for _number in range(records):
+            stream.seek(position)
+            entry = stream.read(54)
+            if len(entry) < 54:
+                break
+            if entry[2:18].split(b"\x00")[0].strip() in _HIDDEN_RECORD_USERS:
+                stream.seek(position + 2)
+                stream.write(_TWIN_RECORD_USER)
+            position += 54 + struct.unpack_from("<H", entry, 20)[0]
+        if (head[24], head[25]) >= (1, 4) and header_size >= 247 and len(head) >= 247:
+            position, records = struct.unpack_from("<QI", head, 235)
+            for _number in range(records if position else 0):
+                stream.seek(position)
+                entry = stream.read(60)
+                if len(entry) < 60:
+                    break
+                if entry[2:18].split(b"\x00")[0].strip() in _HIDDEN_RECORD_USERS:
+                    stream.seek(position + 2)
+                    stream.write(_TWIN_RECORD_USER)
+                position += 60 + struct.unpack_from("<Q", entry, 20)[0]
+
+
+def reference_system_url(crs) -> str:
+    """The CityJSON reference system of ``crs`` (the form roofer writes for a
+    CRS with an EPSG code), or ''."""
+    authid = (crs.authid() or "").strip()
+    if authid.upper().startswith("EPSG:") and authid[5:].isdigit():
+        return f"https://www.opengis.net/def/crs/EPSG/0/{int(authid[5:])}"
+    return ""
+
+
 # ---- where roofer works (see the module docstring) -------------------------
 WINDOWS_PATH_LIMIT = 259        # MAX_PATH without the final NUL
 ROOFER_NAME_ROOM = 41           # "\<x>_<y>.city.jsonl" roofer writes in its output folder
@@ -156,9 +667,12 @@ STALE_WITHOUT_LOCK_S = 24 * 3600
 # The finished files are written under short fixed names in a staging folder
 # of the run, and take their final names only in the output folder.
 STAGING_NAME = "d"
+KEEP_NAME = "k"                 # in the work folder: the raw output to keep, before its move
 STAGED_NAMES = {"cityjson": "c.json", "geopackage": "g.gpkg", "record": "r.json"}
 LONGEST_STAGED_NAME = "g.part.gpkg-journal"     # the longest name the finish step writes
 _RUN_FOLDER = re.compile(r"^[0-9a-f]{8}$")
+_OUTPUT_WORK = re.compile(r"^\.b3d[0-9a-f]{8}$")           # work or staging folder of a run
+_OUTPUT_BACKUP = re.compile(r"^\.b3d[0-9a-f]{8}\.o[0-9]$")  # earlier file set aside by deliver
 _ROOFER_OUTPUT = re.compile(r"^-?[0-9]+_-?[0-9]+\.city\.jsonl$")
 # Owners that may hold a folder above the work folders: the system, the
 # administrators and TrustedInstaller (this user account is always allowed).
@@ -219,9 +733,17 @@ def deliver_temporary(token, position) -> str:
     return f".b3d{token}.{position}"
 
 
+def deliver_backup(token, position) -> str:
+    """The hidden name a file of an earlier run has in the output folder
+    while the new result takes its place."""
+    return f".b3d{token}.o{position}"
+
+
 def fallback_staging(token) -> str:
-    """The hidden staging folder in the output folder, used when the disk
-    of the work folder is too full for the result."""
+    """The hidden folder of a run in the output folder: the folder roofer
+    works in when it can open the paths of the output folder, or the
+    staging folder used when the disk of the work folder is too full for
+    the result."""
     return f".b3d{token}"
 
 
@@ -237,11 +759,15 @@ def output_paths(output_folder, name, keep_raw) -> list:
              os.path.join(out, names["geopackage"] + "-journal"),
              os.path.join(out, names["record"]),
              os.path.join(out, deliver_temporary(token, 9)),
+             os.path.join(out, deliver_backup(token, 9)),
              os.path.join(out, fallback_staging(token), LONGEST_STAGED_NAME)]
     if keep_raw:
-        kept = os.path.join(out, f"{name}_roofer_raw")
-        paths += [os.path.join(kept, "footprints.gpkg"),
-                  os.path.join(kept, "out") + "x" * ROOFER_NAME_ROOM]
+        # The raw output under its final name, and under the hidden name it
+        # has while it is copied in from a work folder on another disk.
+        for kept in (os.path.join(out, f"{name}_roofer_raw"),
+                     os.path.join(out, deliver_temporary(token, 9))):
+            paths += [os.path.join(kept, "footprints.gpkg"),
+                      os.path.join(kept, "out") + "x" * ROOFER_NAME_ROOM]
     return paths
 
 
@@ -642,6 +1168,47 @@ def new_work_folder(root) -> Path:
     raise OSError(f"no new folder could be created in {root}")
 
 
+def output_work_folder(output_folder) -> Path:
+    """A new hidden folder of this run in ``output_folder`` (see
+    fallback_staging), with its lock: roofer works there when it can open
+    the paths of the output folder. Its name is new at every run, so a run
+    never touches what an earlier run left or kept."""
+    for _attempt in range(8):
+        folder = Path(output_folder) / fallback_staging(uuid.uuid4().hex[:8])
+        try:
+            os.mkdir(folder)
+        except FileExistsError:
+            continue
+        try:
+            write_lock(folder)
+        except BaseException:
+            remove_tree(folder, attempts=1)
+            raise
+        return folder
+    raise OSError(f"no new folder could be created in {output_folder}")
+
+
+def output_leftovers(output_folder) -> tuple:
+    """(hidden folders of runs that did not end, earlier files set aside by a
+    replacement that did not finish) in ``output_folder``. A folder counts
+    only with the lock of a process that no longer runs: QGIS was closed or
+    stopped during that run."""
+    stale, backups = [], []
+    try:
+        entries = list(os.scandir(output_folder))
+    except OSError:
+        return stale, backups
+    for entry in entries:
+        path = Path(entry.path)
+        if _OUTPUT_BACKUP.match(entry.name):
+            backups.append(path)
+        elif (_OUTPUT_WORK.match(entry.name) and entry.is_dir(follow_symlinks=False)
+              and not is_reparse_point(path) and (path / LOCK_NAME).is_file()
+              and not work_folder_in_use(path)):
+            stale.append(path)
+    return sorted(stale), sorted(backups)
+
+
 def _newest_change(folder) -> float:
     newest = os.stat(folder).st_mtime
     for base, _folders, files in os.walk(folder):
@@ -922,20 +1489,63 @@ def copy_file(source, target, cancelled, block=16 * 1024 * 1024) -> None:
             writer.write(data)
 
 
-def deliver(files, output_folder, cancelled) -> None:
-    """Move the finished files into the output folder: ``files`` is a list of
-    (staged file, final name), in the order they are moved (the run record
-    last).
+def copy_tree(source, target, cancelled) -> None:
+    """Copy the folder ``source`` to ``target``, stopping when ``cancelled()``
+    says so."""
+    for folder, _subfolders, files in os.walk(source):
+        destination = Path(target) / Path(folder).relative_to(source)
+        destination.mkdir(parents=True, exist_ok=True)
+        for file_name in files:
+            copy_file(Path(folder) / file_name, destination / file_name, cancelled)
 
-    Each file first reaches the output folder under a short hidden name (a
-    rename on the same disk, else a copy that a Cancel stops) and takes
-    its final name only when all of them are there; the hidden names are
-    removed whatever happens. A result of an earlier run that is open in
-    another program is said before anything is replaced."""
+
+def _discard(path) -> bool:
+    """Remove the file or folder ``path``; True when it is gone."""
+    path = Path(path)
+    if not os.path.lexists(path):
+        return True
+    if path.is_dir() and not is_reparse_point(path):
+        return remove_tree(path, attempts=5)
+    try:
+        path.unlink()
+    except OSError:
+        return False
+    return True
+
+
+def _held_open(error) -> bool:
+    """True when Windows refused ``error``'s operation because a program
+    holds the file open (access denied, sharing violation)."""
+    return isinstance(error, PermissionError) or getattr(error, "winerror", None) in (5, 32)
+
+
+def deliver(files, output_folder, cancelled, retire=()) -> list:
+    """Move the finished result into the output folder, all of it or nothing:
+    ``files`` is a list of (staged file or folder, final name), in the order
+    they are moved (the run record last, then the raw output of roofer when
+    it is kept); ``retire`` names what a result of an earlier run may have
+    left that this one does not write (its kept raw output) and that goes
+    with it.
+
+    1. Each item first reaches the output folder under a short hidden name
+       (a rename on the same disk, else a copy that a Cancel stops). Nothing
+       of an earlier result has changed yet.
+    2. Every file or folder of the earlier result is set aside under another
+       hidden name. One that cannot be (Windows refuses while a program, QGIS
+       included, holds it open) stops the delivery.
+    3. The new items take their final names.
+    4. The earlier ones are removed.
+
+    A failure in 2 or 3 puts every earlier file back under its name, so the
+    output folder never holds a mix of two runs; the error names the file in
+    use. Should one not go back, it is kept under its hidden name and the
+    error says which. The hidden names of the new items are removed whatever
+    happens. Returns the earlier files that could not be removed at the end
+    (the new result is complete; the caller says so)."""
     output_folder = Path(output_folder)
     files = [(Path(staged), final) for staged, final in files]
     for staged, final in files:
-        if not staged.is_file():
+        if not staged.exists():
             raise QgsProcessingException(
                 f"The writing of the result failed: {final} was not written.")
         if not replaceable(output_folder / final):
@@ -944,7 +1554,7 @@ def deliver(files, output_folder, cancelled) -> None:
                 "QGIS) and cannot be replaced. Remove those layers or choose another output "
                 "folder; nothing was changed.")
     token = uuid.uuid4().hex[:8]
-    moved = []
+    moved, saved, placed = [], [], []
     try:
         for position, (staged, _final) in enumerate(files):
             if cancelled():
@@ -954,21 +1564,78 @@ def deliver(files, output_folder, cancelled) -> None:
             try:
                 os.replace(staged, temporary)
             except OSError:
-                copy_file(staged, temporary, cancelled)
-        for (_staged, final), temporary in zip(files, moved):
-            os.replace(temporary, output_folder / final)
+                if staged.is_dir():
+                    copy_tree(staged, temporary, cancelled)
+                else:
+                    copy_file(staged, temporary, cancelled)
     except OSError as exc:
+        for temporary in moved:
+            _discard(temporary)
         where = getattr(exc, "filename", None) or output_folder
         raise QgsProcessingException(
             f"The result could not be moved into the output folder ({exc.strerror or exc}: "
             f"{where}). Check that the output folder can be written to, then run the tool "
             "again.") from exc
-    finally:
+    except BaseException:
         for temporary in moved:
+            _discard(temporary)
+        raise
+    # From here the earlier result is replaced as a whole or not at all.
+    current = output_folder
+    try:
+        targets = [final for _staged, final in files] + [name for name in retire]
+        for position, final in enumerate(targets):
+            current = output_folder / final
+            if os.path.lexists(current):
+                backup = output_folder / deliver_backup(token, position)
+                os.replace(current, backup)
+                saved.append((current, backup))
+        for (_staged, final), temporary in zip(files, moved):
+            current = output_folder / final
+            os.replace(temporary, current)
+            placed.append((temporary, current))
+    except BaseException as exc:
+        kept = []
+        for temporary, final in reversed(placed):
             try:
-                temporary.unlink()
+                os.replace(final, temporary)
             except OSError:
-                continue
+                _LOG.debug("Ignored non-fatal error", exc_info=True)
+        for final, backup in reversed(saved):
+            try:
+                os.replace(backup, final)
+            except OSError:
+                kept.append(f"{final.name} (kept as {backup.name})")
+        for temporary in moved:
+            _discard(temporary)
+        if not isinstance(exc, OSError):
+            raise
+        if _held_open(exc):
+            text = (f"{current.name} is in use by another program (its layers may be loaded "
+                    "in QGIS) and cannot be replaced. Remove those layers or choose another "
+                    "output folder, then run the tool again.")
+        else:
+            text = (f"The result could not be moved into the output folder ({exc.strerror or exc}"
+                    f": {current}). Check that the output folder can be written to, then run "
+                    "the tool again.")
+        if kept:
+            text += (" The files of the earlier run could not all be put back under their "
+                     f"names: {', '.join(kept)} in the output folder. Give them their names "
+                     "back once no program uses them.")
+        else:
+            text += " Nothing was changed: the files of the earlier run are as they were."
+        raise QgsProcessingException(text) from exc
+    return [backup for _final, backup in saved if not _discard(backup)]
+
+
+def _named(identifiers, total) -> str:
+    """The identifiers of a few buildings, for a message: 'a', 'b' and 3 more."""
+    identifiers = [str(identifier) for identifier in identifiers or []][:5]
+    text = ", ".join(f"'{identifier}'" for identifier in identifiers)
+    more = int(total) - len(identifiers)
+    if more > 0:
+        text += f" and {more:,} more" if text else f"{more:,} building(s)"
+    return text
 
 
 def roofer_command(program, cloud, footprints, raw, lods, jobs, options) -> list:
@@ -1101,7 +1768,8 @@ class Buildings3DAlgorithm(QgsProcessingAlgorithm):
             "every building carries a review flag and the reason for it.</p>"
             "<p><b>What you need.</b> A LAS / LAZ file whose ground points are in class 2 "
             "and building points in class 6 (ASPRS codes; classify it first with the "
-            "Airborne classifier if it is not), in a projected CRS in metres. And a polygon "
+            "Airborne classifier if it is not), in a projected CRS in metres or in feet. And "
+            "a polygon "
             "layer with one outline per building: the <i>wall footprint</i> or <i>roof "
             "outline</i> of the Building footprints tool, a cadastre or any other source. "
             "Footprints in another CRS are reprojected to the point cloud.</p>"
@@ -1111,6 +1779,15 @@ class Buildings3DAlgorithm(QgsProcessingAlgorithm):
             "building with its heights, roof type, volume, fit to the points (<code>rmse</code>) "
             "and the review flag; layer <b>surfaces_3d</b>: each roof, wall and ground "
             "surface as a 3D polygon, with the slope and aspect of the roof planes.</li></ul>"
+            "<p><b>Units.</b> The geometry and the elevations (<code>h_ground</code>, "
+            "<code>h_roof_*</code>, <code>h_ridge</code>, <code>z_min</code>, "
+            "<code>z_max</code>) are in the units of the point cloud. The measures are metric "
+            "whatever these units: <code>height</code>, <code>height_max</code> and "
+            "<code>rmse</code> in metres, <code>area</code> in square metres, "
+            "<code>volume</code> in cubic metres, <code>slope</code> and <code>aspect</code> "
+            "in degrees. A point cloud in feet is modelled in metres, on a copy whose header "
+            "alone is changed, and delivered in feet with its own CRS; the log gives the "
+            "units found.</p>"
             "<p><b>Reading the result.</b> <code>modelled = 0</code>: no 3D model could be "
             "built (<code>roof_type</code> says why). <code>review = 1</code>: check the "
             "model; <code>review_why</code> and <code>review_hint</code> say what. The other "
@@ -1332,16 +2009,29 @@ class Buildings3DAlgorithm(QgsProcessingAlgorithm):
         ok, message = super().checkParameterValues(parameters, context)
         if not ok:
             return ok, message
-        problem = declared_crs_problem(self.parameterAsCrs(parameters, self.CRS, context))
+        declared = self.parameterAsCrs(parameters, self.CRS, context)
+        problem = declared_crs_problem(declared)
+        if problem:
+            return False, problem
+        # Heights in a unit whose length is not known: said now, before any
+        # setup. A file that cannot be read here is left to the run.
+        try:
+            source_path, _layer = point_cloud_file(self, parameters, self.INPUT, context)
+            unit = declared_vertical_unit(*las_crs_records(source_path), declared)
+        except (QgsProcessingException, OSError, ValueError, struct.error):
+            return True, message
+        problem = vertical_unit_problem(unit)
         if problem:
             return False, problem
         return True, message
 
-    def _work_folder(self, source_path, share, feedback):
+    def _work_folder(self, source_path, share, feedback, units=None):
         """A new work folder for roofer outside the output folder, private to
         this user account, with the point cloud (and roofer's data files when
-        ``share`` is given) reachable by ASCII paths. Returns (folder, point
-        cloud, data folder)."""
+        ``share`` is given) reachable by ASCII paths. With ``units`` (a point
+        cloud that is not in metres, see cloud_units) the point cloud there is
+        its metric twin: always a copy, whose header is then changed
+        (patch_las_units). Returns (folder, point cloud, data folder)."""
         size = source_path.stat().st_size
         refused = []
         for root in work_roots():
@@ -1356,14 +2046,20 @@ class Buildings3DAlgorithm(QgsProcessingAlgorithm):
                 continue
             try:
                 cloud = source_path
-                if not roofer_can_open(source_path):
+                if units is not None or not roofer_can_open(source_path):
                     suffix = ".laz" if source_path.name.lower().endswith(".laz") else ".las"
                     cloud = folder / f"cloud{suffix}"
-                    try:
-                        os.link(source_path, cloud)
-                        feedback.pushInfo(f"roofer reads the point cloud through a hard link in "
-                                          f"{folder} (the file is not copied).")
-                    except OSError:
+                    linked = False
+                    if units is None:
+                        try:
+                            os.link(source_path, cloud)
+                            linked = True
+                            feedback.pushInfo(
+                                f"roofer reads the point cloud through a hard link in "
+                                f"{folder} (the file is not copied).")
+                        except OSError:
+                            linked = False
+                    if not linked:
                         free = shutil.disk_usage(folder).free
                         if free < size + COPY_MARGIN:
                             needed = (size + COPY_MARGIN) / 1e9
@@ -1372,11 +2068,23 @@ class Buildings3DAlgorithm(QgsProcessingAlgorithm):
                             remove_tree(folder)
                             self._remove_work_root(folder)
                             continue
-                        feedback.pushInfo(
-                            f"The point cloud is on another disk than {root}: it is copied "
-                            f"there for roofer ({size / 1e6:,.0f} MB). The copy is deleted "
-                            "after the run.")
+                        if units is None:
+                            feedback.pushInfo(
+                                f"The point cloud is on another disk than {root}: it is copied "
+                                f"there for roofer ({size / 1e6:,.0f} MB). The copy is deleted "
+                                "after the run.")
+                        else:
+                            feedback.pushInfo(
+                                f"The point cloud is copied into {folder} ({size / 1e6:,.0f} "
+                                "MB) and the header of the copy is changed so that it reads "
+                                "in metres; its points are not rewritten. The copy is deleted "
+                                "after the run.")
+                        started = time.monotonic()
                         copy_file(source_path, cloud, feedback.isCanceled)
+                        if units is not None:
+                            patch_las_units(cloud, units["fx"], units["fz"])
+                            feedback.pushInfo(
+                                f"Metric copy ready in {time.monotonic() - started:.1f} s.")
                 data = None
                 if share is not None:
                     data = folder / "share"
@@ -1389,6 +2097,12 @@ class Buildings3DAlgorithm(QgsProcessingAlgorithm):
                 self._remove_work_root(folder)
                 raise
         detail = "; ".join(refused) or "no folder with an ASCII path was found"
+        if units is not None:
+            raise QgsProcessingException(
+                "The point cloud is not in metres and roofer needs a metric copy of it, for "
+                f"which no work folder could be prepared ({detail}). Free some disk space "
+                f"(the copy needs the size of the file, {size / 1e9:.1f} GB, and is deleted "
+                "after the run), then run the tool again.")
         raise QgsProcessingException(
             "roofer cannot open the paths of this run, and no work folder could be prepared "
             f"for it ({detail}). Move the point cloud and choose an output folder whose paths "
@@ -1396,23 +2110,25 @@ class Buildings3DAlgorithm(QgsProcessingAlgorithm):
             "some disk space.")
 
     @staticmethod
-    def _keep_raw(raw, kept_raw, feedback):
-        """The raw output of roofer (and the footprints it read) kept in the
-        output folder when it ran in a work folder of its own."""
-        if raw == kept_raw:
-            return
-        try:
-            kept_raw.mkdir(parents=True, exist_ok=True)
-            if (raw / "footprints.gpkg").is_file():
-                shutil.copyfile(raw / "footprints.gpkg", kept_raw / "footprints.gpkg")
-            (kept_raw / "out").mkdir(exist_ok=True)
-            for path in roofer_outputs(raw / "out"):
-                shutil.copyfile(path, kept_raw / "out" / path.name)
-        except OSError as exc:
-            remove_tree(kept_raw)
-            feedback.pushWarning(
-                f"The raw output of roofer could not be kept in {kept_raw} ({exc}). The "
-                "result itself is complete.")
+    def _raw_to_keep(raw, in_output, written) -> Path:
+        """The raw output of roofer gathered in one folder of the work folder
+        ``raw``, ready to be moved into the output folder with the result:
+        what roofer left when it worked in the output folder (the footprints
+        it read, its log, its output), and the footprints and the files of
+        its output when it worked in a work folder of its own."""
+        keep = raw / KEEP_NAME
+        keep.mkdir()
+        if in_output:
+            for entry in list(raw.iterdir()):
+                if entry.name not in (STAGING_NAME, KEEP_NAME, LOCK_NAME):
+                    os.replace(entry, keep / entry.name)
+            return keep
+        if (raw / "footprints.gpkg").is_file():
+            os.replace(raw / "footprints.gpkg", keep / "footprints.gpkg")
+        (keep / "out").mkdir()
+        for path in written:
+            os.replace(path, keep / "out" / path.name)
+        return keep
 
     @staticmethod
     def _remove_work_root(folder):
@@ -1467,10 +2183,35 @@ class Buildings3DAlgorithm(QgsProcessingAlgorithm):
                          "unchanged.")
             feedback.pushInfo(text)
 
+    @staticmethod
+    def _clear_output_leftovers(output_folder, feedback):
+        """Remove the hidden folders that runs of this tool which did not end
+        left in the output folder (QGIS closed or stopped during the run),
+        and name the earlier files a replacement that did not finish set
+        aside there."""
+        stale, backups = output_leftovers(output_folder)
+        for folder in stale:
+            reason = remove_tree_reason(folder, attempts=1)
+            if reason:
+                feedback.pushWarning(
+                    f"A hidden folder left by an earlier run, {folder}, could not be removed "
+                    f"({reason}). Delete it once no program uses it.")
+            else:
+                feedback.pushInfo(
+                    f"Removed {folder}, a hidden folder left by an earlier run of this tool "
+                    "that did not end (QGIS was closed or stopped during the run).")
+        if backups:
+            feedback.pushWarning(
+                f"The output folder holds {len(backups)} hidden item(s) of an earlier result "
+                f"of this tool ({', '.join(path.name for path in backups)}): its replacement "
+                "did not finish, or they could not be removed afterwards. Delete them when "
+                "the result next to them is complete.")
+
     def processAlgorithm(self, parameters, context, feedback):  # noqa: N802
         from ..utils import roofer_program, tools_env
 
-        problem = declared_crs_problem(self.parameterAsCrs(parameters, self.CRS, context))
+        declared = self.parameterAsCrs(parameters, self.CRS, context)
+        problem = declared_crs_problem(declared)
         if problem:
             raise QgsProcessingException(problem)
         # QGIS on Windows cannot open a path longer than 259 characters: the
@@ -1481,6 +2222,17 @@ class Buildings3DAlgorithm(QgsProcessingAlgorithm):
         if problem:
             raise QgsProcessingException(problem)
         source_path, _layer = point_cloud_file(self, parameters, self.INPUT, context)
+        # Heights in a unit whose length is not known are refused before any
+        # setup (also said when the parameters are checked).
+        try:
+            crs_records = las_crs_records(source_path)
+        except (OSError, ValueError, struct.error):
+            crs_records = None          # read again below, by the tools environment
+        if crs_records is not None:
+            vertical = declared_vertical_unit(*crs_records, declared)
+            problem = vertical_unit_problem(vertical)
+            if problem:
+                raise QgsProcessingException(problem)
         output_folder = Path(self.parameterAsString(parameters, self.OUTPUT, context))
         name = source_path.name
         for ending in (".copc.laz", ".laz", ".las"):
@@ -1510,6 +2262,7 @@ class Buildings3DAlgorithm(QgsProcessingAlgorithm):
                     "choose another output folder.")
         lod_label, lods = LODS[self.parameterAsEnum(parameters, self.LOD, context)]
         self._remove_stale_work_folders(feedback)
+        self._clear_output_leftovers(output_folder, feedback)
 
         # ---- the program, before any long step: a missing build is said at once
         feedback.setProgress(1)
@@ -1556,62 +2309,91 @@ class Buildings3DAlgorithm(QgsProcessingAlgorithm):
                 f"The file has no point in class {roofer_config.GROUND_CLASS} (ground): the "
                 "floor level of the buildings, and so their heights and volumes, will be "
                 "unreliable.")
-        declared = self.parameterAsCrs(parameters, self.CRS, context)
         cloud_crs, origin = point_cloud_crs(source_path, None, declared, info)
         if not cloud_crs.isValid():
             raise QgsProcessingException(
                 "The point cloud has no coordinate reference system, so the footprints cannot "
                 "be placed on it. Give its CRS in the advanced parameters.")
-        if cloud_crs.isGeographic() or cloud_crs.mapUnits() != _METERS:
+        if cloud_crs.isGeographic():
             raise QgsProcessingException(
                 f"The point cloud is in {cloud_crs.authid() or cloud_crs.description()}, which "
-                "is not a projected CRS in metres. Reproject the file first (Processing > "
+                "is not a projected CRS. Reproject the file first (Processing > "
                 "Point cloud data management > Reproject).")
         feedback.pushInfo(f"Point cloud CRS: {cloud_crs.authid() or cloud_crs.description()} "
                           f"(from the {origin}).")
+        if crs_records is None:
+            # The header could not be read here: the CRS the tools environment
+            # read from it is what is known of the heights.
+            vertical = declared_vertical_unit(info.get("wkt") or "", {}, declared)
+        units = cloud_units(cloud_crs, vertical)
+        if units["metric"]:
+            feedback.pushInfo(f"Units of the point cloud: {units_text(units)}.")
+        else:
+            feedback.pushInfo(
+                f"Units of the point cloud: {units_text(units)}. roofer works in metres: the "
+                "model is computed on a metric copy of the inputs and delivered in the units "
+                "of the file. Positions and elevations (the geometry, h_ground, h_roof_*, "
+                "h_ridge, z_min, z_max) are in the units of the file; height, height_max and "
+                "rmse are in metres, area in square metres, volume in cubic metres.")
         bounds = info.get("bounds") or []
         if len(bounds) < 6:
             raise QgsProcessingException("The extent of the point cloud could not be read.")
         feedback.setProgress(10)
 
-        # ---- footprints, written for roofer in the CRS of the point cloud
+        # ---- footprints, brought into the CRS of the point cloud
         items = self._footprint_items(parameters, context, feedback, cloud_crs)
+        # The raw output an earlier run kept is replaced (or removed, when this
+        # run keeps none) only with the result, at the end of a run that
+        # succeeded: until then it is not touched.
         kept_raw = output_folder / f"{name}_roofer_raw"
-        if kept_raw.exists():
-            if not record.exists() and any(kept_raw.iterdir()):
-                raise QgsProcessingException(
-                    f"The output folder already holds {kept_raw.name}, which this tool did not "
-                    "write. Choose another output folder.")
-            remove_tree(kept_raw)
+        if kept_raw.is_dir() and not record.exists() and any(kept_raw.iterdir()):
+            raise QgsProcessingException(
+                f"The output folder already holds {kept_raw.name}, which this tool did not "
+                "write. Choose another output folder.")
         # ---- where roofer works: the output folder, or a work folder of its own
         share = Path(program).resolve().parent.parent / "share"
         reasons = work_folder_reasons(source_path, output_folder, name,
                                       share if share.is_dir() else None)
         program_env = roofer_program.program_environment(program)
         cloud_for_roofer = source_path
-        if reasons:
+        # roofer works in a private work folder of its own when it cannot open
+        # the paths of the run, or when it needs a metric twin of the inputs.
+        own_work = bool(reasons) or not units["metric"]
+        if own_work:
             raw, cloud_for_roofer, data = self._work_folder(
-                source_path, share if not str(share).isascii() else None, feedback)
+                source_path, share if share.is_dir() and not str(share).isascii() else None,
+                feedback, None if units["metric"] else units)
             if data is not None:
                 if (data / "gdal").is_dir():
                     program_env["GDAL_DATA"] = str(data / "gdal")
                 if (data / "proj").is_dir():
                     program_env["PROJ_DATA"] = program_env["PROJ_LIB"] = str(data / "proj")
-            feedback.pushInfo(
-                "roofer on Windows opens only paths of ASCII characters up to "
-                f"{WINDOWS_PATH_LIMIT} characters long, and " + "; ".join(reasons) + ". It "
-                f"works in {raw} and the finished files are moved into the output folder.")
+            if reasons:
+                feedback.pushInfo(
+                    "roofer on Windows opens only paths of ASCII characters up to "
+                    f"{WINDOWS_PATH_LIMIT} characters long, and " + "; ".join(reasons) + ". It "
+                    f"works in {raw} and the finished files are moved into the output folder.")
+            else:
+                feedback.pushInfo(f"roofer works in {raw} and the finished files are moved "
+                                  "into the output folder.")
         else:
-            raw = kept_raw
-            raw.mkdir(parents=True, exist_ok=True)
+            try:
+                raw = output_work_folder(output_folder)
+            except OSError as exc:
+                raise QgsProcessingException(
+                    f"No work folder could be created in the output folder {output_folder} "
+                    f"({exc.strerror or exc}). Check that the output folder can be written "
+                    "to, or choose another one.") from exc
         staging = raw / STAGING_NAME
-        finished = False
         try:
             footprints = raw / "footprints.gpkg"
             wkt = cloud_crs.toWkt()
+            # The footprints of a metric twin are scaled like it and carry no
+            # CRS: the CRS of the file would state the wrong unit for them.
             prepared = self._tool(python, "footprints", {
                 "items": items, "bounds": [bounds[0], bounds[1], bounds[3], bounds[4]],
-                "crs_wkt": wkt, "epsg": None, "out": str(footprints)},
+                "crs_wkt": wkt if units["metric"] else None, "epsg": None,
+                "xy_factor": units["fx"], "out": str(footprints)},
                 raw, feedback, "The preparation of the footprints")
             feedback.pushInfo(f"Footprints given to roofer: {prepared['written']:,}.")
             if prepared.get("outside"):
@@ -1638,8 +2420,11 @@ class Buildings3DAlgorithm(QgsProcessingAlgorithm):
                 "plane_min_points": self.parameterAsInt(parameters, self.PLANE_MIN_POINTS, context),
                 "density_cap": self.parameterAsDouble(parameters, self.DENSITY_CAP, context),
                 "clip_terrain": self.parameterAsBoolean(parameters, self.CLIP_TERRAIN, context),
-                # Only a point cloud without CRS needs it: roofer reads the others itself.
-                "srs": roofer_srs(cloud_crs) if origin == "CRS parameter" else "",
+                # Only a point cloud without CRS needs it: roofer reads the others
+                # itself. A metric twin runs without any CRS (roofer reprojects
+                # nothing); the result gets the CRS of the file afterwards.
+                "srs": (roofer_srs(cloud_crs)
+                        if origin == "CRS parameter" and units["metric"] else ""),
             }
             results = raw / "out"
             results.mkdir(exist_ok=True)
@@ -1661,40 +2446,55 @@ class Buildings3DAlgorithm(QgsProcessingAlgorithm):
             if not same_volume(raw, output_folder):
                 needed = 4 * sum(path.stat().st_size for path in written) + 64 * 1024 * 1024
                 if shutil.disk_usage(raw).free < needed:
-                    staging = output_folder / fallback_staging(uuid.uuid4().hex[:8])
+                    staging = output_work_folder(output_folder)
                     feedback.pushInfo(
                         f"The disk of {raw} has too little free space for the result: it is "
                         "written in a hidden folder of the output folder instead.")
-            staging.mkdir()
+            if not staging.is_dir():
+                staging.mkdir()
             staged = {key: staging / value for key, value in STAGED_NAMES.items()}
             outcome = self._tool(python, "finish", {
                 "inputs": [str(path) for path in written],
                 "files": {key: str(path) for key, path in staged.items()},
                 "final_names": final_names, "final_dir": str(output_folder),
                 "raw": str(results), "out_dir": str(staging), "name": name, "id_field": "bid",
+                "footprints": str(footprints),
+                "units": {key: units[key] for key in (
+                    "fx", "fz", "horizontal", "vertical", "vertical_declared",
+                    "vertical_from")},
+                "reference_system": "" if units["metric"] else reference_system_url(cloud_crs),
                 "crs_wkt": wkt, "epsg": None,
                 "source": source_path.name, "lods": " + ".join(lods), "roofer": version,
                 "seconds": seconds,
                 "parameters": {key: value for key, value in options.items() if key != "srs"}},
                 raw, feedback, "The writing of the result")
             feedback.setProgress(92)
-            deliver([(staged[key], final_names[key])
-                     for key in ("cityjson", "geopackage", "record")],
-                    output_folder, feedback.isCanceled)
-            finished = True
+            # The result, and the raw output of roofer when it is kept, replace
+            # those of an earlier run together; raw output that an earlier run
+            # kept goes with that run's result when this one keeps none.
+            delivery = [(staged[key], final_names[key])
+                        for key in ("cityjson", "geopackage", "record")]
             if keep_raw:
-                self._keep_raw(raw, kept_raw, feedback)
+                delivery.append((self._raw_to_keep(raw, not own_work, written), kept_raw.name))
+                if not units["metric"]:
+                    feedback.pushInfo(
+                        "The raw output of roofer that is kept is the one of the metric copy: "
+                        "its coordinates are in metres and it carries no CRS.")
+            left = deliver(delivery, output_folder, feedback.isCanceled,
+                           retire=() if keep_raw else (kept_raw.name,))
+            for path in left:
+                feedback.pushWarning(
+                    f"{path}, a file of the earlier result that was replaced, could not be "
+                    "removed (a program still holds it). The new result is complete; delete "
+                    "that hidden item later.")
         finally:
-            leftovers = [staging]
-            if raw != kept_raw or not (keep_raw and finished):
-                leftovers.append(raw)
-            for folder in leftovers:
+            for folder in dict.fromkeys((staging, raw)):
                 reason = remove_tree_reason(folder)
                 if reason:
                     feedback.pushWarning(
                         f"The temporary folder {folder} could not be removed ({reason}). "
                         "Delete it once the run is over.")
-            if raw != kept_raw:
+            if own_work:
                 self._remove_work_root(raw)
         feedback.setProgress(96)
 
@@ -1706,13 +2506,30 @@ class Buildings3DAlgorithm(QgsProcessingAlgorithm):
                 "again.")
         modelled, missing = int(outcome["modelled"]), int(outcome["not_modelled"])
         to_review = int(outcome["review"])
+        incomplete = int(outcome.get("incomplete_models") or 0)
+        without_outline = int(outcome.get("without_outline") or 0)
         feedback.pushInfo(
-            f"Buildings: {int(outcome['buildings']):,}; with a 3D model: {modelled:,}; roof "
-            f"surfaces: {int(outcome['roof_surfaces']):,}.")
+            f"Buildings: {int(outcome['buildings']):,}; with a 3D model: {modelled:,}"
+            + (f" (of which {incomplete:,} incomplete)" if incomplete else "")
+            + f"; roof surfaces: {int(outcome['roof_surfaces']):,}.")
         if missing:
             feedback.pushWarning(
                 f"{missing:,} building(s) have no 3D model (hatched in red in the layer "
                 "'buildings'; the field roof_type says why).")
+        # An odd building never stops the run: it is delivered with its flag,
+        # counted, and said here.
+        if incomplete:
+            feedback.pushWarning(
+                f"{incomplete:,} building(s) have a 3D model without a roof surface or without "
+                f"a wall surface ({_named(outcome.get('incomplete_identifiers'), incomplete)}). "
+                "They are delivered as roofer made them, counted with the buildings that have "
+                "a 3D model, and flagged INCOMPLETE_MODEL in review_why: check them.")
+        if without_outline:
+            feedback.pushWarning(
+                f"{without_outline:,} building(s) came back from roofer without an outline "
+                f"({_named(outcome.get('without_outline_identifiers'), without_outline)}). The "
+                "layer 'buildings' shows the footprint given for them, flagged NO_OUTLINE in "
+                "review_why: check them.")
         if to_review:
             reasons = ", ".join(f"{code}: {count}" for code, count in
                                 sorted((outcome.get("reasons") or {}).items()))

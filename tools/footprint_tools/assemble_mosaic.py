@@ -23,10 +23,11 @@ the same planarity rule as a single tile: no two objects overlap by more than 0.
 
 What goes in: per-tile GeoPackages as the extraction wrote them (layers `roof_outline`,
 `wall_footprint` and, when present, `rejected_groups`, `split_candidates`), all in the same
-projected CRS in metres. Run this tool before the audit and the worklist (finish.py) and before
+projected CRS in metres or in feet. The rules are in metres and square metres: geometry in feet
+is brought to metres for the assembly and written back in the unit of its CRS. Run this tool before the audit and the worklist (finish.py) and before
 anybody annotates the tiles. It refuses, and writes nothing, when
-  * an input lacks a CRS, has a CRS that is not projected in metres, or the inputs (or the layers
-    of one input) are in different CRSs (nothing is relabelled or reprojected);
+  * an input lacks a CRS, has a CRS that is not projected with a unit of length, or the inputs
+    (or the layers of one input) are in different CRSs (nothing is relabelled or reprojected);
   * an input holds a layer or a column the extraction did not write (it would be lost).
     `--drop-extra-layers` leaves such layers out on purpose and prints them;
   * two inputs hold the same object id (the same tile given twice).
@@ -142,13 +143,14 @@ def _assemble(tiles: list[Path], min_area: float = 2.5, drop_extra: bool = False
     from footprints import attributes as A
     from footprints.io_out import to_frames, REJECT_HINTS, FIELDS
     from footprints.pipeline import drop_contained, resolve_overlaps, _drop_record
-    from _bundle import BundleError, layer_names
+    from _bundle import BundleError, layer_names, metre_factor, scaled
     tiles = [Path(t) for t in tiles]
     crs, extra = _preflight(tiles, drop_extra)
+    unit = metre_factor(crs)                              # 1 for metres: nothing is converted then
     blds, rej, cand, origin = [], [], [], {}
     for t in tiles:
-        roof = gpd.read_file(t, layer="roof_outline")
-        wall = gpd.read_file(t, layer="wall_footprint")
+        roof = scaled(gpd.read_file(t, layer="roof_outline"), unit)
+        wall = scaled(gpd.read_file(t, layer="wall_footprint"), unit)
         for lay, g in (("roof_outline", roof), ("wall_footprint", wall)):
             alien = [c for c in g.columns if c not in FIELDS and c != "geometry"]
             if alien:                                     # to_frames keeps the extraction's fields only
@@ -171,9 +173,9 @@ def _assemble(tiles: list[Path], min_area: float = 2.5, drop_extra: bool = False
                              attrs={k: _clean(v) for k, v in r.items() if k not in SKIP}, edges=[]))
         names = layer_names(t)
         if "rejected_groups" in names:
-            rej.append(gpd.read_file(t, layer="rejected_groups"))
+            rej.append(scaled(gpd.read_file(t, layer="rejected_groups"), unit))
         if "split_candidates" in names:                   # merged, not dropped
-            cand.append(gpd.read_file(t, layer="split_candidates"))
+            cand.append(scaled(gpd.read_file(t, layer="split_candidates"), unit))
     before = {b["bid"]: (_wkb(b), frozenset(b["flags"]), b["n_children"]) for b in blds}
     n0 = len(blds)
     blds.sort(key=lambda b: b["bid"])
@@ -209,6 +211,8 @@ def _assemble(tiles: list[Path], min_area: float = 2.5, drop_extra: bool = False
             crs=crs))
     rj = _sorted(_concat(rej, crs, REJ_COLS), ["id", "reason"]) if rej else None
     sc = _sorted(_concat(cand, crs), []) if cand else None
+    if unit != 1.0:                                       # back to the unit of the CRS
+        roof, wall, rj, sc = (scaled(g, 1.0 / unit) for g in (roof, wall, rj, sc))
     stats = dict(tiles=len(tiles), objects_in=n0, objects_out=len(kept), removed_contained=len(dropped),
                  clipped=st["clipped"], parts_added=st["parts_added"], removed_by_overlap=st["removed"],
                  changed=int(changed), stale_fields_fixed=int(stale), n_children_updated=int(recount),

@@ -25,14 +25,23 @@ reports. Seven properties are kept:
      building layers;
   6. Cancel stops the extraction and its worker processes;
   7. a delivery is used only when its verification record says ok.
+
+Since 1.4: one run at a time writes into an output folder (a lock file, also
+across QGIS processes); the status and the notes a reviewer wrote in the
+worklist are kept by a run into the same folder, for one file and for a set
+of tiles; the Shapefile copies of an earlier run are removed when a later
+run of the same name does not write them.
 """
+import hashlib
 import json
 import logging
 import os
 import re
 import shutil
+import socket
 import sys
 import time
+import uuid
 from pathlib import Path
 
 from qgis.core import (
@@ -287,6 +296,264 @@ def remove_folders(folders, wait=20.0) -> list:
 
 
 # ---------------------------------------------------------------------------
+# One run at a time into an output folder, also across processes
+# ---------------------------------------------------------------------------
+
+LOCK_NAME = ".footprints_run.lock"
+_UNREADABLE_LOCK_AGE = 30.0     # s: a lock file that stays unreadable this long was left by a crash
+
+
+def process_state(pid) -> tuple:
+    """(running, started) of the process ``pid`` on this computer. ``running``: True, False, or
+    None when it cannot be known. ``started``: when the process started, as the system reports
+    it (a number only compared with the same number read earlier; None when unknown). A process
+    id is given again to a new process after a while: the start time tells the two apart."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return None, None
+    if pid <= 0:
+        return False, None
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel.WaitForSingleObject.restype = wintypes.DWORD
+        kernel.GetProcessTimes.argtypes = (
+            [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4)
+        kernel.GetProcessTimes.restype = wintypes.BOOL
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        # SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION: to ask whether it has ended, and when
+        # it started
+        handle = kernel.OpenProcess(0x00100000 | 0x1000, False, pid)
+        if not handle:
+            # 5: access denied, a process of another account; any other error: no such process
+            return (True, None) if ctypes.get_last_error() == 5 else (False, None)
+        try:
+            running = kernel.WaitForSingleObject(handle, 0) == 0x102      # WAIT_TIMEOUT: not ended
+            times = [wintypes.FILETIME() for _ in range(4)]
+            started = None
+            if kernel.GetProcessTimes(handle, *[ctypes.byref(t) for t in times]):
+                started = ((times[0].dwHighDateTime << 32) | times[0].dwLowDateTime) / 1e7
+            return running, started
+        finally:
+            kernel.CloseHandle(handle)
+    stat = Path(f"/proc/{pid}/stat")
+    if Path("/proc/self/stat").is_file():                     # Linux
+        try:
+            # the fields after the name of the program (which may hold spaces and brackets)
+            fields = stat.read_text(encoding="utf-8", errors="replace").rsplit(")", 1)[1].split()
+            return True, float(fields[19])                # start time, in clock ticks since boot
+        except FileNotFoundError:
+            return False, None
+        except (OSError, IndexError, ValueError):
+            return None, None
+    try:
+        os.kill(pid, 0)                                   # signal 0: only asks whether it exists
+    except ProcessLookupError:
+        return False, None
+    except PermissionError:
+        return True, None
+    except OSError:
+        return None, None
+    return True, None
+
+
+class OutputBusy(Exception):
+    """Another run holds the output folder. ``record``: what its lock file says ({} when it
+    cannot be read); ``verified``: False when the run could not be checked to be alive (another
+    computer, or a system that does not tell when a process started)."""
+
+    def __init__(self, path, record, verified=True):
+        super().__init__(str(path))
+        self.path, self.record, self.verified = Path(path), dict(record or {}), verified
+
+
+class OutputLock:
+    """The lock of one output folder: the file ``LOCK_NAME`` in it, created by the run that
+    holds the folder and removed when that run ends. It names its owner (computer, process id,
+    when that process started, a token of the run), so that a lock left by a run that was
+    killed is recognised (its process is gone, or the process id now belongs to a process
+    started at another time) and replaced. A lock that cannot be checked (another computer on a
+    shared folder) is taken to be held."""
+
+    def __init__(self, folder):
+        self.path = Path(folder) / LOCK_NAME
+        self.token = uuid.uuid4().hex
+        self.held = False
+        self.replaced_stale = False
+
+    def _record(self) -> dict:
+        _running, started = process_state(os.getpid())
+        return dict(tool="Building footprints", pid=os.getpid(), process_started=started,
+                    host=socket.gethostname(), token=self.token,
+                    since=time.strftime("%Y-%m-%d %H:%M:%S"))
+
+    def _read(self, path=None, wait=2.0):
+        """The record of a lock file; None when it is gone; {} when it cannot be read (another
+        run may be writing it this instant: read again for a moment)."""
+        path = Path(path or self.path)
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                record = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(record, dict) and record.get("token"):
+                    return record
+            except FileNotFoundError:
+                return None
+            except (OSError, ValueError):
+                pass
+            if time.monotonic() >= deadline:
+                return {}
+            time.sleep(0.1)
+
+    def _stale(self, record) -> tuple:
+        """(stale, verified) for the record of an existing lock."""
+        if not record:
+            try:
+                age = time.time() - self.path.stat().st_mtime
+            except OSError:
+                return False, False
+            return age > _UNREADABLE_LOCK_AGE, False
+        if record.get("host") != socket.gethostname():
+            return False, False
+        running, started = process_state(record.get("pid"))
+        if running is False:
+            return True, True
+        recorded = record.get("process_started")
+        if running and started is not None and recorded is not None:
+            return abs(float(started) - float(recorded)) > 1.0, True
+        return False, False
+
+    def _remove_stale(self, record) -> None:
+        """Take a stale lock file away. It is renamed first and read again: when another run
+        replaced it in the meantime, that run's lock is put back and OutputBusy is raised."""
+        aside = self.path.with_name(f"{LOCK_NAME}.{self.token}.stale")
+        try:
+            os.replace(self.path, aside)
+        except FileNotFoundError:
+            return
+        moved = self._read(aside, wait=0.0) or {}
+        if moved.get("token") == (record or {}).get("token"):
+            aside.unlink(missing_ok=True)
+            return
+        try:
+            os.link(aside, self.path)          # fails when a lock exists again: never overwrites
+        except OSError:
+            if not os.path.lexists(self.path):
+                os.replace(aside, self.path)
+        aside.unlink(missing_ok=True)
+        raise OutputBusy(self.path, moved, verified=False)
+
+    def acquire(self) -> "OutputLock":
+        for _attempt in range(4):
+            try:
+                handle = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            except FileExistsError:
+                record = self._read()
+                if record is None:
+                    continue                    # removed meanwhile: try again
+                stale, verified = self._stale(record)
+                if not stale:
+                    raise OutputBusy(self.path, record, verified) from None
+                self._remove_stale(record)
+                self.replaced_stale = True
+                continue
+            with os.fdopen(handle, "w", encoding="utf-8") as stream:
+                json.dump(self._record(), stream)
+            self.held = True
+            return self
+        raise OutputBusy(self.path, self._read() or {}, verified=False)
+
+    def mine(self) -> bool:
+        """True while the lock file is this run's."""
+        return self.held and (self._read(wait=0.5) or {}).get("token") == self.token
+
+    def release(self) -> None:
+        if not self.held:
+            return
+        self.held = False
+        if (self._read(wait=0.5) or {}).get("token") == self.token:
+            try:
+                self.path.unlink()
+            except OSError:
+                _LOG.debug("The lock file %s could not be removed", self.path, exc_info=True)
+
+
+def busy_refusal(busy) -> QgsProcessingException:
+    """The refusal of a run into an output folder another run is writing into."""
+    record = busy.record
+    who = ""
+    if record.get("pid"):
+        here = record.get("host") == socket.gethostname()
+        where = "this computer" if here else f"the computer {record.get('host') or 'unknown'}"
+        who = (f" (started {record.get('since') or 'at an unknown time'}, process "
+               f"{record['pid']} on {where})")
+    text = ("Another run of Building footprints is writing into this output folder"
+            f"{who}. Wait for it to finish, or choose another output folder. Nothing was written.")
+    if not busy.verified:
+        text += (f" If you are sure that no run is under way, delete the file {LOCK_NAME} in the "
+                 "output folder and run the tool again.")
+    return QgsProcessingException(text)
+
+
+# ---------------------------------------------------------------------------
+# What an earlier run of the same name wrote and a new run does not write again
+# ---------------------------------------------------------------------------
+
+def file_sha256(path, chunk=1 << 22) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for block in iter(lambda: stream.read(chunk), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def recorded_outputs(folder, name) -> dict:
+    """{relative path: SHA-256} of the files of the delivery ``name`` in ``folder`` that carry
+    its name, as its verification record lists them: what that run generated. {} when there is
+    no record. A file shared by every delivery of the folder (the field dictionary of the
+    Shapefiles) is not one of them."""
+    try:
+        record = json.loads(
+            (Path(folder) / f"{name}_verification.json").read_text(encoding="utf-8"))
+        files = record.get("files") or {}
+        return {str(relative): str(entry["sha256"]) for relative, entry in files.items()
+                if str(relative).split("/")[0].startswith((f"{name}_", f"{name}."))}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {}
+
+
+def outputs_to_retire(folder, earlier, current) -> tuple:
+    """(to remove, changed): the files an earlier run generated (``earlier``, from
+    recorded_outputs) that the new run did not write again (``current``). A file still as the
+    earlier run wrote it is to remove; one that was changed since (edited by somebody) is kept
+    and named. Files the earlier run did not write are not looked at."""
+    remove, changed = [], []
+    for relative in sorted(set(earlier) - set(current)):
+        path = Path(folder) / relative
+        if not path.is_file():
+            continue
+        try:
+            same = file_sha256(path) == earlier[relative]
+        except OSError:
+            same = False
+        (remove if same else changed).append(path)
+    return remove, changed
+
+
+def remove_empty_folders(folders) -> None:
+    for folder in sorted({Path(f) for f in folders}, key=lambda f: -len(f.parts)):
+        try:
+            folder.rmdir()                      # only when nothing is left in it
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------------------
 # Styling of the loaded layers (main thread, after the run)
 # ---------------------------------------------------------------------------
 
@@ -393,6 +660,7 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
         super().__init__()
         self._post_processors = []      # Processing keeps weak references only
         self._last_lines = []
+        self._lock = None               # the lock of the output folder, while a run holds it
 
     def createInstance(self):  # noqa: N802
         return type(self)()
@@ -447,29 +715,56 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
             "what to check. The other objects have <b>no automatic flag; they are not "
             "verified</b>.</p>"
             "<p><b>Coordinate reference system.</b> It is read from the file, which must "
-            "be in a projected CRS in metres. Fill <i>CRS</i> only for a file that has "
-            "none; a CRS that contradicts the file or its coordinates is refused.</p>"
+            "be in a projected CRS in metres or in feet. Fill <i>CRS</i> only for a file "
+            "that has none; a CRS that contradicts the file or its coordinates is "
+            "refused.</p>"
+            "<p><b>Files in feet.</b> The extraction measures in metres. Coordinates in "
+            "US survey feet or international feet (X and Y, Z, or both) are converted "
+            "when the file is read, and the log says what was found. The layers written "
+            "are in the CRS of the file, in its own unit. The attributes are in metres "
+            "whatever the unit of the file: areas in square metres, lengths and heights "
+            "in metres, Z elevations in metres above the vertical datum of the file. A "
+            "file whose CRS says nothing about Z has Z in the unit of X and Y. A unit "
+            "that is declared but cannot be determined is refused.</p>"
             "<p><b>Several tiles.</b> Add the other tiles of the survey to <i>More tiles of "
             "the same survey</i> (loaded layers or files): the result is one delivery for "
             "all of them. A building on a tile border, or in the overlap of two tiles, is "
             "completed with the points of the neighbouring tiles and exported once. Where "
             "two tiles overlap, each takes the part up to the middle of the overlap. The "
             "tiles must be in one CRS and lie side by side in rows and columns, with or "
-            "without overlap. Tiles that overlap must end at the same line along the edges "
+            "without overlap. Their heights may be in different units (metres in one tile, "
+            "feet in another, on the same vertical datum): each tile is read with its own "
+            "unit. Tiles without a vertical CRS, next to tiles that have one, are read in "
+            "the unit of their X and Y and taken to be on the same vertical datum, with a "
+            "warning naming them. Tiles on different vertical datums are refused, with the "
+            "tiles named, since heights are not brought from one datum to another; when the "
+            "vertical CRS written in a file is wrong, give the CRS and tick <i>The CRS in "
+            "the file is wrong</i>. "
+            "Tiles that overlap must end at the same line along the edges "
             "that cross their overlap: two tiles of a row that overlap start and end at the "
             "same south and north lines. A set where the outer edge of the survey steps in or "
             "out at an overlap is refused, with the two tiles and the edge named; tiles cut "
             "edge to edge, without overlap, may have any outer edge. The same file given twice "
             "is used once; a copy of a tile, or a tile lying mostly inside another, is "
             "refused. A building cut by the end of the data, on the outer edge of the set, is "
-            "flagged TILE_EDGE. Each tile is classified or not as the <i>Classification</i> "
+            "flagged TILE_EDGE. Tiles that leave a place without points between them are "
+            "extracted, with a warning naming them: a building there is cut on both sides "
+            "and flagged TILE_EDGE. Each tile is classified or not as the <i>Classification</i> "
             "parameter says. The records of each tile's run are kept in the folder "
             "&lt;name&gt;_tiles.</p>"
             "<p><b>Running again into the same folder.</b> Remove the layers of the earlier "
             "result of the same name from the project first: on Windows, files that QGIS holds "
             "open cannot be replaced, and the run is then refused before it starts. With "
             "several tiles, the new result replaces the earlier one only when the whole run "
-            "has succeeded.</p>"
+            "has succeeded. The <code>status</code> and the <code>note</code> written in "
+            "<b>review_queue</b> are kept for the tasks that still exist; the tasks that no "
+            "longer exist go to <b>review_queue_closed</b> with their notes. Shapefile "
+            "copies written by an earlier run are removed when the new run does not write "
+            "them. One run at a time writes into an output folder: a second run into the "
+            "same folder is refused while the first one is under way.</p>"
+            "<p><b>Incomplete files.</b> A LAS / LAZ file that holds fewer points than its "
+            "header declares (a copy or a download that was cut) is refused, with the two "
+            "numbers.</p>"
             "<p><b>One tile of a larger survey.</b> Without the other tiles, give the tile "
             "with about 30 m of neighbouring points and set <i>Core extent</i> to the tile "
             "without that margin, so buildings on a tile edge are exported once.</p>"
@@ -690,11 +985,38 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
             unique.append(path)
         return unique
 
+    _CORE_WITH_TILES = (
+        "'Core extent' is for one tile of a larger survey given alone. With several "
+        "tiles, the part each tile owns is computed from the tiles: leave 'Core "
+        "extent' empty.")
+
     def processAlgorithm(self, parameters, context, feedback):  # noqa: N802
         sources = self.point_clouds(parameters, context, feedback)
-        if len(sources) > 1:
-            return self._process_set(sources, parameters, context, feedback)
-        return self._process_one(sources[0], parameters, context, feedback)
+        if len(sources) > 1 and parameters.get(self.CORE):
+            raise QgsProcessingException(self._CORE_WITH_TILES)
+        # One run at a time writes into an output folder, also from another QGIS: a second run
+        # is refused here, before it renames, removes or writes anything.
+        output_folder = Path(self.parameterAsString(parameters, self.OUTPUT, context))
+        try:
+            output_folder.mkdir(parents=True, exist_ok=True)
+            lock = OutputLock(output_folder).acquire()
+        except OutputBusy as busy:
+            raise busy_refusal(busy) from None
+        except OSError as exc:
+            raise QgsProcessingException(
+                f"The output folder {output_folder} cannot be written ({exc}). Choose another "
+                "output folder. Nothing was written.") from exc
+        if lock.replaced_stale:
+            feedback.pushInfo("A lock file left in the output folder by a run that ended without "
+                              "finishing was removed.")
+        self._lock = lock
+        try:
+            if len(sources) > 1:
+                return self._process_set(sources, parameters, context, feedback)
+            return self._process_one(sources[0], parameters, context, feedback)
+        finally:
+            self._lock = None
+            lock.release()
 
     def _process_one(self, source_path, parameters, context, feedback):
         """One point cloud: the run as it has always been."""
@@ -723,6 +1045,9 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
             check_replaceable(delivery_targets(output_folder, name))
         except FilesInUse as exc:
             raise in_use_refusal(exc.path) from None
+        # What the earlier run of this name wrote (its verification record), read before the
+        # extraction replaces that record.
+        earlier = recorded_outputs(output_folder, name)
 
         feedback.setProgress(1)
         if sys.version_info < fp_config.MIN_PYTHON:
@@ -837,8 +1162,48 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
             cmd.append("--audit")
         self._run(cmd, feedback, output_folder, what="The audit and worklist step")
         self._check_finish(final, feedback)
+        # The run has succeeded: what the earlier run of this name wrote and this one did not
+        # (its Shapefile copies) no longer describes the result.
+        self._retire_now(output_folder, earlier, recorded_outputs(output_folder, name), feedback)
         feedback.setProgress(96)
         return self._report(final, name, run_record, output_folder, parameters, context, feedback)
+
+    @staticmethod
+    def _say_retired(feedback, folder, removed, changed, failed=()):
+        """What became of the files of an earlier run that the new run did not write again."""
+        folder = Path(folder)
+
+        def names(paths):
+            return ", ".join(str(Path(path).relative_to(folder)) for path in paths)
+
+        if removed:
+            feedback.pushInfo(
+                "Removed, written by the earlier run of this name and not by this one: "
+                f"{names(removed)}.")
+        if changed:
+            feedback.pushWarning(
+                f"Kept, although this run did not write them: {names(changed)}. The earlier run "
+                "of this name wrote them and they were changed since. They do not describe the "
+                "new result: remove them or keep them under another name.")
+        if failed:
+            feedback.pushWarning(
+                f"Could not be removed (in use?): {names(failed)}. The earlier run of this name "
+                "wrote them and this run did not: they do not describe the new result. Remove "
+                "them.")
+
+    def _retire_now(self, output_folder, earlier, current, feedback):
+        """Remove the files of the earlier run that this run did not write again (one file:
+        the delivery is already in place)."""
+        remove, changed = outputs_to_retire(output_folder, earlier, current)
+        removed, failed = [], []
+        for path in remove:
+            try:
+                path.unlink()
+                removed.append(path)
+            except OSError:
+                failed.append(path)
+        remove_empty_folders(path.parent for path in removed if path.parent != Path(output_folder))
+        self._say_retired(feedback, output_folder, removed, changed, failed)
 
     def _check_finish(self, final, feedback):
         """The outcome of finish.py, from its last line; the final delivery must exist."""
@@ -878,6 +1243,35 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
             feedback.pushWarning(
                 "No ground class was available: heights above ground could not be "
                 "computed (flag GROUND_UNSUPPORTED). Check that ground points are in class 2.")
+        crs_record = run_record.get("crs") or {}
+        z_unit = crs_record.get("z_unit") or {}
+        where = "tiles" if run_record.get("tile_set") else "file"
+        xy_factor = float(crs_record.get("xy_to_metre") or 1.0)
+        if xy_factor != 1.0:
+            feedback.pushWarning(
+                f"X and Y of the {where} are in {crs_record.get('xy_unit')} "
+                f"(1 {crs_record.get('xy_unit')} = {xy_factor!r} m). They were converted to "
+                "metres for the extraction. The layers of the result are in the CRS of the "
+                f"{where}, in {crs_record.get('xy_unit')}; their attributes are in metres: areas "
+                "in square metres, lengths and heights in metres, Z elevations in metres.")
+        # a set of tiles: the heights of every tile (the record of the set), not of the first
+        z_unit = run_record.get("heights_of_the_tiles") or z_unit
+        if z_unit.get("mixed_units"):
+            feedback.pushWarning(
+                f"The heights of the tiles are not in one unit: {z_unit.get('summary')}. The Z "
+                "of each tile was converted to metres with its own unit. Every height and Z "
+                "value of the result is in metres.")
+        elif z_unit.get("converted"):
+            feedback.pushWarning(
+                f"Z of the {where} is in {z_unit.get('unit')} "
+                f"({z_unit.get('vertical_crs') or z_unit.get('source')}): it was converted to "
+                "metres. Every height and Z value of the result is in metres.")
+        if z_unit.get("header_not_used"):
+            feedback.pushWarning(
+                "The CRS in the file is declared wrong, so its vertical CRS was not used "
+                f"({z_unit['header_not_used']}): Z was read as "
+                f"{'metres' if not z_unit.get('converted') else z_unit.get('unit')}. Check the "
+                "heights of the result.")
         if buildings == 0:
             feedback.pushWarning(
                 f"No building was extracted ({run_record.get('note') or 'no building points'}). "
@@ -928,13 +1322,17 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
                 "'The CRS in the file is wrong' is ticked but no CRS is given.")
         return []
 
-    def _plan(self, python, entries, index_path, crs_arguments, feedback) -> dict:
+    def _plan(self, python, entries, index_path, crs_arguments, feedback, previous=None) -> dict:
         """Check the tiles and compute their cores (tools/footprint_tools/tile_set.py, which
-        reads the file headers only). A refusal names the tiles and the reason."""
+        reads the file headers only). A refusal names the tiles and the reason. ``previous``:
+        the delivery this run replaces; refused now when the notes of its worklist could not
+        be carried over (another CRS)."""
         listing = index_path.with_name("tile_set_input.json")
         listing.write_text(json.dumps(entries, indent=1), encoding="utf-8")
         cmd = [python, str(TOOLS_DIR / "footprint_tools" / "tile_set.py"), "--tiles", str(listing),
                "--out", str(index_path)] + list(crs_arguments)
+        if previous is not None:
+            cmd += ["--previous", str(previous)]
         code = self._run(cmd, feedback, index_path.parent, allowed=(0, 2),
                          what="The check of the tiles")
         if code == 2:
@@ -991,10 +1389,7 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
         mode = self.parameterAsEnum(parameters, self.CLASSIFICATION, context)
         scheme = fp_config.SCHEME
         if parameters.get(self.CORE):
-            raise QgsProcessingException(
-                "'Core extent' is for one tile of a larger survey given alone. With several "
-                "tiles, the part each tile owns is computed from the tiles: leave 'Core "
-                "extent' empty.")
+            raise QgsProcessingException(self._CORE_WITH_TILES)
         output_folder = Path(self.parameterAsString(parameters, self.OUTPUT, context))
         output_folder.mkdir(parents=True, exist_ok=True)
         ids = tile_ids(sources)
@@ -1035,10 +1430,14 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
         feedback.setProgress(4)
 
         # Everything is written into two work folders next to the delivery; they replace the
-        # earlier delivery of this name only when the whole set has succeeded.
-        staging = output_folder / f"{name}_tiles.partial"
-        assembled = output_folder / f"{name}_set.partial"
-        left = remove_folders((staging, assembled))
+        # earlier delivery of this name only when the whole set has succeeded. Their names
+        # carry the token of this run: no other run writes into them or removes them. The
+        # work folders an earlier run left behind (it failed, or was killed) are removed
+        # first: this run holds the lock of the output folder, so no run is using them.
+        token = (self._lock.token if self._lock is not None else uuid.uuid4().hex)[:8]
+        staging = output_folder / f"{name}_tiles.{token}.partial"
+        assembled = output_folder / f"{name}_set.{token}.partial"
+        left = remove_folders(self._work_folders(output_folder, name))
         if left:
             raise QgsProcessingException(
                 f"The work folder {left[0]} of an earlier run cannot be removed: a file in it is "
@@ -1047,20 +1446,28 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
         staging.mkdir(parents=True)
         assembled.mkdir(parents=True)
         index_path = staging / "tile_set.json"
+        # The earlier delivery of this name: its worklist holds what a reviewer wrote. It is
+        # only read; the new worklist takes over the status and the note of its tasks.
+        previous = output_folder / f"{name}_delivery.gpkg"
+        previous = previous if previous.is_file() else None
         keep_records = False
         try:
             # ---- The tiles: one CRS, no tile twice, the cores -----------------
             entries = [dict(id=tile_id, path=str(path)) for tile_id, path in zip(ids, sources)]
-            index = self._plan(python, entries, index_path, crs_arguments, feedback)
+            index = self._plan(python, entries, index_path, crs_arguments, feedback,
+                               previous=previous)
             if index.get("left_out"):
                 feedback.pushWarning("Left out, their files hold no point: "
                                      + ", ".join(index["left_out"]) + ".")
             tiles = index["tiles"]
+            self._warn_gaps(index, feedback)
+            self._say_heights(index, feedback)
+            unit = float(index.get("xy_to_metre") or 1.0)      # the index is in the unit of the tiles
             feedback.pushInfo(
                 "Tiles and the part of the area each one owns (cores split the overlaps at "
                 "their middle): " + "; ".join(
-                    f"{Path(t['path']).name} {t['core'][2] - t['core'][0]:.0f} x "
-                    f"{t['core'][3] - t['core'][1]:.0f} m" for t in tiles) + ".")
+                    f"{Path(t['path']).name} {(t['core'][2] - t['core'][0]) * unit:.0f} x "
+                    f"{(t['core'][3] - t['core'][1]) * unit:.0f} m" for t in tiles) + ".")
             feedback.setProgress(5)
 
             # ---- Which classification each tile is read with ------------------
@@ -1165,6 +1572,8 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
                 set_name=name, tile_set=f"{tiles_dir.name}/{index_path.name}",
                 tiles_in_set=[dict(id=t["id"], file=t["path"], points=t["points"],
                                    bounds=t["bounds"], core=t["core"]) for t in tiles],
+                places_without_points_between_tiles=index.get("gaps") or [],
+                heights_of_the_tiles=index.get("z_unit") or {},
                 classified_by_the_plugin=classified), indent=1), encoding="utf-8")
             formats = "gpkg,shp" if self.parameterAsBoolean(parameters, self.SHAPEFILES,
                                                             context) else "gpkg"
@@ -1193,11 +1602,21 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
                    "--tile-set", str(index_path), "--scheme", scheme, "--final", str(final_work)]
             if self.parameterAsBoolean(parameters, self.AUDIT, context):
                 cmd.append("--audit")
+            if previous is not None:
+                # The final delivery is written in the work folder, where no earlier worklist
+                # is: the one of the delivery in place is named, so that the status and the
+                # notes of its tasks are kept.
+                cmd += ["--previous", str(previous)]
             self._run(cmd, feedback, assembled, what="The audit and worklist step")
             self._check_finish(final_work, feedback)
             self._check_cancel(feedback, "the delivery")
 
             # ---- Delivery: the work folders replace the earlier result ---------
+            if self._lock is not None and not self._lock.mine():
+                raise QgsProcessingException(
+                    f"The lock file {LOCK_NAME} of this run is gone from the output folder, or "
+                    "belongs to another run now: the new delivery was not moved into place. "
+                    "Nothing new was delivered; run the tool again.")
             final = self._publish(staging, assembled, tiles_dir, output_folder, name, feedback)
         except FilesInUse as exc:
             self._discard(feedback, staging, assembled)
@@ -1215,7 +1634,7 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
                         f"{exc} Nothing new was delivered; an earlier delivery of this name is "
                         "untouched.") from None
                 raise
-            kept = [staging]
+            kept = [staging] if staging.is_dir() else []
             if assembled.is_dir() and any(assembled.iterdir()):
                 kept.append(assembled)
             else:
@@ -1223,8 +1642,10 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
             backup = output_folder / f"{name}_replaced.partial"
             earlier = (f"the files of the earlier delivery are in {backup}" if
                        os.path.lexists(backup) else "an earlier delivery of this name is untouched")
+            # Only folders that exist are named.
             note = (f"The records of this run are kept in {' and '.join(map(str, kept))} for "
-                    f"the diagnosis; {earlier}.")
+                    f"the diagnosis; {earlier}." if kept else
+                    f"The work folders of this run are gone; {earlier}.")
             if isinstance(exc, QgsProcessingException):
                 raise QgsProcessingException(f"{exc}\n{note}") from exc
             feedback.pushWarning(note)
@@ -1257,6 +1678,50 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
         feedback.pushInfo(f"The records of every tile's run are in {tiles_dir}.")
         return self._report(final, name, run_record, output_folder, parameters, context,
                             feedback)
+
+    @staticmethod
+    def _work_folders(output_folder, name) -> list:
+        """The work folders of the runs named ``name`` in ``output_folder``: <name>_tiles and
+        <name>_set, with the token of a run before .partial (and without one, as 1.4.0 release
+        candidates named them)."""
+        pattern = re.compile(re.escape(name) + r"_(tiles|set)(\.[0-9a-f]{8})?\.partial")
+        try:
+            return sorted(entry for entry in Path(output_folder).iterdir()
+                          if entry.is_dir() and pattern.fullmatch(entry.name))
+        except OSError:
+            return []
+
+    @staticmethod
+    def _say_heights(index, feedback):
+        """What the planner found about the heights of the tiles (index["z_unit"]): the unit of
+        each tile when they differ, and a warning when only some tiles name a vertical CRS."""
+        heights = index.get("z_unit") or {}
+        if heights.get("mixed_units"):
+            feedback.pushInfo(
+                f"Heights of the tiles: {heights.get('summary')}. Each tile is converted to "
+                "metres with its own unit.")
+        if heights.get("warning"):
+            feedback.pushWarning(heights["warning"])
+
+    @staticmethod
+    def _warn_gaps(index, feedback, limit=8):
+        """Warn when tiles leave a place without points between them (index["gaps"], from
+        tile_set.py), naming the tiles."""
+        gaps = index.get("gaps") or []
+        if not gaps:
+            return
+        listed = "; ".join(
+            f"{gap['low_file']} and {gap['high_file']} ({gap.get('width_m', gap['width']):.1f} m "
+            f"apart from {'west to east' if gap['across'] == 'x' else 'south to north'}, along "
+            f"{gap.get('length_m', gap['length']):.0f} m)" for gap in gaps[:limit])
+        more = (f"; and {len(gaps) - limit} more (all are in the run record)"
+                if len(gaps) > limit else "")
+        feedback.pushWarning(
+            f"The tiles leave {len(gaps)} place(s) without points between them: {listed}{more}. "
+            "If points are missing there (a tile that was not given, a strip cut out of the "
+            "tiles), a building at that place is cut on both sides and flagged TILE_EDGE: add "
+            "the missing tiles and run again, or check these buildings in the worklist. Over "
+            "water, or where the survey has no returns, nothing is missing.")
 
     def _classified_files(self, to_classify, tiles, output_folder) -> dict:
         """{tile id: (classified file, suffix)} for the tiles to classify. Each tile gets its
@@ -1328,6 +1793,16 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
             (entry, output_folder / entry.name)
             for entry in sorted(assembled.iterdir(), key=lambda p: (p.name == final_name, p.name))
             if not entry.name.startswith(".footprints_tmp_")]
+        # What the earlier delivery of this name was written with and this one is not (its
+        # Shapefile copies): moved away with the files that are replaced, so that a failure
+        # puts them back too. Files inside a folder that is replaced as a whole go with it.
+        replaced = {target for _source, target in moves}
+        retire, changed = outputs_to_retire(
+            output_folder, recorded_outputs(output_folder, name), recorded_outputs(assembled, name))
+        retire = [path for path in retire
+                  if not any(target == path or target in path.parents for target in replaced)]
+        changed = [path for path in changed
+                   if not any(target == path or target in path.parents for target in replaced)]
         backup = self._check_no_backup(output_folder, name)
         backup.mkdir()
         saved, placed = [], []
@@ -1340,6 +1815,14 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
                     except PermissionError as exc:
                         raise FilesInUse(target) from exc
                     saved.append((target, kept))
+            for target in retire:
+                kept = backup / "not_written_again" / target.relative_to(output_folder)
+                kept.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    os.replace(target, kept)
+                except PermissionError as exc:
+                    raise FilesInUse(target) from exc
+                saved.append((target, kept))
             for source, target in moves:
                 os.replace(source, target)
                 placed.append((source, target))
@@ -1370,6 +1853,8 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
             feedback.pushWarning(
                 f"{', '.join(str(folder) for folder in left)} could not be removed: a file in "
                 "it is still in use. The new delivery is complete; remove that folder later.")
+        remove_empty_folders(path.parent for path in retire if path.parent != Path(output_folder))
+        self._say_retired(feedback, output_folder, retire, changed)
         return output_folder / final_name
 
     def _load(self, geopackage, name, context):

@@ -42,6 +42,9 @@ sys.path.append(str(Path.home() / '.qgis_aerial_lidar_classifier/venv_py3.12/Lib
 import laspy
 import numpy as np
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import crs_fixtures  # noqa: E402
+
 
 def module(name):
     return importlib.import_module(ROOT.name + '.' + name)
@@ -58,11 +61,17 @@ backends = module('core.backends')
 config = module('config')
 
 
-def make_source(path, extras=True):
-    """Legacy RGB LAS with distinct attributes and scaled 64-bit extra data."""
+def make_source(path, extras=True, crs=False):
+    """Legacy RGB LAS with distinct attributes and scaled 64-bit extra data.
+
+    ``crs``: georeferenced in EPSG:32631, stored as legacy files store a
+    CRS (GeoTIFF key records)."""
     header = laspy.LasHeader(point_format=3, version='1.2')
     header.scales = [.01, .01, .01]
     header.offsets = [500000., 5600000., 0.]
+    if crs:
+        header.vlrs.extend(crs_fixtures.geotiff_records(
+            laspy, crs_fixtures.UTM31N, ascii_params=b'WGS 84 / UTM zone 31N|'))
     if extras:
         header.add_extra_dim(laspy.ExtraBytesParams(
             name='precise', type='uint64', scales=[.001], offsets=[100.]))
@@ -231,6 +240,46 @@ class MlsChecks(unittest.TestCase):
                         layer = QgsPointCloudLayer(str(output), output.stem, 'pdal', options)
                         self.assertTrue(layer.isValid(), layer.error().message())
                         self.assertEqual(layer.dataProvider().pointCount(), 27)
+
+    def test_georeferenced_legacy_outputs_keep_their_crs_in_qgis(self):
+        """The fixture of the test above has no CRS and its layers are opened
+        with the CRS validation off, so that test cannot see an output that
+        lost its CRS. This fixture is georeferenced as legacy files are
+        (GeoTIFF keys, EPSG:32631); the default codes 64 to 66 promote it to
+        LAS 1.4 point format 7, where QGIS (through PDAL) reads the CRS from
+        a WKT record only. The layers are opened as QGIS opens any file."""
+        def qgis_crs(path, points):
+            options = QgsPointCloudLayer.LayerOptions()
+            options.skipIndexGeneration = True
+            options.skipStatisticsCalculation = True
+            layer = QgsPointCloudLayer(str(path), path.stem, 'pdal', options)
+            self.assertTrue(layer.isValid(), layer.error().message())
+            self.assertEqual(layer.dataProvider().pointCount(), points)
+            return layer.crs()
+
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            source = folder / 'input.las'
+            original = make_source(source, extras=False, crs=True)
+            source_crs = qgis_crs(source, 27)
+            self.assertEqual(source_crs.authid(), 'EPSG:32631')
+            for mode in ('memory', 'tiled', 'streaming'):
+                for extension in ('.las', '.laz'):
+                    with self.subTest(mode=mode, extension=extension):
+                        output = folder / (mode + extension)
+                        task = tasks.ClassificationTask([source], folder, '_out', MLS.id, 'cuda',
+                            'classification', tile_enabled=mode != 'memory', tile_auto=False,
+                            tile_size_m=10, tile_buffer_m=0, tile_streaming=mode == 'streaming',
+                            units_override='metre')
+                        task._process_one(source, output, predictions, laspy, 0, 100)
+                        written = laspy.read(output)
+                        self.assertEqual(written.point_format.id, 7)
+                        self.assertEqual(int(np.asarray(written.classification).max()), 66)
+                        self.assert_preserved(original, written)
+                        crs = qgis_crs(output, 27)
+                        self.assertTrue(crs.isValid(), 'QGIS finds no CRS in the classified file')
+                        self.assertEqual(crs.authid(), 'EPSG:32631')
+                        self.assertEqual(crs, source_crs)
 
     def processing_params(self, algorithm, source, folder, stream=False):
         return {

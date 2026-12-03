@@ -1,7 +1,8 @@
 """End-to-end smoke test of ``filterPoints`` on synthetic clouds.
 
 Needs the plugin venv Python (torch, numpy_indexed, timm) and the model
-weights; the weight-dependent tests skip when the file is not found.
+weights; the weight-dependent tests are skipped (a real pytest skip, which
+the release runner reports as not passed) when the file is not found.
 Weights are looked up in ``$ALC_MODEL_PATH``, the QGIS default profile
 cache, and ``<repo>/model/``. Run with::
 
@@ -14,6 +15,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _load import PLUGIN_ROOT, load_plugin_module  # noqa: E402
@@ -89,8 +91,7 @@ def test_flat_cloud_gets_real_predictions_on_cpu():
     """Z range 2 m: v1.0.2 left 99.5 % of these points at fill value 7."""
     weights = _find_weights()
     if weights is None:
-        print("SKIP (weights not found)")
-        return
+        pytest.skip("the SegFormer 3D weights are not on this computer (ALC_MODEL_PATH)")
     pts = _cloud(n=40_000, xy_range=60.0, z_range=2.0, seed=1)
     preds = core.filterPoints(
         str(CONFIG), pts, weights, if_bottom_only=False, device="cpu",
@@ -106,8 +107,7 @@ def test_cuda_and_cpu_agree_when_cuda_is_available():
     import torch
     weights = _find_weights()
     if weights is None or not torch.cuda.is_available():
-        print("SKIP (no weights or no CUDA)")
-        return
+        pytest.skip("needs the SegFormer 3D weights (ALC_MODEL_PATH) and a CUDA device")
     pts = _cloud(n=40_000, xy_range=60.0, z_range=25.0, seed=2)
     p_cpu = core.filterPoints(
         str(CONFIG), pts, weights, if_bottom_only=False, device="cpu")
@@ -126,6 +126,8 @@ if __name__ == "__main__":
             try:
                 fn()
                 print(f"PASS  {name}")
+            except pytest.skip.Exception as exc:
+                print(f"SKIP  {name}: {exc}")
             except AssertionError as exc:
                 failures += 1
                 print(f"FAIL  {name}: {exc}")

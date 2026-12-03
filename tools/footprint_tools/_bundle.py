@@ -9,7 +9,9 @@ A post-processor reads a delivered bundle and writes a new one. Its rules:
     `split_candidates`, a reviewer's own layers, non-spatial tables) is copied through with its
     feature ids, field types and CRS, and the copy is compared with the source value by value;
   * it never mixes coordinate systems: every layer it combines must carry a CRS, the CRS must
-    be projected with metre units, and all must be the same (`check_crs`).
+    be projected with a unit of length (metres or feet), and all must be the same (`check_crs`).
+    The tools measure in metres: `metre_factor` gives the length of the unit of a CRS, and a
+    tool that measures brings the geometry to metres first (`scaled`).
 
 A refusal is a `BundleError` with a message for the user; nothing is written when it is raised.
 """
@@ -100,20 +102,48 @@ def same_crs(a, b) -> bool:
     return ea is not None and ea == eb
 
 
+def metre_factor(c) -> float | None:
+    """The length in metres of the unit of X and Y of a projected CRS (1 for metres, 0.3048...
+    for feet); None when the coordinates are not lengths or the unit is not known."""
+    import math
+    c = as_crs(c)
+    if c is None or not c.is_projected or len(c.axis_info) < 2:
+        return None
+    try:
+        f0, f1 = (float(a.unit_conversion_factor) for a in c.axis_info[:2])
+    except (TypeError, ValueError):
+        return None
+    return f0 if (math.isfinite(f0) and f0 > 0 and f0 == f1) else None
+
+
 def not_metric(c) -> str | None:
-    """Why areas and distances in this CRS are not square metres and metres (None = they are)."""
+    """Why areas and distances cannot be measured in this CRS (None = they can: its unit is a
+    known length, metres or feet, which `metre_factor` brings to metres)."""
     c = as_crs(c)
     if not c.is_projected:
         return "not a projected CRS (its coordinates are angles)"
-    units = [a.unit_name for a in c.axis_info[:2]]
-    if any(u not in ("metre", "meter") for u in units):
-        return f"its units are {' / '.join(units)}, not metres"
+    if metre_factor(c) is None:
+        units = [a.unit_name for a in c.axis_info[:2]]
+        return f"its units are {' / '.join(units)}, not a known unit of length"
     return None
+
+
+def scaled(g, factor: float):
+    """A copy of a GeoDataFrame (or a geometry) with every coordinate multiplied by `factor`;
+    the object itself when the factor is 1. The CRS label is kept: the caller converts to
+    metres to measure and back before it writes."""
+    import shapely
+    if factor == 1.0 or g is None:
+        return g
+    if isinstance(g, gpd.GeoDataFrame):
+        moved = shapely.transform(np.asarray(g.geometry.values, dtype=object), lambda c: c * factor)
+        return g.set_geometry(gpd.GeoSeries(moved, index=g.index, crs=g.crs))
+    return shapely.transform(g, lambda c: c * factor)
 
 
 def check_crs(items: list[tuple[str, object]], metric: bool = True) -> pyproj.CRS:
     """`items` = (what, CRS) for everything a tool is about to combine. Every one must have a
-    CRS, be projected in metres (unless metric=False) and be the same CRS; else BundleError
+    CRS, be projected with a unit of length (unless metric=False) and be the same CRS; else BundleError
     naming each of them. Returns the common CRS (the choice does not depend on the order)."""
     if not items:
         raise BundleError("nothing to check the CRS of")
@@ -125,7 +155,7 @@ def check_crs(items: list[tuple[str, object]], metric: bool = True) -> pyproj.CR
     if metric:
         bad = [f"{w}: {crs_label(c)}, {not_metric(c)}" for w, c in got if not_metric(c)]
         if bad:
-            raise BundleError("a projected CRS in metres is required: " + "; ".join(bad))
+            raise BundleError("a projected CRS in metres or in feet is required: " + "; ".join(bad))
     ref = min((c for _, c in got), key=lambda c: (c.to_epsg() is None, c.to_wkt()))
     if any(not same_crs(c, ref) for _, c in got):
         by: dict[str, list[str]] = {}

@@ -91,6 +91,10 @@ class LitePTBackend:
         self._ground_origin = None
         self.model = None
         self.device = None
+        # The allocator mode of the run that made this backend (one of
+        # cuda_allocator.MODES), taken when the run was created; None: the
+        # user's preference as it is when the model is loaded.
+        self.allocator_mode = None
         # Integer origin (metres) of the whole file when it is processed in
         # tiles: see set_reference_origin. None: each call uses its own.
         self.reference_origin = None
@@ -270,7 +274,7 @@ class LitePTBackend:
         # handled by a switch to the standard allocator and one retry.
         from ..cuda_allocator import (
             configure_cuda_allocator, recover_from_allocator_failure, restart_advice)
-        configure_cuda_allocator(torch, log=self.log)
+        configure_cuda_allocator(torch, log=self.log, mode=self.allocator_mode)
 
         try:
             backbone.to(device)

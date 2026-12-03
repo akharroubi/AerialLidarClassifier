@@ -64,6 +64,7 @@ from ..config import (
     TILE_DEFAULT_BUFFER_M,
 )
 from ..core.cuda_allocator import (
+    preferred_mode as allocator_mode_of_run,
     MODE_AUTO as ALLOCATOR_AUTO,
     MODE_LABELS as ALLOCATOR_LABELS,
     MODES as ALLOCATOR_MODES,
@@ -1792,8 +1793,9 @@ class ClassifierDockWidget(QDockWidget):
         """Start or end the run state of the panel.
 
         While a task runs, the controls it was started with (compute device,
-        output folder, suffix, field, class codes, tiling, input units,
-        loading of the result, weights import) are greyed out: a change
+        GPU memory allocator, output folder, suffix, field, class codes,
+        tiling, input units, loading of the result, weights import) are
+        greyed out: a change
         would apply to the next run only, and the panel would describe a
         run other than the one in progress. ``engine`` is the (model spec,
         device) of the task, named by the status line until the run ends.
@@ -1806,8 +1808,11 @@ class ClassifierDockWidget(QDockWidget):
         else:
             self._drop_lock_notice()
         idle = not self._running
+        # The allocator too: the choice is saved the moment it changes, and a
+        # run that waits (for another run, for its weights) builds its
+        # backend later; it must not pick up a value chosen after it started.
         for widget in (self.output_widget, self.suffix_edit, self.load_result_check,
-                       self.tile_check, self.units_combo):
+                       self.tile_check, self.units_combo, self.allocator_combo):
             widget.setEnabled(idle)
         # Without a usable GPU the box stays greyed out after the run too.
         self.gpu_check.setEnabled(idle and bool(self.gpu_info.get("available")))
@@ -1884,6 +1889,11 @@ class ClassifierDockWidget(QDockWidget):
             self._log(f"{spec.short_name} output codes: {output_codes_json(selected)}")
 
         from ..workers.classifier_task import ClassificationTask
+        # The allocator choice as it is now (the environment override first,
+        # as always), taken with the other settings of this run: the task
+        # hands it to the backend, whenever the model is loaded.
+        allocator = allocator_mode_of_run(
+            str(self.allocator_combo.currentData() or ALLOCATOR_AUTO))
         try:
             task = ClassificationTask(
                 self.files.copy(),
@@ -1899,6 +1909,7 @@ class ClassifierDockWidget(QDockWidget):
                 units_override=self.units_combo.currentData() or "auto",
                 output_codes=self._output_codes_by_model.get(spec.id),
                 prepare_qgis_view=self.load_result_check.isChecked(),
+                allocator_mode=allocator,
             )
         except Exception as exc:
             # Nothing started: the panel goes back to its idle state.

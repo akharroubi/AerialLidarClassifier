@@ -215,6 +215,94 @@ def test_apply_scales_a_copy():
     assert np.array_equal(metric.apply(pts), pts)
 
 
+# A single projected CRS with three axes (EPSG:2263 promoted to 3D): easting
+# and northing in US survey feet, ellipsoidal height in metres. Each axis of
+# a WKT2 CRS carries its own unit.
+WKT2_PROJECTED_3D_FTUS_XY_METRE_Z = (
+    'PROJCRS["NAD83 / New York Long Island (ftUS)",BASEGEOGCRS["NAD83",'
+    'DATUM["North American Datum 1983",ELLIPSOID["GRS 1980",6378137,'
+    '298.257222101,LENGTHUNIT["metre",1]],ID["EPSG",6269]],'
+    'PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8901]]],'
+    'CONVERSION["SPCS83 New York Long Island zone (US survey foot)",'
+    'METHOD["Lambert Conic Conformal (2SP)",ID["EPSG",9802]],'
+    'PARAMETER["Latitude of false origin",40.1666666666667,'
+    'ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8821]],'
+    'PARAMETER["Easting at false origin",984250,'
+    'LENGTHUNIT["US survey foot",0.304800609601219],ID["EPSG",8826]],'
+    'ID["EPSG",15345]],CS[Cartesian,3],'
+    'AXIS["easting (X)",east,ORDER[1],'
+    'LENGTHUNIT["US survey foot",0.304800609601219,ID["EPSG",9003]]],'
+    'AXIS["northing (Y)",north,ORDER[2],'
+    'LENGTHUNIT["US survey foot",0.304800609601219,ID["EPSG",9003]]],'
+    'AXIS["ellipsoidal height (h)",up,ORDER[3],'
+    'LENGTHUNIT["metre",1,ID["EPSG",9001]]],'
+    'USAGE[SCOPE["unknown"],AREA["United States (USA) - New York"],'
+    'BBOX[40.47,-74.26,41.3,-71.8]],REMARK["Promoted to 3D from EPSG:2263"]]'
+)
+
+# Three axes that share the unit given once after them.
+WKT2_PROJECTED_3D_SHARED_UNIT = (
+    'PROJCRS["Site grid",BASEGEOGCRS["NAD83",DATUM["North American Datum 1983",'
+    'ELLIPSOID["GRS 1980",6378137,298.257222101,LENGTHUNIT["metre",1]]],'
+    'PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433]]],'
+    'CONVERSION["Site",METHOD["Transverse Mercator"],'
+    'PARAMETER["False easting",500000,LENGTHUNIT["metre",1]]],'
+    'CS[Cartesian,3],AXIS["(E)",east,ORDER[1]],AXIS["(N)",north,ORDER[2]],'
+    'AXIS["ellipsoidal height (h)",up,ORDER[3]],'
+    'LENGTHUNIT["US survey foot",0.304800609601219]]'
+)
+
+
+def test_three_axis_projected_crs_keeps_the_unit_of_its_vertical_axis():
+    # 1.3.5 took the horizontal unit for Z: 1.40 m of relief reached the
+    # model as 0.43 m.
+    u = units.units_from_wkt(WKT2_PROJECTED_3D_FTUS_XY_METRE_Z)
+    assert u is not None and u.detected and not u.angular
+    assert abs(u.xy_to_m - FT_US) < 1e-9, u.describe()
+    assert u.z_to_m == 1.0, u.describe()
+    assert "third axis" in u.source and "metre vertical" in u.source
+    points = np.array([[1000.0, 2000.0, 100.0], [1000.0, 2000.0, 101.4]])
+    metres = u.apply(points)
+    assert abs((metres[1, 2] - metres[0, 2]) - 1.4) < 1e-12
+    assert abs(metres[0, 0] - 1000.0 * FT_US) < 1e-9
+    assert abs(metres[0, 1] - 2000.0 * FT_US) < 1e-9
+    # Through a LAS header, as the classifier reads it.
+    resolved = units.resolve_units(_header_with(WKT2_PROJECTED_3D_FTUS_XY_METRE_Z))
+    assert abs(resolved.xy_to_m - FT_US) < 1e-9 and resolved.z_to_m == 1.0
+
+
+def test_three_axes_sharing_one_unit_use_it_for_z():
+    u = units.units_from_wkt(WKT2_PROJECTED_3D_SHARED_UNIT)
+    assert u is not None
+    assert abs(u.xy_to_m - FT_US) < 1e-9 and abs(u.z_to_m - FT_US) < 1e-9
+
+
+def test_two_axis_and_compound_crs_read_as_before():
+    # The vertical CRS of a compound CRS still gives Z; two axes still mean
+    # "same unit assumed", with the same wording.
+    compound = units.units_from_wkt(WKT2_COMPOUND_FTUS)
+    assert "third axis" not in compound.source
+    assert compound.source == "WKT CRS: US survey foot horizontal, US survey foot vertical"
+    flat = units.units_from_wkt(WKT1_PROJCS_FEET_NO_VERTICAL)
+    assert flat.source == ("WKT CRS: US survey foot; no vertical CRS, Z assumed in the "
+                           "same unit")
+    metric = units.units_from_wkt(WKT2_METRIC)
+    assert metric.is_metric and "assumed in the same unit" in metric.source
+
+
+def test_one_forced_unit_conflicts_with_a_crs_of_two_units():
+    # The override applies one unit to the three axes: whatever is forced
+    # contradicts one axis of this CRS, and the report names both units.
+    header = _header_with(WKT2_PROJECTED_3D_FTUS_XY_METRE_Z)
+    for forced, label in (("us_foot", "US survey feet"), ("metre", "metres"),
+                          ("foot", "international feet")):
+        u = units.resolve_units(header, forced)
+        assert abs(u.xy_to_m - u.z_to_m) < 1e-12
+        assert "US survey feet (XY) and metres (Z)" in u.conflict, u.conflict
+        assert f"forced to {label}" in u.conflict, u.conflict
+    assert units.resolve_units(header, "auto").conflict == ""
+
+
 if __name__ == "__main__":
     failures = 0
     for name, fn in sorted(globals().items()):

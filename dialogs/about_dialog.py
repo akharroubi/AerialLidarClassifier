@@ -1,8 +1,10 @@
 """About dialog for the Aerial LiDAR Classifier plugin."""
 
+from pathlib import Path
+
 from qgis.PyQt.QtCore import Qt
 from qgis.PyQt.QtWidgets import (
-    QDialog, QLabel, QPushButton, QScrollArea, QVBoxLayout, QWidget,
+    QDialog, QHBoxLayout, QLabel, QPushButton, QScrollArea, QTextBrowser, QVBoxLayout, QWidget,
 )
 
 from ..config import PLUGIN_NAME, PLUGIN_VERSION
@@ -12,8 +14,54 @@ REPO_URL = "https://github.com/akharroubi/AerialLidarClassifier"
 TREEAIBOX_URL = "https://github.com/NRCan/TreeAIBox"
 LICENSE_URL = "https://creativecommons.org/licenses/by-nc/4.0/"
 LICENSE_SA_URL = "https://creativecommons.org/licenses/by-nc-sa/4.0/"
-# Shipped in the plugin folder too (MEMBERS_MODELS_LICENCE.md).
-MEMBERS_LICENCE_URL = f"{REPO_URL}/blob/main/MEMBERS_MODELS_LICENCE.md"
+# The terms of the members' models are those of the version in use: the
+# link names the release tag of this version (the main branch may carry
+# the terms of another version, or none), and the copy shipped in the
+# plugin folder is shown by the button below, without internet.
+MEMBERS_LICENCE_FILE = "MEMBERS_MODELS_LICENCE.md"
+MEMBERS_LICENCE_URL = f"{REPO_URL}/blob/v{PLUGIN_VERSION}/{MEMBERS_LICENCE_FILE}"
+
+
+def members_licence_path() -> Path:
+    """The licence of the members' models shipped with this version of the
+    plugin (next to metadata.txt)."""
+    return Path(__file__).resolve().parent.parent / MEMBERS_LICENCE_FILE
+
+
+class MembersLicenceDialog(QDialog):
+    """The licence of the members' models as shipped with this version."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(f"Licence of the members' models (version {PLUGIN_VERSION})")
+        self.setMinimumSize(560, 520)
+        layout = QVBoxLayout(self)
+        path = members_licence_path()
+        self.note = QLabel(f"The terms shipped with version {PLUGIN_VERSION} of the plugin: {path}")
+        self.note.setWordWrap(True)
+        self.note.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        layout.addWidget(self.note)
+        self.view = QTextBrowser()
+        self.view.setOpenExternalLinks(True)
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError as error:
+            text = ""
+            self.note.setText(
+                f"The licence file shipped with the plugin could not be read ({error}). "
+                f"The same terms are published at {MEMBERS_LICENCE_URL}")
+        self.found = bool(text)
+        try:
+            self.view.setMarkdown(text)
+        except AttributeError:                  # Qt before 5.14
+            self.view.setPlainText(text)
+        layout.addWidget(self.view, 1)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        close = QPushButton("Close")
+        close.clicked.connect(self.accept)
+        row.addWidget(close)
+        layout.addLayout(row)
 
 
 class AboutDialog(QDialog):
@@ -104,6 +152,7 @@ class AboutDialog(QDialog):
             f'<a href="{TREEAIBOX_URL}">TreeAIBox</a> release. The Railway and '
             "Power lines weights come with a licence key, under the "
             f'<a href="{MEMBERS_LICENCE_URL}">licence of the members\' models</a> '
+            f"of version {PLUGIN_VERSION} "
             "(commercial use included, no redistribution); the Railway file once "
             f'published with version 1.3 also stays under <a href="{LICENSE_SA_URL}">'
             "CC BY-NC-SA 4.0</a>.</small>"
@@ -112,6 +161,19 @@ class AboutDialog(QDialog):
         license_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         license_lbl.setOpenExternalLinks(True)
         layout.addWidget(license_lbl)
+
+        # The terms that came with this version, readable without internet.
+        terms_row = QHBoxLayout()
+        terms_row.addStretch(1)
+        self.terms_button = QPushButton("Read the licence of the members' models")
+        self.terms_button.setAutoDefault(False)
+        self.terms_button.setToolTip(
+            f"Shows the terms shipped with version {PLUGIN_VERSION} of the plugin "
+            f"({MEMBERS_LICENCE_FILE} in the plugin folder). No internet is needed.")
+        self.terms_button.clicked.connect(self._show_members_licence)
+        terms_row.addWidget(self.terms_button)
+        terms_row.addStretch(1)
+        layout.addLayout(terms_row)
 
         layout.addSpacing(8)
 
@@ -151,3 +213,6 @@ class AboutDialog(QDialog):
         close = QPushButton("Close")
         close.clicked.connect(self.accept)
         outer.addWidget(close)
+
+    def _show_members_licence(self):
+        MembersLicenceDialog(self).exec()

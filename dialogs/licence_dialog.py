@@ -14,31 +14,106 @@ name of the key and of what it unlocks.
 When a key is refused because every place it has is taken, a button
 frees the places of every computer that has it (after a confirmation that
 says what that means), then activates it on this computer at once.
+
+No request is made in the thread of the QGIS window. A click starts a task
+of the QGIS task manager (``_RequestTask``), which asks the licence service
+and writes the licence file; the window stays usable meanwhile (it shows
+what is being asked, with the buttons that would start another request
+greyed out) and shows the answer when the task ends. The window can be
+closed while a request is under way: the request goes on, the licence file
+gets its answer, and the answer is given to the plugin (``reported``),
+which shows it in the QGIS message bar.
+
+A licence file that is damaged is said here with the ways to recover, and
+a button puts it aside (kept under another name) to start again.
 """
 
+import logging
+
+from qgis.core import QgsApplication, QgsTask
 from qgis.PyQt.QtCore import QSize, Qt, QTimer, QUrl, pyqtSignal
 from qgis.PyQt.QtGui import QDesktopServices
 from qgis.PyQt.QtWidgets import (
     QAbstractItemView, QApplication, QDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
-    QListWidget, QListWidgetItem, QMessageBox, QPushButton, QScrollArea, QVBoxLayout, QWidget,
+    QListWidget, QListWidgetItem, QMessageBox, QProgressBar, QPushButton, QScrollArea,
+    QVBoxLayout, QWidget,
 )
 
 from ..core import licence_config
+from ..core.run_lock import session_object
 from ..utils import licence
+from ..utils.compat import scoped_enum
 
+_LOG = logging.getLogger(__name__)
 _KEY_ROLE = Qt.ItemDataRole.UserRole
 _MIN_WIDTH = 480
+# The requests under way. Their Python side must outlive the window that
+# started them and this module (a reload of the plugin imports it again
+# while a request goes on): kept for the QGIS session.
+_TASKS = session_object("licence_request_tasks_v1", set)
+
+
+def _task_flags():
+    """Cancellable (QGIS exit) and left out of the task list in the status bar."""
+    flags = scoped_enum(QgsTask, "Flag", "CanCancel")
+    try:
+        flags = flags | scoped_enum(QgsTask, "Flag", "Hidden")
+    except AttributeError:
+        _LOG.debug("This QGIS has no hidden tasks", exc_info=True)
+    return flags
+
+
+class _RequestTask(QgsTask):
+    """One request of the licence window (``call``), in a thread of the QGIS
+    task manager. ``result`` or ``error`` hold what it gave; ``done(task)``
+    is then called in the QGIS window, unless it was set to None."""
+
+    def __init__(self, description, call):
+        super().__init__(description, _task_flags())
+        self.call = call
+        self.done = None
+        self.ran = False
+        self.result = None
+        self.error = None
+
+    def run(self):
+        self.ran = True
+        try:
+            self.result = self.call()
+        except Exception as error:      # shown by the window, never lost in a thread
+            self.error = error
+        return True
+
+    def finished(self, _result):
+        _TASKS.discard(self)
+        done, self.done = self.done, None
+        self.call = None
+        if done is not None:
+            try:
+                done(self)
+            except RuntimeError:        # the window was deleted meanwhile
+                _LOG.debug("The licence window of this request no longer exists", exc_info=True)
+            except Exception:
+                _LOG.exception("The answer of a licence request could not be shown")
 
 
 class LicenceDialog(QDialog):
-    """``changed`` is emitted after the state on this computer changed."""
+    """``changed`` is emitted after the state on this computer changed.
+    ``reported(text, is_error)`` gives the answer of a request that ended
+    while the window was closed. ``busy_changed(bool)`` follows the request
+    under way."""
 
     changed = pyqtSignal()
+    reported = pyqtSignal(str, bool)
+    busy_changed = pyqtSignal(bool)
 
     def __init__(self, parent=None, classifier_id=None):
         super().__init__(parent)
         self._classifier_id = classifier_id
         self._error_code = ""
+        # The request under way (None when none) and what it is doing.
+        self._task = None
+        self._damaged = False
         # The key refused for want of a free place: the one the button
         # "Free the places of my other computers" acts on.
         self._full_key = None
@@ -74,6 +149,25 @@ class LicenceDialog(QDialog):
         self.state_label.setFont(font)
         layout.addWidget(self.state_label)
 
+        # Said when the licence file cannot be used (damaged, or held by
+        # another program), with the ways to recover.
+        self.problem_label = QLabel("")
+        self.problem_label.setWordWrap(True)
+        self.problem_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        layout.addWidget(self.problem_label)
+        self.problem_label.hide()
+        fresh_row = QHBoxLayout()
+        self.fresh_button = QPushButton("Start again with an empty licence file")
+        self.fresh_button.setAutoDefault(False)
+        self.fresh_button.setToolTip(
+            "Puts the damaged licence file aside, after a confirmation. It is kept in the "
+            "same folder under another name. The keys must then be entered again.")
+        self.fresh_button.clicked.connect(self._start_fresh)
+        fresh_row.addWidget(self.fresh_button)
+        fresh_row.addStretch(1)
+        layout.addLayout(fresh_row)
+        self.fresh_button.hide()
+
         self.covered_label = QLabel("")
         self.covered_label.setWordWrap(True)
         layout.addWidget(self.covered_label)
@@ -104,6 +198,20 @@ class LicenceDialog(QDialog):
         self.activate_button.clicked.connect(self._activate)
         add_row.addWidget(self.activate_button)
         layout.addLayout(add_row)
+
+        # Shown while a request is under way: what is being asked, and a bar
+        # that moves (the window itself stays usable).
+        busy_row = QHBoxLayout()
+        self.busy_label = QLabel("")
+        busy_row.addWidget(self.busy_label, 1)
+        self.busy_bar = QProgressBar()
+        self.busy_bar.setRange(0, 0)
+        self.busy_bar.setTextVisible(False)
+        self.busy_bar.setFixedWidth(120)
+        busy_row.addWidget(self.busy_bar)
+        layout.addLayout(busy_row)
+        self.busy_label.hide()
+        self.busy_bar.hide()
 
         self.message = QLabel("")
         self.message.setWordWrap(True)
@@ -327,7 +435,7 @@ class LicenceDialog(QDialog):
         if kind == "active" and licence.in_grace(entry):
             # Never "valid until" a date already passed: the days of grace are named.
             sentence = (f"Active, end date {licence.end_date_text(entry)} passed, usable until "
-                        f"{licence.grace_end_text(entry)} ({licence.grace_days()} days of grace)")
+                        f"{licence.grace_end_text(entry)} ({licence.grace_days(entry)} days of grace)")
         elif kind == "active":
             until = licence.end_date_text(entry)
             sentence = "Active" + (f", valid until {until}" if until else "")
@@ -365,6 +473,13 @@ class LicenceDialog(QDialog):
         self.keys_list.setFixedHeight(min(rows + gaps + 2 * self.keys_list.frameWidth() + 2, 220))
         self.keys_list.setVisible(bool(entries))
 
+        # A licence file that cannot be used: said with the ways to recover.
+        problem = licence.storage_problem()
+        self._damaged = problem is not None and problem["kind"] == "damaged"
+        self.problem_label.setText(problem["text"] if problem else "")
+        self.problem_label.setVisible(problem is not None)
+        self.fresh_button.setVisible(self._damaged)
+
         self.key_edit.setPlaceholderText("Licence key" if not entries else
                                          "Another licence key (one per model)")
         # "Check now" also frees the place of a key removed while the service
@@ -381,7 +496,7 @@ class LicenceDialog(QDialog):
              "service, which could not be reached. They are freed by themselves the next time "
              "QGIS starts with internet access; 'Check now' does it at once."))
         self.waiting_label.setVisible(bool(waiting))
-        self._selection_changed()
+        self._update_controls()
         self._fit()
 
     def _manage(self):
@@ -390,28 +505,93 @@ class LicenceDialog(QDialog):
             QDesktopServices.openUrl(QUrl(url))
 
     def _selection_changed(self, *_args):
-        self.remove_button.setEnabled(self.selected_key() is not None)
+        self._update_controls()
 
-    def _busy(self, call):
-        """Run one request with the wait cursor; returns the error text ("" when
-        fine). The code of the refusal is kept in ``_error_code``."""
+    def is_busy(self) -> bool:
+        """True while a request of this window is under way."""
+        return self._task is not None
+
+    def _update_controls(self):
+        """The buttons that start a request are greyed out while one is under
+        way, and while the licence file is damaged (every change is refused
+        until it is put aside). Closing the window is always possible."""
+        idle = self._task is None
+        usable = idle and not self._damaged
+        self.key_edit.setEnabled(usable)
+        self.activate_button.setEnabled(usable)
+        self.free_button.setEnabled(usable)
+        self.check_button.setEnabled(usable)
+        self.remove_button.setEnabled(usable and self.selected_key() is not None)
+        self.fresh_button.setEnabled(idle)
+
+    def _set_busy(self, doing):
+        """Show (or end, with "") the request under way."""
+        self.busy_label.setText(doing)
+        self.busy_label.setVisible(bool(doing))
+        self.busy_bar.setVisible(bool(doing))
+        self._update_controls()
+        self._fit()
+        self.busy_changed.emit(bool(doing))
+
+    def _start(self, call, done, doing) -> bool:
+        """Run ``call`` (one request to the licence service, with what it
+        writes to the licence file) in a task, away from the QGIS window,
+        then ``done(error text, result)`` in the QGIS window: ``error text``
+        is "" when fine, and the code of a refusal is kept in
+        ``_error_code``. ``doing`` is shown meanwhile. Returns False when a
+        request is already under way or QGIS did not take the task."""
+        if self._task is not None:
+            return False
         self._error_code = ""
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        try:
-            call()
-            return ""
-        except licence.LicenceError as exc:
-            self._error_code = exc.code
-            return str(exc)
-        except OSError as exc:
+        task = _RequestTask(f"Licence of the members' models: {doing}", call)
+        task.done = lambda finished, _done=done: self._finished(finished, _done)
+        self._task = task
+        _TASKS.add(task)
+        self._set_busy(doing)
+        if not QgsApplication.taskManager().addTask(task):
+            _TASKS.discard(task)
+            task.done = None
+            self._task = None
+            self._set_busy("")
+            self._say("QGIS did not start the request. Nothing was changed. Try again.")
+            return False
+        return True
+
+    def _finished(self, task, done):
+        """In the QGIS window, when the task of a request ended."""
+        if self._task is task:
+            self._task = None
+        error = ""
+        if not task.ran:
+            self._error_code = "cancelled"
+            error = "The request was not sent: QGIS cancelled it. Nothing was changed. Try again."
+        elif isinstance(task.error, licence.LicenceError):
+            self._error_code = task.error.code
+            error = str(task.error)
+        elif isinstance(task.error, OSError):
             # Said here, never a Python error window: every write of the
             # licence file that can fail is meant to be a LicenceError.
             self._error_code = "not_saved"
-            return (f"The licence file of this computer could not be read or written ({exc}). "
-                    f"Check that the folder {licence.state_path().parent} can be written, "
-                    "then try again.")
-        finally:
-            QApplication.restoreOverrideCursor()
+            error = (f"The licence file of this computer could not be read or written "
+                     f"({task.error}). Check that the folder {licence.state_path().parent} "
+                     "can be written, then try again.")
+        elif task.error is not None:
+            _LOG.error("A licence request failed", exc_info=task.error)
+            self._error_code = "failed"
+            error = (f"The request failed in an unexpected way ({type(task.error).__name__}: "
+                     f"{task.error}). The state shown here is the one on this computer now.")
+        self._set_busy("")
+        done(error, task.result)
+        if self._task is None and not self.isVisible():
+            # Closed meanwhile: the answer is not lost, the plugin shows it.
+            self.reported.emit(self.message.text(), bool(error))
+
+    def detach(self):
+        """The plugin is being unloaded: a request under way goes on and
+        writes its answer to the licence file, but no longer answers here."""
+        task, self._task = self._task, None
+        if task is not None:
+            task.done = None
 
     @staticmethod
     def _contact():
@@ -435,23 +615,40 @@ class LicenceDialog(QDialog):
             self.free_button.hide()
 
     def _activate(self):
-        self._activate_key(self.key_edit.text().strip())
+        key = self.key_edit.text().strip()
+        if not key:
+            self._say("Enter the licence key.")      # nothing to ask the service
+            return
+        self._activate_key(key)
 
     def _activate_key(self, key, before=""):
         """Activate ``key``; ``before`` is said first (what was just done)."""
-        error = self._busy(lambda: licence.activate(key))
-        full = bool(error) and self._error_code == "limit_reached"
-        if full:
-            error = f"{error}\n{self._support_line()}"
-        self._full_key = key if full else None
-        self.free_button.setVisible(full)
-        if not error:
-            self.key_edit.clear()
-        said = error or "The key is activated on this computer."
-        self._say(f"{before}\n{said}" if before else said)
-        self._show_state(select=None if error else key)
-        if not error:
-            self.changed.emit()
+        def done(error, entry):
+            full = bool(error) and self._error_code == "limit_reached"
+            if full:
+                error = f"{error}\n{self._support_line()}"
+            self._full_key = key if full else None
+            self.free_button.setVisible(full)
+            if not error:
+                self.key_edit.clear()
+            said = error or "The key is activated on this computer."
+            former = [] if error else list((entry or {}).get("replaced_keys") or [])
+            if former:
+                # The store replaced a key by this one: the former key is of
+                # no use any more and left this computer with the activation.
+                said += (f" The former key {licence.mask(former[0])}, which it replaces in the "
+                         "store, was removed from this computer.")
+            self._say(f"{before}\n{said}" if before else said)
+            self._show_state(select=None if error else key)
+            if not error or before:
+                # Also after places were freed just before (``before``): this
+                # computer's own entries of the key may be gone.
+                self.changed.emit()
+
+        if not self._start(lambda: licence.activate(key), done,
+                           "Asking the licence service to activate the key..."):
+            if before and self._task is None:
+                self._say(before)
 
     def _confirm_free(self, key) -> bool:
         """Ask before the places of every computer that has ``key`` are freed."""
@@ -474,41 +671,89 @@ class LicenceDialog(QDialog):
 
     def _free_places(self):
         key = self._full_key
-        if not key:
+        if not key or self._task is not None:
             return
         if not self._confirm_free(key):
             self._say("Nothing was freed.")
             return
-        result = []
-        error = self._busy(lambda: result.append(licence.free_places(key)))
-        if error:
-            if self._error_code == "free_limit" and self._contact():
-                error += f" If you need it sooner, write to {self._contact()}."
-            self._say(error)
-            self._show_state()
-            return
-        freed = result[0]["freed"]
-        left = result[0].get("frees_left")
-        if freed:
-            said = (f"{freed} place of this key was freed." if freed == 1 else
-                    f"{freed} places of this key were freed.")
-            if left == 0:
-                said += (" Freeing the places of this key is not possible again for now (at "
-                         "most twice in any 365 days).")
-            elif left == 1:
-                said += (" Freeing the places of this key is possible once more for now (at "
-                         "most twice in any 365 days).")
-        else:
-            said = "No computer held a place for this key: nothing was freed, and nothing was counted."
-        self._full_key = None
-        self.free_button.hide()
-        self._activate_key(key, before=said)
+
+        def done(error, result):
+            if error:
+                if self._error_code == "free_limit" and self._contact():
+                    error += f" If you need it sooner, write to {self._contact()}."
+                self._say(error)
+                self._show_state()
+                return
+            freed = result["freed"]
+            left = result.get("frees_left")
+            if freed:
+                said = (f"{freed} place of this key was freed." if freed == 1 else
+                        f"{freed} places of this key were freed.")
+                if left == 0:
+                    said += (" Freeing the places of this key is not possible again for now (at "
+                             "most twice in any 365 days).")
+                elif left == 1:
+                    said += (" Freeing the places of this key is possible once more for now (at "
+                             "most twice in any 365 days).")
+            else:
+                said = ("No computer held a place for this key: nothing was freed, and nothing "
+                        "was counted.")
+            self._full_key = None
+            self.free_button.hide()
+            self._activate_key(key, before=said)
+
+        self._start(lambda: licence.free_places(key), done,
+                    "Asking the licence service to free the places of the key...")
 
     def _check(self):
-        error = self._busy(lambda: licence.refresh(force=True))
-        self._say(error or "Checked just now.")
-        self._show_state()
-        self.changed.emit()
+        def done(error, _entries):
+            # Never "checked" for a request that did not reach the service, or
+            # that left a removed key with its place (the error says which).
+            self._say(error or "Checked just now.")
+            self._show_state()
+            self.changed.emit()
+
+        self._start(lambda: licence.refresh(force=True), done,
+                    "Asking the licence service about the keys of this computer...")
+
+    def _confirm_fresh(self, path) -> bool:
+        """Ask before the damaged licence file is put aside."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("Start again with an empty licence file")
+        box.setText("Put the damaged licence file aside and start again with an empty one?")
+        box.setInformativeText(
+            f"The damaged file ({path}) is kept in the same folder under another name: "
+            "nothing is deleted. The keys it held are no longer on this computer and must be "
+            "entered again. The places they held at the licence service stay taken: if a key "
+            "is then refused because all its places are taken, 'Free the places of my other "
+            "computers' frees them.")
+        start = box.addButton("Start again", QMessageBox.ButtonRole.DestructiveRole)
+        cancel = box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(cancel)
+        box.setEscapeButton(cancel)
+        box.exec()
+        return box.clickedButton() is start
+
+    def _start_fresh(self):
+        if self._task is not None:
+            return
+        problem = licence.storage_problem()
+        if problem is None or problem["kind"] != "damaged":
+            self._show_state()
+            return
+        if not self._confirm_fresh(problem["path"]):
+            self._say("Nothing was changed: the damaged licence file is still in place.")
+            return
+
+        def done(error, kept):
+            self._say(error or
+                      f"The damaged licence file was put aside and is kept as {kept}. There is "
+                      "no key on this computer now: enter each key again.")
+            self._show_state()
+            self.changed.emit()
+
+        self._start(licence.start_fresh, done, "Putting the damaged licence file aside...")
 
     def _confirm_removal(self, entry) -> bool:
         """Ask before a key leaves this computer, naming the key and what it unlocks."""
@@ -533,24 +778,31 @@ class LicenceDialog(QDialog):
     def _remove(self):
         key = self.selected_key()
         entry = self._entry_of(key) if key is not None else None
-        if entry is None:
+        if entry is None or self._task is not None:
             return
         if not self._confirm_removal(entry):
             self._say("Nothing was removed.")
             return
         unlocked = self._unlocked_by(entry)
-        freed = []
-        error = self._busy(lambda: freed.append(licence.deactivate(key)))
-        removed = f"The key {licence.mask(key)} ({unlocked}) was removed from this computer."
-        if error:
-            self._say(error)
-        elif freed and freed[0]:
-            self._say(removed + " It can be activated again here or on another computer.")
-        else:
-            # Never said to be free when it is not: the service did not confirm.
-            # The line under the message says how the place is freed.
-            self._say(
-                removed + " The licence service could not be reached, so this computer's place "
-                "for the key is not free yet.")
-        self._show_state()
-        self.changed.emit()
+
+        def done(error, freed):
+            removed = f"The key {licence.mask(key)} ({unlocked}) was removed from this computer."
+            if error:
+                # Nothing is said removed or freed that is not: the error says
+                # what was left as it was (a licence file that cannot be written
+                # removes nothing and frees nothing).
+                self._say(error)
+            elif freed:
+                self._say(removed + " It can be activated again here or on another computer.")
+            else:
+                # Never said to be free when it is not: the service did not confirm.
+                # The line under the message says how the place is freed.
+                self._say(
+                    removed + " The licence service did not free this computer's place for "
+                    "the key (it could not be reached, or it refused), so the place is not "
+                    "free yet.")
+            self._show_state()
+            self.changed.emit()
+
+        self._start(lambda: licence.deactivate(key), done,
+                    "Removing the key and asking the licence service to free its place...")

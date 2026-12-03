@@ -379,10 +379,17 @@ class MosaicChecks(unittest.TestCase):
         self.assertEqual({p.name: p.read_bytes() for p in (folder / "tile_sw_mosaic_tiles").iterdir()
                           if p.is_file()}, records)
         self.assertTrue(delivery.is_file())
-        self.assertTrue((folder / "tile_sw_mosaic_tiles.partial").is_dir(),
-                        "the records of the failed run are kept for the diagnosis")
-        shutil.rmtree(folder / "tile_sw_mosaic_tiles.partial", ignore_errors=True)
-        shutil.rmtree(folder / "tile_sw_mosaic_set.partial", ignore_errors=True)
+        # The work folders carry the token of their run: tile_sw_mosaic_tiles.<token>.partial.
+        kept = list(folder.glob("tile_sw_mosaic_tiles.*.partial"))
+        self.assertEqual(len(kept), 1, "the records of the failed run are kept for the diagnosis")
+        self.assertIn(kept[0].name, message, "the message names the folder that holds them")
+        self.assertTrue((kept[0] / "tile_set.json").is_file())
+        # The next run into the folder removes them (it holds the lock of the folder).
+        again, _feedback = run({"INPUT": None, "TILES": self.tiles[0], "OUTPUT": str(folder),
+                                "AUDIT": False})
+        self.assertEqual(again["BUILDINGS"], self.reference_count)
+        self.assertFalse(list(folder.glob("*.partial")), "no work folder is left")
+        self.assertFalse((folder / ".footprints_run.lock").exists())
 
     # ------------------------------------------------------------------
     def _assert_untouched(self, folder, before):

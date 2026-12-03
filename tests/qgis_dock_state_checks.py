@@ -404,6 +404,8 @@ class RunState(unittest.TestCase):
             'tile_auto': panel.tile_auto_check, 'tile_size': panel.tile_size_spin,
             'tile_buffer': panel.tile_buffer_spin, 'units': panel.units_combo,
             'load_result': panel.load_result_check, 'import': panel.import_btn,
+            # Saved the moment it changes: a run under way must not see another value.
+            'allocator': panel.allocator_combo,
         }
 
     def enabled(self, panel):

@@ -1,6 +1,7 @@
 """Plan the extraction of a set of tiles of one survey: checks, cores and one index.
 
     python tile_set.py --tiles TILES.json --out INDEX.json [--epsg CODE] [--crs-override]
+                       [--previous EARLIER_delivery.gpkg]
 
 TILES.json lists the tiles: [{"id": "name", "path": "file.laz"}, ...]; every id names the
 files of its tile's run, so the ids must differ. Only the headers of the tiles are read (bounds,
@@ -9,6 +10,13 @@ number of points, CRS); no point is read.
 Refused, with a message naming the tiles, and nothing written (exit code 2):
   * tiles in different CRSs, or some tiles with a CRS and others without one (and no --epsg);
     every check of footprints.cli.resolve_crs applies to the set as to one file;
+  * tiles on different vertical datums (the vertical CRSs of their headers name two datums:
+    nothing here brings heights from one datum to another), and a tile whose unit of Z is
+    declared but cannot be determined. The way out, when the vertical CRS written in a file is
+    wrong, is --epsg with --crs-override;
+  * a tile that cannot be opened, or an uncompressed LAS that is shorter than its header says;
+  * with --previous: an earlier delivery whose worklist is in another CRS than the tiles (its
+    notes could not be carried over to the new worklist);
   * two tiles that hold the same ground: the same file under two names, a copy, or a tile lying
     mostly inside another (their overlap is more than half of the smaller tile);
   * tiles whose extents cannot be split into one rectangle each that covers the set once
@@ -49,11 +57,35 @@ edge and where each one ends (uneven_ends). Tiles laid like bricks without overl
 without overlap whose outer edges step in or out, and columns whose overlap strips do not line
 up from one row to the next, are accepted.
 
+Heights. Every height is computed in metres, and the Z of each tile is converted to metres
+when it is read, with the unit that tile declares (footprints.cli.resolve_vertical):
+  * tiles on one vertical datum whose heights are in different units (metres in one tile, feet
+    in another) are accepted: each is read with its own unit. The datums are compared (by
+    their code when they have one, else by their name), not the vertical CRSs;
+  * a vertical CRS in some tiles only is accepted: a tile without one has its Z in the unit of
+    its X and Y and is taken to be on the datum of the others. `z_unit` in the index then
+    holds `without_vertical_crs` and a `warning` that the caller shows;
+  * `z_unit.files` gives the unit and the factor of every tile.
+
+Tiles that leave a place without points between them are accepted and listed (`gaps`): two
+tiles that face each other, with more than 2 x margin between them and no tile in between. The
+set may be meant that way (water, the shape of the survey), or points may be missing (a tile
+not given, a strip cut out): a building there is cut at the end of the data and flagged
+TILE_EDGE, so the caller warns with the tiles named.
+
+Only tiles that are near each other are compared (a spatial index gives them), so the checks
+take a time that grows with the number of tiles, not with its square.
+
+Tiles in feet: the rectangles are planned and written in the unit of the CRS of the tiles (the
+index is in their CRS, as the files are), with the distances of the method (margin, halo) taken
+in metres; `xy_to_metre` in the index is the length of that unit. The extraction converts.
+
 INDEX.json holds the tiles sorted by id with their path, bounds, number of points, core, claim
 and the tiles each one is expected to read (`neighbours`: tiles whose bounds meet the core grown
 by the halo and `keep_margin`, the window an extraction usually reads); footprints.cli extract
---tile-set reads it. The last line printed is
-    TILESET {"tiles": n, "points": ..., "point_reads": ..., "left_out": [...], "crs": "..."}
+--tile-set reads it. It also holds `gaps` and `z_unit` (the unit of Z of the set and whether it
+is converted to metres). The last line printed is
+    TILESET {"tiles": n, "points": ..., "point_reads": ..., "left_out": [...], "crs": "...", "gaps": n}
 """
 from __future__ import annotations
 
@@ -85,31 +117,57 @@ def _name(t) -> str:
     return Path(t["path"]).name
 
 
+NEAR_SLACK = 1e-3       # m added to a search distance, so that rounding never hides a pair
+
+
+def near_pairs(boxes: list, reach: float = 0.0) -> list[tuple[int, int]]:
+    """The pairs (i, j), i < j, of rectangles [xmin, ymin, xmax, ymax] that come within `reach`
+    of each other on both axes (rectangles that touch count), sorted. A spatial index finds
+    them, so tiles that are far apart are never compared; every check that used to look at
+    every pair of tiles looks at these, applies its own exact test, and so gives the result it
+    gave before."""
+    if len(boxes) < 2:
+        return []
+    import numpy as np
+    import shapely
+    b = np.asarray(boxes, dtype=float).reshape(-1, 4)
+    h = 0.5 * float(reach) + NEAR_SLACK
+    # each rectangle grown by half the distance; lower and upper sides ordered, so that an
+    # inverted rectangle (refused later by its own check) cannot upset the index
+    lo_x, hi_x = np.minimum(b[:, 0], b[:, 2]) - h, np.maximum(b[:, 0], b[:, 2]) + h
+    lo_y, hi_y = np.minimum(b[:, 1], b[:, 3]) - h, np.maximum(b[:, 1], b[:, 3]) + h
+    grown = shapely.box(lo_x, lo_y, hi_x, hi_y)
+    first, second = shapely.STRtree(grown).query(grown)
+    keep = first < second
+    return sorted(zip(first[keep].tolist(), second[keep].tolist()))
+
+
 def _pairs(boxes: list, margin: float) -> list[tuple]:
     """The pairs of tiles that need a line between them: (axis, low tile, high tile, a, b,
     overlapping). axis 0: a vertical line (x), the low tile on the left; axis 1: a horizontal
     line (y). [a, b] is where the line may go: the overlap strip of two overlapping tiles (both
-    hold the points there), or the gap between two that do not (neither holds a point there)."""
+    hold the points there), or the gap between two that do not (neither holds a point there).
+    Only tiles within 2 x margin of each other can need a line: near_pairs gives them, in the
+    order of the tiles."""
     out = []
-    for i in range(len(boxes)):
-        for j in range(i + 1, len(boxes)):
-            p, q = boxes[i], boxes[j]
-            ox = min(p[2], q[2]) - max(p[0], q[0])      # overlap of the x ranges (< 0: a gap)
-            oy = min(p[3], q[3]) - max(p[1], q[1])
-            if ox <= -2 * margin or oy <= -2 * margin:
-                continue                                # apart: their cores cannot meet
-            overlapping = ox > 0 and oy > 0
-            if oy > 2 * max(ox, margin):              # side by side: a long contact along y
-                axis = 0
-            elif ox > 2 * max(oy, margin):              # one above the other
-                axis = 1
-            elif overlapping:                           # overlapping at a corner: the shallower way
-                axis = 0 if ox <= oy else 1
-            else:
-                continue                                # apart, or touching at a corner only
-            lo, hi = (i, j) if p[axis] + p[axis + 2] < q[axis] + q[axis + 2] else (j, i)
-            end, start = boxes[lo][axis + 2], boxes[hi][axis]
-            out.append((axis, lo, hi, min(end, start), max(end, start), overlapping))
+    for i, j in near_pairs(boxes, 2 * margin):
+        p, q = boxes[i], boxes[j]
+        ox = min(p[2], q[2]) - max(p[0], q[0])          # overlap of the x ranges (< 0: a gap)
+        oy = min(p[3], q[3]) - max(p[1], q[1])
+        if ox <= -2 * margin or oy <= -2 * margin:
+            continue                                    # apart: their cores cannot meet
+        overlapping = ox > 0 and oy > 0
+        if oy > 2 * max(ox, margin):                  # side by side: a long contact along y
+            axis = 0
+        elif ox > 2 * max(oy, margin):                  # one above the other
+            axis = 1
+        elif overlapping:                               # overlapping at a corner: the shallower way
+            axis = 0 if ox <= oy else 1
+        else:
+            continue                                    # apart, or touching at a corner only
+        lo, hi = (i, j) if p[axis] + p[axis + 2] < q[axis] + q[axis + 2] else (j, i)
+        end, start = boxes[lo][axis + 2], boxes[hi][axis]
+        out.append((axis, lo, hi, min(end, start), max(end, start), overlapping))
     return out
 
 
@@ -152,24 +210,24 @@ def plan_cores(boxes: list, margin: float = MARGIN) -> tuple[list, list]:
 
 
 def check_duplicates(tiles: list[dict]) -> None:
-    """Refuse two tiles that hold the same ground."""
-    for i, a in enumerate(tiles):
-        for b in tiles[i + 1:]:
-            p, q = a["bounds"], b["bounds"]
-            ox = min(p[2], q[2]) - max(p[0], q[0])
-            oy = min(p[3], q[3]) - max(p[1], q[1])
-            if ox <= 0 or oy <= 0:
-                continue
-            area = lambda r: max(r[2] - r[0], 0.0) * max(r[3] - r[1], 0.0)    # noqa: E731
-            smaller = min(area(p), area(q))
-            if all(abs(u - v) < 1e-6 for u, v in zip(p, q)) and a["points"] == b["points"]:
-                raise SetError(f"{_name(a)} and {_name(b)} have the same extent and the same number of "
-                               "points: the same tile given twice. Give each tile once.")
-            if smaller > 0 and ox * oy > 0.5 * smaller:
-                raise SetError(f"{_name(a)} and {_name(b)} hold the same ground (their overlap is "
-                               f"{100.0 * ox * oy / smaller:.0f} percent of the smaller tile): the same tile "
-                               "given twice, a copy, or a tile lying inside another. Give each part of the "
-                               "survey once.")
+    """Refuse two tiles that hold the same ground (only tiles whose extents meet are compared)."""
+    area = lambda r: max(r[2] - r[0], 0.0) * max(r[3] - r[1], 0.0)    # noqa: E731
+    for i, j in near_pairs([t["bounds"] for t in tiles]):
+        a, b = tiles[i], tiles[j]
+        p, q = a["bounds"], b["bounds"]
+        ox = min(p[2], q[2]) - max(p[0], q[0])
+        oy = min(p[3], q[3]) - max(p[1], q[1])
+        if ox <= 0 or oy <= 0:
+            continue
+        smaller = min(area(p), area(q))
+        if all(abs(u - v) < 1e-6 for u, v in zip(p, q)) and a["points"] == b["points"]:
+            raise SetError(f"{_name(a)} and {_name(b)} have the same extent and the same number of "
+                           "points: the same tile given twice. Give each tile once.")
+        if smaller > 0 and ox * oy > 0.5 * smaller:
+            raise SetError(f"{_name(a)} and {_name(b)} hold the same ground (their overlap is "
+                           f"{100.0 * ox * oy / smaller:.0f} percent of the smaller tile): the same tile "
+                           "given twice, a copy, or a tile lying inside another. Give each part of the "
+                           "survey once.")
 
 
 ADVICE = ("Give tiles of a regular grid (side by side in rows and columns, with or without an "
@@ -249,13 +307,14 @@ def check_cores(tiles: list[dict], margin: float = MARGIN) -> None:
                    f"split. {advice}", box(*t["bounds"]))
     # only where there are data: two cores may meet beyond the points (at the corner of four
     # tiles whose header bounds differ by a few centimetres) without harm
+    # Two cores, or two claims, can share an area only when their rectangles meet: the pairs
+    # come from a spatial index (near_pairs), in the order of the tiles.
     data = shapely.union_all(ext)
-    for i, a in enumerate(tiles):
-        for j in range(i + 1, len(tiles)):
-            both = cor[i].intersection(cor[j]).intersection(data)
-            if both.area > AREA_EPS:
-                refuse(f"The tiles {_name(a)} and {_name(tiles[j])} overlap in a way that cannot be "
-                       f"split into one rectangle per tile. {advice}", both)
+    for i, j in near_pairs([t["core"] for t in tiles]):
+        both = cor[i].intersection(cor[j]).intersection(data)
+        if both.area > AREA_EPS:
+            refuse(f"The tiles {_name(tiles[i])} and {_name(tiles[j])} overlap in a way that cannot be "
+                   f"split into one rectangle per tile. {advice}", both)
     rest = data.difference(shapely.union_all(cor))
     if rest.area > AREA_EPS:
         near = [_name(t) for t, e in zip(tiles, ext) if e.intersection(rest).area > AREA_EPS]
@@ -266,12 +325,11 @@ def check_cores(tiles: list[dict], margin: float = MARGIN) -> None:
     # points, so two tiles holding the same overlap strip end a point spacing apart at its ends:
     # a tile's data are taken to reach `margin` beyond its bounds there.
     claim = [box(*t["claim"]) for t in tiles]
-    for i, a in enumerate(tiles):
-        for j in range(i + 1, len(tiles)):
-            both = claim[i].intersection(ext[i]).intersection(claim[j]).intersection(ext[j])
-            if both.area > AREA_EPS:
-                refuse(f"The points that {_name(a)} and {_name(tiles[j])} both hold would be read "
-                       f"twice (the tiles overlap irregularly). {advice}", both)
+    for i, j in near_pairs([t["bounds"] for t in tiles]):
+        both = claim[i].intersection(ext[i]).intersection(claim[j]).intersection(ext[j])
+        if both.area > AREA_EPS:
+            refuse(f"The points that {_name(tiles[i])} and {_name(tiles[j])} both hold would be read "
+                   f"twice (the tiles overlap irregularly). {advice}", both)
     served = shapely.union_all([c.intersection(e.buffer(margin, join_style="mitre"))
                                 for c, e in zip(claim, ext)])
     lost = data.difference(served)
@@ -318,13 +376,112 @@ def check_crs(tiles: list[dict], epsg, override: bool):
         _wkt, rec = resolve_crs([t["path"] for t in tiles], epsg, allb, override)
     except InputError as ex:
         raise SetError(f"The CRS of the tiles cannot be used: {ex}") from None
+    # the heights: one vertical CRS for the set, and a unit of Z that is known
+    from footprints.cli import resolve_vertical
+    try:
+        _vertical, z_rec = resolve_vertical([t["path"] for t in tiles], epsg, override, what="The tiles",
+                                            xy=(rec["xy_unit"], rec["xy_to_metre"]))
+    except InputError as ex:
+        text = str(ex)
+        raise SetError(text if text.startswith("The tiles") else
+                       f"The heights of the tiles cannot be used: {text}") from None
+    rec["z_unit"] = z_rec
+    rec["z_note"] = z_rec["note"]
     return rec
+
+
+def find_gaps(tiles: list[dict], margin: float = MARGIN) -> list[dict]:
+    """Places without points between two tiles that face each other.
+
+    Two tiles face each other along an axis when one lies beyond the other (to its east, or to
+    its north), their extents share a stretch of the other axis, and no tile lies between them
+    on that stretch. When more than 2 x margin separates them over more than 2 x margin of
+    that stretch, no tile holds a point there and no line is drawn between them: a roof that
+    crosses the place is cut on both sides, at the end of the data.
+
+    Each entry: low, high (the ids of the two tiles, the low one to the west or to the south),
+    low_file, high_file, across ("x": the place lies between a west and an east tile; "y":
+    between a south and a north tile), width (the distance between the two tiles), length (how
+    much of their common stretch is open between them) and strip [xmin, ymin, xmax, ymax], all
+    in the unit of the rectangles given (`margin` too); plan adds width_m and length_m."""
+    import numpy as np
+    import shapely
+    boxes = [t["bounds"] for t in tiles]
+    if len(boxes) < 2:
+        return []
+    b = np.asarray(boxes, dtype=float).reshape(-1, 4)
+    tree = shapely.STRtree(shapely.box(b[:, 0], b[:, 1], b[:, 2], b[:, 3]))
+    far = (float(b[:, 2].max()) + 1.0, float(b[:, 3].max()) + 1.0)
+    found = []
+    for axis in (0, 1):
+        other = 1 - axis
+        for i, p in enumerate(boxes):
+            end = p[axis + 2]
+            if far[axis] <= end:
+                continue
+            corridor = [0.0, 0.0, 0.0, 0.0]
+            corridor[axis], corridor[axis + 2] = end, far[axis]
+            corridor[other], corridor[other + 2] = p[other], p[other + 2]
+            ahead = []
+            for k in tree.query(shapely.box(*corridor)).tolist():
+                q = boxes[k]
+                if k == i or q[axis + 2] <= end:
+                    continue                            # itself, or a tile that does not go beyond it
+                lo, hi = max(p[other], q[other]), min(p[other + 2], q[other + 2])
+                if hi > lo:
+                    ahead.append((max(0.0, q[axis] - end), k, lo, hi))
+            # nearest first: a tile hides the tiles behind it over the stretch it covers
+            open_ = [(p[other], p[other + 2])]
+            for distance, k, lo, hi in sorted(ahead):
+                seen = [(max(lo, a), min(hi, c)) for a, c in open_ if min(hi, c) > max(lo, a)]
+                length = sum(c - a for a, c in seen)
+                if distance > 2 * margin and length > 2 * margin:
+                    strip = [0.0, 0.0, 0.0, 0.0]
+                    strip[axis], strip[axis + 2] = end, boxes[k][axis]
+                    strip[other], strip[other + 2] = min(a for a, _ in seen), max(c for _, c in seen)
+                    lo_t, hi_t = tiles[i], tiles[k]
+                    found.append(dict(low=lo_t["id"], high=hi_t["id"], low_file=_name(lo_t),
+                                      high_file=_name(hi_t), across="x" if axis == 0 else "y",
+                                      width=float(distance), length=float(length),
+                                      strip=[float(v) for v in strip]))
+                open_ = [piece for a, c in open_ for piece in ((a, min(c, lo)), (max(a, hi), c))
+                         if piece[1] > piece[0]]
+                if not open_:
+                    break
+    found.sort(key=lambda g: (g["across"], g["low"], g["high"]))
+    return found
+
+
+def check_previous(previous, crs_text: str) -> None:
+    """Refuse when the worklist of the earlier delivery `previous` is in another CRS than the
+    tiles: the status and notes of its tasks are carried over to the new worklist at the end of
+    the run (finish.py --previous), which is refused then. Said here, before any tile is
+    extracted."""
+    previous = Path(previous)
+    if not previous.is_file():
+        return
+    sys.path.insert(0, str(Path(__file__).parent))
+    from _bundle import crs_label, layer_crs, layer_names, same_crs
+    try:
+        have = layer_names(previous)
+        layers = [(lay, layer_crs(previous, lay)) for lay in ("review_queue", "review_queue_closed")
+                  if lay in have]
+    except Exception as ex:
+        raise SetError(f"The earlier delivery {previous.name} in the output folder cannot be read as a "
+                       f"GeoPackage ({type(ex).__name__}), so the notes of its worklist could not be carried "
+                       "over to the new result. Move it away or choose another output folder.") from None
+    for lay, crs in layers:
+        if crs is None or not same_crs(crs, crs_text):
+            raise SetError(f"The earlier delivery {previous.name} in the output folder is in another CRS "
+                           f"({crs_label(crs)}, layer {lay}) than the tiles ({crs_label(crs_text)}): the notes "
+                           "of its worklist could not be carried over to the new result. Move it away or "
+                           "choose another output folder.")
 
 
 def plan(entries: list[dict], epsg=None, override: bool = False, halo: float = HALO,
          keep_margin: float = KEEP_MARGIN, margin: float = MARGIN) -> dict:
     """The index of the set (see the module description)."""
-    from footprints.io_las import las_bounds, las_count
+    from footprints.io_las import LasFileError, las_bounds, las_check, las_count
     ids = [str(e["id"]) for e in entries]
     if len(set(i.lower() for i in ids)) != len(ids):
         raise SetError("two tiles have the same name; every tile needs its own: " + ", ".join(sorted(ids)))
@@ -333,32 +490,53 @@ def plan(entries: list[dict], epsg=None, override: bool = False, halo: float = H
         path = str(e["path"])
         if not Path(path).is_file():
             raise SetError(f"{path} is not a file")
-        n = las_count(path)
+        try:
+            las_check(path)                               # opens, and holds the points its header declares
+            n = las_count(path)
+            bounds = las_bounds(path)
+        except LasFileError as ex:
+            raise SetError(str(ex)) from None
         if n <= 0:
             left_out.append(Path(path).name)
             continue
-        tiles.append(dict(id=str(e["id"]), path=path, points=int(n), bounds=[float(v) for v in las_bounds(path)]))
+        tiles.append(dict(id=str(e["id"]), path=path, points=int(n), bounds=[float(v) for v in bounds]))
     if not tiles:
         raise SetError("none of the tiles holds any point")
     tiles.sort(key=lambda t: t["id"])
     rec = check_crs(tiles, epsg, override)
+    # The rectangles are planned in the unit of the tiles (the index is in their CRS); the
+    # distances of the method are in metres: here they are in that unit. With metres, 1.
+    xy = float(rec.get("xy_to_metre") or 1.0)
+    m = margin / xy
     check_duplicates(tiles)
-    cores, claims = plan_cores([t["bounds"] for t in tiles], margin)
+    cores, claims = plan_cores([t["bounds"] for t in tiles], m)
     for t, c, r in zip(tiles, cores, claims):
         t["core"] = [float(v) for v in c]
         t["claim"] = [float(v) for v in r]
-    check_cores(tiles, margin)
-    reach = halo + keep_margin
+    check_cores(tiles, m)
+    gaps = find_gaps(tiles, m)
+    for g in gaps:
+        g["width_m"], g["length_m"] = g["width"] * xy, g["length"] * xy
+    reach = (halo + keep_margin) / xy
     total_reads = 0
+    import numpy as np
+    import shapely
+    b = np.asarray([t["bounds"] for t in tiles], dtype=float).reshape(-1, 4)
+    tree = shapely.STRtree(shapely.box(b[:, 0], b[:, 1], b[:, 2], b[:, 3]))
     for t in tiles:
         c = t["core"]
         w = (c[0] - reach, c[1] - reach, c[2] + reach, c[3] + reach)
-        met = [o for o in tiles if not (o["bounds"][0] > w[2] or o["bounds"][2] < w[0]
-                                        or o["bounds"][1] > w[3] or o["bounds"][3] < w[1])]
+        # the tiles near the window from the index, then the exact test, in the order of the tiles
+        near = sorted(tree.query(shapely.box(w[0] - NEAR_SLACK, w[1] - NEAR_SLACK, w[2] + NEAR_SLACK,
+                                             w[3] + NEAR_SLACK)).tolist())
+        met = [o for o in (tiles[k] for k in near)
+               if not (o["bounds"][0] > w[2] or o["bounds"][2] < w[0]
+                       or o["bounds"][1] > w[3] or o["bounds"][3] < w[1])]
         t["neighbours"] = [o["id"] for o in met if o is not t]
         total_reads += sum(o["points"] for o in met)
     return dict(version=1, halo=halo, keep_margin=keep_margin, margin=margin,
-                crs=rec.get("header") or rec.get("output"),
+                crs=rec.get("header") or rec.get("output"), crs_code=rec.get("output"),
+                xy_unit=rec.get("xy_unit"), xy_to_metre=xy, z_unit=rec.get("z_unit"), gaps=gaps,
                 tiles=tiles, left_out=left_out, points=int(sum(t["points"] for t in tiles)),
                 point_reads=int(total_reads))
 
@@ -370,10 +548,14 @@ def main(argv=None) -> int:
     ap.add_argument("--epsg", type=int, help="CRS of tiles that have none in their header")
     ap.add_argument("--crs-override", action="store_true", help="the CRS in the headers is wrong: use --epsg")
     ap.add_argument("--halo", type=float, default=HALO)
+    ap.add_argument("--previous", help="the delivery this run will replace: refused now when its worklist is "
+                                       "in another CRS than the tiles (only read)")
     a = ap.parse_args(argv)
     try:
         entries = json.loads(Path(a.tiles).read_text(encoding="utf-8"))
         index = plan(entries, a.epsg, a.crs_override, a.halo)
+        if a.previous:
+            check_previous(a.previous, index["crs_code"])
     except SetError as ex:
         print(f"tile set: {ex}", file=sys.stderr)
         return 2
@@ -384,7 +566,7 @@ def main(argv=None) -> int:
     tmp.replace(out)
     print("TILESET " + json.dumps(dict(tiles=len(index["tiles"]), points=index["points"],
                                        point_reads=index["point_reads"], left_out=index["left_out"],
-                                       crs=index["crs"])))
+                                       crs=index["crs"], gaps=len(index["gaps"]))))
     return 0
 
 

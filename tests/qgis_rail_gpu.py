@@ -6,7 +6,8 @@ QGIS 4) on a machine with an NVIDIA GPU and the plugin's environment.
 Uses the 267,004-point railway reference sample of the maintainer's
 validation folder (not redistributed) and the released weights. The
 Railway model is a members' model: neither is in the repository. The
-check runs when they are found, and says "SKIPPED" otherwise:
+check runs when they are found, and says "SKIPPED" otherwise (a failure
+when ALC_REQUIRE_REFERENCES=1, as in a release run):
 
     ALC_RAIL_VALIDATION  folder with rail_reference_input.npy and
                          rail_reference_predictions.npy
@@ -23,11 +24,13 @@ same point count and order, every source attribute unchanged, the input
 file unchanged, LAS 1.4 upgrade for codes above 31, the mapping VLR, a
 COPC viewing copy that QGIS opens with the same point count, identical
 labels between both modes and direct backend inference on the same LAS
-coordinates, and agreement with the reference predictions.
+coordinates (zero differing points), and agreement with the reference
+predictions (a percentage with its own minimum).
 
 The sample was itself read from a LAS file with 10 micrometre scale, so
 writing it back loses nothing; the reference agreement bound is 99.9 % and
 the exact comparison is the direct inference on the LAS coordinates.
+The comparisons and their result lines are in gpu_compare.py.
 """
 import os
 import sys
@@ -48,16 +51,19 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.append(str(Path.home() / ".qgis_aerial_lidar_classifier/venv_py3.12/Lib/site-packages"))
+import gpu_compare  # noqa: E402
 
+# Least agreement with the reference predictions (see the note above).
+REFERENCE_MINIMUM = 0.999
 ARTIFACTS = Path(os.environ.get("ALC_RAIL_VALIDATION", ROOT.parent / "validation"))
 WEIGHTS = Path(os.environ.get("ALC_RAIL_WEIGHTS", ROOT.parent / "model_release" / "litept_l_rail_5cm_fp16.pth"))
-missing = [str(path) for path in (ARTIFACTS / "rail_reference_input.npy",
+missing = [path.name for path in (ARTIFACTS / "rail_reference_input.npy",
                                   ARTIFACTS / "rail_reference_predictions.npy", WEIGHTS)
            if not path.is_file()]
 if missing:
-    print("SKIPPED: set ALC_RAIL_VALIDATION and ALC_RAIL_WEIGHTS to run the Railway check "
-          f"(a members' model: neither is in the repository); not found: {missing}", flush=True)
-    raise SystemExit(0)
+    gpu_compare.skip_or_fail(
+        "set ALC_RAIL_VALIDATION and ALC_RAIL_WEIGHTS to run the Railway check "
+        f"(a members' model: neither is in the repository); not found: {missing}")
 
 import laspy
 import numpy as np
@@ -107,6 +113,9 @@ if not registry.POWER_LINES.locked:
 
 xyz = np.load(ARTIFACTS / "rail_reference_input.npy")
 reference_predictions = np.load(ARTIFACTS / "rail_reference_predictions.npy")
+if xyz.ndim != 2 or xyz.shape[1] != 3 or reference_predictions.shape != (len(xyz),):
+    raise SystemExit(f"the reference sample does not hold one label per point: points "
+                     f"{xyz.shape}, predictions {reference_predictions.shape}")
 source_path = work / "rail_input.las"
 header = laspy.LasHeader(point_format=3, version="1.2")
 header.scales = [.00001, .00001, .00001]
@@ -193,24 +202,31 @@ try:
     direct = lookup[backend.predict(np.column_stack((readback.x, readback.y, readback.z)))]
 finally:
     backend.unload()
-direct_agreement = float((outputs["memory"] == direct).mean())
-results["direct_same_las_agreement"] = direct_agreement
-if direct_agreement < 0.9999:
-    raise SystemExit(f"task output differs from direct inference: {direct_agreement:.4%}")
-expected = lookup[reference_predictions]
-agreement = float((outputs["memory"] == expected).mean())
-results["reference_agreement"] = agreement
+# The file holds the points of the reference sample, in its order: the
+# reference predictions are compared by position.
+gpu_compare.same_points("LAS file written from the reference sample",
+                        np.column_stack((readback.x, readback.y, readback.z)), xyz, 1e-5)
 results["gpu"] = torch.cuda.get_device_name(0)
 results["torch"] = torch.__version__
 results["qgis"] = __import__("qgis.core", fromlist=["Qgis"]).Qgis.version()
-print(json.dumps(results, indent=1), flush=True)
-if agreement < 0.999:
-    raise SystemExit(f"agreement with the reference predictions is {agreement:.4%}")
+try:
+    # Exact: the same model on the same coordinates in this process.
+    results["direct_differing_points"] = gpu_compare.exact_match(
+        "task output and direct inference on the same LAS coordinates",
+        outputs["memory"], direct)
+    # A percentage: predictions made elsewhere, in another process.
+    agreement = gpu_compare.reference_agreement(
+        "task output and the reference predictions", outputs["memory"],
+        lookup[reference_predictions], REFERENCE_MINIMUM)
+    results["reference_agreement"] = agreement
+finally:
+    print(json.dumps(results, indent=1), flush=True)
 licence.deactivate()
 if not registry.RAILWAY.locked:
     raise SystemExit("removing the key did not lock the classifier again")
 relay.stop()
 print(f"PASS real QGIS/CUDA Railway classification: licence, weights through the service, "
       f"memory == streaming, source preserved, "
-      f"{direct_agreement:.4%} identical to direct inference, "
-      f"{agreement:.4%} to the reference predictions", flush=True)
+      f"0 of {n} points differ from direct inference, "
+      f"{agreement:.4%} agreement with the reference predictions "
+      f"(at least {REFERENCE_MINIMUM:.2%} required)", flush=True)

@@ -16,14 +16,24 @@ A licence key bought for one of these models allows its holder to:
 
 - use the weights of the model the key covers, through the LiDAR AI
   Classifier plugin, for any purpose, **commercial work included**;
-- on the number of installations the key allows (two: one installation is
-  one user account on one computer), and on another installation after
-  removing the key from one of them;
-- for the period of the key: one year from the purchase, followed by 14
-  days of grace.
+- on the number of installations the key allows (two), and on another
+  installation after removing the key from one of them. One installation is
+  one licence folder of the plugin: normally one user account on one
+  computer, whatever the number of QGIS versions and profiles of that
+  account. A sandboxed QGIS (for example the Flathub package) keeps its own
+  folder, so next to a native QGIS on the same account it counts as a second
+  installation;
+- for the period of the key: one year from the purchase (not from the first
+  activation), followed by 14 days of grace. During the days of grace the
+  installations already activated keep working and can still download the
+  model; a new installation cannot be activated after the end date.
 
-The point clouds and other results produced with the model belong to the
-holder, without restriction, also after the key has ended.
+The licence covers the use of the model through the plugin. It gives no right
+to use the weights file in other software.
+
+The holder keeps every right they have in the point clouds they classify and
+in the results produced with the model, also after the key has ended; this
+licence claims nothing on them.
 
 ## What it does not allow
 
@@ -39,9 +49,22 @@ as long as the weights are used only on the installations the key allows.
 
 ## End of a key
 
-A key ends at the end of its period, or earlier when its purchase is
-refunded. The plugin then stops using the model; results already produced
-stay the holder's.
+A key ends at the end of its period and its days of grace, or earlier when
+its purchase is refunded in full or the store withdraws the licence. The
+right to use the model ends at that moment. The plugin applies it at its
+next check with the licence service: an installation that stays offline
+keeps working until then, at the latest until its own time limit. Results
+already produced stay the holder's.
+
+## What the models are for
+
+- **Railway**: dense point clouds of railway corridors. It has not been
+  validated on sparse airborne data or in tunnels.
+- **Power lines**: airborne or drone point clouds of power line corridors.
+  It is not meant for city centres, and it can label the upper parts of
+  towers higher than about 60 m as wire.
+- Both need an NVIDIA GPU. Their results are predictions: check them before
+  relying on them.
 
 ## Purchase
 

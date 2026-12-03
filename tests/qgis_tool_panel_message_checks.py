@@ -10,6 +10,11 @@ a background task; only the work of the algorithm is replaced by the refusal
 it gives when the earlier result is loaded in QGIS (in_use_refusal, the
 message of the windows checker's seq4_5_again_refused). Nothing is
 extracted, so the tools environment is not needed.
+
+The same panel is also unloaded while its task still runs (a progress
+report that arrives after the panel is gone must touch nothing), and
+started when QGIS does not take the task (the panel goes back to idle and
+says so).
 """
 import os
 import sys
@@ -23,6 +28,7 @@ app.initQgis()
 
 import importlib  # noqa: E402
 import tempfile  # noqa: E402
+import threading  # noqa: E402
 import time  # noqa: E402
 import unittest  # noqa: E402
 from unittest.mock import patch  # noqa: E402
@@ -39,7 +45,7 @@ from processing.core.Processing import Processing  # noqa: E402
 Processing.initialize()
 
 from qgis.gui import QgsMapCanvas, QgsMessageBar  # noqa: E402
-from qgis.PyQt.QtCore import Qt  # noqa: E402
+from qgis.PyQt.QtCore import QCoreApplication, QEvent, Qt  # noqa: E402
 from qgis.PyQt.QtWidgets import QMainWindow, QToolButton  # noqa: E402
 
 
@@ -178,8 +184,121 @@ class LongRefusal(unittest.TestCase):
         self.assertEqual(panel_module._first_error(["Traceback (most recent call last):\n x"]), "")
 
 
+class UnloadAndRefusedTask(unittest.TestCase):
+    """The panel across an unload during a run, and a task QGIS does not take."""
+
+    def setUp(self):
+        self.folder = Path(tempfile.mkdtemp(prefix="alc_tool_panel_"))
+        self.iface = Interface()
+        self.iface.window.resize(1600, 1000)
+        self.iface.window.show()
+        # An error raised in a Qt slot reaches sys.excepthook: kept here.
+        self.errors = []
+        self._hook = sys.excepthook
+        sys.excepthook = lambda kind, value, trace: self.errors.append(f"{kind.__name__}: {value}")
+
+    def tearDown(self):
+        sys.excepthook = self._hook
+        self.iface.window.close()
+
+    def make_dock(self):
+        dock = panel_module.ToolDock(self.iface, ALG, "Building footprints", "Summary",
+                                     icons.tool_icon("footprints"), self.iface.window)
+        self.iface.window.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock)
+        dock.show()
+        dock.set_value("OUTPUT", str(self.folder / "out"))
+        return dock
+
+    @staticmethod
+    def pump(condition, seconds):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end and not condition():
+            app.processEvents()
+            time.sleep(0.01)
+        return condition()
+
+    def test_progress_reported_after_the_panel_is_gone_touches_nothing(self):
+        """RLY-11: the plugin is unloaded while the tool runs. The task ends
+        the step under way and reports progress once more; the panel and its
+        progress bar are deleted by then."""
+        algorithm_class = algorithm_module.BuildingFootprintsAlgorithm
+        entered, release = threading.Event(), threading.Event()
+        reported = []
+
+        def work(algorithm, parameters, context, feedback):
+            entered.set()
+            release.wait(20)
+            feedback.setProgress(87)
+            feedback.pushInfo("the step under way is finished")
+            reported.append(87)
+            return {}
+        dock = self.make_dock()
+        with patch.object(algorithm_class, "checkParameterValues", lambda *args: (True, "")), \
+                patch.object(algorithm_class, "processAlgorithm", work):
+            dock._run()
+            self.assertTrue(self.pump(entered.is_set, 30), "the task did not start")
+            # Progress reaches the panel while it is there.
+            dock._feedback.setProgress(40)
+            self.pump(lambda: dock.progress.value() == 40, 5)
+            self.assertEqual(dock.progress.value(), 40)
+            # As plugin.unload() does: shutdown, then the panel is deleted.
+            dock.shutdown()
+            self.iface.window.removeDockWidget(dock)
+            dock.deleteLater()
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+            release.set()
+            self.assertTrue(self.pump(lambda: bool(reported) and not panel_module._RUNNING, 30),
+                            "the task did not end")
+            for _ in range(20):
+                app.processEvents()
+        self.assertEqual(self.errors, [])
+
+    def test_a_task_qgis_does_not_take_leaves_the_panel_idle(self):
+        """The task manager refuses the task: nothing runs, so the panel is
+        not left on 'Running...' with its Run button greyed out."""
+        algorithm_class = algorithm_module.BuildingFootprintsAlgorithm
+
+        class Refusing:
+            def addTask(self, task, *args):  # noqa: N802
+                return 0
+        ran = []
+
+        def work(algorithm, parameters, context, feedback):
+            ran.append(1)
+            return {}
+        dock = self.make_dock()
+        try:
+            with patch.object(algorithm_class, "checkParameterValues", lambda *args: (True, "")), \
+                    patch.object(algorithm_class, "processAlgorithm", work):
+                with patch.object(panel_module.QgsApplication, "taskManager", return_value=Refusing()):
+                    dock._run()
+                self.assertIsNone(dock._task)
+                self.assertTrue(dock.run_button.isEnabled())
+                self.assertFalse(dock.cancel_button.isEnabled())
+                self.assertTrue(dock.progress.isHidden())
+                self.assertIn("QGIS did not accept the task", dock.status.text())
+                self.assertIn("Nothing was run", dock.status.text())
+                self.assertIn("#c62828", dock.status.styleSheet())
+                self.assertEqual(len(panel_module._RUNNING), 0)
+                args, kwargs = self.iface.bar.pushed[-1]
+                self.assertEqual(args[0], "Building footprints")
+                self.assertIn("QGIS did not accept the task", args[1])
+                self.assertEqual(ran, [])
+                # The next click runs.
+                dock._run()
+                self.assertIsNotNone(dock._task)
+                self.assertTrue(self.pump(lambda: dock._task is None, 60), "the run did not end")
+                self.assertEqual(ran, [1])
+                self.assertTrue(dock.run_button.isEnabled())
+            self.assertEqual(self.errors, [])
+        finally:
+            dock.shutdown()
+            dock.deleteLater()
+
+
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(LongRefusal)
+    suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(UnloadAndRefusedTask))
     outcome = unittest.TextTestRunner(verbosity=2).run(suite)
     code = 0 if outcome.wasSuccessful() else 1
     sys.stdout.flush()

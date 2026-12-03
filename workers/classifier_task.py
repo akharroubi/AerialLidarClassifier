@@ -35,7 +35,8 @@ from ..utils.output_safety import (output_record_length,  # noqa: F401 (Processi
                                    add_extra_dim_preserving_raw, atomic_output_path, validate_output_paths, validate_label_field,
                                    read_complete, checked_predictions, label_values, assign_labels,
                                    add_label_metadata, upgrade_header_preserving_fields,
-                                   convert_points_preserving_fields, extra_dim_description)
+                                   convert_points_preserving_fields, extra_dim_description,
+                                   promotion_crs_note, promotion_crs_warning)
 import logging
 
 _LOG = logging.getLogger(__name__)
@@ -65,14 +66,18 @@ ASPRS_PF6 = 6
 
 
 def _ensure_asprs_classification_capacity(las, laspy_module, max_code: int,
-                                          preserve_legacy_angle: bool = True):
+                                          preserve_legacy_angle: bool = True, info=log_info):
     """Return a LAS object whose point format can hold ``max_code``.
 
     The ASPRS LAS specification only guarantees a full classification
     range (0-255) in point record formats 6 and above. If the source
     file uses an older PRF and we need to write a code outside the
     5-bit range, transparently convert to PRF 6 / LAS 1.4 so the output
-    is fully ASPRS-compliant.
+    is fully ASPRS-compliant. LAS 1.4 requires the CRS of these formats as
+    WKT: the upgrade rewrites the GeoTIFF CRS records of the source as a
+    WKT record (``info`` gets a line saying so). A CRS that cannot be
+    written that way keeps its records as they are; the user was warned
+    before the run (promotion_crs_warning).
     """
     if max_code <= 31:
         return las
@@ -84,6 +89,9 @@ def _ensure_asprs_classification_capacity(las, laspy_module, max_code: int,
         return las
     header = upgrade_header_preserving_fields(
         las.header, laspy_module, preserve_legacy_angle=preserve_legacy_angle)
+    note = promotion_crs_note(las.header, header)
+    if note and info is not None:
+        info(note)
     points = convert_points_preserving_fields(las.points, header.point_format,
                                                header.scales, header.offsets, laspy_module,
                                                preserve_legacy_angle=preserve_legacy_angle)
@@ -420,9 +428,14 @@ class ClassificationTask(QgsTask):
                  tile_enabled=False, tile_auto=True,
                  tile_size_m=None, tile_buffer_m=TILE_DEFAULT_BUFFER_M,
                  tile_streaming=False, units_override=None, output_codes=None,
-                 prepare_qgis_view=False):
+                 prepare_qgis_view=False, allocator_mode=None):
         super().__init__("Classifying LiDAR point clouds",
                          scoped_enum(QgsTask, "Flag", "CanCancel"))
+        # The GPU memory allocator mode as chosen when this run was created
+        # (core.cuda_allocator.preferred_mode): applied when the model is
+        # loaded, which can be much later (the run waits for another one,
+        # or downloads its weights first). None: read at that moment.
+        self.allocator_mode = allocator_mode
         # "auto" (read the CRS), "metre", "foot" or "us_foot"; see
         # utils.las_units. The model needs metres.
         self.units_override = units_override
@@ -550,6 +563,8 @@ class ClassificationTask(QgsTask):
             backend = create_backend(
                 self.spec, manager.get_model_path(), log=log_warning,
             )
+            if self.allocator_mode is not None and hasattr(backend, "allocator_mode"):
+                backend.allocator_mode = self.allocator_mode
             log_info(
                 f"Model: {self.spec.display_name} on {self.device.upper()}"
             )
@@ -676,6 +691,17 @@ class ClassificationTask(QgsTask):
                 units = resolve_units(reader.header, self.units_override)
             except ValueError:
                 units = None
+            if units is not None and not units.angular:
+                # Decided before any inference, so that it is shown even when
+                # the run is cancelled: a legacy file whose labels may need
+                # LAS 1.4 point formats 6 to 10 and whose CRS cannot be
+                # rewritten as the WKT these formats require. The run goes on.
+                crs_warning = promotion_crs_warning(
+                    reader.header, self.field_name, self.class_mapping, fp.name)
+                if crs_warning:
+                    log_warning(crs_warning)
+                    if crs_warning not in self.notices:
+                        self.notices.append(crs_warning)
             cells, width_m, height_m = ground_estimate(reader.header, units, self._ground_cell)
         mode, reason = plan_processing(
             n_points, record_length, self.tile_enabled,
@@ -762,6 +788,7 @@ class ClassificationTask(QgsTask):
                 tile_size_m=None if tile_auto else self.tile_size_m,
                 buffer_m=self.tile_buffer_m,
                 units_override=self.units_override,
+                warn_crs=False,     # said by _plan, in the notices of the run
             )
         except InterruptedError:
             raise

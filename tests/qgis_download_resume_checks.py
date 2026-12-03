@@ -12,6 +12,10 @@ removed when it belongs to other weights and when it is too old. The
 failure message of a members' model also says how to bring the weights from
 another QGIS profile or version, and after a SHA-256 mismatch it says that
 the next run starts from the beginning.
+
+A QGIS that is killed during the download is played with a real process of
+this Python, killed by the system after two parts: the process started next
+goes on from the bytes the first one had put on disk.
 """
 import sys
 from pathlib import Path
@@ -21,8 +25,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import qgis_mls_checks as base  # noqa: E402
 
 import hashlib  # noqa: E402
+import json  # noqa: E402
 import os  # noqa: E402
 import shutil  # noqa: E402
+import subprocess  # noqa: E402  # nosec B404 - a test tool, not shipped in the plugin ZIP
 import tempfile  # noqa: E402
 import time  # noqa: E402
 import unittest  # noqa: E402
@@ -42,6 +48,35 @@ DAY = 86400.0
 
 def _starts(ranges):
     return [int(wanted[len('bytes='):].split('-')[0]) for wanted in ranges if wanted]
+
+
+def child_download(job_file):
+    """A QGIS of its own (another process) that downloads the model of the
+    job. With ``stop_after_parts``, it says when that many parts are on its
+    side and then waits to be killed: nothing of its own ends the download."""
+    job = json.loads(Path(job_file).read_text(encoding='utf-8'))
+    manager_class = manager_module.ModelManager
+    spec = replace(RAIL, weights_sha256=job['sha256'], weights_urls=(),
+                   weights_size_mb=job['size'] / 1e6)
+    models = Path(job['models'])
+    real_part = manager_class._get_part
+    asked = []
+
+    def get_part(url, start, length, on_bytes=None, cancel_callback=None):
+        if job.get('stop_after_parts') and len(asked) >= job['stop_after_parts']:
+            Path(job['marker']).write_text(str(start), encoding='utf-8')
+            time.sleep(600)                       # killed by the parent meanwhile
+        asked.append(start)
+        return real_part(url, start, length, on_bytes, cancel_callback)
+    with patch.object(manager_class, 'models_root', staticmethod(lambda: models)), \
+            patch.object(manager_module.QgsSettings, 'value', lambda s, key, default=None, **kw: default), \
+            patch.object(manager_class, 'PART_BYTES', job['part']), \
+            patch.object(manager_class, '_get_part', staticmethod(get_part)):
+        ok, message = manager_class(spec).download_model()
+    Path(job['result']).write_text(json.dumps({'ok': ok, 'message': message, 'asked': asked}),
+                                   encoding='utf-8')
+    sys.stdout.flush()
+    os._exit(0)
 
 
 class DownloadResumeChecks(unittest.TestCase):
@@ -259,6 +294,90 @@ class DownloadResumeChecks(unittest.TestCase):
         self.assertIn('folder icon', message)
         self.assertNotIn('—', message)
 
+    def _child(self, name, **job):
+        """Start another process of this Python that downloads the model into
+        the folder of this test, with this test's licence file and service."""
+        job_file = self.folder / f'{name}.json'
+        job = dict(job, sha256=self.spec.weights_sha256, size=len(self.content), part=PART,
+                   models=str(self.folder / 'models'), marker=str(self.folder / f'{name}.marker'),
+                   result=str(self.folder / f'{name}.result'))
+        job_file.write_text(json.dumps(job), encoding='utf-8')
+        process = subprocess.Popen(  # nosec B603 - this Python, this file
+            [sys.executable, str(Path(__file__).resolve()), '--child-download', str(job_file)],
+            env=dict(os.environ), stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.addCleanup(lambda: process.poll() is None and process.kill())
+        return process, job
+
+    def test_08_a_qgis_that_is_killed_goes_on_from_what_it_had_received(self):
+        """CL-05: the process that downloads is killed by the system after two
+        parts (no error handling of its own runs). The parts it completed are
+        on disk, and the process started next asks for the rest only."""
+        process, job = self._child('killed', stop_after_parts=2)
+        end = time.monotonic() + 180
+        while not Path(job['marker']).exists():
+            self.assertIsNone(process.poll(), process.stdout.read().decode('utf-8', 'replace')
+                              if process.poll() is not None else '')
+            self.assertLess(time.monotonic(), end, 'the download did not start')
+            time.sleep(0.02)
+        process.kill()                              # TerminateProcess / SIGKILL
+        process.wait(30)
+        self.assertNotEqual(process.returncode, 0)
+        self.assertFalse(Path(job['result']).exists())
+        self.assertFalse(self.manager.get_model_path().exists())
+        kept = self.resume.stat().st_size if self.resume.exists() else 0
+        on_disk = self.resume.read_bytes() if kept else b''
+        leftovers = sorted(path.name for path in self.manager.model_dir().iterdir())
+        print('    after the kill:', leftovers, 'kept bytes:', kept)
+        # The start: a new process, which finishes the download.
+        first = len(self.relay.ranges)
+        process, job = self._child('restarted')
+        output = process.communicate(timeout=180)[0].decode('utf-8', 'replace')
+        self.assertEqual(process.returncode, 0, output)
+        result = json.loads(Path(job['result']).read_text(encoding='utf-8'))
+        starts = _starts(self.relay.ranges[first:])
+        print('    after the restart, part requests started at', starts)
+        self.assertTrue(result['ok'], result['message'])
+        self.assertEqual(kept, 2 * PART, 'the parts received before the kill are not on disk')
+        self.assertEqual(on_disk, self.content[:2 * PART])
+        self.assertEqual(starts[0], kept, 'the first request after the restart starts over')
+        self.assertEqual(starts, sorted(starts))
+        self.assertEqual(self.manager.get_model_path().read_bytes(), self.content)
+        self.assertTrue(self.manager.is_model_available())
+        self.assertEqual(sorted(path.name for path in self.manager.model_dir().iterdir()),
+                         [RAIL.weights_filename])
+
+    def test_09_two_windows_downloading_at_once_do_not_share_the_kept_file(self):
+        """The file a download is written into belongs to one run at a time:
+        while another QGIS window holds it, this one downloads into a file of
+        its own, from the first byte, and both end with the verified model."""
+        self.resume.write_bytes(self.content[:2 * PART])   # the other window's, under way
+        other, works = self.manager._hold_resume()
+        self.assertTrue(works)
+        self.assertIsNotNone(other)
+        try:
+            # Held: a second holder is refused, in this process as in another.
+            self.assertEqual(self.manager._hold_resume(), (None, True))
+            first = len(self.relay.ranges)
+            ok, message = self.manager.ensure_available()
+            self.assertTrue(ok, message)
+            self.assertEqual(_starts(self.relay.ranges[first:])[0], 0)
+            self.assertEqual(self.manager.get_model_path().read_bytes(), self.content)
+            self.assertEqual(list(self.manager.model_dir().glob('*.part')), [])
+        finally:
+            self.manager._release_resume(other, tidy=True)
+        # Released: the next run takes the kept file itself.
+        self.manager.delete_model()
+        self.resume.write_bytes(self.content[:3 * PART])
+        first = len(self.relay.ranges)
+        ok, message = self.manager.ensure_available()
+        self.assertTrue(ok, message)
+        self.assertEqual(_starts(self.relay.ranges[first:])[0], 3 * PART)
+        self.assertEqual(sorted(path.name for path in self.manager.model_dir().iterdir()),
+                         [RAIL.weights_filename])
+
 
 if __name__ == '__main__':
+    if len(sys.argv) > 2 and sys.argv[1] == '--child-download':
+        child_download(sys.argv[2])
     unittest.main(verbosity=2)

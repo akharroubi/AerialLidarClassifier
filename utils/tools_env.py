@@ -19,7 +19,10 @@ import json
 import logging
 import os
 import re
+import shutil
+import tempfile
 import threading
+import time
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from . import proc
@@ -178,13 +181,56 @@ _CHECK_CODE = (
 )
 
 
-def missing_imports(imports: Sequence[str]) -> List[str]:
+def _run_check(cmd: Sequence[str], timeout: float, env: dict, kwargs: dict,
+               cancelled: Optional[Callable[[], bool]]) -> proc.CompletedProcess:
+    """``proc.run`` for the package check, stopped as soon as ``cancelled``
+    returns True (the program is ended, ``ToolSetupError`` is raised).
+
+    Without ``cancelled`` it is ``proc.run`` itself. With it, the program
+    writes to two temporary files and is polled every ``_LOCK_POLL_S``.
+    """
+    if cancelled is None:
+        return proc.run(cmd, timeout=timeout, env=env, **kwargs)
+    if cancelled():
+        raise ToolSetupError("Installation cancelled.")
+    folder = tempfile.mkdtemp(prefix="alc_check_")
+    out_path = os.path.join(folder, "stdout.txt")
+    err_path = os.path.join(folder, "stderr.txt")
+
+    def read(name: str) -> str:
+        try:
+            with open(name, "r", encoding="utf-8", errors="replace") as handle:
+                return handle.read()
+        except OSError:
+            return ""
+
+    process = None
+    try:
+        process = proc.Background(cmd, out_path, err_path, env=env, cwd=kwargs.get("cwd"))
+        start = time.monotonic()
+        while not process.wait(_LOCK_POLL_S):
+            if cancelled():
+                raise ToolSetupError("Installation cancelled.")
+            if time.monotonic() - start >= timeout:
+                raise proc.TimeoutExpired(cmd, timeout)
+        return proc.CompletedProcess([str(arg) for arg in cmd], process.returncode,
+                                     read(out_path), read(err_path))
+    finally:
+        if process is not None:
+            process.stop()
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def missing_imports(imports: Sequence[str],
+                    cancelled: Optional[Callable[[], bool]] = None) -> List[str]:
     """The names of ``imports`` the environment cannot import.
 
     One short run of its Python: an import that fails for any reason
     (absent, broken, wrong binary) counts as missing, which is what the
     tool would hit. A name that imported before is not run again while
-    the files that import loaded are unchanged.
+    the files that import loaded are unchanged. ``cancelled`` is polled
+    while that run lasts (a first import of large packages can take
+    minutes): the run is stopped and ``ToolSetupError`` raised.
     """
     names = [name for name in imports if not _still_verified(name)]
     if not names:
@@ -193,8 +239,10 @@ def missing_imports(imports: Sequence[str]) -> List[str]:
         _VERIFIED.pop(name, None)
     env, kwargs = _process_context()
     try:
-        result = proc.run([tools_python(), "-c", _CHECK_CODE, *names],
-                          timeout=300, env=env, **kwargs)
+        result = _run_check([tools_python(), "-c", _CHECK_CODE, *names],
+                            300, env, kwargs, cancelled)
+    except ToolSetupError:
+        raise
     except proc.TimeoutExpired as exc:
         raise ToolSetupError(
             f"The Python of the tools environment ({tools_dir()}) did not finish the "
@@ -297,17 +345,21 @@ def ensure(packages: Sequence[Tuple[str, str]], label: str,
     cancelled = cancelled or (lambda: False)
     _acquire(report, cancelled)
     try:
+        # A setup cancelled while it waited for the lock, or during any step
+        # below, never reports success: checked on entry and before every return.
+        _stop_if_cancelled(cancelled)
         if not environment_exists():
             _VERIFIED.clear()
             _create(report, cancelled)
         imports = [name for name, _requirement in packages]
-        missing = missing_imports(imports)
+        missing = missing_imports(imports, cancelled)
+        _stop_if_cancelled(cancelled)
         if not missing:
             return {name: False for name in imports}
         wanted = (list(requirements) if requirements is not None
                   else [requirement for name, requirement in packages if name in missing])
         install(wanted, label, report, cancelled)
-        still = missing_imports(imports)
+        still = missing_imports(imports, cancelled)
         if still:
             # The installer goes by its records: a package whose files were
             # removed or damaged after its install (another program, a
@@ -320,7 +372,8 @@ def ensure(packages: Sequence[Tuple[str, str]], label: str,
                     # uv reinstalls only the named packages, within the same resolution.
                     again = list(wanted) + [spec for spec in again if spec not in wanted]
                 install(again, label, report, cancelled, reinstall=names)
-                still = missing_imports(imports)
+                still = missing_imports(imports, cancelled)
+        _stop_if_cancelled(cancelled)
         if still:
             raise ToolSetupError(
                 f"{', '.join(still)} was installed but cannot be imported by the tools "
@@ -329,6 +382,11 @@ def ensure(packages: Sequence[Tuple[str, str]], label: str,
         return {name: name in missing for name in imports}
     finally:
         _LOCK.release()
+
+
+def _stop_if_cancelled(cancelled: Callable[[], bool]) -> None:
+    if cancelled():
+        raise ToolSetupError("Installation cancelled.")
 
 
 def _uses_uv() -> bool:

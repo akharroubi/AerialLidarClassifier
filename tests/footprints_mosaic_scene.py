@@ -2,7 +2,10 @@
 
 Run with the Python of the tools environment (it needs numpy, shapely and laspy):
 
-    python footprints_mosaic_scene.py OUTDIR [--overlap 20] [--rho 10]
+    python footprints_mosaic_scene.py OUTDIR [--overlap 20] [--rho 10] [--origin X Y] [--epsg CODE]
+    python footprints_mosaic_scene.py OUTDIR --small [--rho 8]
+    python footprints_mosaic_scene.py --twin SOURCE.las TWIN.las --epsg CODE [--vertical CODE]
+                                      [--xy-unit METRES] [--z-unit METRES]
 
 Writes into OUTDIR:
   * full.las: the whole scene (300 x 300 m, EPSG:32631, ASPRS classes: ground 2, building 6,
@@ -15,7 +18,20 @@ Writes into OUTDIR:
 The buildings: one fully inside each tile, one straddling each half of each seam, one on the
 corner of the four tiles, an L-shaped one crossing both seams, one 115 m long (longer than the
 30 m halo) across a seam, and one cut by the outer boundary of the set (its points stop at the
-end of the data, so it is TILE_EDGE in every run). Same seed, same scene.
+end of the data, so it is TILE_EDGE in every run). Same seed, same scene. --origin and --epsg
+put the scene somewhere else (the default: 500000, 5600000 in EPSG:32631).
+
+--small writes a 120 x 120 m scene cut into a west and an east tile (tile_w.las, tile_e.las,
+seam at 60 m; full.las; truth.gpkg): a building cut by the west end of the data, one cut by the
+east end, one across the seam and one inside each tile. Also changed/tile_e.las, the east tile
+without the building at its east end, and gap/tile_w.las, gap/tile_e.las, the two tiles with a
+strip of 8 m cut out between them (56 m to 64 m), through the building on the seam.
+
+--twin writes the same point records in another unit: TWIN.las holds the integers of
+SOURCE.las, with scales and offsets divided by the length of the unit (--xy-unit for X and Y,
+--z-unit for Z, in metres; default: the US survey foot for both), and the CRS --epsg (with
+--vertical: a compound CRS). Read back and multiplied by the unit, its coordinates are those
+of SOURCE.las up to the last digits of a double.
 """
 from __future__ import annotations
 
@@ -60,7 +76,24 @@ def ground_z(x, y):
     return 0.01 * x + 0.004 * y
 
 
-def scene(rho: float, seed: int = 7):
+def small_buildings():
+    """The buildings of the small scene (120 x 120 m, a west and an east tile, seam at 60 m)."""
+    return {
+        "west_edge": (box(-6, 20, 12, 32), 7.0, "flat"),
+        "inside_w": (box(22, 80, 36, 92), 6.5, "flat"),
+        "seam": (box(52, 50, 70, 62), 8.0, "flat"),
+        "inside_e": (box(85, 20, 100, 34), 7.5, "flat"),
+        "east_edge": (box(108, 70, 126, 82), 7.0, "flat"),
+    }
+
+
+SMALL, SMALL_SEAM = 120.0, 60.0
+
+
+def scene(rho: float, seed: int = 7, layout=None, size: float | None = None):
+    """The point cloud and the buildings. layout, size: another set of buildings and another
+    side of the square (default: buildings() on 300 m)."""
+    SIZE = globals()["SIZE"] if size is None else float(size)       # noqa: N806
     rng = np.random.default_rng(seed)
     xs, ys, zs, cl, rn, nr = [], [], [], [], [], []
 
@@ -70,7 +103,7 @@ def scene(rho: float, seed: int = 7):
         rn.append(np.broadcast_to(np.asarray(r_, np.uint8), x.shape).copy())
         nr.append(np.broadcast_to(np.asarray(n_, np.uint8), x.shape).copy())
 
-    B = buildings()
+    B = buildings() if layout is None else layout
     for name, (g, h, kind) in B.items():
         x0, y0, x1, y1 = g.bounds
         n = rng.poisson(rho * (x1 - x0) * (y1 - y0))
@@ -115,10 +148,10 @@ def scene(rho: float, seed: int = 7):
     return PointCloud(X0 + x[keep], Y0 + y[keep], z[keep], c[keep], r_[keep], n_[keep]), B
 
 
-def write(out: Path, overlap: float, rho: float):
+def write(out: Path, overlap: float, rho: float, epsg: int = 32631):
     out.mkdir(parents=True, exist_ok=True)
     pc, B = scene(rho)
-    write_las(pc, out / "full.las", epsg=32631)
+    write_las(pc, out / "full.las", epsg=epsg)
     half = overlap / 2.0
     lx, ly = pc.x - X0, pc.y - Y0
     for name, (i, j) in (("sw", (0, 0)), ("se", (1, 0)), ("nw", (0, 1)), ("ne", (1, 1))):
@@ -127,17 +160,83 @@ def write(out: Path, overlap: float, rho: float):
         ya = 0.0 if j == 0 else SEAM - half
         yb = SEAM + half if j == 0 else SIZE + 1
         m = (lx >= xa) & (lx < xb) & (ly >= ya) & (ly < yb)
-        write_las(pc.subset(m), out / f"tile_{name}.las", epsg=32631)
+        write_las(pc.subset(m), out / f"tile_{name}.las", epsg=epsg)
+    _truth(out, B, epsg)
+    print(f"wrote {len(pc):,} points, {len(B)} buildings, overlap {overlap} m to {out}")
+
+
+def _truth(out: Path, B: dict, epsg: int):
     import geopandas as gpd
     gpd.GeoDataFrame({"name": list(B)}, geometry=[affinity.translate(g, X0, Y0) for g, _, _ in B.values()],
-                     crs="EPSG:32631").to_file(out / "truth.gpkg", layer="buildings", driver="GPKG")
-    print(f"wrote {len(pc):,} points, {len(B)} buildings, overlap {overlap} m to {out}")
+                     crs=f"EPSG:{epsg}").to_file(out / "truth.gpkg", layer="buildings", driver="GPKG")
+
+
+def write_small(out: Path, rho: float, epsg: int = 32631):
+    """The small scene and its variants (see the module description)."""
+    out.mkdir(parents=True, exist_ok=True)
+    pc, B = scene(rho, seed=11, layout=small_buildings(), size=SMALL)
+    write_las(pc, out / "full.las", epsg=epsg)
+    lx, ly = pc.x - X0, pc.y - Y0
+    west, east = lx < SMALL_SEAM, lx >= SMALL_SEAM
+    write_las(pc.subset(west), out / "tile_w.las", epsg=epsg)
+    write_las(pc.subset(east), out / "tile_e.las", epsg=epsg)
+    # the east tile without the building at its east end (its building points are left out)
+    gone = (pc.cls == 6) & (lx > 104) & (ly > 66) & (ly < 86)
+    (out / "changed").mkdir(exist_ok=True)
+    write_las(pc.subset(east & ~gone), out / "changed" / "tile_e.las", epsg=epsg)
+    # a strip of 8 m cut out between the two tiles
+    (out / "gap").mkdir(exist_ok=True)
+    write_las(pc.subset(lx < 56), out / "gap" / "tile_w.las", epsg=epsg)
+    write_las(pc.subset(lx >= 64), out / "gap" / "tile_e.las", epsg=epsg)
+    _truth(out, B, epsg)
+    print(f"wrote the small scene: {len(pc):,} points, {len(B)} buildings, to {out}")
+
+
+US_SURVEY_FOOT = 1200.0 / 3937.0
+
+
+def write_twin(source: Path, twin: Path, epsg: int, vertical: int | None = None,
+               xy_unit: float = US_SURVEY_FOOT, z_unit: float = US_SURVEY_FOOT):
+    """The point records of `source` in another unit: the same integers, scales and offsets
+    divided by the length of the unit in metres, and the CRS `epsg` (+ `vertical`)."""
+    import laspy
+    from pyproj import CRS
+    from pyproj.crs import CompoundCRS
+    src = laspy.read(source)
+    crs = CRS.from_epsg(epsg)
+    if vertical:
+        crs = CompoundCRS(f"{crs.name} + {CRS.from_epsg(vertical).name}", [crs, CRS.from_epsg(vertical)])
+    units = np.array([xy_unit, xy_unit, z_unit], float)
+    hdr = laspy.LasHeader(point_format=src.header.point_format.id, version=str(src.header.version))
+    hdr.scales = np.asarray(src.header.scales, float) / units
+    hdr.offsets = np.asarray(src.header.offsets, float) / units
+    hdr.add_crs(crs)
+    out = laspy.LasData(hdr)
+    out.points = laspy.ScaleAwarePointRecord(src.points.array.copy(), hdr.point_format, hdr.scales, hdr.offsets)
+    twin.parent.mkdir(parents=True, exist_ok=True)
+    out.write(str(twin))
+    print(f"wrote {twin}: {len(out.points):,} points of {source.name}, 1 unit of X and Y = {xy_unit!r} m, "
+          f"1 unit of Z = {z_unit!r} m, {crs.name}")
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("out")
+    ap.add_argument("out", nargs="?")
     ap.add_argument("--overlap", type=float, default=0.0)
-    ap.add_argument("--rho", type=float, default=10.0)
+    ap.add_argument("--rho", type=float)
+    ap.add_argument("--origin", nargs=2, type=float, metavar=("X", "Y"))
+    ap.add_argument("--epsg", type=int, default=32631)
+    ap.add_argument("--small", action="store_true")
+    ap.add_argument("--twin", nargs=2, metavar=("SOURCE", "TWIN"))
+    ap.add_argument("--vertical", type=int)
+    ap.add_argument("--xy-unit", type=float, default=US_SURVEY_FOOT)
+    ap.add_argument("--z-unit", type=float, default=US_SURVEY_FOOT)
     a = ap.parse_args()
-    write(Path(a.out), a.overlap, a.rho)
+    if a.origin:
+        X0, Y0 = a.origin
+    if a.twin:
+        write_twin(Path(a.twin[0]), Path(a.twin[1]), a.epsg, a.vertical, a.xy_unit, a.z_unit)
+    elif a.small:
+        write_small(Path(a.out), a.rho or 8.0, a.epsg)
+    else:
+        write(Path(a.out), a.overlap, a.rho or 10.0, a.epsg)

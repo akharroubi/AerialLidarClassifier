@@ -13,7 +13,18 @@ What is checked:
   - a package removed after a successful check is checked again, and
     installed again when its installer records are still there;
   - a damaged interpreter of the tools environment gets the same repair
-    advice as damaged packages.
+    advice as damaged packages;
+  - a setup cancelled while the package check runs stops within about a
+    second (the check is ended) and never reports success;
+  - on Linux, a system Python of another version than QGIS's is refused
+    with what to install, and a python3.X of the right version is found
+    (the platform and the interpreters' answers are substituted);
+  - the environment of another Python version is not removed while a
+    setup builds it: a second process holds its install lock, ends
+    normally or is stopped, and a recent environment without a lock is
+    left alone until it has been idle;
+  - the texts of the interpreter check: no mention of a licence file,
+    permissions before antivirus for a refused access.
 
 Everything is written in temporary folders: the plugin's own tools
 environment, Python and uv are only read (the portable Python and uv
@@ -30,9 +41,12 @@ app = QgsApplication([], False)
 app.initQgis()
 
 import importlib  # noqa: E402
+import json  # noqa: E402
+import subprocess  # noqa: E402
 import tempfile  # noqa: E402
 import threading  # noqa: E402
 import time  # noqa: E402
+import types  # noqa: E402
 import unittest  # noqa: E402
 import zipfile  # noqa: E402
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer  # noqa: E402
@@ -52,6 +66,7 @@ pm = module("utils.python_manager")
 uv = module("utils.uv_manager")
 te = module("utils.tools_env")
 proc = module("utils.proc")
+venv = module("utils.venv_manager")
 
 SLOW_REPLY_S = 8.0
 CANCEL_AFTER_S = 1.0
@@ -369,7 +384,7 @@ class BrokenInterpreterChecks(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             tools = os.path.join(folder, "tools")
             with patch.object(te, "tools_dir", return_value=tools), \
-                    patch.object(te.proc, "run", return_value=failed):
+                    patch.object(te, "_run_check", return_value=failed):
                 self._broken_tools(folder)
                 with self.assertRaises(te.ToolSetupError) as raised:
                     te.ensure(te.BASE_PACKAGES, "base")
@@ -377,6 +392,397 @@ class BrokenInterpreterChecks(unittest.TestCase):
         self.assertIn(tools, message)
         self.assertIn("init_fs_encoding", message)
         self.assertIn("Delete that folder and run the tool again", message)
+
+
+class CheckCancelChecks(unittest.TestCase):
+    """The package check of the tools environment can last minutes (first
+    import of large packages): cancelling must stop it."""
+
+    SLOW = "alc_slow_probe"
+    SLOW_IMPORT_S = 4.0
+
+    def setUp(self):
+        te._VERIFIED.clear()
+
+    def tearDown(self):
+        te._VERIFIED.clear()
+
+    def test_40_a_setup_cancelled_during_the_package_check_stops(self):
+        python = _base_python()
+        if python is None:
+            self.skipTest("the plugin's portable Python is not installed on this computer")
+        with tempfile.TemporaryDirectory() as folder:
+            done = Path(folder) / "import_finished.txt"
+            (Path(folder) / f"{self.SLOW}.py").write_text(
+                "import time\n"
+                f"time.sleep({self.SLOW_IMPORT_S})\n"
+                f"open({str(done)!r}, 'w').close()\n", encoding="utf-8")
+            packages = ((self.SLOW, self.SLOW),)
+            outcome = {}
+            with patch.object(te, "tools_python", return_value=python), \
+                    patch.object(te, "_process_context",
+                                 _environment({"PYTHONPATH": folder})), \
+                    patch.object(te, "install",
+                                 side_effect=AssertionError("installed while cancelled")):
+                start = time.monotonic()
+                try:
+                    outcome["result"] = te.ensure(packages, "slow package", None,
+                                                  _cancel_after(CANCEL_AFTER_S))
+                except te.ToolSetupError as exc:
+                    outcome["error"] = str(exc)
+                elapsed = time.monotonic() - start
+                print(f"package check cancelled after {elapsed:.3f} s: {outcome}")
+                self.assertNotIn("result", outcome, "a cancelled setup reported success")
+                self.assertIn("cancelled", outcome.get("error", ""))
+                self.assertLess(elapsed, CANCEL_LIMIT_S)
+                # The check itself was ended, not left running behind the tool.
+                time.sleep(self.SLOW_IMPORT_S + 0.5 - elapsed)
+                self.assertFalse(done.exists(), "the package check kept running")
+            # The lock is free again for the next tool.
+            self.assertTrue(te._LOCK.acquire(timeout=1))
+            te._LOCK.release()
+
+    def test_41_a_cancel_that_arrives_as_the_check_ends_is_not_a_success(self):
+        cancel = threading.Event()
+
+        def check(imports, cancelled=None):
+            cancel.set()        # the user cancels just as the check answers
+            return []
+
+        with tempfile.TemporaryDirectory() as folder:
+            python = Path(folder) / "python.exe"
+            python.write_bytes(b"")
+            with patch.object(te, "tools_python", return_value=str(python)), \
+                    patch.object(te, "missing_imports", check):
+                with self.assertRaises(te.ToolSetupError) as raised:
+                    te.ensure(te.BASE_PACKAGES, "base", None, cancel.is_set)
+        self.assertIn("cancelled", str(raised.exception))
+
+    def test_42_a_check_that_is_not_cancelled_answers_as_before(self):
+        python = _base_python()
+        if python is None:
+            self.skipTest("the plugin's portable Python is not installed on this computer")
+        with patch.object(te, "tools_python", return_value=python), \
+                patch.object(te, "_process_context", _environment({})):
+            # Through the polled run (a cancel function is given) and the plain one.
+            self.assertEqual(te.missing_imports(["json", "alc_no_such_package"], lambda: False),
+                             ["alc_no_such_package"])
+            te._VERIFIED.clear()
+            self.assertEqual(te.missing_imports(["json", "alc_no_such_package"]),
+                             ["alc_no_such_package"])
+
+
+class _HostPython:
+    """``sys`` as the installer sees it in a QGIS on Linux with Python
+    ``version``; everything else is the real ``sys``."""
+
+    def __init__(self, version, executable=""):
+        self.platform = "linux"
+        self.version_info = types.SimpleNamespace(major=version[0], minor=version[1], micro=0)
+        self.executable = executable
+        self.exec_prefix = self.base_exec_prefix = "/alc-test-no-such-prefix"
+
+    def __getattr__(self, name):
+        return getattr(sys, name)
+
+
+class LinuxSystemPythonChecks(unittest.TestCase):
+    """The fallback of a Linux setup whose portable Python could not be
+    downloaded. The environment's packages are loaded inside QGIS, so the
+    Python that builds it must have QGIS's own major.minor version."""
+
+    def _select(self, host, on_path, answers, executable=""):
+        """Run the selector in a QGIS with Python ``host``; ``on_path`` maps
+        program names to paths, ``answers`` paths to (code, stdout, stderr)."""
+        asked = []
+
+        def run(cmd, **_kwargs):
+            asked.append(cmd[0])
+            code, out, err = answers[cmd[0]]
+            return proc.CompletedProcess(list(cmd), code, out, err)
+
+        with patch.object(venv, "sys", _HostPython(host, executable)), \
+                patch.object(venv.shutil, "which", lambda name: on_path.get(name)), \
+                patch.object(venv, "_get_clean_env_for_venv", return_value={}), \
+                patch.object(venv, "_get_subprocess_kwargs", return_value={}), \
+                patch.object(venv.proc, "run", run):
+            chosen = venv._get_linux_system_python()
+            advice = venv._linux_python_advice()
+        return chosen, asked, advice
+
+    def test_50_another_minor_version_is_refused_with_what_to_install(self):
+        for found, text in (("3 9 20", "3.9.20"), ("3 13 1", "3.13.1")):
+            with self.subTest(system_python=text):
+                chosen, asked, advice = self._select(
+                    (3, 12), {"python3": "/usr/bin/python3"},
+                    {"/usr/bin/python3": (0, found + "\n", "")})
+                self.assertIsNone(chosen, "a Python of another version than QGIS's was accepted")
+                self.assertEqual(asked, ["/usr/bin/python3"])
+                print(advice)
+                self.assertIn("QGIS runs Python 3.12", advice)
+                self.assertIn(f"{text} (/usr/bin/python3)", advice)
+                self.assertIn("python3.12-venv", advice)
+                self.assertNotIn("\u2014", advice)
+
+    def test_51_a_python_of_the_same_version_is_found_by_its_name(self):
+        chosen, asked, _advice = self._select(
+            (3, 12), {"python3": "/usr/bin/python3", "python3.12": "/usr/bin/python3.12"},
+            {"/usr/bin/python3": (0, "3 9 20\n", ""),
+             "/usr/bin/python3.12": (0, "3 12 3\n", "")})
+        self.assertEqual(chosen, "/usr/bin/python3.12")
+        self.assertEqual(asked[0], "/usr/bin/python3.12")
+        # The usual case: python3 is QGIS's version (any micro release).
+        chosen, _asked, _advice = self._select(
+            (3, 12), {"python3": "/usr/bin/python3"}, {"/usr/bin/python3": (0, "3 12 9\n", "")})
+        self.assertEqual(chosen, "/usr/bin/python3")
+
+    def test_52_the_right_version_without_venv_gets_the_venv_advice(self):
+        chosen, _asked, advice = self._select(
+            (3, 12), {"python3": "/usr/bin/python3"},
+            {"/usr/bin/python3": (1, "3 12 3\n", "ModuleNotFoundError: No module named 'venv'")})
+        self.assertIsNone(chosen)
+        self.assertIn("has no venv module", advice)
+        self.assertIn("python3.12-venv", advice)
+        chosen, _asked, advice = self._select((3, 12), {}, {})
+        self.assertIsNone(chosen)
+        self.assertIn("No Python 3.12 was found", advice)
+
+    def test_54_the_qgis_program_itself_is_never_started_as_a_python(self):
+        with tempfile.TemporaryDirectory() as folder:
+            program = os.path.join(folder, "qgis")
+            interpreter = os.path.join(folder, "python3.12")
+            for path in (program, interpreter):
+                Path(path).write_bytes(b"")
+            mismatch = {"/usr/bin/python3": (0, "3 9 20\n", "")}
+            # sys.executable is the QGIS program: not a candidate.
+            chosen, asked, _advice = self._select(
+                (3, 12), {"python3": "/usr/bin/python3"}, mismatch, executable=program)
+            self.assertIsNone(chosen)
+            self.assertEqual(asked, ["/usr/bin/python3"])
+            # sys.executable is a Python of QGIS's version: tried after PATH.
+            real = os.path.realpath(interpreter)
+            chosen, asked, _advice = self._select(
+                (3, 12), {"python3": "/usr/bin/python3"},
+                dict(mismatch, **{real: (0, "3 12 3\n", "")}), executable=interpreter)
+            self.assertEqual(chosen, real)
+            self.assertEqual(asked, ["/usr/bin/python3", real])
+
+    def test_53_the_setup_reports_the_mismatch_instead_of_building(self):
+        pm_module = module("utils.python_manager")
+
+        def run(cmd, **_kwargs):
+            return proc.CompletedProcess(list(cmd), 0, "3 9 20\n", "")
+
+        with tempfile.TemporaryDirectory() as cache, \
+                patch.object(venv, "CACHE_DIR", cache), \
+                patch.object(venv, "VENV_DIR", os.path.join(cache, "venv_py3.12")), \
+                patch.object(venv, "sys", _HostPython((3, 12))), \
+                patch.object(venv, "_log_system_info"), \
+                patch.object(venv, "_check_rosetta_warning", return_value=None), \
+                patch.object(venv.shutil, "which",
+                             lambda name: "/usr/bin/python3" if name == "python3" else None), \
+                patch.object(venv, "_get_clean_env_for_venv", return_value={}), \
+                patch.object(venv, "_get_subprocess_kwargs", return_value={}), \
+                patch.object(venv.proc, "run", run), \
+                patch.object(pm_module, "standalone_python_exists", return_value=False), \
+                patch.object(pm_module, "download_python_standalone",
+                             return_value=(False, "offline")), \
+                patch.object(venv, "create_venv",
+                             side_effect=AssertionError("built with another Python")):
+            ok, message = venv.create_venv_and_install()
+            print(message)
+            self.assertFalse(ok)
+            self.assertIn("offline", message)
+            self.assertIn("QGIS runs Python 3.12", message)
+            self.assertIn("3.9.20 (/usr/bin/python3)", message)
+            with self.assertRaises(RuntimeError) as raised:
+                venv._get_system_python()
+            self.assertIn("3.9.20 (/usr/bin/python3)", str(raised.exception))
+            # Nothing is left behind, the install lock included.
+            self.assertEqual(os.listdir(cache), [])
+
+
+# A second process, as another QGIS with another Python version would be:
+# it holds the install lock of its environment until its input is closed.
+_HOLD_LOCK = (
+    "import importlib, sys\n"
+    "sys.path.insert(0, sys.argv[1])\n"
+    "v = importlib.import_module(sys.argv[2] + '.utils.venv_manager')\n"
+    "v.CACHE_DIR = sys.argv[3]\n"
+    "v._INSTALL_LOCK_BEAT_S = 0.2\n"
+    "with v._install_lock(sys.argv[4]):\n"
+    "    print('LOCKED', flush=True)\n"
+    "    sys.stdin.readline()\n"
+    "print('RELEASED', flush=True)\n"
+)
+
+
+def _age(path, seconds):
+    """Give ``path`` and everything in it a modification time in the past."""
+    past = time.time() - seconds
+    for folder, _dirs, files in os.walk(path):
+        for name in files:
+            os.utime(os.path.join(folder, name), (past, past))
+        os.utime(folder, (past, past))
+
+
+class SiblingEnvironmentChecks(unittest.TestCase):
+    """Cleanup after a setup: the environment of another Python version is
+    removed only when nothing shows that a setup is building it."""
+
+    OTHER = "venv_py3.99"
+
+    def _sibling(self, cache, age_s=None):
+        """An environment as a setup leaves it before its last step: built,
+        with packages, without the final install marker."""
+        path = Path(cache) / self.OTHER
+        (path / "Lib" / "site-packages" / "torch").mkdir(parents=True)
+        (path / "pyvenv.cfg").write_text("version = 3.99.0\n", encoding="utf-8")
+        if age_s:
+            _age(str(path), age_s)
+        return path
+
+    def _holder(self, cache, sibling):
+        child = subprocess.Popen(
+            [sys.executable, "-c", _HOLD_LOCK, str(ROOT.parent), ROOT.name, cache, str(sibling)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        line = child.stdout.readline().strip()
+        if line != "LOCKED":
+            child.kill()
+            self.fail(f"the second process did not take the lock: {line!r} "
+                      f"{child.stderr.read()[-600:]}")
+        return child
+
+    def test_60_an_environment_another_process_is_building_is_kept(self):
+        with tempfile.TemporaryDirectory() as cache, patch.object(venv, "CACHE_DIR", cache):
+            # Idle for two days: only the lock of the other process protects it.
+            sibling = self._sibling(cache, age_s=2 * 86400)
+            child = self._holder(cache, sibling)
+            try:
+                lock = venv._read_install_lock(str(sibling))
+                self.assertEqual(lock.get("pid"), child.pid)
+                self.assertIn("started_at", lock)
+                for _ in range(3):      # the lock stays live while the setup lasts
+                    self.assertEqual(venv.cleanup_old_venv_directories(), [])
+                    self.assertTrue((sibling / "pyvenv.cfg").is_file())
+                    time.sleep(0.4)
+                child.stdin.close()     # the other setup ends
+                self.assertEqual(child.wait(timeout=30), 0)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                for stream in (child.stdout, child.stderr):
+                    stream.close()
+            self.assertFalse(os.path.exists(venv._install_lock_path(str(sibling))))
+            # No lock, no marker, idle for two days: removed as before.
+            removed = venv.cleanup_old_venv_directories()
+            self.assertEqual([Path(p).name for p in removed], [self.OTHER])
+            self.assertFalse(sibling.exists())
+
+    def test_61_the_lock_of_a_setup_that_was_stopped_expires(self):
+        with tempfile.TemporaryDirectory() as cache, patch.object(venv, "CACHE_DIR", cache):
+            sibling = self._sibling(cache, age_s=2 * 86400)
+            child = self._holder(cache, sibling)
+            try:
+                child.kill()            # QGIS closed or crashed during its setup
+                child.wait(timeout=30)
+            finally:
+                for stream in (child.stdin, child.stdout, child.stderr):
+                    stream.close()
+            lock_path = venv._install_lock_path(str(sibling))
+            self.assertTrue(os.path.isfile(lock_path), "the stopped setup left its lock")
+            # Refreshed a moment ago: still taken for a running setup.
+            self.assertEqual(venv.cleanup_old_venv_directories(), [])
+            self.assertTrue(sibling.exists())
+            # Not refreshed for longer than the limit: it no longer counts.
+            with patch.object(venv, "_INSTALL_LOCK_STALE_S", 0.5):
+                time.sleep(0.8)
+                self.assertIsNone(venv._read_install_lock(str(sibling)))
+                removed = venv.cleanup_old_venv_directories()
+            self.assertEqual([Path(p).name for p in removed], [self.OTHER])
+            self.assertFalse(os.path.exists(lock_path), "the stale lock was left behind")
+
+    def test_62_a_recent_environment_without_a_lock_waits_until_it_is_idle(self):
+        """A setup run by a plugin version that writes no lock."""
+        with tempfile.TemporaryDirectory() as cache, patch.object(venv, "CACHE_DIR", cache):
+            sibling = self._sibling(cache)
+            self.assertEqual(venv.cleanup_old_venv_directories(), [],
+                             "an environment that may still be installing was removed")
+            self.assertTrue((sibling / "pyvenv.cfg").is_file())
+            # A package added a moment ago in an otherwise old environment.
+            _age(str(sibling), 2 * 86400)
+            (sibling / "Lib" / "site-packages" / "laspy").mkdir()
+            self.assertEqual(venv.cleanup_old_venv_directories(), [])
+            # Idle for less, then for more than the limit.
+            _age(str(sibling), venv._SIBLING_IDLE_BEFORE_REMOVAL_S - 600)
+            self.assertEqual(venv.cleanup_old_venv_directories(), [])
+            _age(str(sibling), venv._SIBLING_IDLE_BEFORE_REMOVAL_S + 600)
+            removed = venv.cleanup_old_venv_directories()
+            self.assertEqual([Path(p).name for p in removed], [self.OTHER])
+
+    def test_63_environments_in_use_or_outdated_are_handled_as_before(self):
+        with tempfile.TemporaryDirectory() as cache, patch.object(venv, "CACHE_DIR", cache):
+            current = self._sibling(cache)
+            with open(current / venv._INSTALL_MARKER_FILENAME, "w", encoding="utf-8") as f:
+                json.dump({"install_schema_version": venv._INSTALL_SCHEMA_VERSION}, f)
+            outdated = Path(cache) / "venv_py3.98"
+            outdated.mkdir()
+            with open(outdated / venv._INSTALL_MARKER_FILENAME, "w", encoding="utf-8") as f:
+                json.dump({"install_schema_version": "old-schema"}, f)
+            own = Path(cache) / f"venv_{venv.PYTHON_VERSION}"
+            own.mkdir()
+            removed = venv.cleanup_old_venv_directories()
+            # A finished environment of an older pipeline is rebuilt at its
+            # next use anyway: removed, however recent. The current ones stay.
+            self.assertEqual([Path(p).name for p in removed], ["venv_py3.98"])
+            self.assertTrue(current.exists() and own.exists())
+
+    def test_64_a_setup_holds_the_lock_of_its_own_environment(self):
+        seen = {}
+
+        def setup(**_kwargs):
+            seen["lock"] = venv._read_install_lock(venv.VENV_DIR)
+            seen["file"] = os.path.isfile(venv._install_lock_path(venv.VENV_DIR))
+            return False, "stopped by the test"
+
+        with tempfile.TemporaryDirectory() as cache, patch.object(venv, "CACHE_DIR", cache), \
+                patch.object(venv, "VENV_DIR", os.path.join(cache, "venv_py3.97")), \
+                patch.object(venv, "_create_venv_and_install", setup):
+            self.assertEqual(venv.create_venv_and_install(), (False, "stopped by the test"))
+            self.assertTrue(seen["file"])
+            self.assertEqual(seen["lock"].get("pid"), os.getpid())
+            self.assertEqual(seen["lock"].get("environment"), "venv_py3.97")
+            # Released when the setup ends, whatever its result.
+            self.assertEqual(os.listdir(cache), [])
+
+
+class InterpreterMessageChecks(unittest.TestCase):
+
+    def test_70_missing_interpreter_message_names_the_folder_only(self):
+        with tempfile.TemporaryDirectory() as folder:
+            ok, message = venv._verify_venv_python_runs(folder)
+        print(message)
+        self.assertFalse(ok)
+        self.assertNotIn("licence", message.lower())
+        self.assertIn(folder, message)
+        self.assertIn("only that folder", message)
+
+    def test_71_refused_access_names_permissions_before_antivirus(self):
+        with tempfile.TemporaryDirectory() as folder:
+            python = Path(venv.get_venv_python_path(folder))
+            python.parent.mkdir(parents=True)
+            python.write_bytes(b"")
+            with patch.object(venv.proc, "run",
+                              side_effect=PermissionError(13, "Access is denied")):
+                ok, message = venv._verify_venv_python_runs(folder)
+        print(message)
+        self.assertFalse(ok)
+        lower = message.lower()
+        self.assertIn("permissions", lower)
+        self.assertIn("antivirus", lower)
+        self.assertLess(lower.index("permissions"), lower.index("antivirus"))
+        self.assertIn("another possible cause", lower)
+        self.assertNotIn("exclusion list and reinstall", lower)
 
 
 if __name__ == "__main__":

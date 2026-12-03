@@ -2,6 +2,13 @@
 
     python finish.py --delivery NAME.gpkg --points FILE.laz --final NAME_delivery.gpkg [--audit]
     python finish.py --delivery SET.gpkg --tile-set INDEX.json --final SET_delivery.gpkg [--audit]
+                     [--previous EARLIER_delivery.gpkg]
+
+--previous names the delivery this run replaces when the final delivery is written somewhere
+else first (a set of tiles is finished in a work folder): the reviewer's status and notes of its
+worklist are carried over to the new worklist, and its tasks that no longer exist are kept in
+`review_queue_closed`. That file is only read. Without it, the worklist of an existing --final is
+used the same way.
 
 The two steps are the tools next to this file (coverage_audit.py,
 review_queue.py), run one after the other: audit against the points, then
@@ -37,6 +44,9 @@ def main(argv=None) -> int:
     ap.add_argument("--scheme", default="asprs")
     ap.add_argument("--final", required=True, help="the delivery with the worklist")
     ap.add_argument("--audit", action="store_true", help="run the coverage audit")
+    ap.add_argument("--previous", help="the delivery this run replaces, when --final is written elsewhere "
+                                       "first: its review_queue and review_queue_closed give the reviewer's "
+                                       "status and notes to carry over (read only)")
     a = ap.parse_args(argv)
     if bool(a.points) == bool(a.tile_set):
         ap.error("give either --points or --tile-set")
@@ -53,6 +63,7 @@ def main(argv=None) -> int:
 
     if a.audit:
         import coverage_audit
+        from footprints.io_las import LasFileError
         audited = Path(f"{stem}_audited.gpkg")
         patch_file = Path(f"{stem}_coverage_patches.gpkg")
         try:
@@ -63,12 +74,18 @@ def main(argv=None) -> int:
             if stop.code != 1:              # 1 = patches found: they are records of the audited copy
                 raise
             patches = True
+        except LasFileError as ex:          # a point cloud that is damaged or incomplete: no audit of it
+            print(f"finish: the audit cannot read the point cloud. {ex}", file=sys.stderr)
+            return 2
         current = audited
         leftovers += [audited, patch_file]
         steps.append("audit")
 
     import review_queue
-    code = review_queue.main([str(current), str(final)])
+    arguments = [str(current), str(final)]
+    if a.previous and Path(a.previous).is_file():
+        arguments += ["--carry-from", a.previous]
+    code = review_queue.main(arguments)
     if code not in (None, 0):
         return int(code)
     steps.append("worklist")
