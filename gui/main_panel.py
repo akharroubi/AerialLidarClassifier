@@ -751,7 +751,13 @@ class ClassifierDockWidget(QDockWidget):
         # standard LAS dimension (auto-upgrades to LAS 1.4 / PF 6 if a
         # code > 31 is written). Any other name creates an extra-byte
         # field instead.
-        self.field_edit = QLineEdit(self._saved_field or "classification")
+        # The field starts with the Airborne name, not field_name: field_name
+        # follows the classifier on screen at the last save, and 1.3.5 saved
+        # the classifier at a switch to Airborne without saving the field,
+        # which left field_name at 'classification' next to the user's own
+        # airborne_field_name. A classifier that writes its own codes puts
+        # 'classification' in the field when the panel selects it.
+        self.field_edit = QLineEdit(self._airborne_field_name or "classification")
         self.field_edit.setPlaceholderText("classification")
         self.field_edit.setToolTip(
             "LAS dimension to write the classification into.\n"
@@ -1193,6 +1199,11 @@ class ClassifierDockWidget(QDockWidget):
         self.setWindowTitle(classifier.display_name)
 
     def _on_ink_changed(self, _ink=None):
+        self._show_classifier_header()
+
+    def refresh_header(self):
+        """The application's ink changed (plugin._refresh_icons): the header
+        icon is drawn again in it, as the toolbar icons are."""
         self._show_classifier_header()
 
     def _update_output_codes_button(self, _text=None):

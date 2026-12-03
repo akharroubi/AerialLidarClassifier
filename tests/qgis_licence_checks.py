@@ -1720,6 +1720,97 @@ class LicenceChecks(unittest.TestCase):
             self.assertEqual(asked, ['GOOD-KEY', 'GOOD-KEY'])
 
     # ------------------------------------------------------------------
+    def _assert_message_in_full(self, dialog, every_label):
+        """The message is laid out at its full height and wholly in view;
+        with ``every_label``, every wrapped line of the window too (no scrolling)."""
+        from qgis.PyQt.QtWidgets import QLabel
+        for _ in range(5):
+            app.processEvents()
+        message = dialog.message
+        text = message.text()
+        self.assertTrue(text)
+        self.assertTrue(message.wordWrap())
+        self.assertGreaterEqual(message.height(), message.heightForWidth(message.width()), text)
+        self.assertEqual(message.visibleRegion().boundingRect(), message.rect(),
+                         f'part of the message is out of view: {text}')
+        if every_label:
+            for label in dialog.findChildren(QLabel):
+                if not label.isVisible() or not label.text():
+                    continue
+                needed = (label.heightForWidth(label.width()) if label.wordWrap()
+                          else label.sizeHint().height())
+                self.assertGreaterEqual(label.height(), needed, label.text())
+                self.assertEqual(label.visibleRegion().boundingRect(), label.rect(), label.text())
+        # Never taller than the screen allows (the screen of the case: _room).
+        self.assertLessEqual(dialog.height(), dialog._room())
+
+    def _long_message_cases(self, scenario):
+        """``scenario()`` leaves a long message: checked with a tall screen (the
+        window grows), a short one (the content scrolls) and the screen of the
+        test (offscreen: 800 x 600)."""
+        dialog_module = module('dialogs.licence_dialog')
+        for room, every_label in ((3000, True), (320, False), (None, False)):
+            with self.subTest(room=room), ExitStack() as stack:
+                if room is not None:
+                    stack.enter_context(patch.object(dialog_module.LicenceDialog, '_room',
+                                                     lambda dialog, r=room: r, create=True))
+                dialog = scenario()
+                try:
+                    self._assert_message_in_full(dialog, every_label)
+                finally:
+                    dialog.close()
+                    dialog.deleteLater()
+
+    def test_41_a_refusal_for_too_many_computers_is_shown_in_full(self):
+        """Windows checker seq2_4_limit_reached: the relay's refusal, the way to free
+        the places and the support address under the key field, every line in view."""
+        dialog_module = module('dialogs.licence_dialog')
+        licence.activate('GOOD-KEY')                           # its only computer
+        self.use_state('another_computer.json')
+        licence.activate('POWER-ONLY')
+
+        def scenario():
+            dialog = dialog_module.LicenceDialog()
+            dialog.show()
+            app.processEvents()
+            dialog.key_edit.setText('GOOD-KEY')
+            dialog.activate_button.click()
+            text = dialog.message.text()
+            self.assertIn('maximum number of computers', text)
+            self.assertIn(f'If that is not possible, write to {licence_config.SUPPORT_CONTACT}.', text)
+            self.assertFalse(dialog.free_button.isHidden())
+            return dialog
+        self._long_message_cases(scenario)
+
+    def test_42_a_removal_without_internet_is_shown_in_full(self):
+        """Windows checker seq2_9_removed_offline: the removal said without
+        internet, and the line on the place still held, every line in view."""
+        dialog_module = module('dialogs.licence_dialog')
+
+        def scenario():
+            if self.relay._server is None:                  # stopped by the case before
+                os.environ['ALC_LICENCE_RELAY'] = self.relay.start()
+            case = time.monotonic_ns()
+            self.use_state(f'offline_{case}.json')
+            rail, power = f'RAIL-{case}', f'POWER-{case}'
+            self.relay.add_key(rail, entitlements=['railway'])
+            self.relay.add_key(power, entitlements=['power_lines'])
+            licence.activate(rail)
+            licence.activate(power)
+            dialog = dialog_module.LicenceDialog()
+            dialog.show()
+            app.processEvents()
+            row = next(i for i in range(dialog.keys_list.count())
+                       if dialog.keys_list.item(i).data(dialog_module._KEY_ROLE) == power)
+            dialog.keys_list.setCurrentRow(row)
+            self.relay.stop()
+            dialog.remove_button.click()
+            self.assertIn('could not be reached', dialog.message.text())
+            self.assertIn('is not free yet', dialog.message.text())
+            self.assertTrue(dialog.waiting_label.isVisible())
+            return dialog
+        self._long_message_cases(scenario)
+
     def _refuse_writes(self):
         """os.replace refused for the licence file (held by another program for
         longer than the retries, a read-only folder, a full disk)."""

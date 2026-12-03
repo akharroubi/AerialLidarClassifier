@@ -85,6 +85,27 @@ _WIDGET_STANDARD = scoped_enum(QgsProcessingGui, "WidgetType", "Standard")
 _POINT_CLOUD_FILES = "Point clouds (*.las *.laz *.LAS *.LAZ)"
 
 
+# The QGIS message bar shows about one line of text: a longer reason of a
+# failed run is opened by its "Show more" button (QgsMessageBar shows the
+# text, then the reason in full).
+_BAR_TEXT_LIMIT = 90
+_BAR_LONG_REFUSAL = "The run did not complete. The reason is in the panel, and under Show more."
+
+
+def _first_error(errors) -> str:
+    """The first error of a run, every line of it, without a Python trace."""
+    for error in errors:
+        lines = []
+        for line in str(error).splitlines():
+            if line.strip().startswith("Traceback"):
+                break
+            if line.strip():
+                lines.append(line.strip())
+        if lines:
+            return " ".join(lines)
+    return ""
+
+
 def _same_path(left, right) -> bool:
     return os.path.normcase(os.path.abspath(left)) == os.path.normcase(os.path.abspath(right))
 
@@ -770,18 +791,13 @@ class ToolDock(QDockWidget):
         seconds = int(round(time.monotonic() - self._started))
         if not successful:
             cancelled = feedback is not None and feedback.isCanceled()
-            reason = next((line.strip() for error in self._errors
-                           for line in error.splitlines() if line.strip()), "")
-            if len(reason) > 220:
-                reason = reason[:217] + "..."
+            # In full: the status line wraps, however long the refusal is.
+            reason = _first_error(self._errors)
             text = "Cancelled." if cancelled else (reason or "The run failed: see the log.")
             self._set_status(text, None if cancelled else "#c62828")
             if not cancelled:
                 self.log_button.setChecked(True)
-                self.iface.messageBar().pushMessage(
-                    self.title, reason or "The run failed. The reason is in the log "
-                                          "of the panel.",
-                    level=Qgis.MessageLevel.Critical, duration=0)
+                self._push_failure(reason)
             return
         summary = self._result_summary(results)
         self._errors = []
@@ -810,6 +826,20 @@ class ToolDock(QDockWidget):
             self._set_status(f"Finished in {seconds} s. {summary}".strip(), "#2e7d32")
             self.iface.messageBar().pushMessage(
                 self.title, "Finished.", level=Qgis.MessageLevel.Success, duration=6)
+
+    def _push_failure(self, reason):
+        """The reason of a failed run in the QGIS message bar. The bar shows
+        about one line: a longer reason goes under its "Show more" button,
+        which opens it in full."""
+        bar = self.iface.messageBar()
+        level = Qgis.MessageLevel.Critical
+        if not reason:
+            bar.pushMessage(self.title, "The run failed. The reason is in the log of the panel.",
+                            level=level, duration=0)
+        elif len(reason) <= _BAR_TEXT_LIMIT:
+            bar.pushMessage(self.title, reason, level=level, duration=0)
+        else:
+            bar.pushMessage(self.title, _BAR_LONG_REFUSAL, reason, level=level, duration=0)
 
     def _open_folder(self):
         if self._output_folder and os.path.isdir(self._output_folder):

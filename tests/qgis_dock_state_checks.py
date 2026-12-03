@@ -212,6 +212,49 @@ class IconsFollowTheTheme(unittest.TestCase):
                 plugin.unload()
         self.assertIsNone(plugin._palette_watcher)
 
+    def test_panel_header_follows_the_application_ink_when_the_panel_keeps_its_own_palette(self):
+        """QGIS 3, windows checker seq5b: with a UI theme style sheet the
+        classification panel keeps a palette of its own, so a new application
+        palette reaches the toolbar icons and not the panel. Its header must
+        still take the ink of the toolbar icons (plugin._refresh_icons)."""
+        iface = Interface()
+        iface.window.resize(1200, 800)
+        iface.window.show()
+        plugin = plugin_module.AerialLidarClassifierPlugin(iface)
+        Settings.store = {}
+        stack = contextlib.ExitStack()
+        stack.enter_context(patch.object(panel_module, 'QgsSettings', Settings))
+        stack.enter_context(patch.object(panel_module, 'get_gpu_info', return_value={'available': False}))
+        stack.enter_context(patch.object(panel_module.ModelManager, 'is_model_available', return_value=True))
+        with stack:
+            plugin.initGui()
+            try:
+                plugin._deps_available = True
+                plugin.open_classifier('airborne')
+                dock = plugin.dock
+                airborne = plugin.classifier_actions['airborne']
+
+                def toolbar_and_header():
+                    app.processEvents()
+                    return (_ink_of(airborne.icon()),
+                            _ink_of_pixmap(dock.classifier_icon_label.pixmap()))
+
+                self.assertEqual(toolbar_and_header(), (LIGHT_INK, LIGHT_INK))
+                # The panel keeps a dark palette of its own (Night Mapping's
+                # style sheet): the application palette no longer reaches it.
+                own = QPalette(app.palette())
+                own.setColor(QPalette.ColorRole.Window, QColor('#323232'))
+                dock.setPalette(own)
+                app.processEvents()
+                for window, ink in (('#535353', DARK_INK), ('#f0f0f0', LIGHT_INK),
+                                    ('#202020', DARK_INK), ('#efefef', LIGHT_INK)):
+                    _set_window_colour(window)
+                    self.assertEqual(icons.ink().lower(), ink)
+                    self.assertEqual(toolbar_and_header(), (ink, ink), window)
+            finally:
+                plugin.unload()
+                iface.window.close()
+
     def test_the_watcher_speaks_only_when_the_ink_changes(self):
         watcher = icons.PaletteWatcher()
         heard = []
@@ -222,6 +265,91 @@ class IconsFollowTheTheme(unittest.TestCase):
         self.assertEqual([ink.lower() for ink in heard], [DARK_INK])
         self.assertFalse(watcher.isVisible())
         watcher.deleteLater()
+
+
+class UpgradeKeepsTheAirborneField(unittest.TestCase):
+    """The upgrade checker's probe135/probe140: a 1.3.5 user switched from
+    Mobile mapping to Airborne and quit. 1.3.5 saved the classifier at the
+    switch and the field only when the panel closed, so the settings hold
+    classifier_id=airborne, field_name=classification and the user's own
+    airborne_field_name. The panel opens on Airborne with that name, and
+    closing it (shutdown at unload) keeps it."""
+
+    PREFIX = panel_module.SETTINGS_PREFIX
+
+    def setUp(self):
+        Settings.store = {f'{self.PREFIX}/{key}': value for key, value in (
+            ('classifier_id', 'airborne'), ('field_name', 'classification'),
+            ('airborne_field_name', 'ai_class'), ('settings_version', 3), ('suffix', '_cls'))}
+        self.stack = contextlib.ExitStack()
+        self.stack.enter_context(patch.object(panel_module, 'QgsSettings', Settings))
+        self.stack.enter_context(patch.object(panel_module, 'get_gpu_info', return_value={'available': False}))
+        self.stack.enter_context(patch.object(panel_module.ModelManager, 'is_model_available', return_value=True))
+
+    def tearDown(self):
+        self.stack.close()
+        Settings.store = {}
+
+    def saved(self, key):
+        return Settings.store.get(f'{self.PREFIX}/{key}')
+
+    def test_plugin_opens_on_airborne_with_the_saved_airborne_field(self):
+        iface = Interface()
+        plugin = plugin_module.AerialLidarClassifierPlugin(iface)
+        plugin.initGui()
+        try:
+            plugin._deps_available = True
+            plugin.open_classifier(None)               # the last classifier used
+            dock = plugin.dock
+            self.assertEqual(dock.classifier_id, 'airborne')
+            self.assertEqual(dock.field_edit.text(), 'ai_class')
+            self.assertEqual(dock._airborne_field_name, 'ai_class')
+        finally:
+            plugin.unload()
+        self.assertEqual(self.saved('field_name'), 'ai_class')
+        self.assertEqual(self.saved('airborne_field_name'), 'ai_class')
+
+    def test_switches_after_the_upgrade_keep_the_name(self):
+        panel = panel_module.ClassifierDockWidget(Interface(), None)
+        try:
+            self.assertEqual(panel.field_edit.text(), 'ai_class')
+            mls = registry.get_classifier('mobile_mapping')
+            if not mls.locked:
+                self.assertTrue(panel.set_classifier('mobile_mapping'))
+                self.assertEqual(panel.field_edit.text(), 'classification')
+                self.assertTrue(panel.set_classifier('airborne'))
+                self.assertEqual(panel.field_edit.text(), 'ai_class')
+            panel.field_edit.setText('my_field')       # typed on Airborne
+            self.assertEqual(panel._airborne_field_name, 'my_field')
+        finally:
+            panel.shutdown()
+            panel.deleteLater()
+        self.assertEqual(self.saved('field_name'), 'my_field')
+        self.assertEqual(self.saved('airborne_field_name'), 'my_field')
+
+    def test_a_panel_opening_on_an_engine_with_its_own_codes_keeps_the_name(self):
+        Settings.store[f'{self.PREFIX}/classifier_id'] = 'mobile_mapping'
+        panel = panel_module.ClassifierDockWidget(Interface(), None)
+        try:
+            self.assertEqual(panel.classifier_id, 'mobile_mapping')
+            self.assertTrue(panel.set_classifier('airborne'))
+            self.assertEqual(panel.field_edit.text(), 'ai_class')
+        finally:
+            panel.shutdown()
+            panel.deleteLater()
+        self.assertEqual(self.saved('airborne_field_name'), 'ai_class')
+
+    def test_settings_older_than_the_airborne_name_keep_field_name(self):
+        """Before airborne_field_name existed, field_name was the Airborne field."""
+        del Settings.store[f'{self.PREFIX}/airborne_field_name']
+        Settings.store[f'{self.PREFIX}/field_name'] = 'old_field'
+        panel = panel_module.ClassifierDockWidget(Interface(), None)
+        try:
+            self.assertEqual(panel.field_edit.text(), 'old_field')
+        finally:
+            panel.shutdown()
+            panel.deleteLater()
+        self.assertEqual(self.saved('airborne_field_name'), 'old_field')
 
 
 class RunState(unittest.TestCase):
@@ -415,7 +543,7 @@ class RunState(unittest.TestCase):
 
 if __name__ == '__main__':
     suite = unittest.TestSuite()
-    for case in (IconsFollowTheTheme, RunState):
+    for case in (IconsFollowTheTheme, UpgradeKeepsTheAirborneField, RunState):
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(case))
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     app.exitQgis()
