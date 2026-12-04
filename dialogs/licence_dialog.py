@@ -29,6 +29,7 @@ a button puts it aside (kept under another name) to start again.
 """
 
 import logging
+import weakref
 
 from qgis.core import QgsApplication, QgsFeedback, QgsTask
 from qgis.PyQt.QtCore import QSize, Qt, QTimer, QUrl, pyqtSignal
@@ -121,6 +122,8 @@ class LicenceDialog(QDialog):
     changed = pyqtSignal()
     reported = pyqtSignal(str, bool)
     busy_changed = pyqtSignal(bool)
+    # Emitted from another thread when the licence file was read again.
+    _file_read = pyqtSignal()
 
     def __init__(self, parent=None, classifier_id=None):
         super().__init__(parent)
@@ -296,16 +299,37 @@ class LicenceDialog(QDialog):
 
         note = QLabel(
             "The internet is needed to activate a key and for the first run of its model (the "
-            "download). After that the licence works for a year without internet. Sent to "
+            "download). After that the licence works without internet until its end date, "
+            "which is one year after the purchase (not after the activation). It stops at the "
+            f"latest {licence.grace_days()} days after the end date. When the internet is there, the "
+            "plugin checks the key with the licence service about once a month. Sent to "
             "the licence service: the key (with the proof of its activation on this computer), "
-            "a random label for this installation, and the name and version of the model to "
-            "download. The plugin sends no name, no file name and no usage data.")
+            "the other keys of this computer with their proofs when a key is activated (so that "
+            "a key that replaces one of them is recognised), a random label for this "
+            "installation, and the name and version of the model to download. Nothing else is "
+            "sent: names, file names and usage data stay on this computer.")
         note.setWordWrap(True)
         small = note.font()
         small.setPointSizeF(max(7.0, small.pointSizeF() * 0.9))
         note.setFont(small)
         layout.addWidget(note)
         self._scroll.setWidget(body)
+        # A licence file held by another program is never waited for here: the
+        # window shows what was last read (and says the file is being read
+        # again), the file is read again away from the QGIS window, and the
+        # window follows when it was (_on_file_read, in the QGIS window).
+        self._file_read.connect(self._on_file_read)
+        holder = weakref.ref(self)
+
+        def heard():
+            dialog = holder()
+            if dialog is not None:
+                try:
+                    dialog._file_read.emit()
+                except RuntimeError:        # the window was deleted meanwhile
+                    pass
+        self._heard = heard
+        licence.when_read(heard)
         self._show_state(select=self._key_covering(classifier_id))
         self._say_what_covers(classifier_id)
 
@@ -516,6 +540,14 @@ class LicenceDialog(QDialog):
         self._update_controls()
         self._fit()
 
+    def _on_file_read(self):
+        """In the QGIS window: the licence file, held by another program when
+        the window read it, was read again. The window shows it now."""
+        try:
+            self._show_state()
+        except RuntimeError:
+            _LOG.debug("The licence window no longer exists", exc_info=True)
+
     def _manage(self):
         url = licence_config.manage_url()
         if url:
@@ -658,11 +690,14 @@ class LicenceDialog(QDialog):
                 self.key_edit.clear()
             said = error or "The key is activated on this computer."
             former = [] if error else list((entry or {}).get("replaced_keys") or [])
-            if former:
+            if len(former) == 1:
                 # The store replaced a key by this one: the former key is of
                 # no use any more and left this computer with the activation.
                 said += (f" The former key {licence.mask(former[0])}, which it replaces in the "
                          "store, was removed from this computer.")
+            elif former:
+                said += (" The former keys " + ", ".join(licence.mask(item) for item in former)
+                         + ", which it replaces in the store, were removed from this computer.")
             self._say(f"{before}\n{said}" if before else said)
             self._show_state(select=None if error else key)
             if not error or before:

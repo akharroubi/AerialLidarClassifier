@@ -117,7 +117,7 @@ MIN_EXECUTED = {
     "qgis_tools_checks.py": 44,
     "qgis_footprints_mosaic_checks.py": 13,
     "qgis_tool_panel_message_checks.py": 8,
-    "qgis_licence_checks.py": 58,
+    "qgis_licence_checks.py": 62,
     "qgis_licence_process_checks.py": 7,
     "qgis_allocator_snapshot_checks.py": 9,
     "qgis_licence_cancel_checks.py": 15,
