@@ -137,9 +137,12 @@ and the project follows [Semantic Versioning](https://semver.org/).
   such a file. Building footprints gives heights pointing up, 3D buildings
   delivers elevations as depths like the Z of the file, and the classifiers
   leave the Z values of the file unchanged. Tiles with upward and downward
-  axes on one vertical datum can be used together. The CityJSON file of
-  3D buildings names the CRS with its vertical part (an OGC compound CRS
-  address), so that the file alone says whether its Z is a height or a depth.
+  axes on one vertical datum can be used together. The outputs of 3D
+  buildings say whether their Z is a height or a depth: the GeoPackage keeps
+  the whole CRS (also when the file names its vertical system by a GeoTIFF
+  key alone), and the CityJSON file adds `+verticalReferenceSystem` and
+  `+verticalAxis` to its metadata, next to the `referenceSystem` the
+  CityJSON 2.0.2 schema accepts.
 - 3D buildings: a building delivered as a simple block is labelled LoD 1.1
   in the CityJSON file and in the GeoPackage; the new field `lod_requested`
   keeps the level asked for.

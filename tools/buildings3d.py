@@ -1173,6 +1173,15 @@ def run(job):
             f"https://www.opengis.net/def/crs/EPSG/0/{int(job['epsg'])}")
     if not city["metadata"].get("referenceSystem") and job.get("reference_system"):
         city["metadata"]["referenceSystem"] = str(job["reference_system"])
+    # The CRS of the point cloud as CityJSON 2.0.2 can say it: one address in
+    # referenceSystem, and the vertical system with the direction of its axis
+    # in two added members ("+": properties CityJSON lets a file add).
+    reference = job.get("reference") or {}
+    if not city["metadata"].get("referenceSystem") and reference.get("referenceSystem"):
+        city["metadata"]["referenceSystem"] = str(reference["referenceSystem"])
+    for key in ("+verticalReferenceSystem", "+verticalAxis"):
+        if reference.get(key):
+            city["metadata"][key] = str(reference[key])
     units = job.get("units") or {}
     city["metadata"]["title"] = f"Buildings reconstructed from {job.get('source') or name}"
 

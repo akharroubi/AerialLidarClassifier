@@ -627,10 +627,15 @@ metres, `pt_density` in points per square metre, `slope` and `aspect` in
 degrees. The run record states the units and their lengths. When the
 vertical CRS of the point cloud measures depth (its axis points down, as
 EPSG:5715 does), the heights are computed pointing up and the elevations are
-delivered as depths, like the Z of the file. The CityJSON file names the CRS
-of the point cloud with its vertical part: a CRS made of a horizontal and a
-vertical EPSG system is written as an OGC compound CRS address, so that the
-file alone says whether its Z is a height or a depth.
+delivered as depths, like the Z of the file. The GeoPackage keeps the whole
+CRS of the point cloud, its vertical part included, also for a LAS 1.2 file
+that names its vertical system by a GeoTIFF key alone. The CityJSON file
+gives in `referenceSystem` the EPSG code of the CRS (for a CRS made of a
+horizontal and a vertical system, the code of the whole if it has one,
+otherwise the horizontal code, as the CityJSON 2.0.2 schema allows one
+address there) and, when the CRS has a vertical EPSG system, two added
+metadata members: `+verticalReferenceSystem` (its address) and
+`+verticalAxis` (`up` for heights, `down` for depths).
 
 **Reading the result**
 

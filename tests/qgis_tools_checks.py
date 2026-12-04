@@ -2776,15 +2776,38 @@ class ToolChecks(unittest.TestCase):
             for point, wanted in zip(got["outline"], reference["outline"]):
                 distance = max(distance, *(abs(a - b) for a, b in zip(point, wanted)))
             self.assertLess(distance, 1e-6, label)
-            # The CityJSON file alone says that its Z is a depth: its reference
-            # system is the compound CRS of the file (OGC URL of a compound CRS).
+            # The CityJSON file alone says that its Z is a depth, and stays valid
+            # against the CityJSON 2.0.2 metadata schema: referenceSystem is one
+            # .../def/crs/ address, the vertical system and its direction are in
+            # two added members whose names start with "+".
             city = json.loads(Path(result["CITYJSON"]).read_text(encoding="utf-8"))
             vertical = 6358 if "ftUS" in label else 6357
-            self.assertEqual(
-                city["metadata"].get("referenceSystem"),
-                "https://www.opengis.net/def/crs-compound?"
-                "1=https://www.opengis.net/def/crs/EPSG/0/26918&"
-                f"2=https://www.opengis.net/def/crs/EPSG/0/{vertical}", label)
+            metadata = city["metadata"]
+            self.assertRegex(metadata.get("referenceSystem", ""),
+                             r"^(http|https)://www.opengis.net/def/crs/", label)
+            self.assertEqual(metadata["referenceSystem"],
+                             "https://www.opengis.net/def/crs/EPSG/0/26918", label)
+            self.assertEqual(metadata.get("+verticalReferenceSystem"),
+                             f"https://www.opengis.net/def/crs/EPSG/0/{vertical}", label)
+            self.assertEqual(metadata.get("+verticalAxis"), "down", label)
+            schema_members = {"identifier", "pointOfContact", "referenceDate", "title",
+                              "geographicalExtent", "referenceSystem"}
+            self.assertEqual([key for key in metadata
+                              if key not in schema_members and not key.startswith("+")], [],
+                             label)
+            # The GeoPackage keeps the vertical part of the CRS and its direction,
+            # also for the file that names it by its GeoTIFF key alone.
+            surfaces = QgsVectorLayer(result["SURFACES"], "surfaces", "ogr")
+            self.assertTrue(surfaces.isValid(), label)
+            from pyproj import CRS as ProjCRS
+            stored = ProjCRS.from_wkt(surfaces.crs().toWkt(
+                QgsCoordinateReferenceSystem.WKT2_2019))
+            directions = [axis.direction.lower() for part in (stored.sub_crs_list or [stored])
+                          for axis in part.axis_info]
+            self.assertIn("down", directions, f"{label}: {stored.name}")
+            self.assertEqual([part.to_epsg() for part in stored.sub_crs_list],
+                             [26918, vertical], label)
+            del surfaces
             # As delivered: depths, like the Z of the file (100 m of height is -100 m).
             buildings = QgsVectorLayer(result["BUILDINGS"], "buildings", "ogr")
             row = next(buildings.getFeatures())
