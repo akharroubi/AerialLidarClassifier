@@ -30,7 +30,7 @@ from qgis.PyQt.QtCore import QUrl
 from qgis.PyQt.QtNetwork import QNetworkRequest
 
 from ..config import SETTINGS_PREFIX
-from ..core.registry import ModelSpec, get_model
+from ..core.registry import ModelSpec, classifier_for_model, get_model, model_locked
 from .compat import scoped_enum
 from .logger import log_error, log_info, log_warning
 from .weights import is_verified
@@ -230,6 +230,13 @@ class ModelManager:
         )
         if cancel_callback is not None and cancel_callback():
             raise InterruptedError("Weights download cancelled.")
+        if not ok and getattr(self.spec, "licensed", False) and model_locked(self.spec.id):
+            # The licence service said the key ended (a refund, a withdrawn
+            # licence, a key replaced in the store): the key ended here too and
+            # the classifier is locked. Its message says why; no advice about
+            # the network or about importing the model, which cannot help.
+            name = classifier_for_model(self.spec.id).display_name
+            return False, (f"{msg.rstrip('.')}. The {name} is locked again on this computer.")
         if not ok:
             if msg.startswith(("Cannot replace the model file", "Cannot write the model file")):
                 # The file could not be written or put in place: a folder or

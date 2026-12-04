@@ -1860,6 +1860,72 @@ def _put_answers(base: dict, state: dict) -> dict:
         return state
 
 
+def _take_refusal(entry: dict, answer: dict, now: float) -> bool:
+    """A refusal of the relay about ``entry`` (a check, or a model download)
+    put into the entry. True when it was taken: the key ended on this
+    computer (``_ENDING_CODES``: refund, withdrawal, key replaced, unknown
+    key...), or it is just past its end date and in its days of grace, which
+    hold online as offline. False for any other refusal (busy, not covered):
+    nothing changes and the caller reports it."""
+    if answer.get("ok"):
+        return False
+    if answer.get("code") == "expired" and _number(answer.get("expires_at")) is not None:
+        # The relay gives the end date with this refusal, and the end of
+        # the days of grace: they are counted from it, not from an older
+        # date kept here.
+        entry["expires_at"] = _number(answer.get("expires_at"))
+        if _stated_grace(answer) is not None:
+            entry["grace_s"] = _stated_grace(answer)
+    if (answer.get("code") == "expired" and entry.get("status") == "active"
+            and not _expired(entry, now, _grace_s(entry))):
+        # Just past its end date: the days of grace hold online as they do
+        # offline. The relay is asked again tomorrow; nothing ends today.
+        _LOG.info("Licence %s: past its end date, in its days of grace.", mask(entry["key"]))
+        return True
+    if answer.get("code") not in _ENDING_CODES:
+        return False
+    entry["status"] = str(answer.get("code"))
+    entry["reason"] = (_refusal_text(answer) if answer.get("message") or answer.get("reason")
+                       else "The licence is no longer active.")
+    # Why a key is disabled, when the relay says it (a key replaced
+    # in the store leaves with the activation of the new one).
+    if answer.get("reason"):
+        entry["why"] = str(answer["reason"])
+    else:
+        entry.pop("why", None)
+    entry["validated_at"] = now
+    _LOG.info("Licence %s: %s", mask(entry["key"]), entry["status"])
+    return True
+
+
+def _record_refusal(seat: tuple, answer: dict) -> bool:
+    """A refusal the relay gave outside a check (a model download) about the
+    key of ``seat`` (``_ident``) put on the file, as a check would: a key
+    that ended (a refund, for instance) locks its classifiers at once
+    instead of waiting for the next monthly check. True when the key ended
+    here. Never raises: a file that cannot be read or written changes
+    nothing, and the next check says the same."""
+    try:
+        with _LOCK:
+            base = _load()
+            if base is None:
+                return False
+            state = copy.deepcopy(base)
+            for entry in state["licences"]:
+                if _ident(entry) != seat:
+                    continue
+                before = entry.get("status")
+                now = time.time()
+                entry["asked_at"] = now
+                if not _take_refusal(entry, answer, now):
+                    return False
+                _put_answers(base, state)
+                return before == "active" and entry.get("status") != "active"
+    except Exception:
+        _LOG.debug("Ignored non-fatal error", exc_info=True)
+    return False
+
+
 def _ask_relay(state: dict, force: bool, freeing: set, asking: set,
                report: Optional[dict] = None):
     """The requests of ``refresh``, made without _LOCK: free the places named
@@ -1896,36 +1962,14 @@ def _ask_relay(state: dict, force: bool, freeing: set, asking: set,
                 if _ident(other) in asking:
                     other["asked_at"] = now
             break
-        if answer.get("code") == "expired" and _number(answer.get("expires_at")) is not None:
-            # The relay gives the end date with this refusal, and the end of
-            # the days of grace: they are counted from it, not from an older
-            # date kept here.
-            entry["expires_at"] = _number(answer.get("expires_at"))
-            if _stated_grace(answer) is not None:
-                entry["grace_s"] = _stated_grace(answer)
         if _complete(answer):
             _apply(entry, answer, now)
         elif answer.get("ok"):
             # "ok" that says nothing of what the key unlocks: not an answer.
             failure = failure or LicenceUnreachable(
                 "The licence service gave an incomplete answer. Try again in a moment.", "bad_answer")
-        elif (answer.get("code") == "expired" and entry.get("status") == "active"
-              and not _expired(entry, now, _grace_s(entry))):
-            # Just past its end date: the days of grace hold online as they do
-            # offline. The relay is asked again tomorrow; nothing ends today.
-            _LOG.info("Licence %s: past its end date, in its days of grace.", mask(entry["key"]))
-        elif answer.get("code") in _ENDING_CODES:
-            entry["status"] = str(answer.get("code"))
-            entry["reason"] = (_refusal_text(answer) if answer.get("message") or answer.get("reason")
-                               else "The licence is no longer active.")
-            # Why a key is disabled, when the relay says it (a key replaced
-            # in the store leaves with the activation of the new one).
-            if answer.get("reason"):
-                entry["why"] = str(answer["reason"])
-            else:
-                entry.pop("why", None)
-            entry["validated_at"] = now
-            _LOG.info("Licence %s: %s", mask(entry["key"]), entry["status"])
+        elif _take_refusal(entry, answer, now):
+            pass                              # the key ended here, or is in its days of grace
         elif failure is None:
             failure = _refusal(answer)
     # A key refused as replaced stays here, locked, with its message and its
@@ -2355,6 +2399,10 @@ def model_download(model_id: str, sha256: str = "") -> dict:
         answer = _post("/v1/download", payload)
         if answer.get("ok") and answer.get("url"):
             return answer
+        # A key the relay says has ended (refunded, withdrawn, replaced) ends
+        # here too, at once: its classifiers lock, as after "Check now".
+        if not answer.get("ok") and answer.get("code") in _ENDING_CODES:
+            _record_refusal(_ident(entry), answer)
         if refusal is None or refusal.code == "not_entitled":
             refusal = _refusal(answer)
     raise refusal

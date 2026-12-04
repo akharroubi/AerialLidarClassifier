@@ -126,7 +126,8 @@ controls are greyed out under a veil, with a padlock and two steps:
   terms shipped with the installed version and links the same file at its
   release tag. Results stay yours after the key ends. A full refund, or the withdrawal of the licence by the
   store, ends the key: the plugin applies it at its next check with the
-  licence service.
+  licence service, or at once when it asks for the model, and the classifier
+  locks again.
 - Sent to the licence service of the plugin author: the key (with the proof
   of its activation on this computer), a random label for the installation
   (for example "QGIS a1b2c3d4"), and the name and version of the model to
