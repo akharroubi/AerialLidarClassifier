@@ -67,6 +67,7 @@ PROVIDER = provider_module.AerialLidarProvider()
 QgsApplication.processingRegistry().addProvider(PROVIDER)
 tools_env = module("utils.tools_env")
 config = module("core.footprints_config")
+ROOFER_VERSION = module("core.roofer_config").VERSION
 
 _WORK = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("ALC_TOOLS_WORK", "")
 if not _WORK:
@@ -495,7 +496,7 @@ def stand_in_roofer(folder, features=None):
         program.write_text(
             "@echo off\r\n"
             "if \"%~1\"==\"--version\" (\r\n"
-            "  echo roofer 1.0.0 stand-in\r\n  exit /b 0\r\n)\r\n"
+            f"  echo roofer {ROOFER_VERSION} stand-in\r\n  exit /b 0\r\n)\r\n"
             ":next\r\n"
             "if \"%~2\"==\"\" goto last\r\n"
             "shift /1\r\n"
@@ -508,7 +509,8 @@ def stand_in_roofer(folder, features=None):
         program = home / "roofer"
         program.write_text(
             "#!/bin/sh\n"
-            "if [ \"$1\" = \"--version\" ]; then echo 'roofer 1.0.0 stand-in'; exit 0; fi\n"
+            "if [ \"$1\" = \"--version\" ]; then "
+            f"echo 'roofer {ROOFER_VERSION} stand-in'; exit 0; fi\n"
             "for last; do :; done\n"
             "here=$(dirname \"$0\")\n"
             "if [ -f \"$here/payload.jsonl\" ]; then cp \"$here/payload.jsonl\" "
@@ -1025,7 +1027,7 @@ class ToolChecks(unittest.TestCase):
         self.assertEqual(result["MODELLED"], 1, text)
         self.assertEqual(result["NOT_MODELLED"], 0, text)
         self.assertIn("1 footprint(s) lie outside the point cloud", text)
-        self.assertIn("roofer 1.0.0", text)
+        self.assertIn(f"roofer {ROOFER_VERSION}", text)
         city = json.loads(Path(result["CITYJSON"]).read_text(encoding="utf-8"))
         self.assertEqual(city["type"], "CityJSON")
         self.assertEqual(city["version"], "2.0")
@@ -1052,7 +1054,7 @@ class ToolChecks(unittest.TestCase):
         self.assertAlmostEqual(float(roof[0]["z_max"]), 6.0, delta=0.3)
         record = json.loads((folder / "t_buildings_run.json").read_text(encoding="utf-8"))
         self.assertEqual(record["modelled"], 1)
-        self.assertIn("roofer 1.0.0", record["roofer"])
+        self.assertIn(f"roofer {ROOFER_VERSION}", record["roofer"])
         # Nothing but the three files of the delivery is left in the folder.
         self.assertEqual(sorted(entry.name for entry in folder.iterdir()),
                          ["t_buildings.city.json", "t_buildings.gpkg", "t_buildings_run.json"])
@@ -1120,6 +1122,28 @@ class ToolChecks(unittest.TestCase):
             self.assertIn(expected, command)
         self.assertNotIn("--srs", command)
         self.assertEqual(command[-3:], ["cloud.laz", "fp.gpkg", "out"])
+        # Since roofer 1.1 the plane detection values go in the configuration
+        # file (their command-line names are deprecated); a roofer older than
+        # 1.1 given in the parameters gets them on the command line.
+        options = {"complexity": 0.888, "plane_epsilon": 0.3, "plane_min_points": 15,
+                   "density_cap": 20.0, "clip_terrain": True, "srs": "",
+                   "config": "run/roofer.toml", "legacy": False}
+        command = algorithm.roofer_command("roofer", "cloud.laz", "fp.gpkg", "out", ("2.2",), 4,
+                                           options)
+        self.assertEqual(command[1:3], ["--config", "run/roofer.toml"])
+        self.assertFalse([word for word in command if word.startswith("--plane-detect")],
+                         command)
+        self.assertEqual(algorithm.roofer_config_text(options),
+                         "[reconstruction.plane-detector]\nplane-epsilon = 0.3\n"
+                         "min-plane-points = 15\n")
+        command = algorithm.roofer_command("roofer", "cloud.laz", "fp.gpkg", "out", ("2.2",), 4,
+                                           dict(options, legacy=True))
+        self.assertNotIn("--config", command)
+        self.assertEqual(command[command.index("--plane-detect-epsilon") + 1], "0.3")
+        self.assertEqual(command[command.index("--plane-detect-min-points") + 1], "15")
+        self.assertTrue(algorithm.legacy_options("roofer 1.0.0 (0abc)"))
+        self.assertFalse(algorithm.legacy_options(f"roofer {ROOFER_VERSION} (4c7e)"))
+        self.assertFalse(algorithm.legacy_options("roofer (unknown version)"))
         self.assertEqual(algorithm.default_jobs(36), 8)
         self.assertEqual(algorithm.default_jobs(1), 2)
 
@@ -1146,7 +1170,7 @@ class ToolChecks(unittest.TestCase):
         del feature, buildings
 
     def test_43_crs_parameter_without_authority_code_is_refused_at_once(self):
-        """roofer 1.0.0 takes --srs only as an authority code: a CRS without
+        """roofer takes --srs only as an authority code: a CRS without
         one is refused at the parameter check, before any setup, while a
         point cloud without CRS and an EPSG code still gives a model."""
         from qgis.core import QgsCoordinateReferenceSystem as Crs
@@ -1280,14 +1304,15 @@ class ToolChecks(unittest.TestCase):
             program.write_text(
                 "@echo off\r\n"
                 "if \"%~1\"==\"--version\" (\r\n"
-                "  echo roofer 1.0.0 stand-in\r\n  exit /b 0\r\n)\r\n"
+                f"  echo roofer {ROOFER_VERSION} stand-in\r\n  exit /b 0\r\n)\r\n"
                 "echo stand-in: no building written in this run\r\nexit /b 0\r\n",
                 encoding="ascii")
         else:
             program = fake / "roofer"
             program.write_text(
                 "#!/bin/sh\n"
-                "if [ \"$1\" = \"--version\" ]; then echo 'roofer 1.0.0 stand-in'; exit 0; fi\n"
+                "if [ \"$1\" = \"--version\" ]; then "
+                f"echo 'roofer {ROOFER_VERSION} stand-in'; exit 0; fi\n"
                 "echo 'stand-in: no building written in this run'\nexit 0\n",
                 encoding="ascii")
             program.chmod(0o755)
@@ -1997,6 +2022,95 @@ class ToolChecks(unittest.TestCase):
                                  "f0000003": ("INCOMPLETE_MODEL", True),
                                  "f0000004": ("NO_OUTLINE", False)})
 
+    def test_55c_buildings_without_model_say_why_and_have_no_volume(self):
+        """roofer 1.1 returns some buildings without a solid although it went
+        through the detailed reconstruction (mode standard, a roof type, a
+        volume of 0 and an RMSE): they are delivered without a model, as a
+        reconstruction error, with no volume and no RMSE. A building it
+        skipped keeps roofer's reason (no planes)."""
+        x0, y0, _x1, _y1 = self.roof
+        names = ["sound", "empty", "flat"]
+        boxes = [box_wkt(x0 + 6 * n, y0, x0 + 6 * n + 4, y0 + 4) for n in range(3)]
+        empty = stand_in_feature("f0000002", children=[], corner=(6, 0))
+        empty["CityObjects"]["f0000002"]["attributes"].update(
+            {"rf_roof_type": "slanted", "rf_volume_lod22": 0.0, "rf_rmse_lod22": 0.0})
+        flat = stand_in_feature("f0000003", children=[], corner=(12, 0))
+        flat["CityObjects"]["f0000003"]["attributes"].update(
+            {"rf_roof_type": "no planes", "rf_extrusion_mode": "skip",
+             "rf_pointcloud_unusable": True, "rf_volume_lod22": None, "rf_rmse_lod22": None})
+        program = stand_in_roofer(self.out / "stand_in_without_model",
+                                  [stand_in_feature("f0000001"), empty, flat])
+        folder = self.out / "buildings3d_without_model"
+        result, feedback = run("aeriallidar:buildings3d", {
+            "INPUT": str(SOURCE), "FOOTPRINTS": identified_layer(boxes, names),
+            "ID_FIELD": "bid", "OUTPUT": str(folder), "ROOFER": str(program),
+            "LOAD_AS_LAYER": False})
+        self.assertEqual((result["MODELLED"], result["NOT_MODELLED"], result["TO_REVIEW"]),
+                         (1, 2, 2), feedback.text()[-2000:])
+        layer = QgsVectorLayer(result["BUILDINGS"], "buildings", "ogr")
+        found = {feature["id"]: (feature["modelled"], feature["roof_type"],
+                                 feature["review_why"], feature["volume"], feature["rmse"])
+                 for feature in layer.getFeatures()}
+        del layer
+        self.assertEqual(found["sound"], (1, "horizontal", "", 48.0, 0.01))
+        for name, reason in (("empty", "reconstruction error"), ("flat", "no planes")):
+            modelled, roof_type, why, volume, rmse = found[name]
+            self.assertEqual((modelled, roof_type, why), (0, reason, "NOT_MODELLED"), name)
+            for value in (volume, rmse):
+                self.assertTrue(value is None or str(value) == "NULL", (name, volume, rmse))
+        record = json.loads((folder / "t_buildings_run.json").read_text(encoding="utf-8"))
+        self.assertEqual((record["modelled"], record["not_modelled"]), (1, 2))
+        self.assertEqual(record["roof_types"].get("reconstruction error"), 1, record["roof_types"])
+
+    def test_55d_footprints_carry_the_roof_elevation_of_a_block(self):
+        """The footprints step gives each outline the roof elevation of the
+        LoD 1.1 block roofer builds when it finds no roof plane: about 6 m on
+        the roof of the scene, none on bare ground (no building point). The
+        field does not reach the delivery."""
+        proc = module("utils.proc")
+        buildings3d = module("tools.buildings3d")
+        roofer_config = module("core.roofer_config")
+        self.assertEqual(buildings3d.ROOF_FALLBACK_FIELD, roofer_config.ROOF_FALLBACK_FIELD)
+        x0, y0, _x1, _y1 = self.roof
+        boxes = [box_wkt(*self.roof), box_wkt(x0, y0 - 14, x0 + 8, y0 - 6)]
+        folder = self.out / "footprints_fallback"
+        folder.mkdir()
+        target = folder / "footprints.gpkg"
+        job = folder / "job.json"
+        job.write_text(json.dumps({
+            "items": [{"wkb": QgsGeometry.fromWkt(wkt).asWkb().data().hex(), "id": name}
+                      for wkt, name in zip(boxes, ("roof", "ground"))],
+            "bounds": [X0 - 100, Y0 - 100, X0 + 100, Y0 + 100], "crs_wkt": None,
+            "epsg": None, "xy_factor": 1.0, "out": str(target), "cloud": str(SOURCE),
+            "building_class": roofer_config.BUILDING_CLASS,
+            "ground_class": roofer_config.GROUND_CLASS}), encoding="utf-8")
+        done = proc.run([tools_env.tools_python(), str(ROOT / "tools" / "buildings3d.py"),
+                         "footprints", str(job)], timeout=600,
+                        env=module("utils.tool_process").tool_environment())
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn('"fallback_heights": 1', done.stdout)
+        layer = QgsVectorLayer(f"{target}|layername=footprints", "footprints", "ogr")
+        self.assertTrue(layer.isValid())
+        found = {feature["footprint_id"]: feature[roofer_config.ROOF_FALLBACK_FIELD]
+                 for feature in layer.getFeatures()}
+        del layer
+        self.assertAlmostEqual(float(found["roof"]), 6.0, delta=0.3)
+        self.assertTrue(found["ground"] is None or str(found["ground"]) == "NULL", found)
+        # roofer copies the fields of the footprints into its output: the
+        # finish step leaves this one out of the delivery.
+        feature = stand_in_feature("f0000001")
+        feature["CityObjects"]["f0000001"]["attributes"][roofer_config.ROOF_FALLBACK_FIELD] = 6.0
+        program = stand_in_roofer(self.out / "stand_in_fallback_field", [feature])
+        result, feedback = run("aeriallidar:buildings3d", {
+            "INPUT": str(SOURCE), "FOOTPRINTS": identified_layer(boxes[:1], ["roof"]),
+            "ID_FIELD": "bid", "OUTPUT": str(self.out / "buildings3d_fallback_field"),
+            "ROOFER": str(program), "LOAD_AS_LAYER": False})
+        self.assertTrue(any("read for 1 of 1 footprints" in line for line in feedback.infos),
+                        feedback.infos[-8:])
+        city = json.loads(Path(result["CITYJSON"]).read_text(encoding="utf-8"))
+        self.assertNotIn(roofer_config.ROOF_FALLBACK_FIELD,
+                         city["CityObjects"]["roof"]["attributes"])
+
     def test_56_kept_raw_output_survives_a_run_that_does_not_end(self):
         """With 'Keep the raw output of roofer', a rerun that is cancelled or
         fails leaves the raw output of the earlier run, and its result, as
@@ -2407,9 +2521,12 @@ class ToolChecks(unittest.TestCase):
             city, wanted = got["city"], reference["city"]
             if exact:
                 self.assertEqual(city["vertices"], wanted["vertices"], label)
+            # roofer 1.1 writes a scale of 0.0001 (1.0.0 wrote 0.001).
+            self.assertEqual(wanted["transform"]["scale"], [0.0001] * 3, label)
             for axis, length in enumerate((fx, fx, fz)):
-                self.assertAlmostEqual(city["transform"]["scale"][axis] * length, 0.001,
-                                       delta=1e-15, msg=label)
+                self.assertAlmostEqual(city["transform"]["scale"][axis] * length,
+                                       wanted["transform"]["scale"][axis],
+                                       delta=1e-16, msg=label)
                 self.assertAlmostEqual(city["transform"]["translate"][axis] * length,
                                        wanted["transform"]["translate"][axis], delta=limit,
                                        msg=label)

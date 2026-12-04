@@ -159,7 +159,7 @@ def replaceable(path) -> bool:
 def roofer_srs(crs) -> str:
     """The value of roofer's --srs for ``crs``: its authority code, or ''.
 
-    roofer 1.0.0 takes a CRS only as an authority code PROJ knows (EPSG,
+    roofer (1.0.0 and 1.1.0) takes a CRS only as an authority code PROJ knows (EPSG,
     ESRI, IGNF...): a WKT or a PROJ string is refused ("Invalid user
     override SRS"), and so is a CRS the user defined in QGIS (USER:...)."""
     if crs is None or not crs.isValid():
@@ -606,9 +606,10 @@ def patch_las_units(path, fx, fz) -> None:
     overwritten, in the records after the header and after the points, so
     that a reader which finds a record by its user id (PDAL, laspy, QGIS)
     does not take them for what they were: for these the copy has no CRS and
-    reads as a plain LAS / LAZ file. roofer 1.0.0 finds a WKT record by its
-    record number alone and still reads this one; it transforms nothing with
-    it, and runs with the WKT in feet and in metres gave the same model."""
+    reads as a plain LAS / LAZ file. roofer (1.0.0 and 1.1.0) finds a WKT
+    record by its record number alone and still reads this one; it
+    transforms nothing with it, and runs with the WKT in feet and in metres
+    gave the same model."""
     with open(path, "r+b") as stream:
         head = stream.read(375)
         if len(head) < 227 or head[:4] != b"LASF":
@@ -1638,21 +1639,55 @@ def _named(identifiers, total) -> str:
     return text
 
 
+def program_version(text):
+    """(major, minor, patch) of the version line roofer prints, or None."""
+    found = re.search(r"(\d+)\.(\d+)\.(\d+)", str(text or ""))
+    return tuple(int(part) for part in found.groups()) if found else None
+
+
+def legacy_options(version_line) -> bool:
+    """True for a roofer older than 1.1 (a program given in the parameters):
+    it reads the plane detection values only from its command line."""
+    version = program_version(version_line)
+    return version is not None and version < (1, 1, 0)
+
+
+def roofer_config_text(options) -> str:
+    """The configuration file of one run (TOML). Since roofer 1.1 the plane
+    detection values are read from the [reconstruction.plane-detector]
+    section; their command-line names (--plane-detect-epsilon,
+    --plane-detect-min-points) are deprecated, print a warning at every run
+    and go in roofer 2.0. roofer refuses a key it does not know."""
+    return ("[reconstruction.plane-detector]\n"
+            f"plane-epsilon = {float(options['plane_epsilon'])!r}\n"
+            f"min-plane-points = {int(options['plane_min_points'])}\n")
+
+
 def roofer_command(program, cloud, footprints, raw, lods, jobs, options) -> list:
-    """The roofer command line of one run (every option explicit)."""
-    cmd = [str(program), "--jobs", str(int(jobs)),
-           "--bld-class", str(roofer_config.BUILDING_CLASS),
-           "--grnd-class", str(roofer_config.GROUND_CLASS)]
+    """The roofer command line of one run (every option explicit).
+
+    ``options["config"]`` is the configuration file of the run (see
+    roofer_config_text); without it (``options["legacy"]``: a roofer older
+    than 1.1) the plane detection values go on the command line."""
+    cmd = [str(program)]
+    if options.get("config") and not options.get("legacy"):
+        cmd += ["--config", str(options["config"])]
+    cmd += ["--jobs", str(int(jobs)),
+            "--bld-class", str(roofer_config.BUILDING_CLASS),
+            "--grnd-class", str(roofer_config.GROUND_CLASS)]
     for lod in ("1.2", "1.3", "2.2"):
         flag = "lod" + lod.replace(".", "")
         cmd.append(f"--{flag}" if lod in lods else f"--no-{flag}")
     cmd += ["--id-attribute", "bid", "--polygon-source-layer", "footprints"]
+    if options.get("roof_fallback"):
+        cmd += ["--h-roof-attribute", str(options["roof_fallback"])]
     if options.get("srs"):
         cmd += ["--srs", str(options["srs"])]
-    cmd += ["--complexity-factor", repr(float(options["complexity"])),
-            "--plane-detect-epsilon", repr(float(options["plane_epsilon"])),
-            "--plane-detect-min-points", str(int(options["plane_min_points"])),
-            "--ceil-point-density", repr(float(options["density_cap"])),
+    cmd += ["--complexity-factor", repr(float(options["complexity"]))]
+    if options.get("legacy") or not options.get("config"):
+        cmd += ["--plane-detect-epsilon", repr(float(options["plane_epsilon"])),
+                "--plane-detect-min-points", str(int(options["plane_min_points"]))]
+    cmd += ["--ceil-point-density", repr(float(options["density_cap"])),
             "--clip-terrain" if options["clip_terrain"] else "--no-clip-terrain",
             "--no-tiling"]
     return cmd + [str(cloud), str(footprints), str(raw)]
@@ -1796,7 +1831,7 @@ class Buildings3DAlgorithm(QgsProcessingAlgorithm):
             f"<p><b>The reconstruction program.</b> This tool runs {roofer_config.CREDIT} "
             f"(<a href=\"{roofer_config.HOMEPAGE}\">{roofer_config.HOMEPAGE}</a>). It is "
             "not part of the plugin: its official release for your system (Windows 64-bit, "
-            "Linux x86_64 or macOS on Apple silicon; 13 to 20 MB) is downloaded once at the "
+            "Linux x86_64 or macOS on Apple silicon; 17 to 26 MB) is downloaded once at the "
             "first run and its checksum verified.</p>"
             "<p>No input is modified. The first run also adds one package to the plugin's "
             "tools environment.</p>"
@@ -2390,10 +2425,16 @@ class Buildings3DAlgorithm(QgsProcessingAlgorithm):
             wkt = cloud_crs.toWkt()
             # The footprints of a metric twin are scaled like it and carry no
             # CRS: the CRS of the file would state the wrong unit for them.
+            # Each footprint also gets the roof elevation of the LoD 1.1 block
+            # roofer builds when it finds no roof plane (tools/buildings3d.py,
+            # ROOF_FALLBACK_FIELD), read from the point cloud roofer reads.
             prepared = self._tool(python, "footprints", {
                 "items": items, "bounds": [bounds[0], bounds[1], bounds[3], bounds[4]],
                 "crs_wkt": wkt if units["metric"] else None, "epsg": None,
-                "xy_factor": units["fx"], "out": str(footprints)},
+                "xy_factor": units["fx"], "out": str(footprints),
+                "cloud": str(cloud_for_roofer),
+                "building_class": roofer_config.BUILDING_CLASS,
+                "ground_class": roofer_config.GROUND_CLASS},
                 raw, feedback, "The preparation of the footprints")
             feedback.pushInfo(f"Footprints given to roofer: {prepared['written']:,}.")
             if prepared.get("outside"):
@@ -2426,8 +2467,20 @@ class Buildings3DAlgorithm(QgsProcessingAlgorithm):
                 "srs": (roofer_srs(cloud_crs)
                         if origin == "CRS parameter" and units["metric"] else ""),
             }
+            if prepared.get("fallback_heights") is not None:
+                options["roof_fallback"] = roofer_config.ROOF_FALLBACK_FIELD
+                feedback.pushInfo(
+                    f"Roof elevation for a simple block (LoD 1.1), used where roofer finds "
+                    f"no roof plane: read for {int(prepared['fallback_heights']):,} of "
+                    f"{prepared['written']:,} footprints (the others have fewer than "
+                    "1 building point per m2).")
             results = raw / "out"
             results.mkdir(exist_ok=True)
+            options["legacy"] = legacy_options(version)
+            if not options["legacy"]:
+                options["config"] = str(raw / "roofer.toml")
+                Path(options["config"]).write_text(roofer_config_text(options),
+                                                   encoding="utf-8")
             cmd = roofer_command(program, cloud_for_roofer, footprints, results, lods, jobs,
                                  options)
             feedback.pushInfo(f"Running roofer ({lod_label}, {jobs} jobs) on "
@@ -2466,7 +2519,8 @@ class Buildings3DAlgorithm(QgsProcessingAlgorithm):
                 "crs_wkt": wkt, "epsg": None,
                 "source": source_path.name, "lods": " + ".join(lods), "roofer": version,
                 "seconds": seconds,
-                "parameters": {key: value for key, value in options.items() if key != "srs"}},
+                "parameters": {key: value for key, value in options.items()
+                               if key not in ("srs", "config", "legacy")}},
                 raw, feedback, "The writing of the result")
             feedback.setProgress(92)
             # The result, and the raw output of roofer when it is kept, replace
