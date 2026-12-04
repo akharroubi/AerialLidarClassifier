@@ -1,6 +1,6 @@
 """Processing algorithm: 3D building models (LoD2) from a point cloud.
 
-``aeriallidar:buildings3d`` reconstructs a 3D model of every building
+``aeriallidar:buildings3d`` reconstructs a 3D model of each building
 from a classified airborne LAS / LAZ file and a layer of building
 footprints, and writes one CityJSON file and one GeoPackage.
 
@@ -1793,7 +1793,7 @@ class Buildings3DAlgorithm(QgsProcessingAlgorithm):
         return icon_path("buildings3d")
 
     def shortDescription(self) -> str:  # noqa: N802
-        return ("Reconstructs a 3D model of every building (LoD 1.2, 1.3 or 2.2) from a "
+        return ("Reconstructs a 3D model of each building (LoD 1.2, 1.3 or 2.2) from a "
                 "classified airborne point cloud and building footprints, with roofer.")
 
     def shortHelpString(self) -> str:  # noqa: N802

@@ -74,11 +74,13 @@ def horizontal(crs):
 
 
 def pdal_metadata(path):
-    """(has a CRS, warnings) from the pdal program of the QGIS install, or
-    None where the install has none."""
+    """(has a CRS, warnings) from the pdal program of the QGIS install. An
+    install without it fails the check: a CRS that only laspy reads is the
+    fault this suite guards against, so PDAL's answer is required."""
     program = Path(QgsApplication.prefixPath()).parents[1] / 'bin' / 'pdal.exe'
     if not program.is_file():
-        return None
+        raise AssertionError(f'pdal program not found at {program}: the PDAL check '
+                             'of the CRS cannot run')
     result = subprocess.run([str(program), 'info', '--metadata', str(path)],  # nosec B603
                             capture_output=True, encoding='utf-8', errors='replace', timeout=120)
     if result.returncode:

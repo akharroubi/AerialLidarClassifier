@@ -26,8 +26,8 @@ SHA-256: starts with `d2fd555c9147` (full value in `core/registry.py`).
 
 The LitePT-L Railway weights are © 2026 Abderrazzaq Kharroubi. Since plugin version 1.4.0 they are
 delivered to the holders of a licence key under the licence of the members'
-models (MEMBERS_MODELS_LICENCE.md): any use, commercial work included, no
-redistribution. The file once published with plugin version 1.3 was released
+models (MEMBERS_MODELS_LICENCE.md): use through the plugin, for any purpose,
+commercial work included, no redistribution. The file once published with plugin version 1.3 was released
 under CC BY-NC-SA 4.0, and that grant stays valid for that file.
 
 SHA-256: starts with `bd3356898bcf` (full value in `core/registry.py`).
@@ -36,8 +36,8 @@ SHA-256: starts with `bd3356898bcf` (full value in `core/registry.py`).
 
 The LitePT-L Power lines weights are © 2026 Abderrazzaq Kharroubi. They are
 delivered to the holders of a licence key under the licence of the members'
-models (MEMBERS_MODELS_LICENCE.md): any use, commercial work included, no
-redistribution.
+models (MEMBERS_MODELS_LICENCE.md): use through the plugin, for any purpose,
+commercial work included, no redistribution.
 
 SHA-256: starts with `e63bf9c8af8e` (full value in `core/registry.py`).
 

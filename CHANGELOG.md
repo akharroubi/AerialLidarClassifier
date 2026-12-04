@@ -8,7 +8,7 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ### Added
 - **3D buildings (LoD2)** tool (`aeriallidar:buildings3d`, toolbar button and
-  Processing): a 3D model of every building (LoD 1.2, 1.3 or 2.2) from a
+  Processing): a 3D model of each building (LoD 1.2, 1.3 or 2.2) from a
   classified airborne point cloud and a layer of building footprints, written
   as CityJSON 2.0 and as a GeoPackage (buildings with heights, roof type,
   volume and a review flag; 3D roof, wall and ground surfaces with slope and
@@ -38,12 +38,14 @@ and the project follows [Semantic Versioning](https://semver.org/).
   (one file or several), with the advice to remove its layers.
 - **Licence key for the members' models.** The Railway and Power lines
   classifiers are each unlocked by a licence key (one payment for one year,
-  two installations, one installation being one user account on one
-  computer): "I have a licence key" on the lock screen, "Licence of the
+  two installations, one installation being one licence folder of the
+  plugin: normally one user account on one computer, and a sandboxed QGIS
+  such as the Flathub package counts as its own): "I have a licence key" on the lock screen, "Licence of the
   members' models" in the plugin menu, and the automatic, checksum-verified
   download of the model at its first run. The weights come with the key
-  under the licence of the members' models (MEMBERS_MODELS_LICENCE.md): any
-  use, commercial work included, on the key's computers for its year; the
+  under the licence of the members' models (MEMBERS_MODELS_LICENCE.md): use
+  through the plugin, for any purpose, commercial work included, on the
+  key's installations for its period (a year and 14 days of grace); the
   weights file may not be passed on. The key is checked by a licence
   service of the plugin author; the plugin sends it the key (with the proof
   of its activation), a random label for the installation, and the name and
