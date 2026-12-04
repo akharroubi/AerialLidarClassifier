@@ -356,6 +356,82 @@ class LicenceChecks(unittest.TestCase):
         self.assertEqual(licence.pending_removals(), 0)
         self.assertFalse(licence.state_path().exists())
 
+    def test_07b_a_download_refused_as_refunded_locks_at_once(self):
+        """The order of a key is refunded at the store; the computer has not
+        checked the key since. Its next model download is refused by the
+        licence service with "the key has ended": the key ends here at once
+        (as after "Check now"), the classifiers lock, the panel shows the lock
+        screen and tells the toolbar, and the message says why, with no advice
+        about the network or about importing the model."""
+        power = registry.LITEPT_L_POWER
+        content = b'power lines weights for the test ' * 4096
+        self.relay.add_model(power.id, content, entitlement='power_lines')
+        spec = replace(power, weights_sha256=hashlib.sha256(content).hexdigest(), weights_urls=(),
+                       weights_size_mb=len(content) / 1e6)
+        models = self.folder / 'models'
+        panel_module = module('gui.main_panel')
+        prefix = config.SETTINGS_PREFIX
+        settings = {f'{prefix}/settings_version': 3, f'{prefix}/classifier_id': 'power_lines'}
+
+        class Settings:
+            def value(self, key, default=None, **kwargs):
+                return settings.get(key, default)
+
+            def setValue(self, key, value):
+                settings[key] = value
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(manager_module.ModelManager, 'models_root',
+                                             staticmethod(lambda: models)))
+            stack.enter_context(patch.object(manager_module.QgsSettings, 'value',
+                                             lambda self, key, default=None, **kw: default))
+            manager = manager_module.ModelManager(spec)
+            # A refusal that does not end a key (this key does not cover the
+            # model) leaves it as it is.
+            licence.activate('RAIL-ONLY')
+            ok, message = manager.ensure_available()
+            self.assertFalse(ok)
+            self.assertEqual(licence.licences()[0]['status'], 'active')
+            self.assertFalse(registry.RAILWAY.locked)
+            licence.deactivate()
+            # The key of the order that is refunded.
+            licence.activate('GOOD-KEY')
+            self.assertFalse(registry.POWER_LINES.locked)
+            stack.enter_context(patch.object(panel_module, 'QgsSettings', Settings))
+            stack.enter_context(patch.object(panel_module, 'get_gpu_info', return_value={'available': False}))
+            panel = panel_module.ClassifierDockWidget(None)
+            told = []
+            panel.lock_changed.connect(lambda: told.append(1))
+            try:
+                self.assertTrue(panel.lock_overlay.isHidden())
+                self.relay.keys['GOOD-KEY'].update(status='disabled', reason='refund')
+                checks = len(self.relay.checks)
+                ok, message = manager.ensure_available()
+                self.assertFalse(ok)
+                self.assertTrue(message.startswith('This licence key has ended'), message)
+                self.assertTrue(message.endswith(
+                    'The Power lines classifier is locked again on this computer.'), message)
+                for word in ('internet', 'proxy', 'import', 'folder icon', 'LitePT', power.id):
+                    self.assertNotIn(word, message)
+                self.assertFalse(manager.get_model_path().exists())
+                # Ended on this computer, without waiting for a check.
+                entry = licence.licences()[0]
+                self.assertEqual((entry['status'], entry.get('why')), ('disabled', 'refund'))
+                self.assertEqual(licence.describe_entry(entry)[0], 'ended')
+                self.assertTrue(registry.POWER_LINES.locked)
+                self.assertTrue(registry.RAILWAY.locked)
+                self.assertEqual(len(self.relay.checks), checks)
+                # The panel, after the failed run, shows the lock screen and tells
+                # the plugin once (toolbar and menu follow).
+                panel._check_model()
+                self.assertFalse(panel.lock_overlay.isHidden())
+                self.assertTrue(panel.licence_btn.isHidden())
+                self.assertEqual(told, [1])
+                panel._check_model()
+                self.assertEqual(told, [1])
+            finally:
+                panel.close()
+
     def test_07_a_members_model_downloads_by_itself_and_is_verified(self):
         content = b'railway weights for the test ' * 4096
         self.relay.add_model(RAIL.id, content, entitlement='railway')

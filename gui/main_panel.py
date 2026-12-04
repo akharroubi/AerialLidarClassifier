@@ -153,6 +153,10 @@ class ClassifierDockWidget(QDockWidget):
     # "2. Enter your key" on the lock screen, or the "Licence key" button of an
     # unlocked members' panel: the plugin opens the licence window.
     licence_requested = pyqtSignal()
+    # The classifier on screen locked or unlocked while it stayed on screen
+    # (a key that ended during a model download, for instance): the plugin
+    # brings its toolbar buttons and menu in line.
+    lock_changed = pyqtSignal()
 
     def __init__(self, iface, parent=None):
         super().__init__(PLUGIN_NAME, parent)
@@ -177,6 +181,9 @@ class ClassifierDockWidget(QDockWidget):
         # The lock of the running classifier waits for the end of the run;
         # this warning says so while the run lasts (_show_lock).
         self._lock_notice = None
+        # (classifier id, locked) as last shown: a change of lock on the same
+        # classifier emits lock_changed (_show_lock).
+        self._shown_lock = None
         # The selected engine writes its own class codes (Output > Class codes).
         self._codes_editable = False
         # Text -> copies waiting for their twin (see _on_log_message).
@@ -1341,6 +1348,12 @@ class ClassifierDockWidget(QDockWidget):
         for widget in self._lockable:
             widget.setEnabled(not locked)
         self.lock_overlay.set_classifier(classifier if locked else None)
+        # Set before the signal: the plugin answers it with refresh_lock,
+        # which comes back here and must find nothing changed.
+        shown, before = (classifier.id, classifier.locked), self._shown_lock
+        self._shown_lock = shown
+        if before is not None and before[0] == shown[0] and before[1] != shown[1]:
+            self.lock_changed.emit()
 
     def _drop_lock_notice(self):
         """Take away the warning of _show_lock (the run ended, or the key is back)."""

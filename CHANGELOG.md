@@ -72,7 +72,8 @@ and the project follows [Semantic Versioning](https://semver.org/).
   taken by computers that no longer have it, "Free the places of my other
   computers" frees them (twice a year per key; beyond that, the window gives
   the author's address). A full refund, or the withdrawal of the licence by
-  the store, ends the key at the plugin's next check.
+  the store, ends the key at the plugin's next check, or at once when the
+  plugin asks for the model; the classifier then locks again.
 - The licence file is kept in the per-user configuration folder
   (`%LOCALAPPDATA%\LiDAR AI Classifier` on Windows,
   `~/Library/Application Support/LiDAR AI Classifier` on macOS,

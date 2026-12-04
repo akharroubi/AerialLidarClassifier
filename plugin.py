@@ -1179,6 +1179,7 @@ class AerialLidarClassifierPlugin:
         self.dock.classifier_changed.connect(self._sync_actions)
         self.dock.licence_requested.connect(
             lambda: self.open_licence_dialog(self.dock.classifier_id))
+        self.dock.lock_changed.connect(self.refresh_locks)
         self.iface.addDockWidget(
             Qt.DockWidgetArea.RightDockWidgetArea, self.dock)
         self._tabify(self.dock)
