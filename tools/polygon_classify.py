@@ -754,9 +754,12 @@ def classify(job, report=None, cancelled=None):
             if cancelled():
                 raise RuntimeError("Cancelled")
             if read != declared:
-                raise RuntimeError(
-                    f"The file declares {declared:,} points but {read:,} were read: it is "
-                    "truncated or damaged. No output is written; repair or export the file again.")
+                # A refusal of the input (exit code 2): the message alone,
+                # without an exception name.
+                raise Refused(
+                    f"{source.name}: its header declares {declared:,} points but {read:,} were "
+                    "read: the file is truncated or damaged. No output is written; repair or "
+                    "export the file again.")
             safety.require_unchanged(source, signature)
             # The finished file must carry the metadata of the input (the
             # coordinate reference system among it) before it replaces

@@ -43,7 +43,10 @@ class Vertical:
     CRS in metres, feet in a CRS in feet). to_metre: the length of one unit of Z in metres.
     crs: the vertical CRS (pyproj) when the header names one. datum, datum_code: the vertical
     datum the heights refer to (its name, and its EPSG code when it has one); None when the
-    header names none (no vertical CRS, or a unit alone)."""
+    header names none (no vertical CRS, or a unit alone).
+    down: the vertical axis of the CRS points down (a depth, as EPSG:5715 "MSL depth"): a
+    larger Z is lower. The heights are then -Z; `factor` is the signed factor that turns the Z
+    of the file into a height in metres pointing up."""
     declared: bool = False
     unit: str | None = None
     to_metre: float = 1.0
@@ -53,6 +56,16 @@ class Vertical:
     crs: object = None
     datum: str | None = None
     datum_code: int | None = None
+    down: bool = False
+
+    @property
+    def factor(self) -> float:
+        """Z of the file times this is the height in metres, pointing up."""
+        return -self.to_metre if self.down else self.to_metre
+
+    @property
+    def axis(self) -> str:
+        return "down" if self.down else "up"
 
     def same_datum(self, other: "Vertical") -> bool:
         """The heights of the two can be put together: the same vertical datum, whatever the
@@ -82,6 +95,8 @@ class Vertical:
             return True
         if abs(self.to_metre - other.to_metre) > 1e-12 * max(self.to_metre, other.to_metre):
             return False
+        if self.down != other.down:
+            return False
         if (self.crs is None) != (other.crs is None):
             return False
         if self.crs is None:
@@ -98,12 +113,12 @@ class Vertical:
             return "no vertical CRS"
         what = self.name or "unit of Z only"
         code = f"EPSG:{self.epsg}, " if self.epsg else ""
-        return f"{what} ({code}{self.unit})"
+        return f"{what} ({code}{self.unit}{', axis pointing down' if self.down else ''})"
 
     def record(self) -> dict:
-        return dict(declared=self.declared, unit=self.unit, to_metre=self.to_metre, vertical_crs=self.name,
-                    vertical_epsg=self.epsg, vertical_datum=self.datum, vertical_datum_epsg=self.datum_code,
-                    source=self.source)
+        return dict(declared=self.declared, unit=self.unit, to_metre=self.to_metre, axis=self.axis,
+                    vertical_crs=self.name, vertical_epsg=self.epsg, vertical_datum=self.datum,
+                    vertical_datum_epsg=self.datum_code, source=self.source)
 
 
 def horizontal_unit(crs) -> tuple[str, float | None]:
@@ -143,7 +158,9 @@ def _axis_vertical(axis, name, epsg, source, crs, file_name: str) -> Vertical:
     if not math.isfinite(factor) or factor <= 0:
         raise LasFileError(f"{file_name}: the CRS in its header declares heights ({name}) in a unit that "
                            f"cannot be determined (unit: {unit}). {Z_ADVICE}")
-    return Vertical(True, unit, factor, name, epsg, source, crs)
+    # the direction of the axis, as pyproj reads it: "up" for a height, "down" for a depth
+    down = str(getattr(axis, "direction", "") or "").strip().lower() == "down"
+    return Vertical(True, unit, factor, name, epsg, source, crs, down=down)
 
 
 def _geo_keys(hdr) -> dict:
@@ -419,9 +436,11 @@ def read_las(path: str | Path, bbox: tuple[float, float, float, float] | None = 
 
     The points are returned in metres, whatever the unit of the file: X and Y are multiplied
     by `xy_to_metre`, by default the length of the unit of the CRS in the header (1 without a
-    CRS), and Z by `z_to_metre`, by default the length of the unit of Z the header declares
-    (see header_vertical; the unit of X and Y when it declares none). `bbox` is in metres too:
-    it is applied to the converted coordinates.
+    CRS), and Z by `z_to_metre`, by default the signed factor of the vertical CRS the header
+    declares (Vertical.factor, see header_vertical; the unit of X and Y when it declares none).
+    The factor is negative for a vertical axis that points down (a depth): Z is then turned
+    into a height, so that the heights read always point up. `bbox` is in metres too: it is
+    applied to the converted coordinates.
 
     A file read from its first record to its last must give the number of records its header
     declares (counted before the box and the classes are applied): LasFileError otherwise, with
@@ -442,7 +461,7 @@ def read_las(path: str | Path, bbox: tuple[float, float, float, float] | None = 
         xf = float((horizontal_unit(c)[1] or 1.0) if xy_to_metre is None else xy_to_metre)
         if z_to_metre is None:
             v = header_vertical(hdr, path.name)
-            zf = float(v.to_metre if v.declared else xf)
+            zf = float(v.factor if v.declared else xf)
         else:
             zf = float(z_to_metre)
         has_gps = "gps_time" in hdr.point_format.dimension_names

@@ -56,7 +56,9 @@ _OVERRIDE_FACTORS = {
 
 
 def unit_label(factor: float) -> str:
-    """Human-readable name of a unit given its length in metres."""
+    """Human-readable name of a unit given its length in metres (the sign of
+    a factor for a downward axis is not part of the unit)."""
+    factor = abs(factor)
     if abs(factor - METRE) < 1e-9:
         return "metre"
     if abs(factor - US_SURVEY_FOOT) < 1e-9:
@@ -66,6 +68,13 @@ def unit_label(factor: float) -> str:
     if abs(factor - 1000.0) < 1e-9:
         return "kilometre"
     return f"{factor:g} m unit"
+
+
+def depth_axis_notice(name: str) -> str:
+    """What is said when the vertical axis of a file's CRS points down."""
+    return (f"{name}: the vertical axis of its CRS points down (Z is a depth). The model is "
+            "given heights pointing up (-Z); the Z values of the output file are those of the "
+            "input, only the classes change.")
 
 
 def unit_plural(factor: float) -> str:
@@ -78,7 +87,14 @@ def unit_plural(factor: float) -> str:
 
 @dataclass
 class LinearUnits:
-    """Factors that turn the file's XY and Z into metres, and where they came from."""
+    """Factors that turn the file's XY and Z into metres, and where they came from.
+
+    ``z_to_m`` turns the file's Z into a height in metres pointing up: the
+    length of the unit of Z, negative when the vertical axis of the file's
+    CRS points down (a depth, such as EPSG:5715 "MSL depth"). The model then
+    sees heights pointing up (-Z); the output keeps the file's Z values.
+    ``z_unit_m`` is the length of the unit alone and ``z_down`` the direction.
+    """
 
     xy_to_m: float
     z_to_m: float
@@ -88,6 +104,14 @@ class LinearUnits:
     # With a units override: why it contradicts the unit the file's CRS
     # states ("" when it does not, or when the CRS states none).
     conflict: str = ""
+
+    @property
+    def z_down(self) -> bool:
+        return self.z_to_m < 0
+
+    @property
+    def z_unit_m(self) -> float:
+        return abs(self.z_to_m)
 
     @property
     def is_metric(self) -> bool:
@@ -102,6 +126,12 @@ class LinearUnits:
             return f"geographic coordinates in degrees ({self.source})"
         if self.is_metric:
             return f"metres ({self.source})"
+        if self.z_down:
+            return (
+                f"XY in {unit_label(self.xy_to_m)}, Z in {unit_label(self.z_unit_m)}"
+                f" on a vertical axis pointing down ({self.source}); the model is given "
+                "heights in metres (-Z), the output keeps the file's Z values"
+            )
         return (
             f"XY in {unit_label(self.xy_to_m)}, Z in {unit_label(self.z_to_m)}"
             f" ({self.source}); converting to metres for the model"
@@ -196,11 +226,26 @@ def _parse_wkt(text: str) -> Optional[_Node]:
         except ValueError:
             return token
 
+    nodes = []
     try:
         node = parse_value()
+        if not isinstance(node, _Node):
+            return None
+        nodes.append(node)
+        # The Esri spelling writes a compound CRS as two definitions in a
+        # row (PROJCS[...],VERTCS[...]): they are kept under one node. A
+        # malformed tail leaves the first definition as it was read.
+        skip_ws()
+        while pos < n and text[pos] == ",":
+            pos += 1
+            following = parse_value()
+            if isinstance(following, _Node):
+                nodes.append(following)
+            skip_ws()
     except (ValueError, IndexError, RecursionError):
-        return None
-    return node if isinstance(node, _Node) else None
+        if not nodes:
+            return None
+    return nodes[0] if len(nodes) == 1 else _Node("", nodes)
 
 
 _LINEAR_UNIT_KEYWORDS = {"UNIT", "LENGTHUNIT"}
@@ -216,7 +261,7 @@ _SKIP_SUBTREES = {
 }
 _PROJECTED = {"PROJCS", "PROJCRS", "PROJECTEDCRS"}
 _LOCAL = {"LOCAL_CS", "ENGCRS", "ENGINEERINGCRS"}
-_VERTICAL = {"VERT_CS", "VERTCRS", "VERTICALCRS"}
+_VERTICAL = {"VERT_CS", "VERTCS", "VERTCRS", "VERTICALCRS"}     # VERTCS: Esri spelling
 _GEOGRAPHIC = {"GEOGCS", "GEOGCRS", "GEODCRS", "GEODETICCRS"}
 
 
@@ -308,25 +353,43 @@ def _axis_units(node: _Node) -> list:
     return axes
 
 
+def _vertical_points_down(vertical: _Node) -> bool:
+    """True when the vertical CRS ``vertical`` measures depth: its axis
+    points down (WKT 1 and 2: ``AXIS["Depth",DOWN]``; the Esri spelling:
+    ``PARAMETER["Direction",-1]``). Without either, heights point up."""
+    for direction, _unit in _axis_units(vertical):
+        if direction in _VERTICAL_DIRECTIONS:
+            return direction == "down"
+    for arg in vertical.args:
+        if (isinstance(arg, _Node) and arg.keyword == "PARAMETER" and arg.args
+                and isinstance(arg.args[0], str) and arg.args[0].strip().lower() == "direction"):
+            value = next((item for item in arg.args[1:] if isinstance(item, float)), None)
+            return value is not None and value < 0
+    return False
+
+
 def _three_axis_units(horizontal: _Node) -> Optional[tuple]:
-    """``(xy, z)`` units of a projected or engineering CRS that has its own
-    vertical axis (a 3D CRS such as EPSG:2263 promoted to 3D: easting and
-    northing in US survey feet, ellipsoidal height in metres); None when the
-    CRS has no vertical axis or its unit cannot be read."""
+    """``(xy, z, down)`` units of a projected or engineering CRS that has its
+    own vertical axis (a 3D CRS such as EPSG:2263 promoted to 3D: easting
+    and northing in US survey feet, ellipsoidal height in metres), with True
+    when that axis points down; None when the CRS has no vertical axis or
+    its unit cannot be read."""
     axes = _axis_units(horizontal)
     if not any(direction in _VERTICAL_DIRECTIONS for direction, _unit in axes):
         return None
     shared = _direct_unit_factor(horizontal)
     xy = z = None
+    down = False
     for direction, own in axes:
         unit = own if own is not None else shared
         if direction in _VERTICAL_DIRECTIONS:
-            z = unit if z is None else z
+            if z is None:
+                z, down = unit, direction == "down"
         else:
             xy = unit if xy is None else xy
     if xy is None or z is None:
         return None
-    return xy, z
+    return xy, z, down
 
 
 def units_from_wkt(wkt: str) -> Optional[LinearUnits]:
@@ -354,20 +417,22 @@ def units_from_wkt(wkt: str) -> Optional[LinearUnits]:
     if z is None:
         three_axis = _three_axis_units(horizontal)
         if three_axis is not None:
-            xy, z = three_axis
+            xy, z, down = three_axis
             return LinearUnits(
-                xy, z,
+                xy, -z if down else z,
                 f"WKT CRS: {unit_label(xy)} horizontal, {unit_label(z)} vertical "
-                "(third axis of the CRS)",
+                "(third axis of the CRS" + (", pointing down" if down else "") + ")",
             )
         return LinearUnits(
             xy, xy,
             f"WKT CRS: {unit_label(xy)}; no vertical CRS, Z assumed in the "
             "same unit",
         )
+    down = _vertical_points_down(vertical)
     return LinearUnits(
-        xy, z,
-        f"WKT CRS: {unit_label(xy)} horizontal, {unit_label(z)} vertical",
+        xy, -z if down else z,
+        f"WKT CRS: {unit_label(xy)} horizontal, {unit_label(z)} vertical"
+        + (" on an axis pointing down (depth)" if down else ""),
     )
 
 
@@ -391,6 +456,42 @@ def _epsg_crs_unit_factor(code: int) -> Optional[float]:
         return factor if factor > 0 else None
     except Exception:
         return None
+
+
+def _epsg_vertical_down(code: int) -> bool:
+    """True when the axis of the EPSG vertical CRS ``code`` points down (a
+    depth CRS such as EPSG:5715 "MSL depth"). Inside QGIS, as its unit is
+    read (_epsg_crs_unit_factor): from the definition QGIS (PROJ) gives for
+    the code, read with the WKT reader of this module; outside QGIS (the
+    unit tests, the tools), as pyproj reads it (axis_info direction). False
+    when the code is not known."""
+    try:
+        from qgis.core import QgsCoordinateReferenceSystem
+    except Exception:
+        QgsCoordinateReferenceSystem = None
+    if QgsCoordinateReferenceSystem is not None:
+        try:
+            crs = QgsCoordinateReferenceSystem(f"EPSG:{int(code)}")
+            if not crs.isValid():
+                return False
+            try:
+                from qgis.core import Qgis
+                variant = Qgis.CrsWktVariant.Wkt2_2019
+            except AttributeError:           # QGIS before 3.36
+                variant = QgsCoordinateReferenceSystem.WKT2_2019
+            root = _parse_wkt(crs.toWkt(variant))
+            vertical = _find_node(root, _VERTICAL) if root is not None else None
+            return bool(vertical is not None and _vertical_points_down(vertical))
+        except Exception:
+            _LOG.debug("QGIS could not read EPSG:%s", code, exc_info=True)
+            return False
+    try:
+        from pyproj import CRS
+        axes = CRS.from_epsg(int(code)).axis_info
+        return bool(axes) and str(axes[-1].direction).strip().lower() == "down"
+    except Exception:
+        _LOG.debug("pyproj could not read EPSG:%s", code, exc_info=True)
+        return False
 
 
 def units_from_geokeys(keys: dict) -> Optional[LinearUnits]:
@@ -431,6 +532,10 @@ def units_from_geokeys(keys: dict) -> Optional[LinearUnits]:
     if z is None:
         z = xy
         parts.append("no vertical CRS/unit key, Z assumed in the same unit")
+    elif vertical_code not in (None, 0, 32767) and _epsg_vertical_down(vertical_code):
+        # The vertical CRS measures depth (its axis points down): heights are -Z.
+        z = -z
+        parts.append(f"the axis of vertical EPSG:{vertical_code} points down (depth)")
     return LinearUnits(xy, z, "GeoTIFF keys: " + ", ".join(parts))
 
 
@@ -525,16 +630,22 @@ def resolve_units(header, override: Optional[str] = None) -> LinearUnits:
         factor = _OVERRIDE_FACTORS[key]
         conflict = ""
         if detected is not None and detected.detected and (
-                abs(detected.xy_to_m - factor) > 1e-9 or abs(detected.z_to_m - factor) > 1e-9):
-            same = abs(detected.xy_to_m - detected.z_to_m) < 1e-9
+                abs(detected.xy_to_m - factor) > 1e-9 or abs(detected.z_unit_m - factor) > 1e-9):
+            same = abs(detected.xy_to_m - detected.z_unit_m) < 1e-9
             stated = (unit_plural(detected.xy_to_m) if same
                       else f"{unit_plural(detected.xy_to_m)} (XY) and "
-                           f"{unit_plural(detected.z_to_m)} (Z)")
+                           f"{unit_plural(detected.z_unit_m)} (Z)")
             forced = unit_plural(factor)
             conflict = (f"its CRS is in {stated}, but the input units are forced to "
                         f"{forced}: {forced} are used. If the CRS is right, set Input "
                         "units back to auto-detect and run again.")
+        # The override names a unit, not a direction: a CRS whose vertical
+        # axis points down (a depth) keeps it, and the model still gets -Z.
+        down = detected is not None and detected.detected and detected.z_down
         return LinearUnits(
-            factor, factor, f"user override: {unit_label(factor)}", conflict=conflict,
+            factor, -factor if down else factor,
+            f"user override: {unit_label(factor)}"
+            + ("; the vertical axis of the CRS points down (depth)" if down else ""),
+            conflict=conflict,
         )
     return detected

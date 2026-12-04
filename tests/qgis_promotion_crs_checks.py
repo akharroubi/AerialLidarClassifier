@@ -428,6 +428,180 @@ class PromotionCrsChecks(unittest.TestCase):
                     self.assertIn('US survey feet (XY) and metres (Z)', task.unit_warnings[0])
             self.assertEqual(run_task(source, folder / 'auto.las', 'memory', all_to(5)).unit_warnings, [])
 
+    # ---- GEO-10: a vertical axis pointing down ------------------------------
+    @staticmethod
+    def depth_twins(folder):
+        """The same small cloud twice (LAS 1.4, WKT 2): heights on EPSG:5714
+        (MSL height, axis up), and depths on EPSG:5715 (MSL depth, axis down)
+        with every Z negated. Physically the same points."""
+        from qgis.core import Qgis
+        try:
+            variant = Qgis.CrsWktVariant.Wkt2_2019
+        except AttributeError:                           # QGIS before 3.36
+            variant = QgsCoordinateReferenceSystem.WKT2_2019
+
+        def compound(vertical):
+            parts = [QgsCoordinateReferenceSystem(f'EPSG:{code}').toWkt(variant)
+                     for code in (32631, vertical)]
+            return f'COMPOUNDCRS["WGS 84 / UTM zone 31N + EPSG:{vertical}",{parts[0]},{parts[1]}]'
+
+        up = fixtures.legacy_cloud(laspy, point_format=6, version='1.4', wkt_bit=True,
+                                   wkt=compound(5714), count=60)
+        down = fixtures.legacy_cloud(laspy, point_format=6, version='1.4', wkt_bit=True,
+                                     wkt=compound(5715), count=60)
+        paths = folder / 'up.las', folder / 'down.las'
+        up.write(paths[0])
+        PromotionCrsChecks.negated(down).write(paths[1])
+        return paths
+
+    @staticmethod
+    def negated(cloud):
+        """``cloud`` with every Z negated (the same integers) and the z offset
+        negated: its z values are the heights of ``cloud`` turned into depths."""
+        header = cloud.header
+        header.offsets = [header.offsets[0], header.offsets[1], -header.offsets[2]]
+        array = cloud.points.array.copy()
+        array['Z'] = -array['Z']
+        out = laspy.LasData(header)
+        out.points = laspy.ScaleAwarePointRecord(array, header.point_format, header.scales,
+                                                 header.offsets)
+        return out
+
+    class HeightBackend(base.StubBackend):
+        """A stand-in model whose classes follow the heights it is given: a
+        building (6) above 100.7 m, ground (2) below. A depth fed as it is
+        would give only ground."""
+
+        def __init__(self):
+            super().__init__()
+            self.seen = []
+
+        def predict(self, xyz, progress=None, cancel=None):
+            self.seen.append(np.array(xyz, dtype=np.float64))
+            return np.where(np.asarray(xyz)[:, 2] > 100.7, 6, 2).astype(np.int32)
+
+    def test_11_depth_axis_gives_the_model_heights_and_keeps_the_z_of_the_file(self):
+        """GEO-10 twin: the file whose heights point up and its twin holding
+        depths give the model the same heights and get the same classes, in
+        one piece, in tiles and streamed, from the panel task and from
+        Processing. The output of the twin keeps its own Z values and CRS:
+        only the classes change. A warning names the file."""
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            up, down = self.depth_twins(folder)
+            for path, factor in ((up, 1.0), (down, -1.0)):
+                units = las_units.resolve_units(laspy.read(path).header)
+                self.assertEqual((units.xy_to_m, units.z_to_m), (1.0, factor), path.name)
+            self.assertTrue(las_units.resolve_units(laspy.read(down).header).z_down)
+            np.testing.assert_allclose(-np.asarray(laspy.read(down).z), np.asarray(laspy.read(up).z), atol=1e-9, rtol=0)
+            labels = {}
+            for mode in MODES:
+                for path in (up, down):
+                    with self.subTest(path='task', mode=mode, file=path.name):
+                        backend = self.HeightBackend()
+                        output = folder / f'{path.stem}_{mode}.las'
+                        task = run_task(source=path, output=output, mode=mode,
+                                        predict=lambda xyz, progress=None, _b=backend: _b.predict(xyz))
+                        seen = np.vstack(backend.seen)
+                        self.assertGreater(float(seen[:, 2].min()), 99.9, path.name)
+                        written = laspy.read(output)
+                        original = laspy.read(path)
+                        self.assert_points_kept(original, written)
+                        self.assertEqual(fixtures.wkt_of(written.header), fixtures.wkt_of(original.header))
+                        labels[(mode, path.stem)] = np.asarray(written.classification).copy()
+                        said = [n for n in task.notices if 'points down' in n]
+                        self.assertEqual(len(said), 1 if path is down else 0, task.notices)
+                        if path is down:
+                            self.assertIn('down.las', said[0])
+                with self.subTest(compare=mode):
+                    np.testing.assert_array_equal(labels[(mode, 'up')], labels[(mode, 'down')])
+                    # both classes of the stand-in model: the heights reached it
+                    self.assertEqual(len(np.unique(labels[(mode, 'up')])), 2)
+            algorithm = processing.ClassifyLidarAlgorithm()
+            algorithm.initAlgorithm()
+            for stream in (False, True):
+                found = {}
+                for path in (up, down):
+                    with self.subTest(path='Processing', stream=stream, file=path.name), \
+                            ExitStack() as stack:
+                        backend = self.HeightBackend()
+                        base.MlsChecks.processing_patches(None, stack, backend)
+                        out = folder / f'processing_{path.stem}_{int(stream)}'
+                        out.mkdir()
+                        parameters = base.MlsChecks.processing_params(None, algorithm, path, out, stream)
+                        parameters[algorithm.UNITS] = 0             # read the CRS
+                        parameters[algorithm.OUTPUT_CODES_JSON] = ''
+                        feedback = Feedback()
+                        result = algorithm.processAlgorithm(parameters, QgsProcessingContext(), feedback)
+                        written = laspy.read(result[algorithm.OUTPUT_FILE])
+                        self.assert_points_kept(laspy.read(path), written)
+                        found[path.stem] = (np.asarray(written.classification).copy(),
+                                            np.vstack(backend.seen)[:, 2])
+                        said = [w for w in feedback.warnings if 'points down' in w]
+                        self.assertEqual(len(said), 1 if path is down else 0, feedback.warnings)
+                np.testing.assert_array_equal(found['up'][0], found['down'][0])
+                np.testing.assert_allclose(np.sort(found['up'][1]), np.sort(found['down'][1]),
+                                           atol=1e-9, rtol=0)
+            # LAS 1.2: the vertical CRS named by its GeoTIFF key alone (read through
+            # QGIS); the output is promoted to LAS 1.4 with its CRS as WKT, depth kept.
+            legacy = {}
+            for name, code, sign in (('legacy_up', 5714, 1), ('legacy_down', 5715, -1)):
+                cloud = fixtures.legacy_cloud(laspy, fixtures.UTM31N + [(4096, code), (4099, 9001)],
+                                              count=60)
+                if sign < 0:
+                    cloud = self.negated(cloud)
+                path = folder / f'{name}.las'
+                cloud.write(path)
+                units = las_units.resolve_units(laspy.read(path).header)
+                self.assertEqual(units.z_to_m, float(sign), (name, units.source))
+                backend = self.HeightBackend()
+                output = folder / f'{name}_out.las'
+                run_task(path, output, 'memory', lambda xyz, progress=None, _b=backend: _b.predict(xyz))
+                written = laspy.read(output)
+                self.assert_points_kept(laspy.read(path), written)
+                again = las_units.resolve_units(written.header)
+                self.assertEqual(again.z_to_m, float(sign), (name, fixtures.wkt_of(written.header)))
+                legacy[name] = np.asarray(written.classification).copy()
+            np.testing.assert_array_equal(legacy['legacy_up'], legacy['legacy_down'])
+            self.assertEqual(len(np.unique(legacy['legacy_up'])), 2)
+            counts = {f'{mode} {name}': dict(zip(*(part.tolist() for part in
+                                                   np.unique(value, return_counts=True))))
+                      for (mode, name), value in labels.items()}
+            print(f'    depth twin: same classes up and down in every mode; points per class {counts}')
+
+    def test_12_cut_file_is_named_and_nothing_is_written(self):
+        """GEO-02: a LAS whose last points were cut off is refused by the
+        classifier with its name and both point counts: in Processing as a
+        message, never a traceback, and by the panel task; nothing is written."""
+        with tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
+            folder = Path(folder)
+            whole = folder / 'whole.las'
+            fixtures.legacy_cloud(laspy, point_format=6, version='1.4', wkt_bit=True,
+                                  wkt=QgsCoordinateReferenceSystem('EPSG:32631').toWkt(),
+                                  count=300).write(whole)
+            data = whole.read_bytes()
+            cut = folder / 'cut_survey.las'
+            cut.write_bytes(data[: len(data) - 100 * 30])
+            out = folder / 'out'
+            out.mkdir()
+            algorithm = processing.ClassifyLidarAlgorithm()
+            algorithm.initAlgorithm()
+            base.MlsChecks.processing_patches(None, stack, base.StubBackend())
+            parameters = base.MlsChecks.processing_params(None, algorithm, cut, out, False)
+            with self.assertRaises(base.QgsProcessingException) as caught:
+                algorithm.processAlgorithm(parameters, QgsProcessingContext(), Feedback())
+            message = str(caught.exception)
+            for words in ('cut_survey.las', '300', '200', 'truncated or damaged', 'Nothing was written'):
+                self.assertIn(words, message)
+            self.assertNotIn('Traceback', message)
+            self.assertEqual(list(out.iterdir()), [])
+            with self.assertRaises(safety.TruncatedFileError) as caught:
+                run_task(cut, out / 'task.las', 'memory', all_to(5))
+            for words in ('cut_survey.las', '300', '200'):
+                self.assertIn(words, str(caught.exception))
+            self.assertEqual(list(out.iterdir()), [])
+            print(f'    cut file: {message}')
+
     # ---- a CRS that cannot be converted ------------------------------------
     def test_05_crs_that_cannot_be_rewritten_never_stops_the_run_and_is_said(self):
         """A projected CRS code no registry knows (and, below, every other

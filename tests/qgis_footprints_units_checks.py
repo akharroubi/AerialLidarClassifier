@@ -136,6 +136,36 @@ out.write(sys.argv[2])
 """
 
 
+# A twin whose vertical axis points down (a depth CRS): the same point records with Z negated,
+# the z scale and offset divided by the unit of Z, the offset negated, and a compound CRS whose
+# vertical part is `vertical`. Read back, -Z times the unit is the height of the source.
+_DEPTH_TWIN = """
+import sys
+import numpy as np
+import laspy
+from pyproj import CRS
+from pyproj.crs import CompoundCRS
+source, twin, epsg, vertical, unit = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), float(sys.argv[5])
+src = laspy.read(source)
+crs = CompoundCRS(f"{CRS.from_epsg(epsg).name} + {CRS.from_epsg(vertical).name}",
+                  [CRS.from_epsg(epsg), CRS.from_epsg(vertical)])
+hdr = laspy.LasHeader(point_format=src.header.point_format.id, version=str(src.header.version))
+hdr.scales = np.array([src.header.scales[0], src.header.scales[1], src.header.scales[2] / unit])
+hdr.offsets = np.array([src.header.offsets[0], src.header.offsets[1], -src.header.offsets[2] / unit])
+hdr.add_crs(crs)
+out = laspy.LasData(hdr)
+array = src.points.array.copy()
+array["Z"] = -array["Z"]
+out.points = laspy.ScaleAwarePointRecord(array, hdr.point_format, hdr.scales, hdr.offsets)
+out.write(twin)
+back = laspy.read(twin)
+assert np.allclose(-np.asarray(back.z) * unit, np.asarray(src.z), atol=1e-6, rtol=0)
+print(back.header.parse_crs().axis_info[-1].direction, len(back.points))
+"""
+# vertical CRSs on NAVD88 whose axis points down: depths in metres, in US survey feet
+DEPTH_METRES, DEPTH_FEET = 6357, 6358
+
+
 def compare(metres, other, factor) -> dict:
     """Layer by layer, a delivery in metres against another whose coordinates are multiplied
     by ``factor`` first (read in the tools environment, which lets go of the files)."""
@@ -181,6 +211,21 @@ class UnitsChecks(unittest.TestCase):
         if not cls.other_datum.is_file():
             q.tools_python([str(SCENE)], "--twin", cls.metres / "tile_se.las", cls.other_datum, "--epsg", METRES,
                            "--xy-unit", 1.0, "--z-unit", repr(FOOT), "--vertical", HEIGHT_OTHER_DATUM)
+        # GEO-10: depths (a vertical axis pointing down) on NAVD88. The single file in metres
+        # and in US survey feet; the four tiles, two pointing up (metres, international feet)
+        # and two pointing down (metres, US survey feet); and the single file with its Z negated
+        # but declared as heights pointing up (its buildings are then under the ground).
+        cls.depth = WORK / "scene_units_depth"
+        for name, source, vertical, unit in (
+                ("metres/full.las", cls.metres / "full.las", DEPTH_METRES, 1.0),
+                ("feet/full.las", cls.metres / "full.las", DEPTH_FEET, FOOT),
+                ("negated_up/full.las", cls.metres / "full.las", HEIGHT_METRES, 1.0),
+                ("tiles/tile_se.las", cls.metres / "tile_se.las", DEPTH_METRES, 1.0),
+                ("tiles/tile_nw.las", cls.metres / "tile_nw.las", DEPTH_FEET, FOOT)):
+            twin = cls.depth / name
+            if not twin.is_file():
+                twin.parent.mkdir(parents=True, exist_ok=True)
+                q.tools_python(["-c", _DEPTH_TWIN], source, twin, METRES, vertical, repr(unit))
         cls.out = WORK / f"units_{int(time.time())}"
         cls.out.mkdir()
         cls._set_m = None
@@ -344,6 +389,101 @@ class UnitsChecks(unittest.TestCase):
         own = json.loads((folder / "tile_sw_mosaic_tiles" / "tile_se_run.json").read_text(encoding="utf-8"))
         self.assertEqual(own["crs"]["z_unit"]["unit"], "US survey foot")
         self.assertTrue(own["crs"]["z_unit"]["converted"])
+
+    def test_15_depth_axis_gives_the_footprints_of_its_twin_with_heights_up(self):
+        """GEO-10: the scene as depths (its vertical CRS, NAVD88 depth, has its axis pointing
+        down; every Z is the height negated), in metres and in US survey feet. The tool reads
+        -Z as the height: the same twelve buildings as the file whose heights point up, same
+        geometry, same heights (relative difference under 1e-6), and a warning that says the
+        axis points down."""
+        numbers = {}
+        # the twins have the name of the file they are made from (full.las): the ids of the
+        # review tasks are made from it
+        for label, name, unit in (("metres", "metres", "metre"),
+                                  ("US survey feet", "feet", "US survey foot")):
+            folder = self.out / f"depth_{name}"
+            result, feedback = q.run({"INPUT": str(self.depth / name / "full.las"), "OUTPUT": str(folder)})
+            self.assertEqual(result["BUILDINGS"], 12, feedback.text())
+            self._same(f"one file, depths in {label}", self.one_m["GEOPACKAGE"], result["GEOPACKAGE"],
+                       1.0, METRES)
+            said = [w for w in feedback.warnings if "points down" in w]
+            self.assertEqual(len(said), 1, feedback.warnings)
+            for words in ("NAVD88 depth", "Z is a depth, so the heights were read as -Z",
+                          "pointing up"):
+                self.assertIn(words, said[0])
+            if unit != "metre":
+                self.assertIn(f"converted from {unit} to metres", said[0])
+            record = json.loads((folder / "full_run.json").read_text(encoding="utf-8"))
+            z_unit = record["crs"]["z_unit"]
+            self.assertEqual((z_unit["axis"], z_unit["down"], z_unit["unit"]), ("down", True, unit))
+            self.assertEqual(record["crs"]["units"]["z_axis"], "down")
+            wall = QgsVectorLayer(result["WALL"], "wall", "ogr")
+            heights = sorted(round(float(f["height_70p"]), 3) for f in wall.getFeatures())
+            del wall
+            numbers[label] = heights
+        reference = QgsVectorLayer(self.one_m["WALL"], "wall", "ogr")
+        heights_up = sorted(round(float(f["height_70p"]), 3) for f in reference.getFeatures())
+        del reference
+        for label, heights in numbers.items():
+            self.assertEqual(heights, heights_up, label)
+        self.assertTrue(all(5.0 < h < 14.0 for h in heights_up), heights_up)
+        print(f"TWIN depth: wall height_70p of the 12 buildings, up {heights_up}; depth in metres and in "
+              "US survey feet: the same", flush=True)
+
+    def test_16_tiles_pointing_up_and_down_on_one_datum_give_the_set_in_metres(self):
+        """GEO-10: four tiles on NAVD88, two whose vertical axis points up (metres, international
+        feet) and two that hold depths (metres, US survey feet). Each tile is read with its own
+        unit and direction: the result is that of the four tiles in metres."""
+        metres, _feedback = self.set_in_metres()
+        folder = self.out / "set_up_down"
+        tiles = [str(self.mixed / "tile_sw.las"), str(self.depth / "tiles" / "tile_se.las"),
+                 str(self.depth / "tiles" / "tile_nw.las"), str(self.mixed / "tile_ne.las")]
+        result, feedback = q.run({"INPUT": None, "OUTPUT": str(folder), "TILES": tiles})
+        self.assertEqual(result["BUILDINGS"], 12, feedback.text())
+        self._same("2 x 2 tiles on NAVD88, two pointing up and two pointing down", metres["GEOPACKAGE"],
+                   result["GEOPACKAGE"], 1.0, METRES)
+        several = [w for w in feedback.warnings if "do not point the same way" in w]
+        self.assertEqual(len(several), 1, feedback.warnings)
+        for words in ("tile_se.las: metre, NAVD88 depth, vertical axis pointing down (depth): heights are -Z",
+                      "tile_nw.las: US survey foot", "tile_sw.las: metre, NAVD88 height",
+                      "and the direction of its vertical axis", "pointing up"):
+            self.assertIn(words, several[0])
+        record = json.loads((folder / "tile_sw_mosaic_run.json").read_text(encoding="utf-8"))
+        heights = record["heights_of_the_tiles"]
+        self.assertTrue(heights["mixed_units"] and heights["down"])
+        self.assertEqual(sorted(heights["files_pointing_down"]), ["tile_nw.las", "tile_se.las"])
+        self.assertEqual({f["file"]: f["axis"] for f in heights["files"]},
+                         {"tile_sw.las": "up", "tile_se.las": "down", "tile_nw.las": "down",
+                          "tile_ne.las": "up"})
+
+    def test_17_no_building_message_says_what_the_file_has(self):
+        """GEO-10 diagnostic: a file whose Z holds depths but whose CRS says heights pointing up
+        has its building points under the ground, and gives no building. The warning
+        gives the number of building points it read and never says there are none; a file
+        without any building point says that it has none."""
+        folder = self.out / "negated_up"
+        result, feedback = q.run({"INPUT": str(self.depth / "negated_up" / "full.las"), "OUTPUT": str(folder)})
+        self.assertEqual(result["BUILDINGS"], 0)
+        said = [w for w in feedback.warnings if w.startswith("No building was extracted")]
+        self.assertEqual(len(said), 1, feedback.warnings)
+        record = json.loads((folder / "full_run.json").read_text(encoding="utf-8"))
+        count = int(record["n_building_points"])
+        self.assertGreater(count, 1000)
+        for words in (f"the file has {count:,} points in class 6", "none of them formed a building",
+                      "a wrong vertical CRS puts the roofs under the ground"):
+            self.assertIn(words, said[0])
+        self.assertNotIn("no building points", said[0])
+        self.assertNotIn("has no point", said[0])
+        algorithm = q.module("processing.footprints_algorithm").BuildingFootprintsAlgorithm
+        text = algorithm.no_building_text({"n_building_points": 0})
+        self.assertIn("the file has no point in class 6", text)
+        text = algorithm.no_building_text({"tiles": [{"n_building_points_read": 0},
+                                                     {"n_building_points_read": 12}]}, 2)
+        self.assertIn("the tiles have points in class 6", text)
+        self.assertIn("The 2 group(s) of building points", text)
+        text = algorithm.no_building_text({"note": "no points: x"})
+        self.assertNotIn("no point in class", text)
+        print(f"NO BUILDING: {said[0]}", flush=True)
 
     def test_13_what_cannot_be_converted_is_refused_with_the_reason(self):
         # tiles on two vertical datums

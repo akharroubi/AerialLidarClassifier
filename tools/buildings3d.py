@@ -621,26 +621,96 @@ def review_of(modelled, mode, rmse, nodata, attributes, incomplete=False, no_out
     return (1 if codes else 0), ";".join(codes), " ".join(REASONS[code] for code in codes)
 
 
+FALLBACK_MODE = "lod11_fallback"    # rf_extrusion_mode of a building delivered as a block
+FALLBACK_LOD = "1.1"                # its level of detail, whatever level was asked for
+
+
+def label_effective_lod(city):
+    """Give the model of every building that roofer delivered as a simple
+    block (rf_extrusion_mode lod11_fallback, flagged SIMPLE_EXTRUSION) the
+    level of detail it has, LoD 1.1, in place: roofer labels that block with
+    the level asked for (2.2...), so a user who selects the LoD 2.2 models
+    would take simple blocks for detailed roofs. Every geometry of the parts
+    of such a building is labelled 1.1; when several levels were asked for,
+    roofer writes the same block for each, and one copy is kept. The level
+    asked for stays in the field ``lod_requested`` of the GeoPackage.
+    Returns the identifiers of the buildings relabelled."""
+    objects = city["CityObjects"]
+    changed = []
+    for identifier, city_object in objects.items():
+        if city_object.get("type") != "Building":
+            continue
+        if (city_object.get("attributes") or {}).get("rf_extrusion_mode") != FALLBACK_MODE:
+            continue
+        touched = False
+        for part_id in city_object.get("children") or []:
+            part = objects.get(part_id)
+            if not part or part.get("type") != "BuildingPart":
+                continue
+            kept, seen = [], set()
+            for geometry in part.get("geometry") or []:
+                if geometry.get("type") in ("Solid", "MultiSurface", "CompositeSurface"):
+                    if geometry.get("lod") != FALLBACK_LOD:
+                        geometry = dict(geometry, lod=FALLBACK_LOD)
+                        touched = True
+                    key = json.dumps(geometry, sort_keys=True)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                kept.append(geometry)
+            part["geometry"] = kept
+        if touched:
+            changed.append(identifier)
+    return changed
+
+
 def unit_lengths(units):
-    """(fx, fx, fz): the lengths in metres of the units of x, y and z."""
+    """(fx, fx, sz): the factors that turn x, y and z of the point cloud
+    into metres (heights pointing up): the lengths of their units, the one
+    of z negative when the vertical axis of the point cloud points down
+    (``units["down"]``: a depth, whose heights are -Z)."""
     units = units or {}
     fx, fz = float(units.get("fx") or 1.0), float(units.get("fz") or 1.0)
-    return np.array([fx, fx, fz], dtype=np.float64)
+    return np.array([fx, fx, -fz if units.get("down") else fz], dtype=np.float64)
 
 
 def file_transform(transform, units):
     """(scale, translate) of the CityJSON transform that gives the vertices
     in the units of the point cloud, from the metric one roofer wrote: both
     divided by the length of the unit of each axis. The integer vertices are
-    the same, so nothing is rounded."""
+    the same, so nothing is rounded. For a vertical axis pointing down the z
+    scale is negative here; to_file_units writes it positive with the
+    integer z of every vertex negated, which gives the same values."""
     lengths = unit_lengths(units)
     return (np.asarray(transform["scale"], dtype=np.float64) / lengths,
             np.asarray(transform["translate"], dtype=np.float64) / lengths)
 
 
 def _elevation(value, fz):
-    """A metric elevation in the unit of the heights of the point cloud."""
+    """A metric elevation in the unit (and the vertical direction) of the
+    heights of the point cloud."""
     return None if value is None else value / fz
+
+
+SURFACE_GEOMETRIES = ("MultiSurface", "CompositeSurface", "Solid", "MultiSolid", "CompositeSolid")
+
+
+def reversed_ring(ring):
+    """The ring ``ring`` (a sequence of vertices or vertex indices, not
+    closed) walked the other way from the same first vertex: [a, b, c, d]
+    gives [a, d, c, b]. Negating z mirrors a surface; walking its rings the
+    other way keeps its normal, computed in the coordinates of the file,
+    pointing out of the solid."""
+    return ring[:1] + ring[:0:-1] if isinstance(ring, list) else \
+        np.concatenate([ring[:1], ring[:0:-1]])
+
+
+def _reverse_rings(boundaries):
+    """Every ring under ``boundaries`` (nested lists, a ring being a list of
+    vertex indices) walked the other way, as a new nested list."""
+    if boundaries and all(isinstance(value, (int, np.integer)) for value in boundaries):
+        return reversed_ring(list(boundaries))
+    return [_reverse_rings(item) if isinstance(item, list) else item for item in boundaries]
 
 
 def to_file_units(city, units):
@@ -650,11 +720,26 @@ def to_file_units(city, units):
     the elevation attributes of roofer (every ``rf_h_...`` of a building and
     of a roof surface: floor, roof percentiles, ridge). Measures stay as
     roofer wrote them: volumes in cubic metres, RMSE and nodata radius in
-    metres, point density per square metre, slope and azimuth in degrees."""
+    metres, point density per square metre, slope and azimuth in degrees.
+
+    A point cloud whose vertical axis points down (``units["down"]``) gets
+    its z back as depths, like its own Z: the integer z of every vertex is
+    negated and the z scale stays positive, so the values are exactly those
+    of the transform of file_transform; the lowest and highest z of each
+    extent change places. Negating z mirrors every surface: every ring of
+    every surface geometry (exterior and interior rings, every level of
+    detail, the outlines and the LoD 1.1 blocks too) is then walked the
+    other way (reversed_ring), so that a solid keeps the normals of its
+    faces pointing outwards, and a positive signed volume, in the
+    coordinates of the file."""
     lengths = unit_lengths(units)
     if np.all(lengths == 1.0):
         return
     scale, translate = file_transform(city["transform"], units)
+    flip = lengths[2] < 0
+    if flip:
+        scale[2] = -scale[2]
+        city["vertices"] = [[x, y, -z] for x, y, z in city["vertices"]]
     city["transform"] = {"scale": scale.tolist(), "translate": translate.tolist()}
     extent = city["metadata"].get("geographicalExtent")
     if extent and city["vertices"]:
@@ -672,18 +757,22 @@ def to_file_units(city, units):
     for city_object in city["CityObjects"].values():
         extent = city_object.get("geographicalExtent")
         if extent and len(extent) == 6:
-            city_object["geographicalExtent"] = [
-                float(value) / float(lengths[position % 3])
-                for position, value in enumerate(extent)]
+            converted = [float(value) / float(lengths[position % 3])
+                         for position, value in enumerate(extent)]
+            if flip:
+                converted[2], converted[5] = converted[5], converted[2]
+            city_object["geographicalExtent"] = converted
         if isinstance(city_object.get("attributes"), dict):
             elevations(city_object["attributes"])
         for geometry in city_object.get("geometry") or []:
+            if flip and geometry.get("type") in SURFACE_GEOMETRIES and geometry.get("boundaries"):
+                geometry["boundaries"] = _reverse_rings(geometry["boundaries"])
             for surface in (geometry.get("semantics") or {}).get("surfaces") or []:
                 if isinstance(surface, dict):
                     elevations(surface)
 
 
-def extract_layers(city, id_field, units=None, footprints=None):
+def extract_layers(city, id_field, units=None, footprints=None, requested=None):
     """Rows of the two GeoPackage layers and the counts of the run, from the
     metric CityJSON object of roofer (before to_file_units). The geometries
     and the elevations (h_ground, h_roof_*, h_ridge, z_min, z_max) are given
@@ -697,13 +786,18 @@ def extract_layers(city, id_field, units=None, footprints=None):
     function returning {identifier: polygon}, called only then; without it
     the row has no geometry) and the flag NO_OUTLINE. A model without a roof
     surface or without a wall surface counts as a model (its surfaces are
-    delivered) and takes the flag INCOMPLETE_MODEL."""
+    delivered) and takes the flag INCOMPLETE_MODEL.
+
+    ``lod`` is the level of detail of the model delivered (see
+    label_effective_lod: 1.1 for a simple block), ``lod_requested`` the
+    level(s) asked from roofer (``requested``, as text)."""
     scale = np.asarray(city["transform"]["scale"], dtype=np.float64)
     translate = np.asarray(city["transform"]["translate"], dtype=np.float64)
     table = np.asarray(city["vertices"], dtype=np.float64).reshape(-1, 3)
     points = table * scale + translate
     lengths = unit_lengths(units)
     fz = float(lengths[2])
+    flip = fz < 0                   # z negated: a vertical axis pointing down
     given = None                    # the footprints, read when one is needed
     if np.all(lengths == 1.0):
         placed = points
@@ -755,7 +849,11 @@ def extract_layers(city, id_field, units=None, footprints=None):
                 elif kind == "WallSurface":
                     stats["wall_surfaces"] += 1
                     walls += 1
-                rings = [placed[ring] for ring in kept]         # as delivered
+                # as delivered: for a vertical axis pointing down (z negated),
+                # every ring walked the other way, as in the CityJSON file
+                # (to_file_units); slope, aspect and area above are those of
+                # the metric shape, so they are the physical ones
+                rings = [placed[reversed_ring(ring) if flip else ring] for ring in kept]
                 z = np.concatenate([ring[:, 2] for ring in rings])
                 outer = semantic.get("on_footprint_edge")
                 surfaces.append({
@@ -836,7 +934,8 @@ def extract_layers(city, id_field, units=None, footprints=None):
             buildings.append({
                 "rings": rings, "id": identifier, "modelled": int(modelled),
                 "review": flag, "review_why": why, "review_hint": hint,
-                "mode": mode, "roof_type": roof_type, "lod": lod_used, "parts": parts,
+                "mode": mode, "roof_type": roof_type, "lod": lod_used,
+                "lod_requested": requested, "parts": parts,
                 "h_ground": _elevation(ground, fz),
                 "h_roof_min": _elevation(
                     number(attributes.get("rf_h_roof_min")) if modelled else None, fz),
@@ -858,7 +957,7 @@ def extract_layers(city, id_field, units=None, footprints=None):
 BUILDING_FIELDS = [
     ("id", "str"), ("modelled", "int"), ("review", "int"), ("review_why", "str"),
     ("review_hint", "str"), ("mode", "str"), ("roof_type", "str"), ("lod", "str"),
-    ("parts", "int"), ("h_ground", "float"), ("h_roof_min", "float"), ("h_roof_50p", "float"),
+    ("lod_requested", "str"), ("parts", "int"), ("h_ground", "float"), ("h_roof_min", "float"), ("h_roof_50p", "float"),
     ("h_roof_70p", "float"), ("h_roof_max", "float"), ("h_ridge", "float"), ("height", "float"),
     ("height_max", "float"), ("volume", "float"), ("area", "float"), ("roof_planes", "int"),
     ("pt_density", "float"), ("nodata_frac", "float"), ("rmse", "float")]
@@ -1092,11 +1191,18 @@ def run(job):
     city_tmp = _part(city_final)
     gpkg_tmp = _part(gpkg_final)
     try:
+        # A building delivered as a simple block carries the level of detail
+        # it has (1.1) in both files, not the level asked for.
+        blocks = label_effective_lod(city)
+        if blocks:
+            say(f"{len(blocks)} building(s) delivered as a simple block are labelled LoD "
+                f"{FALLBACK_LOD} (asked: {job.get('lods') or 'unknown'}).")
         # The layers are read from the metric object of roofer (their measures
         # are metric); the object is then brought to the units of the file.
         buildings, surfaces, stats = extract_layers(
             city, job.get("id_field") or "", units,
-            (lambda: footprint_outlines(job["footprints"])) if names else None)
+            (lambda: footprint_outlines(job["footprints"])) if names else None,
+            requested=job.get("lods"))
         to_file_units(city, units)
         with open(city_tmp, "w", encoding="utf-8") as stream:
             json.dump(city, stream, separators=(",", ":"), ensure_ascii=False)
@@ -1121,6 +1227,8 @@ def run(job):
             "incomplete_identifiers": stats["incomplete"][:LISTED_IDENTIFIERS],
             "without_outline": len(stats["no_outline"]),
             "without_outline_identifiers": stats["no_outline"][:LISTED_IDENTIFIERS],
+            # buildings delivered as a simple block, labelled LoD 1.1 in both files
+            "simple_blocks": len(blocks),
             "cityjson": str(final_dir / final_names["cityjson"]),
             "geopackage": str(final_dir / final_names["geopackage"]),
         }
@@ -1131,7 +1239,8 @@ def run(job):
                       finish_seconds=round(time.time() - started, 1),
                       parameters=job.get("parameters") or {})
         if units:
-            metric = float(units.get("fx") or 1.0) == 1.0 and float(units.get("fz") or 1.0) == 1.0
+            metric = (float(units.get("fx") or 1.0) == 1.0 and float(units.get("fz") or 1.0) == 1.0
+                      and not units.get("down"))
             record["units"] = {
                 "horizontal": {"name": units.get("horizontal"),
                                "metres": float(units.get("fx") or 1.0)},
@@ -1140,7 +1249,12 @@ def run(job):
                              "declared": bool(units.get("vertical_declared")),
                              "source": units.get("vertical_from")},
                 "computed_in": "metres" if metric else
-                               "metres, on a metric copy of the point cloud and the footprints",
+                               "metres, on a metric copy of the point cloud and the footprints"
+                               + (" whose heights point up (-Z)" if units.get("down") else ""),
+                "vertical_axis": (
+                    "down: Z of the point cloud is a depth; the positions and elevations "
+                    "delivered are depths too, the measures are positive" if units.get("down")
+                    else "up"),
                 "positions_and_elevations": (
                     "in the units of the point cloud: geometry of both files; h_ground, "
                     "h_roof_min, h_roof_50p, h_roof_70p, h_roof_max, h_ridge, z_min, z_max "

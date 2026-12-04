@@ -609,7 +609,9 @@ the plugin, after the tool has been checked against it.
 - `<name>_buildings.gpkg`, layer `buildings`: the outline used for each
   building, with `modelled`, the review fields, `roof_type`, heights (floor,
   roof percentiles, ridge), `height`, `volume`, `roof_planes`, `pt_density`,
-  `nodata_frac` and `rmse` (distance between the model and the roof points).
+  `nodata_frac` and `rmse` (distance between the model and the roof points),
+  `lod` (the level of the model delivered: 1.1 for a simple block) and
+  `lod_requested` (the level asked for).
 - Same file, layer `surfaces_3d`: each roof, wall and ground surface as a 3D
   polygon, with `slope` and `aspect` for the roof planes.
 - `<name>_buildings_run.json`: what was run and what came out.
@@ -619,7 +621,10 @@ the plugin, after the tool has been checked against it.
 of the point cloud. The measures are metric whatever these units: `height`,
 `height_max`, `rmse` in metres, `area` in square metres, `volume` in cubic
 metres, `pt_density` in points per square metre, `slope` and `aspect` in
-degrees. The run record states the units and their lengths.
+degrees. The run record states the units and their lengths. When the
+vertical CRS of the point cloud measures depth (its axis points down, as
+EPSG:5715 does), the heights are computed pointing up and the elevations are
+delivered as depths, like the Z of the file.
 
 **Reading the result**
 

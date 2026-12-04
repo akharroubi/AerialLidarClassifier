@@ -1223,7 +1223,8 @@ def extract(pc: PointCloud, scheme: str = "asprs", params: Params | None = None,
                                         min_cells=getattr(P, "gap_min_cells", 10))
         rejected_groups += gaps
     aux["rejected_private"] = rejected_groups
-    meta = dict(tile_id=tile_id, n_points=len(pc), s95=s95, scheme=scheme, timings=timings,
+    meta = dict(tile_id=tile_id, n_points=len(pc), n_building_points=int(is_b.sum()),
+                n_ground_points=int(is_g.sum()), s95=s95, scheme=scheme, timings=timings,
                 n_groups=len(tasks), n_buildings=len(buildings), overhang_table=table,
                 overhang_source=source, tile_density=tile_density, errors=len(errors),
                 core=core, window=win, params=asdict(P), ground_supported=ground_ok, rejected=rejected,

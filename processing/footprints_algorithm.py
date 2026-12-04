@@ -725,7 +725,11 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
             "whatever the unit of the file: areas in square metres, lengths and heights "
             "in metres, Z elevations in metres above the vertical datum of the file. A "
             "file whose CRS says nothing about Z has Z in the unit of X and Y. A unit "
-            "that is declared but cannot be determined is refused.</p>"
+            "that is declared but cannot be determined is refused. Heights on a downward "
+            "vertical axis are read correctly: when the vertical CRS of the file measures "
+            "depth (its axis points down, as EPSG:5715 does), Z is read as a depth and turned "
+            "into heights, and every height and Z elevation of the result points up. Tiles "
+            "with upward and downward axes on the same vertical datum can be used together.</p>"
             "<p><b>Several tiles.</b> Add the other tiles of the survey to <i>More tiles of "
             "the same survey</i> (loaded layers or files): the result is one delivery for "
             "all of them. A building on a tile border, or in the overlap of two tiles, is "
@@ -1264,9 +1268,19 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
         z_unit = run_record.get("heights_of_the_tiles") or z_unit
         if z_unit.get("mixed_units"):
             feedback.pushWarning(
-                f"The heights of the tiles are not in one unit: {z_unit.get('summary')}. The Z "
-                "of each tile was converted to metres with its own unit. Every height and Z "
-                "value of the result is in metres.")
+                f"The heights of the tiles are not in one unit or do not point the same way: "
+                f"{z_unit.get('summary')}. The Z of each tile was converted to metres with its "
+                "own unit" + (" and the direction of its vertical axis (a depth is read as -Z)"
+                              if z_unit.get("down") else "") + ". Every height and Z value of "
+                "the result is in metres" + (", pointing up." if z_unit.get("down") else "."))
+        elif z_unit.get("down"):
+            unit = z_unit.get("unit") or "metre"
+            conversion = "" if unit == "metre" else f" and converted from {unit} to metres"
+            feedback.pushWarning(
+                f"The vertical axis of the {where} points down "
+                f"({z_unit.get('vertical_crs') or z_unit.get('source')}): Z is a depth, so the "
+                f"heights were read as -Z{conversion}. Every height and Z value of the result is "
+                "in metres, pointing up.")
         elif z_unit.get("converted"):
             feedback.pushWarning(
                 f"Z of the {where} is in {z_unit.get('unit')} "
@@ -1279,10 +1293,7 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
                 f"{'metres' if not z_unit.get('converted') else z_unit.get('unit')}. Check the "
                 "heights of the result.")
         if buildings == 0:
-            feedback.pushWarning(
-                f"No building was extracted ({run_record.get('note') or 'no building points'}). "
-                f"Check that the {'tiles have' if run_record.get('tile_set') else 'file has'} "
-                f"points in class {fp_config.BUILDING_CLASS} (ASPRS building).")
+            feedback.pushWarning(self.no_building_text(run_record, rejected))
         wall_uri = f"{final}|layername=wall_footprint"
         roof_uri = f"{final}|layername=roof_outline"
         to_review = count_rows(final, _COUNT_REVIEW)
@@ -1696,6 +1707,37 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
                           if entry.is_dir() and pattern.fullmatch(entry.name))
         except OSError:
             return []
+
+    @staticmethod
+    def no_building_text(run_record, rejected=0) -> str:
+        """Why a run delivered no building, as the run record tells it: the building points
+        the extraction read (n_building_points of a run, n_building_points_read of each tile
+        of a set), never a claim that there were none when the record does not say so."""
+        record = run_record or {}
+        several = bool(record.get("tile_set") or record.get("tiles"))
+        what = "tiles" if several else "file"
+        counts = [record.get("n_building_points")]
+        counts += [tile.get("n_building_points_read") for tile in record.get("tiles") or []
+                   if isinstance(tile, dict)]
+        known = [int(count) for count in counts if isinstance(count, (int, float))]
+        note = f" ({record['note']})" if record.get("note") else ""
+        code = fp_config.BUILDING_CLASS
+        if known and max(known) > 0:
+            seen = (f"the file has {known[0]:,} points in class {code} (ASPRS building)"
+                    if not several and len(known) == 1 else
+                    f"the {what} have points in class {code} (ASPRS building)")
+            groups = (f" The {rejected:,} group(s) of building points that gave no building are in "
+                      "the layer 'no building here', each with its reason." if rejected else "")
+            return (f"No building was extracted{note}, although {seen}: none of them formed a "
+                    f"building.{groups} Check the ground class (2), and that the heights of the "
+                    f"{what} are right: a wrong vertical CRS puts the roofs under the ground.")
+        if known:
+            return (f"No building was extracted: the {what} {'have' if several else 'has'} no point "
+                    f"in class {code} (ASPRS building){note}. Classify the "
+                    f"{what} first, or check the class codes.")
+        return (f"No building was extracted{note}. Check that the "
+                f"{'tiles have' if several else 'file has'} points in class {code} (ASPRS "
+                "building).")
 
     @staticmethod
     def _say_heights(index, feedback):

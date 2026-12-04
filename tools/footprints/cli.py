@@ -169,8 +169,9 @@ class Heights:
         self.of = {_file_key(f): v for f, v in self.found}
 
     def factor(self, path) -> float:
-        """The length in metres of one unit of Z of this file."""
-        return self.of[_file_key(path)].to_metre
+        """The factor that turns the Z of this file into a height in metres pointing up: the
+        length in metres of its unit of Z, negative when its vertical axis points down."""
+        return self.of[_file_key(path)].factor
 
 
 def _file_key(path) -> str:
@@ -228,17 +229,22 @@ def resolve_vertical(inputs, epsg: int | None, override: bool = False, what: str
                          + f". {DATUM_ADVICE}")
     heights = Heights(found)
     used = heights.first
-    units: list[tuple[object, list[str]]] = []          # the files by unit of Z, in the order given
+    # the files by unit of Z and direction of the vertical axis, in the order given
+    units: list[tuple[object, list[str]]] = []
     for f, v in found:
         for v0, names in units:
-            if abs(v0.to_metre - v.to_metre) <= 1e-12 * max(v0.to_metre, v.to_metre):
+            if abs(v0.to_metre - v.to_metre) <= 1e-12 * max(v0.to_metre, v.to_metre) and v0.down == v.down:
                 names.append(Path(f).name)
                 break
         else:
             units.append((v, [Path(f).name]))
     mixed = len(units) > 1
-    rec = dict(used.record(), converted=any(not v.metric for _f, v in found), mixed_units=mixed)
+    down = [Path(f).name for f, v in found if v.down]
+    rec = dict(used.record(), converted=any(not v.metric or v.down for _f, v in found), mixed_units=mixed)
     rec["files"] = [dict(file=Path(f).name, **v.record()) for f, v in found]
+    rec["down"] = bool(down)
+    if down:
+        rec["files_pointing_down"] = down
     if groups:
         rec["vertical_datum"], rec["vertical_datum_epsg"] = groups[0][0].datum, groups[0][0].datum_code
     ignored = None
@@ -258,20 +264,40 @@ def resolve_vertical(inputs, epsg: int | None, override: bool = False, what: str
 
     def said(v) -> str:
         return (f"{v.unit}, 1 {v.unit} = {v.to_metre!r} m" if not v.metric else "metre") + (
-            f", {v.name}" if v.name else "")
+            f", {v.name}" if v.name else "") + (
+            ", vertical axis pointing down (depth): heights are -Z" if v.down else "")
 
     if mixed:
         rec["unit"], rec["to_metre"] = None, None
-        note = (f"the {noun} do not have their heights in one unit: "
+        first = units[0][0]
+        one_unit = all(abs(v.to_metre - first.to_metre) <= 1e-12 * max(v.to_metre, first.to_metre)
+                       for v, _names in units)
+        one_axis = all(v.down == first.down for v, _names in units)
+        rec["axis"] = first.axis if one_axis else None
+        if one_unit:
+            rec["unit"], rec["to_metre"] = first.unit, first.to_metre
+        what = ("in one unit" if one_axis else "on one vertical axis direction" if one_unit
+                else "in one unit and on one vertical axis direction")
+        how = ("its own unit" if one_axis else "its own direction of the vertical axis (a depth is "
+               "read as -Z)" if one_unit else "its own unit and direction of the vertical axis (a depth is read "
+               "as -Z)")
+        note = (f"the {noun} do not have their heights {what}: "
                 + "; ".join(f"{', '.join(names)}: {said(v)}" for v, names in units)
-                + f". The Z of each of the {noun} was converted to metres with its own unit. Every height and Z "
-                  "value of the output is in metres, " + Z_DATUM_NOTE)
+                + f". The Z of each of the {noun} was converted to metres with {how}. Every height and Z "
+                  "value of the output is in metres" + (", pointing up" if down else "") + ", "
+                + Z_DATUM_NOTE)
     elif not used.declared and used.metric:
         note = "the input declares no unit for Z: Z is taken to be in metres. Heights are " + Z_DATUM_NOTE
     elif not used.declared:
         note = (f"the input declares no unit for Z: Z is taken to be in the unit of X and Y, {used.unit}, and "
                 f"was converted to metres (1 {used.unit} = {used.to_metre!r} m). Every height and Z value of "
                 "the output is in metres, " + Z_DATUM_NOTE)
+    elif used.down:
+        conversion = ("" if used.metric else f", converted from {used.unit} to metres (1 {used.unit} = "
+                                             f"{used.to_metre!r} m)")
+        note = (f"the vertical axis of the input points down ({used.label()}; {used.source}): Z is a depth, "
+                f"so the heights were read as -Z{conversion}. Every height and Z value of the output is in "
+                "metres, pointing up, " + Z_DATUM_NOTE)
     elif used.metric:
         note = f"Z of the input is in metres ({used.label()}; {used.source}). Heights are " + Z_DATUM_NOTE
     else:
@@ -313,6 +339,10 @@ def units_record(xy_unit: str, xy: float, z_rec: dict) -> dict:
         xy_unit=xy_unit, xy_to_metre=xy,
         z_unit=z_rec.get("unit") or ("one per file: see z_unit.files" if z_rec.get("mixed_units") else xy_unit),
         z_to_metre=z_rec.get("to_metre"),
+        z_axis=z_rec.get("axis") or ("one per file: see z_unit.files" if z_rec.get("mixed_units") else "up"),
+        heights=("Z of a file whose vertical axis points down (a depth) is read as -Z: every height and "
+                 "Z_* elevation of the output points up" if z_rec.get("down") else
+                 "Z of the input points up, as the heights of the output"),
         geometry_of_the_layers=f"in the CRS of the input ({xy_unit})",
         attributes=("areas in square metres, lengths and heights in metres, Z_* elevations in metres above "
                     "the vertical datum of the input, whatever the unit of the input"),
@@ -385,9 +415,11 @@ class SetReader:
         self.factors: dict[str, float | None] = {}
 
     def _z(self, path):
-        """The factor that brings the Z of a tile to metres; None: from its header (read_las).
-        Each tile is read with the unit its own header declares (the unit of X and Y when it
-        declares none); a tile on another vertical datum than the tile extracted is refused."""
+        """The factor that brings the Z of a tile to heights in metres; None: from its header
+        (read_las). Each tile is read with the unit and the axis direction its own header
+        declares (the unit of X and Y, pointing up, when it declares none), so a tile whose
+        vertical axis points down sits with tiles whose axis points up on the same datum; a
+        tile on another vertical datum than the tile extracted is refused."""
         if self.vertical is None:
             return None
         if path not in self.factors:
@@ -397,7 +429,7 @@ class SetReader:
                 raise InputError(f"the tiles of the set do not have the same vertical datum: {path} has "
                                  f"{v.datum_label()}, the tile extracted has {self.vertical.datum_label()}. "
                                  f"{DATUM_ADVICE}")
-            self.factors[path] = v.to_metre if v.declared else self.xy
+            self.factors[path] = v.factor if v.declared else self.xy
         return self.factors[path]
 
     @staticmethod

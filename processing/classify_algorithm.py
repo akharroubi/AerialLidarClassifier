@@ -50,7 +50,7 @@ from ..core.memory import bytes_per_tile_point, plan_processing
 from ..core.registry import CLASSIFIERS, MODELS, classifier_for_model, model_locked
 from ..utils.class_mapping import output_codes_json, output_model_spec, supports_output_codes, validate_model_output_field
 from ..utils.compat import scoped_enum
-from ..utils.las_units import UNIT_OVERRIDES, resolve_units
+from ..utils.las_units import UNIT_OVERRIDES, depth_axis_notice, resolve_units
 
 _LOG = logging.getLogger(__name__)
 
@@ -661,7 +661,8 @@ class _ClassifyAlgorithmBase(QgsProcessingAlgorithm):
                                                ground_too_large_message)
         from ..core.memory import GROUND_BYTES_PER_CELL, ground_warning
 
-        from ..utils.output_safety import (validate_label_field, read_complete, checked_predictions,
+        from ..utils.output_safety import (validate_label_field, read_complete, TruncatedFileError,
+                                           checked_predictions,
                                            label_values, assign_labels, add_label_metadata, add_extra_dim_preserving_raw,
                                            extra_dim_description, promotion_crs_warning)
         # Created (not loaded) now: the plan needs to know whether the model
@@ -702,6 +703,9 @@ class _ClassifyAlgorithmBase(QgsProcessingAlgorithm):
             feedback.pushWarning(self.tr(
                 f"{input_path.name}: {planned_units.source}. If its coordinates are in feet, "
                 "set 'Input units' and run again."))
+        if planned_units is not None and not planned_units.angular and planned_units.z_down:
+            # Heights on a downward axis (a depth CRS): the model is given -Z.
+            feedback.pushWarning(self.tr(depth_axis_notice(input_path.name)))
         # Tiling is the user's choice; streaming follows from the memory the
         # file needs, and TILE_STREAMING forces it (with or without tiling).
         mode, reason = plan_processing(n_points, record_length, tile_enabled,
@@ -819,6 +823,16 @@ class _ClassifyAlgorithmBase(QgsProcessingAlgorithm):
                 )
             except InterruptedError:
                 raise QgsProcessingException(self.tr("Cancelled."))
+            except ValueError as exc:
+                # A file cut short, found while it is streamed: said with its
+                # name, as a message; the output is published only when complete.
+                text = str(exc)
+                if not text.startswith(("Truncated LAS/LAZ", "Cannot decode LAS/LAZ")):
+                    raise
+                raise QgsProcessingException(self.tr(
+                    f"{input_path.name}: {text} The file is truncated or damaged (cut during a "
+                    "copy or a download?). Nothing was written; get a complete copy of the "
+                    "file and run again.")) from None
             finally:
                 backend.unload()
 
@@ -836,8 +850,14 @@ class _ClassifyAlgorithmBase(QgsProcessingAlgorithm):
             }
 
         feedback.pushInfo(self.tr(f"Loading {input_path.name}..."))
-        with laspy.open(str(input_path), laz_backend=laspy.LazBackend.LazrsParallel) as reader:
-            las = read_complete(reader)
+        try:
+            with laspy.open(str(input_path), laz_backend=laspy.LazBackend.LazrsParallel) as reader:
+                las = read_complete(reader, input_path.name)
+        except TruncatedFileError as exc:
+            # A file cut short: said with its name and both counts, as a
+            # message (not a traceback); nothing has been written.
+            backend.unload()
+            raise QgsProcessingException(self.tr(str(exc))) from None
 
         if len(las.x) == 0:
             raise QgsProcessingException(

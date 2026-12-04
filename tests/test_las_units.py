@@ -303,6 +303,105 @@ def test_one_forced_unit_conflicts_with_a_crs_of_two_units():
     assert units.resolve_units(header, "auto").conflict == ""
 
 
+# GEO-10: vertical CRSs whose axis points down (depths), as PROJ writes
+# EPSG:5715 "MSL depth" in WKT 2, WKT 1 (GDAL) and the Esri spelling, and
+# NAVD88 depth (ftUS) (EPSG:6358) under a UTM grid in metres.
+UTM31N_WKT1 = (
+    'PROJCS["WGS 84 / UTM zone 31N",GEOGCS["WGS 84",DATUM["WGS_1984",'
+    'SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],'
+    'UNIT["degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],'
+    'PARAMETER["central_meridian",3],UNIT["metre",1,AUTHORITY["EPSG","9001"]],'
+    'AXIS["Easting",EAST],AXIS["Northing",NORTH],AUTHORITY["EPSG","32631"]]'
+)
+DEPTH_WKT2 = (
+    'COMPOUNDCRS["RGF93 v1 / Lambert-93 + MSL depth",' + WKT2_METRIC + ','
+    'VERTCRS["MSL depth",VDATUM["Mean Sea Level"],CS[vertical,1],'
+    'AXIS["depth (D)",down,LENGTHUNIT["metre",1]],ID["EPSG",5715]]]'
+)
+DEPTH_WKT1 = (
+    'COMPD_CS["UTM 31N + MSL depth",' + UTM31N_WKT1 + ','
+    'VERT_CS["MSL depth",VERT_DATUM["Mean Sea Level",2005,AUTHORITY["EPSG","5100"]],'
+    'UNIT["metre",1,AUTHORITY["EPSG","9001"]],AXIS["Depth",DOWN],AUTHORITY["EPSG","5715"]]]'
+)
+DEPTH_ESRI = (
+    'PROJCS["WGS_1984_UTM_Zone_31N",GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",'
+    'SPHEROID["WGS_1984",6378137.0,298.257223563]],PRIMEM["Greenwich",0.0],'
+    'UNIT["Degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],'
+    'PARAMETER["Central_Meridian",3.0],UNIT["Meter",1.0]],'
+    'VERTCS["MSL_Depth",VDATUM["Mean_Sea_Level"],PARAMETER["Vertical_Shift",0.0],'
+    'PARAMETER["Direction",-1.0],UNIT["Meter",1.0]]'
+)
+HEIGHT_ESRI = DEPTH_ESRI.replace('"MSL_Depth"', '"MSL_Height"').replace(
+    'PARAMETER["Direction",-1.0]', 'PARAMETER["Direction",1.0]')
+DEPTH_FTUS_WKT1 = (
+    'COMPD_CS["UTM 31N + NAVD88 depth (ftUS)",' + UTM31N_WKT1 + ','
+    'VERT_CS["NAVD88 depth (ftUS)",VERT_DATUM["North American Vertical Datum 1988",2005],'
+    'UNIT["US survey foot",0.304800609601219,AUTHORITY["EPSG","9003"]],'
+    'AXIS["Depth",DOWN],AUTHORITY["EPSG","6358"]]]'
+)
+
+
+def test_depth_axis_gives_the_model_heights_pointing_up():
+    for label, wkt, length in (("WKT 2", DEPTH_WKT2, 1.0), ("WKT 1", DEPTH_WKT1, 1.0),
+                               ("Esri", DEPTH_ESRI, 1.0), ("ftUS", DEPTH_FTUS_WKT1, FT_US)):
+        u = units.resolve_units(_header_with(wkt))
+        assert u.detected and not u.angular, label
+        assert u.z_down and abs(u.z_unit_m - length) < 1e-9, (label, u.z_to_m)
+        assert abs(u.z_to_m + length) < 1e-9, (label, u.z_to_m)
+        assert not u.is_metric and "pointing down" in u.describe(), label
+        assert "output keeps the file's Z values" in u.describe(), label
+        # depths of 100 and 108 (file units) are heights of -100 and -108 m
+        points = np.array([[500000.0, 5600000.0, 100.0], [500000.0, 5600000.0, 108.0]])
+        heights = u.apply(points)
+        assert np.allclose(heights[:, 2], -points[:, 2] * length), label
+        assert np.array_equal(heights[:, :2], points[:, :2]), label
+        assert points[0, 2] == 100.0, "the input is not changed"
+    # The same CRSs pointing up: unchanged.
+    for wkt in (WKT1_COMPOUND_FTUS, WKT2_COMPOUND_FTUS, HEIGHT_ESRI, WKT2_METRIC):
+        u = units.resolve_units(_header_with(wkt))
+        assert not u.z_down and u.z_to_m > 0
+    # The Esri spelling of a vertical CRS now gives its unit too.
+    assert units.units_from_wkt(HEIGHT_ESRI).is_metric
+    # The notice of the run names the file and says the Z values are kept.
+    notice = units.depth_axis_notice("down.las")
+    assert notice.startswith("down.las: ") and "-Z" in notice and "only the classes change" in notice
+
+
+def test_depth_axis_is_kept_with_a_forced_unit():
+    # The override names a unit, not a direction: the model still gets -Z.
+    u = units.resolve_units(_header_with(DEPTH_FTUS_WKT1), "us_foot")
+    assert u.z_down and abs(u.z_to_m + FT_US) < 1e-12 and "metres (XY)" in u.conflict
+    u = units.resolve_units(_header_with(DEPTH_WKT2), "foot")
+    assert u.z_down and abs(u.z_to_m + 0.3048) < 1e-12
+    assert "forced to international feet" in u.conflict and "-" not in u.conflict.split(":")[0]
+    assert "metres" in u.conflict and "pointing down" not in u.conflict
+    # A file with no CRS and a forced unit points up.
+    assert units.resolve_units(_header_with(None), "metre").z_to_m == 1.0
+
+
+def test_depth_named_by_a_vertical_crs_key():
+    from unittest import mock
+    with mock.patch.object(units, "_epsg_vertical_down", lambda code: code in (5715, 6357, 6358)):
+        u = units.units_from_geokeys({1024: 1, 3072: 32631, 3076: 9001, 4096: 5715, 4099: 9001})
+        assert u.z_to_m == -1.0 and "points down" in u.source
+        u = units.units_from_geokeys({1024: 1, 3072: 32631, 3076: 9001, 4096: 5714, 4099: 9001})
+        assert u.z_to_m == 1.0
+        # the unit key alone says nothing of the direction
+        u = units.units_from_geokeys({1024: 1, 3072: 32631, 3076: 9001, 4099: 9003})
+        assert abs(u.z_to_m - FT_US) < 1e-12
+    # As pyproj reads the EPSG definitions (outside QGIS), when pyproj is there.
+    try:
+        import pyproj  # noqa: F401
+    except ImportError:
+        return
+    assert units._epsg_vertical_down(5715) and units._epsg_vertical_down(6358)
+    assert not units._epsg_vertical_down(5714) and not units._epsg_vertical_down(5703)
+
+
+def test_unit_label_ignores_the_sign_of_a_depth():
+    assert units.unit_label(-1.0) == "metre" and units.unit_label(-FT_US) == "US survey foot"
+
+
 if __name__ == "__main__":
     failures = 0
     for name, fn in sorted(globals().items()):

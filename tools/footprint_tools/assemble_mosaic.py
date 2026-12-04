@@ -264,7 +264,8 @@ def set_record(tiles: list[Path], extra: dict | None = None) -> dict:
     summary = []
     for t, r in runs:
         # n_points_read: the points of the tile's first window (its core and the halo around it)
-        summary.append(dict(tile=t.stem, n_points_read=r.get("n_points"), n_buildings=r.get("n_buildings"),
+        summary.append(dict(tile=t.stem, n_points_read=r.get("n_points"),
+                            n_building_points_read=r.get("n_building_points"), n_buildings=r.get("n_buildings"),
                             errors=r.get("errors"), ground_supported=r.get("ground_supported"), core=r.get("core"),
                             seam=r.get("seam"), coverage=r.get("coverage"), tile_set=r.get("tile_set"),
                             inputs=r.get("inputs"), note=r.get("note")))
