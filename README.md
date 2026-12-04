@@ -187,9 +187,10 @@ viewing copy when loading the result.
   classified first. See [Tools](#building-footprints).
 - **Class from polygons.** Gives a class (water, for example) to the points
   inside the polygons of a vector layer. See [Tools](#class-from-polygons).
-- **3D buildings (LoD2).** A 3D model of every building, as CityJSON and
+- **3D buildings (LoD2).** A 3D model of each building, as CityJSON and
   GeoPackage, from a classified point cloud and building footprints, with
-  roofer. See [Tools](#3d-buildings-lod2).
+  roofer. A building that cannot be modelled is delivered with a review
+  flag that says why. See [Tools](#3d-buildings-lod2).
 - **Your class codes for mobile mapping (and railway).** Each class gets the
   code you choose (0 to 255), saved per classifier, or merged with another
   class by giving both the same code. The editor shows the ASPRS meaning of
@@ -386,7 +387,9 @@ hidden from the Toolbox but still runs from saved models, Python and
 Since 1.3.5 the toolbar has tools next to the classifiers (three since 1.4.0). Each opens a
 panel, and each is also a Processing algorithm (Toolbox, Graphical Modeler,
 batch mode, `qgis_process`) with the same parameters, because the panel is
-built from the algorithm. None of them needs PyTorch or a GPU.
+built from the algorithm. The tools themselves need neither PyTorch nor a GPU;
+Building footprints runs the Airborne classifier first on a file that is not
+classified.
 
 ### Class from polygons
 
@@ -498,7 +501,9 @@ Things to know before relying on the result:
 - **Several tiles (since 1.4).** Give every tile of the area, as loaded layers
   or files. Each tile is extracted with the points of its neighbours, so a
   building on a tile edge or in an overlap between tiles is completed and
-  exported once, by one tile; overlaps between tiles are split at their
+  exported once, by one tile (a building that cannot be completed across
+  the tiles is flagged `SEAM_INCOMPLETE` and listed in the worklist, as its
+  outline may be cut); overlaps between tiles are split at their
   middle. The tiles' results are then assembled into one
   `<first tile>_mosaic_delivery.gpkg`, and the audit and the worklist cover
   the whole set; the run records of each tile are kept in
@@ -677,11 +682,11 @@ into QGIS itself.
 
 ## Hardware and platform support
 
-| Environment | Status for 1.3.0 |
+| Environment | Status for 1.4.0 |
 |-------------|------------------|
-| Windows 10, QGIS 3.44.10 LTR (Qt 5.15), Python 3.12, RTX 3090 | Tested: the three classifiers and all four models on CUDA, the Airborne classifier's SegFormer 3D engine on the CPU, dock, Processing, Graphical Modeler, `qgis_process`, data-integrity suite |
+| Windows 10, QGIS 3.44.10 LTR (Qt 5.15), Python 3.12, RTX 3090 | Tested: the four classifiers and all four LitePT-L models on CUDA, the Airborne classifier's SegFormer 3D engine on the CPU, the three tools (3D buildings with roofer's Windows build), dock, Processing, Graphical Modeler, `qgis_process`, data-integrity suite, upgrade from earlier versions |
 | Windows 10, QGIS 4.2.2 (Qt 6.11, PyQt 6.11), Python 3.12, RTX 3090 | Tested: the same as QGIS 3.44 |
-| Linux x86_64 (Ubuntu under WSL), Python 3.10 | Installer and runtime tested outside the QGIS GUI |
+| Linux x86_64 | Not tested for 1.4.0 (for 1.3.0, the installer and runtime were tested outside the QGIS GUI under WSL, Python 3.10) |
 | macOS, Apple Silicon (MPS) | Code path present, not tested; reports welcome |
 | GPUs under 8 GB, other GPU generations | Not tested on real hardware; a smaller-crop path and out-of-memory retries exist |
 
@@ -1138,7 +1143,7 @@ The weights download automatically. The URLs below are for offline machines.
 | Size          | ~172 MB |
 | SHA-256       | starts with `bd3356898bcf`; the full value is in `core/registry.py` and the plugin checks it automatically |
 | URL           | Not public: delivered by the plugin's licence service to the holders of a licence key (see *Members' models*) |
-| License       | [Licence of the members' models](MEMBERS_MODELS_LICENCE.md): any use, commercial work included, on the key's computers for its year; no redistribution. The file once published with plugin 1.3 also stays under [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/) |
+| License       | [Licence of the members' models](MEMBERS_MODELS_LICENCE.md): use through the plugin, for any purpose, commercial work included, on the key's installations for its period; no redistribution. The file once published with plugin 1.3 also stays under [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/) |
 | Copyright     | © 2026 Abderrazzaq Kharroubi |
 
 **LitePT-L Power lines**: Power lines classifier
@@ -1149,7 +1154,7 @@ The weights download automatically. The URLs below are for offline machines.
 | Size          | ~172 MB |
 | SHA-256       | starts with `e63bf9c8af8e`; the full value is in `core/registry.py` and the plugin checks it automatically |
 | URL           | Not public: delivered by the plugin's licence service to the holders of a licence key (see *Members' models*) |
-| License       | [Licence of the members' models](MEMBERS_MODELS_LICENCE.md): any use, commercial work included, on the key's computers for its year; no redistribution |
+| License       | [Licence of the members' models](MEMBERS_MODELS_LICENCE.md): use through the plugin, for any purpose, commercial work included, on the key's installations for its period; no redistribution |
 | Copyright     | © 2026 Abderrazzaq Kharroubi |
 
 **LitePT-L Mobile Mapping**: Mobile mapping classifier
@@ -1218,8 +1223,8 @@ And, optionally, the plugin itself:
 @software{kharroubi_aerial_lidar_classifier,
   author       = {Kharroubi, Abderrazzaq},
   title        = {{LiDAR AI Classifier}: a QGIS plugin for deep-learning
-                  semantic segmentation of airborne, mobile mapping and
-                  railway LiDAR point clouds},
+                  semantic segmentation of airborne, mobile mapping,
+                  railway and power line LiDAR point clouds},
   year         = {2026},
   url          = {https://github.com/akharroubi/AerialLidarClassifier},
   version      = {1.4.0},
@@ -1240,8 +1245,8 @@ And, optionally, the plugin itself:
   Abderrazzaq Kharroubi.
 - **Model weights of the members' models** (Railway, Power lines): the
   [licence of the members' models](MEMBERS_MODELS_LICENCE.md), granted with a
-  licence key: any use, commercial work included, on the key's computers for
-  its year; no redistribution. The Railway file once published with plugin
+  licence key: use through the plugin, for any purpose, commercial work
+  included, on the key's installations for its period; no redistribution. The Railway file once published with plugin
   1.3 also stays under [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/)
   for that file.
 - The SegFormer 3D

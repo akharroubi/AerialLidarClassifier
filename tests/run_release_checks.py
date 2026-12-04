@@ -465,6 +465,11 @@ def main(argv=None):
             rows.append((label, Outcome("PASS", summary), ""))
         except published_baseline.BaselineError as exc:
             missing(label, str(exc))
+    elif args.expect_reference:
+        # A release run checks the upgrade from what users have: the
+        # published ZIP of the previous release, identified by its SHA-256.
+        missing("published baseline", "required for a release run (--expect-reference): "
+                "give --published-baseline or ALC_PUBLISHED_BASELINE_ZIP")
     if Path(args.venv).is_file():
         passed = add("pytest", "pytest", "pytest",
                      [args.venv, "-m", "pytest", *_pytest_arguments([TESTS])])
