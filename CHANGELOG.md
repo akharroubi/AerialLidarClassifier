@@ -106,6 +106,14 @@ and the project follows [Semantic Versioning](https://semver.org/).
 - The weights of every LitePT-L model (Airborne, Mobile mapping, Railway,
   Power lines) are © 2026 Abderrazzaq Kharroubi, in About, the README, the
   notices, the model cards and the licence of the members' models.
+- The LitePT-L models give the same labels in every QGIS session. spconv
+  chose the kernel of each convolution by timing the candidates at the first
+  run of a session, and two sessions could choose differently: up to 4 labels
+  in 80,031 points changed between sessions in tests. It now uses one fixed
+  kernel for these convolutions (20 of 20 sessions identical for each model
+  tested). A file classified with 1.3.5 can therefore differ from 1.4.0 by
+  the same few points. An spconv build without this kernel keeps its own
+  choice, and the run log says so.
 - A tile whose own area holds no point (only points of its buffer) is no
   longer sent to the model: it labels nothing, so the result is the same
   and the run is shorter on irregular or sparse files.
@@ -114,6 +122,10 @@ and the project follows [Semantic Versioning](https://semver.org/).
   the points another label with the LitePT-L models.
 
 ### Fixed
+- The plugin's GPU memory allocator setting no longer erases the other keys
+  of the user's PYTORCH_ALLOC_CONF or PYTORCH_CUDA_ALLOC_CONF (such as
+  max_split_size_mb or garbage_collection_threshold): they are applied
+  with it. Keys PyTorch refuses are named in the run log.
 - **Classified files keep their coordinate reference system in QGIS.** A
   LAS 1.0 to 1.3 file that receives a class code above 31 (the default
   codes 64 to 66 of Mobile mapping and Railway, or an edited code) is

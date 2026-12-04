@@ -231,6 +231,10 @@ class LitePTBackend:
                 "in the plugin environment. " + _spconv_install_advice(torch)
                 + self._fallback_hint()
             ) from exc
+        # One fixed kernel per convolution shape, so that the labels do not
+        # depend on spconv's timing of its kernels in this session.
+        from ..spconv_kernels import pin_fp32_kernel
+        pin_fp32_kernel(self.log)
 
         from ..litept.model import LitePT
 

@@ -225,16 +225,53 @@ def _environment_setting():
     return None
 
 
+def _user_keys() -> list:
+    """The other entries of the user's PyTorch allocator variable (the one
+    PyTorch reads first), without expandable_segments."""
+    for name in _TORCH_ENV_NAMES:
+        value = os.environ.get(name, "").strip()
+        if value:
+            return [entry.strip() for entry in value.split(",")
+                    if entry.strip()
+                    and entry.split(":", 1)[0].strip().lower() != "expandable_segments"]
+    return []
+
+
 def _set_mode(torch, setting: str) -> bool:
-    """Apply an allocator setting; False when torch offers no way to."""
+    """Apply an allocator setting; False when torch offers no way to.
+
+    PyTorch's setter replaces every key of the allocator configuration, so
+    the user's other keys (max_split_size_mb, garbage_collection_threshold
+    and so on, from PYTORCH_ALLOC_CONF / PYTORCH_CUDA_ALLOC_CONF) are given
+    again with the plugin's expandable_segments value."""
     setter = getattr(getattr(torch, "_C", None), "_accelerator_setAllocatorSettings", None)
     if setter is None:
         memory = getattr(getattr(torch, "cuda", None), "memory", None)
         setter = getattr(memory, "_set_allocator_settings", None)
     if setter is None:
         return False
+    keys = _user_keys()
+    if keys:
+        try:
+            setter(",".join(keys + [setting]))
+            return True
+        except Exception as exc:
+            _LOG.debug("Allocator setting with the user's keys refused", exc_info=True)
+            _DROPPED_KEYS.append(f"{','.join(keys)} ({_first_line(exc)})")
     setter(setting)
     return True
+
+
+# User keys PyTorch refused next to the plugin's setting, reported in the
+# run log by configure_cuda_allocator().
+_DROPPED_KEYS = []
+
+
+def _report_dropped(log) -> None:
+    while _DROPPED_KEYS:
+        log("CUDA memory: PyTorch refused the other allocator keys of your "
+            f"environment variable ({_DROPPED_KEYS.pop(0)}); they are not applied "
+            "in this run.")
 
 
 def _looks_unsupported(exc: BaseException) -> bool:
@@ -312,6 +349,13 @@ def configure_cuda_allocator(torch, log: Optional[Callable[[str], None]] = None,
     is reported through ``log`` with a line starting with "CUDA memory:".
     """
     log = log if log is not None else (lambda message: None)
+    try:
+        return _configure(torch, log, device_index, supports, mode, platform)
+    finally:
+        _report_dropped(log)
+
+
+def _configure(torch, log, device_index, supports, mode, platform) -> str:
     mode = mode if mode in MODES else preferred_mode()
     platform = platform or sys.platform
 

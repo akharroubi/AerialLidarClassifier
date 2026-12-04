@@ -298,6 +298,49 @@ class AllocatorMode(unittest.TestCase):
         self.assertEqual(set(alloc.MODE_LABELS), set(alloc.MODES))
         self.assertEqual(alloc.MODES[0], alloc.MODE_AUTO)
 
+    def test_the_users_other_allocator_keys_are_kept(self):
+        # PyTorch's setter replaces the whole configuration: the plugin
+        # gives the user's other keys again with its own value.
+        os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "max_split_size_mb:128, garbage_collection_threshold:0.8"
+        for case, expected in ((dict(platform="win32"), "expandable_segments:False"),
+                               (dict(mode="standard"), "expandable_segments:False"),
+                               (dict(mode="expandable"), "expandable_segments:True"),
+                               (dict(), "expandable_segments:True")):
+            with self.subTest(case=case):
+                torch = _FakeTorch()
+                self.configure(torch, lambda i: True, **case)
+                self.assertEqual(torch.calls, [
+                    "max_split_size_mb:128,garbage_collection_threshold:0.8," + expected])
+
+    def test_the_users_expandable_value_is_not_given_twice(self):
+        os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True,max_split_size_mb:64"
+        torch = _FakeTorch()
+        self.assertEqual(self.configure(torch, lambda i: True, platform="win32"), "expandable")
+        self.assertEqual(torch.calls, ["max_split_size_mb:64,expandable_segments:True"])
+
+    def test_the_variable_pytorch_reads_first_gives_the_keys(self):
+        os.environ["PYTORCH_ALLOC_CONF"] = "roundup_power2_divisions:4"
+        os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "max_split_size_mb:64"
+        torch = _FakeTorch()
+        self.configure(torch, lambda i: True, platform="win32")
+        self.assertEqual(torch.calls, ["roundup_power2_divisions:4,expandable_segments:False"])
+
+    def test_keys_pytorch_refuses_are_dropped_and_said(self):
+        os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "max_split_size_mb:128"
+        torch = _FakeTorch()
+
+        def setter(value):
+            if "max_split" in value:
+                raise RuntimeError("Unrecognized key")
+            torch.calls.append(value)
+        torch._C._accelerator_setAllocatorSettings = setter
+        self.assertEqual(self.configure(torch, lambda i: True, platform="win32"), "standard")
+        self.assertEqual(torch.calls, ["expandable_segments:False"])
+        self.assertEqual(len(self.messages), 2)
+        self.assertIn("max_split_size_mb:128", self.messages[1])
+        self.assertIn("Unrecognized key", self.messages[1])
+        self.assertTrue(self.messages[1].startswith("CUDA memory:"))
+
 
 if __name__ == "__main__":
     unittest.main()
