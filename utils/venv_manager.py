@@ -14,6 +14,7 @@ import re
 import shutil
 import sys
 import tempfile
+import threading
 import time
 from typing import Callable, List, Optional, Tuple
 
@@ -3769,6 +3770,125 @@ def _install_lock(venv_dir: str):
                     os.remove(path)
 
 
+# Setup lock: an exclusive lock of the operating system on a small file next
+# to the environment, held by the whole setup of that environment (removal
+# before a reinstall, creation, completion in place, model weights). Two QGIS
+# with the same Python version (QGIS 3.44 and QGIS 4.2 both on Python 3.12)
+# build the same environment: without it the second one removed the
+# environment the first one was building. The system releases the lock when
+# the file is closed and when the process ends, however it ends, so a QGIS
+# that crashed during its setup never blocks the next one.
+_SETUP_LOCK_POLL_S = 0.5
+_SETUP_LOCKS = {}
+_SETUP_LOCKS_GUARD = threading.Lock()
+
+
+class SetupCancelled(Exception):
+    """The setup was cancelled while it waited for another QGIS's setup."""
+
+
+def _setup_lock_path(venv_dir: str) -> str:
+    name = os.path.basename(os.path.normpath(venv_dir))
+    return os.path.join(CACHE_DIR, ".setup_{}.lock".format(name))
+
+
+def setup_waiting_message(venv_dir: str = None) -> str:
+    """What the Setup panel says while another QGIS sets up the environment."""
+    return (
+        "Another QGIS is installing the AI dependencies in the same folder "
+        f"({venv_dir or VENV_DIR}). This QGIS waits for that installation to "
+        "finish and leaves it untouched. Click Cancel to stop waiting."
+    )
+
+
+@contextlib.contextmanager
+def setup_lock(
+    venv_dir: str = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+    report: Optional[Callable[[str], None]] = None,
+):
+    """Hold the setup lock of ``venv_dir`` (``VENV_DIR`` when None) for the
+    block. Yields True when another process held it and this one waited
+    for it (the environment may have been set up meanwhile), else False.
+
+    While another process holds it, ``report`` is given
+    ``setup_waiting_message`` once and the wait goes on until the lock is
+    free; ``cancel_check()`` becoming true ends the wait with
+    ``SetupCancelled``. The thread that holds the lock may enter it again
+    (``create_venv_and_install`` inside the worker's block). On a file
+    system without locks between processes, or a folder where the lock file
+    cannot be made, the setup goes on without it, as before 1.4.0 (said in
+    the log; the absence of file locks through ``report`` too)."""
+    from .licence import NoFileLocks, hold_file_lock, release_file_lock
+
+    venv_dir = venv_dir or VENV_DIR
+    key = os.path.normcase(os.path.abspath(venv_dir))
+    me = threading.get_ident()
+    with _SETUP_LOCKS_GUARD:
+        held = _SETUP_LOCKS.get(key)
+        if held is not None and held[1] == me:
+            held[2] += 1
+            reentered = True
+        else:
+            reentered = False
+    if reentered:
+        try:
+            yield False
+        finally:
+            with _SETUP_LOCKS_GUARD:
+                _SETUP_LOCKS[key][2] -= 1
+        return
+
+    path = _setup_lock_path(venv_dir)
+    handle = None
+    waited = False
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        handle = hold_file_lock(path, 0.0)
+        if handle is None:
+            waited = True
+            message = setup_waiting_message(venv_dir)
+            _log(message, Qgis.MessageLevel.Warning)
+            if report:
+                report(message)
+            while handle is None:
+                if cancel_check and cancel_check():
+                    raise SetupCancelled("Installation cancelled")
+                handle = hold_file_lock(path, _SETUP_LOCK_POLL_S, stop=cancel_check)
+            _log("The other QGIS finished its setup: this one goes on.", Qgis.MessageLevel.Info)
+    except NoFileLocks as exc:
+        note = (f"The folder {os.path.dirname(path)} has no file locks between programs "
+                f"({exc}): a setup started at the same time in another QGIS would not be "
+                "seen. Install from one QGIS at a time.")
+        _log(note, Qgis.MessageLevel.Warning)
+        if report:
+            report(note)
+    except OSError as exc:
+        # The folder cannot be written: the setup says so in its own words.
+        _log(f"Could not make the setup lock {path}: {exc}", Qgis.MessageLevel.Warning)
+
+    with _SETUP_LOCKS_GUARD:
+        _SETUP_LOCKS[key] = [handle, me, 1]
+    try:
+        yield waited
+    finally:
+        with _SETUP_LOCKS_GUARD:
+            _SETUP_LOCKS.pop(key, None)
+        if handle is not None:
+            # The file is removed while still held where the system allows
+            # it (a process that opened it meanwhile sees that it is gone and
+            # makes a new one); on Windows once it is closed, and left when
+            # another QGIS has it open (Windows then refuses), to be taken by
+            # that QGIS.
+            if os.name != "nt":
+                with contextlib.suppress(OSError):
+                    os.remove(path)
+            release_file_lock(handle)
+            if os.name == "nt":
+                with contextlib.suppress(OSError):
+                    os.remove(path)
+
+
 def _last_change(path: str, depth: int = 3) -> float:
     """Newest modification time of ``path``, its entries and its folders
     down to ``depth`` levels (site-packages is at most three levels down:
@@ -4193,8 +4313,20 @@ def complete_venv_packages(
     Returns ``(ok, message)``. A failed attempt is recorded in the marker
     (``spconv_error``) so the environment counts as ready for the models
     that do not need the package; Reinstall Dependencies remains the way
-    to retry from scratch.
+    to retry from scratch. Holds the setup lock of the environment.
     """
+    try:
+        with setup_lock(VENV_DIR, cancel_check, _reporter(progress_callback)):
+            return _complete_venv_packages(progress_callback, cancel_check)
+    except SetupCancelled:
+        return False, "Installation cancelled"
+
+
+def _complete_venv_packages(
+    progress_callback: Optional[Callable[[int, str], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> Tuple[bool, str]:
+    """``complete_venv_packages`` once the setup lock is held."""
     from .uv_manager import download_uv, get_uv_path, uv_exists
 
     marker = _read_install_marker() or {}
@@ -4311,14 +4443,27 @@ def create_venv_and_install(
     cuda_enabled: bool = False,
 ) -> Tuple[bool, str]:
     """Complete installation (see ``_create_venv_and_install``), holding
-    the install lock of this environment so that the cleanup of another
-    QGIS, with another Python version, leaves it alone meanwhile."""
-    with _install_lock(VENV_DIR):
-        return _create_venv_and_install(
-            progress_callback=progress_callback,
-            cancel_check=cancel_check,
-            cuda_enabled=cuda_enabled,
-        )
+    the setup lock of this environment (another QGIS with the same Python
+    version waits instead of rebuilding it meanwhile) and its install lock
+    (the cleanup of another QGIS, with another Python version, leaves it
+    alone meanwhile)."""
+    try:
+        with setup_lock(VENV_DIR, cancel_check, _reporter(progress_callback)), \
+                _install_lock(VENV_DIR):
+            return _create_venv_and_install(
+                progress_callback=progress_callback,
+                cancel_check=cancel_check,
+                cuda_enabled=cuda_enabled,
+            )
+    except SetupCancelled:
+        return False, "Installation cancelled"
+
+
+def _reporter(progress_callback: Optional[Callable[[int, str], None]]):
+    """``setup_lock``'s report for a setup that reports with ``progress_callback``."""
+    if progress_callback is None:
+        return None
+    return lambda message: progress_callback(0, message)
 
 
 def _create_venv_and_install(

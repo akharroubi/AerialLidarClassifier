@@ -756,6 +756,244 @@ class SiblingEnvironmentChecks(unittest.TestCase):
             self.assertEqual(os.listdir(cache), [])
 
 
+class _SetupProcess:
+    """Another QGIS running the real Setup worker on the plugin folder
+    ``cache`` (tests/_setup_lock_child.py): its lines are read as they come."""
+
+    WAITING = "Another QGIS is installing the AI dependencies in the same folder"
+
+    def __init__(self, cache, mode="build", outcome="ready", cuda=False):
+        import queue
+        env = dict(os.environ, AERIAL_LIDAR_CLASSIFIER_CACHE_DIR=cache, PYTHONUNBUFFERED="1")
+        self.child = subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve().parent / "_setup_lock_child.py"),
+             str(ROOT.parent), ROOT.name, mode, outcome, "cuda" if cuda else "cpu"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, encoding="utf-8", errors="replace", env=env)
+        self.lines = []
+        self._queue = queue.Queue()
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self):
+        for line in self.child.stdout:
+            self._queue.put(line.rstrip("\n"))
+        self._queue.put(None)
+
+    def wait_for(self, *starts, timeout=90.0):
+        """The first line that starts with one of ``starts`` (None when the
+        process ended or the time ran out first)."""
+        import queue
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                line = self._queue.get(timeout=max(0.05, deadline - time.monotonic()))
+            except queue.Empty:
+                return None
+            if line is None:
+                self._queue.put(None)
+                return None
+            self.lines.append(line)
+            if line.startswith(starts):
+                return line
+            if time.monotonic() > deadline:
+                return None
+
+    def said(self, text):
+        return any(text in line for line in self.lines)
+
+    def send(self, command):
+        self.child.stdin.write(command + "\n")
+        self.child.stdin.flush()
+
+    def end(self):
+        if self.child.poll() is None:
+            try:
+                self.child.stdin.close()
+            except OSError:
+                pass
+            try:
+                self.child.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                self.child.kill()
+                self.child.wait(timeout=30)
+        for stream in (self.child.stdin, self.child.stdout):
+            with __import__("contextlib").suppress(OSError, ValueError):
+                stream.close()
+
+    def log(self):
+        return "\n".join(self.lines[-40:])
+
+
+class SameEnvironmentChecks(unittest.TestCase):
+    """SET-04 of the review of 1.4.0: QGIS 3.44 and QGIS 4.2 both run Python
+    3.12 and set up the same environment. A setup started in the second one
+    removed the environment the first one was building. Two real processes
+    run the real Setup worker on one plugin folder; only the long step of
+    each is a stand-in the test ends when it chooses."""
+
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.cache = self.folder.name
+        self.venv_dir = Path(self.cache) / f"venv_{venv.PYTHON_VERSION}"
+        self.processes = []
+
+    def tearDown(self):
+        for process in self.processes:
+            if process.child.poll() is None:
+                process.child.kill()
+            process.end()
+        self.folder.cleanup()
+
+    def start(self, **kwargs):
+        process = _SetupProcess(self.cache, **kwargs)
+        self.processes.append(process)
+        return process
+
+    def building(self, process):
+        line = process.wait_for("BUILDING", "DONE")
+        self.assertTrue(line and line.startswith("BUILDING"),
+                        f"the setup did not reach its long step: {line!r}\n{process.log()}")
+        return Path(self.venv_dir) / f"made_by_{line.split()[1]}.txt"
+
+    def assert_waits(self, first, second, own):
+        """``second`` says that it waits and removes nothing of ``first``'s
+        environment while ``first`` works."""
+        line = second.wait_for(f"PROGRESS 0 {second.WAITING}", "BUILDING", "DONE")
+        print(f"MEASURE second setup: {line!r}", flush=True)
+        self.assertTrue(own.is_file(), "the second setup removed the environment the first one "
+                                       f"was building\n{second.log()}")
+        self.assertTrue(line and second.WAITING in line,
+                        f"the second setup did not wait for the first one: {line!r}\n{second.log()}")
+        self.assertIn(str(self.venv_dir), line)
+        self.assertIn("Click Cancel to stop waiting", line)
+        # It keeps waiting while the first one works.
+        self.assertIsNone(second.wait_for("BUILDING", "DONE", "PROGRESS 1 Removing", timeout=3.0),
+                          second.log())
+        self.assertTrue(own.is_file())
+        self.assertIsNone(first.child.poll())
+
+    def test_65_a_second_setup_of_the_same_environment_waits_and_uses_it(self):
+        first = self.start()
+        own = self.building(first)
+        second = self.start()
+        self.assert_waits(first, second, own)
+        first.send("go")
+        self.assertEqual(first.wait_for("DONE"), "DONE True Virtual environment ready", first.log())
+        done = second.wait_for("DONE")
+        print(f"MEASURE second setup after the first one: {done!r}", flush=True)
+        self.assertTrue(done and done.startswith("DONE True Another QGIS installed the CPU version "
+                                                 "of the AI dependencies"), second.log())
+        self.assertNotIn("To install the", done)
+        # Nothing was built again: the first one's environment is the one in use.
+        self.assertFalse(second.said("BUILDING") or second.said("Removing previous"), second.log())
+        self.assertTrue(own.is_file())
+        self.assertEqual(sorted(p.name for p in self.venv_dir.glob("made_by_*")), [own.name])
+        self.assertEqual(sorted(p.name for p in Path(self.cache).glob(".setup_*")), [])
+
+    def test_66_cancel_stops_the_wait_at_once_and_removes_nothing(self):
+        first = self.start()
+        own = self.building(first)
+        second = self.start()
+        self.assert_waits(first, second, own)
+        cancelled_at = time.monotonic()
+        second.send("cancel")
+        done = second.wait_for("DONE", timeout=30)
+        elapsed = time.monotonic() - cancelled_at
+        print(f"MEASURE wait cancelled after {elapsed:.3f} s: {done!r}", flush=True)
+        self.assertEqual(done, "DONE False Installation cancelled", second.log())
+        self.assertLess(elapsed, CANCEL_LIMIT_S)
+        self.assertTrue(own.is_file())
+        # The first setup ends as if it had been alone.
+        first.send("go")
+        self.assertEqual(first.wait_for("DONE"), "DONE True Virtual environment ready", first.log())
+        self.assertTrue(own.is_file())
+
+    def test_67_a_setup_that_was_stopped_does_not_block_the_next_one(self):
+        first = self.start(outcome="fail")
+        own = self.building(first)
+        first.child.kill()          # QGIS closed or crashed during its setup
+        first.child.wait(timeout=30)
+        second = self.start()
+        line = second.wait_for(f"PROGRESS 0 {second.WAITING}", "BUILDING", "DONE")
+        self.assertTrue(line and line.startswith("BUILDING"), f"{line!r}\n{second.log()}")
+        self.assertFalse(second.said(second.WAITING), second.log())
+        # The environment the stopped setup left unfinished was removed and built again.
+        self.assertTrue(second.said("Removing previous virtual environment"), second.log())
+        self.assertFalse(own.exists())
+        second.send("go")
+        self.assertEqual(second.wait_for("DONE"), "DONE True Virtual environment ready", second.log())
+
+    def test_68_a_waiting_setup_goes_on_when_the_first_one_failed(self):
+        first = self.start(outcome="fail")
+        own = self.building(first)
+        second = self.start()
+        self.assert_waits(first, second, own)
+        first.send("go")
+        self.assertEqual(first.wait_for("DONE"), "DONE False failed by the test", first.log())
+        # Nothing usable was left: the second one sets the environment up itself.
+        self.building(second)
+        self.assertTrue(second.said("Removing previous virtual environment"), second.log())
+        second.send("go")
+        self.assertEqual(second.wait_for("DONE"), "DONE True Virtual environment ready", second.log())
+
+    def test_69_adding_packages_in_place_is_protected_too(self):
+        """A QGIS adds spconv to the environment (RTX 50 series) while the
+        other one is asked for a reinstall, which removes the environment."""
+        _fake_environment(self.cache, marker=_marker(cuda_mode="cuda", cuda_index="cu128"))
+        first = self.start(mode="complete", cuda=True)
+        own = self.building(first)
+        self.assertTrue(first.said("Adding spconv"), first.log())
+        second = self.start()
+        self.assert_waits(first, second, own)
+        first.send("go")
+        done = first.wait_for("DONE")
+        self.assertTrue(done and done.startswith("DONE False spconv-cu126 could not be added"),
+                        first.log())
+        # The completed environment is ready: the CPU setup uses it and says how to change.
+        done = second.wait_for("DONE")
+        print(f"MEASURE second setup after a completion: {done!r}", flush=True)
+        self.assertTrue(done and done.startswith("DONE True Another QGIS installed the GPU (CUDA) "
+                                                 "version of the AI dependencies"), second.log())
+        self.assertIn("To install the CPU version instead, close the other QGIS", done)
+        self.assertTrue(own.is_file())
+        self.assertFalse(second.said("BUILDING"), second.log())
+
+    def test_69b_the_lock_is_taken_again_by_the_thread_that_holds_it(self):
+        """The worker holds the lock around create_venv_and_install and
+        complete_venv_packages, which take it too: no wait on itself."""
+        reports = []
+        with patch.object(venv, "CACHE_DIR", self.cache), \
+                patch.object(venv, "VENV_DIR", str(self.venv_dir)), \
+                patch.object(venv, "_create_venv_and_install", return_value=(False, "inner")):
+            with venv.setup_lock(report=reports.append) as waited:
+                self.assertFalse(waited)
+                lock_file = venv._setup_lock_path(str(self.venv_dir))
+                self.assertTrue(os.path.isfile(lock_file))
+                start = time.monotonic()
+                self.assertEqual(venv.create_venv_and_install(progress_callback=lambda p, m: reports.append(m)),
+                                 (False, "inner"))
+                self.assertLess(time.monotonic() - start, 2.0)
+                # Another thread of this process waits like another QGIS.
+                outcome = {}
+                stop = threading.Event()
+
+                def other():
+                    try:
+                        with venv.setup_lock(cancel_check=stop.is_set, report=reports.append):
+                            outcome["entered"] = True
+                    except venv.SetupCancelled:
+                        outcome["cancelled"] = True
+                thread = threading.Thread(target=other)
+                thread.start()
+                time.sleep(1.0)
+                self.assertNotIn("entered", outcome)
+                stop.set()
+                thread.join(5)
+                self.assertEqual(outcome, {"cancelled": True})
+            self.assertFalse(os.path.exists(lock_file))
+        self.assertEqual(sum(_SetupProcess.WAITING in r for r in reports), 1, reports)
+
+
 class InterpreterMessageChecks(unittest.TestCase):
 
     def test_70_missing_interpreter_message_names_the_folder_only(self):

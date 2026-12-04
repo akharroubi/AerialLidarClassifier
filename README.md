@@ -57,7 +57,8 @@ its terms and its price) and an *I have a licence key* link.
   stops goes on from where it stopped at the next run, also when QGIS was
   closed or killed during it, and the model file can also be imported from
   another profile with the folder button). After that
-  the licence works for a year without any contact. When the internet is
+  the licence works without any contact until its end date, one year
+  after the purchase (not after the activation). When the internet is
   there, the plugin asks the licence service about once a month, quietly,
   when a members' classifier is opened or run. A key stays usable for 14 days
   past its end date on the installations already activated, which can still
@@ -709,9 +710,17 @@ on drivers without CUDA virtual memory management (shared vGPU profiles such as
 an A10-8Q). Elsewhere it uses expandable segments, which keep the reserved
 memory close to what is used; if the driver still refuses them during a run,
 the run switches to the standard allocator and retries, and later runs on that
-GPU start with it. Both allocators give identical labels; the standard one
-reserves about twice as much GPU memory (for example 4.2 GB instead of 2.0 GB
-for Mobile Mapping on an 8 GB card), without out-of-memory retries on 6, 8 or
+GPU start with it. The standard allocator keeps freed memory for reuse and,
+on Windows, can let its reservation grow past the card into shared system
+memory, which is many times slower. Since 1.4.0 the plugin gives that cached
+memory back to the card after a crop whenever the card's free memory (other
+programs included) would not hold another crop. Measured on an RTX 3090
+(24 GB) with the Airborne model on a crop of 307,087 points: 15 to 17 s
+instead of 180 to 770 s, and 15 to 28 s while another program held 6 or
+10 GB of the card, also when it took them during the run. Where nothing
+spilled, the speed is that of the standard allocator. In these measurements
+(60 runs on three files) both allocators and both settings gave identical
+labels; the measurements of 1.3.3 found no out-of-memory retry on 6, 8 or
 12 GB cards. The run log says which allocator served the run, in a line
 starting with `CUDA memory:`. *Advanced parameters > GPU memory allocator*
 fixes the choice; scripts and `qgis_process` can set
