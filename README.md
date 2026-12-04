@@ -57,8 +57,10 @@ its terms and its price) and an *I have a licence key* link.
   stops goes on from where it stopped at the next run, also when QGIS was
   closed or killed during it, and the model file can also be imported from
   another profile with the folder button). After that
-  the licence works without any contact until its end date, one year
-  after the purchase (not after the activation). When the internet is
+  the licence works without any contact until its end date, which is one
+  year after the purchase (not after the activation), and stops at the
+  latest 14 days after that date, so a key first activated late in its
+  year has less time without contact. When the internet is
   there, the plugin asks the licence service about once a month, quietly,
   when a members' classifier is opened or run. A key stays usable for 14 days
   past its end date on the installations already activated, which can still
@@ -102,9 +104,15 @@ its terms and its price) and an *I have a licence key* link.
   key again. The damaged file is kept in the same folder as
   `licence.damaged-<date>.json`.
 - If you make a new key in the customer page of the store (key rotation),
-  the former key stops working at once on every computer. Enter the new key
-  on each of them: the plugin says so on the former key and removes it when
-  the new key is activated.
+  the licence service refuses the former key from that moment. Each
+  computer keeps using the former key until its next check with the
+  licence service: about once a month when it is online, or at once with
+  *Check now* in the licence window. A computer that stays offline keeps it
+  until its end date and 14 days of grace at the latest. Enter the new key
+  on each computer that had the former one: the plugin then removes the
+  former key from that computer, whether or not it was checked first. A
+  computer that had the former key can still enter the new key during the
+  14 days of grace after the end date.
 - The Railway and Power lines weights come with the key under the
   [licence of the members' models](MEMBERS_MODELS_LICENCE.md): any use
   through the plugin, commercial work included, on the key's installations

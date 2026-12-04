@@ -135,6 +135,12 @@ and the project follows [Semantic Versioning](https://semver.org/).
   free memory, other programs included, would not hold another crop: 15 to
   17 s on that crop, 15 to 28 s with 6 or 10 GB held by another program
   (RTX 3090). Labels identical in all 60 measured runs.
+- The licence window and the members' classifiers no longer wait while
+  another program holds the licence file for a moment: what was last read
+  is shown at once and the file is read again in the background. A key
+  replaced in the store leaves the computer when the new key is entered,
+  whether or not the former one was checked first, and a computer that had
+  the former key can enter the new one during the 14 days of grace.
 - Setup: the panel scrolls when it is lower than its text, so the whole
   welcome text stays readable after a failed installation. A second QGIS
   that sets up the same environment (QGIS 3 and QGIS 4 on one Python

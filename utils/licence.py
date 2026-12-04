@@ -41,7 +41,11 @@ The rules, for each key (generous on purpose: the internet is needed once):
   computer that had the key must then activate it again;
 - a licence file that cannot be read for a moment (another program holds
   it) is never taken for "no licence": what was last read stands, a check
-  writes nothing, and adding or removing a key is refused with a message;
+  writes nothing, and adding or removing a key is refused with a message.
+  The QGIS window never waits for it: a read there tries once, answers at
+  once with what was last read (``storage_problem`` says the file is being
+  read again), and a thread of its own reads it again until it can, then
+  calls what ``when_read`` registered, so that what is on screen follows;
 - a licence file that is damaged (cut short, or not the layout below) is
   never taken for "no licence" either and never written over: every
   change is refused until the user starts again from the licence window
@@ -95,11 +99,13 @@ import errno
 import json
 import logging
 import os
+import re
 import sys
 import threading
 import time
 import types
 import uuid
+import weakref
 from pathlib import Path
 from typing import List, Optional, Tuple
 
@@ -120,7 +126,9 @@ def _new_shared():
 # start-up freeing, a check from Processing) may still be running with the
 # module it imported. Both must use the same lock and the same records.
 _SHARED = session_object("licence_v1", _new_shared)
-for _name, _make in (("activating", set), ("file_locks", dict), ("no_file_locks", set)):
+for _name, _make in (("activating", set), ("file_locks", dict), ("no_file_locks", set),
+                     ("rereading", set), ("reread_lock", threading.Lock),
+                     ("listeners", weakref.WeakSet)):
     # Records added after the first layout: a copy of this module imported
     # earlier in the session may have made the object without them.
     if not hasattr(_SHARED, _name):
@@ -145,6 +153,22 @@ _ACTIVATING = _SHARED.activating
 _FILE_LOCKS = _SHARED.file_locks
 # The folders whose file system has no locks (said once in the log).
 _NO_FILE_LOCKS = _SHARED.no_file_locks
+# The licence files being read again by a thread of their own (see
+# _read_again_later), changed under _REREAD_LOCK. The QGIS window takes that
+# lock for an instant; never _LOCK, which a task may hold while it waits.
+_REREADING = _SHARED.rereading
+_REREAD_LOCK = _SHARED.reread_lock
+# What is called once a licence file that could not be read was read again
+# (``when_read``): weak references, so that a window that is gone is not kept.
+_LISTENERS = _SHARED.listeners
+# How long the thread of _read_again_later tries before it gives up (the next
+# read in the QGIS window starts it again).
+_REREAD_FOR_S = 120.0
+# At most this many former keys of this computer go with an activation.
+_FORMER_MAX = 8
+# The relay reads an activation of less than 8192 bytes: the former keys that
+# would make it longer are left out (the last ones first).
+_FORMER_BYTES = 8000
 _STATE_FILE = "licence.json"
 # Next to the licence file: the lock between processes, and the mark that an
 # earlier version's licence file was dealt with (see state_path).
@@ -669,24 +693,130 @@ def _number(value) -> Optional[float]:
     return number if number == number and abs(number) < 1e12 else None
 
 
-def _read_text(path: Path):
+def _read_once(path: Path):
+    """One attempt at the text of the file at ``path``: None when there is
+    none, "" for a text that is not UTF-8 (a damaged file), ``_UNREADABLE``
+    when it is there but cannot be opened just now."""
+    try:
+        return path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except UnicodeDecodeError:
+        return ""
+    except OSError:
+        return _UNREADABLE
+
+
+def _on_gui_thread() -> bool:
+    """Is this the thread of the QGIS window (the thread of the Qt
+    application)? False without Qt (plain Python) or without an application."""
+    try:
+        from qgis.PyQt.QtCore import QCoreApplication, QThread
+    except Exception:
+        return False
+    application = QCoreApplication.instance()
+    return application is not None and QThread.currentThread() == application.thread()
+
+
+def _read_text(path: Path, wait: Optional[bool] = None):
     """The text of the file at ``path``; None when there is none, and
     ``_UNREADABLE`` when it is there but cannot be read (held by another
-    program), never taken for "no licence". On Windows a file being
-    replaced by another QGIS window cannot be opened for an instant: that is
-    retried first. A text that is not UTF-8 is a damaged file: ""."""
-    for attempt in range(7):
-        try:
-            return path.read_text(encoding="utf-8")
-        except FileNotFoundError:
-            return None
-        except UnicodeDecodeError:
-            return ""
-        except OSError:
-            if attempt < 6:
-                time.sleep(0.03 * (attempt + 1))
+    program), never taken for "no licence". A text that is not UTF-8 is a
+    damaged file: "".
+
+    On Windows a file being replaced by another QGIS window cannot be opened
+    for an instant: with ``wait``, that is retried for a moment first. The
+    QGIS window never waits (``wait`` None: wait unless this is the thread of
+    the QGIS window; the requests, which run in tasks, pass True): it gets
+    ``_UNREADABLE`` at once, and the file is read again by a thread of its
+    own (``_read_again_later``)."""
+    text = _read_once(path)
+    if text is not _UNREADABLE:
+        return text
+    if wait is None:
+        wait = not _on_gui_thread()
+    if not wait:
+        _read_again_later(path)
+        return _UNREADABLE
+    for attempt in range(6):
+        time.sleep(0.03 * (attempt + 1))
+        text = _read_once(path)
+        if text is not _UNREADABLE:
+            return text
     _LOG.info("The licence file %s could not be read just now.", path)
     return _UNREADABLE
+
+
+def when_read(callback) -> None:
+    """Call ``callback()`` (from another thread) each time a licence file
+    that the QGIS window could not read was read again. Kept by a weak
+    reference: the caller keeps the callable alive for as long as it wants
+    it called. A window that lives in the QGIS thread should emit a Qt
+    signal from it (Qt then delivers it in the QGIS thread)."""
+    _LISTENERS.add(callback)
+
+
+def stop_hearing(callback) -> None:
+    """``callback`` is no longer called (see ``when_read``)."""
+    _LISTENERS.discard(callback)
+
+
+def _read_again_later(path: Path) -> None:
+    """Read ``path`` again in a thread of its own until it can be read (one
+    thread per file at a time), then keep what it holds as the state last
+    read and call the ``when_read`` callbacks."""
+    name = str(path)
+    with _REREAD_LOCK:
+        if name in _REREADING:
+            return
+        _REREADING.add(name)
+    try:
+        threading.Thread(target=_reread, args=(Path(name),), daemon=True,
+                         name="licence file read again").start()
+    except RuntimeError:
+        # No thread can be started (the interpreter is closing).
+        with _REREAD_LOCK:
+            _REREADING.discard(name)
+
+
+def rereading() -> bool:
+    """Is a licence file being read again just now (see ``_read_again_later``)?"""
+    with _REREAD_LOCK:
+        return bool(_REREADING)
+
+
+def _reread(path: Path) -> None:
+    name = str(path)
+    text = _UNREADABLE
+    try:
+        delay = 0.05
+        end = time.monotonic() + _REREAD_FOR_S
+        while True:
+            text = _read_once(path)
+            if text is not _UNREADABLE or time.monotonic() >= end:
+                break
+            time.sleep(delay)
+            delay = min(delay * 2.0, 0.5)
+        if text is _UNREADABLE:
+            _LOG.info("The licence file %s still could not be read; it is read again at the "
+                      "next look.", path)
+            return
+        try:
+            _LAST_READ[name] = _parse(text)
+        except _Damaged:
+            # Damaged: what was read before stays (see storage_problem).
+            _LOG.debug("The licence file %s read again is damaged.", path)
+    except Exception:
+        _LOG.debug("Ignored non-fatal error", exc_info=True)
+        return
+    finally:
+        with _REREAD_LOCK:
+            _REREADING.discard(name)
+    for callback in list(_LISTENERS):
+        try:
+            callback()
+        except Exception:
+            _LOG.debug("Ignored non-fatal error", exc_info=True)
 
 
 def _ident(item: dict) -> tuple:
@@ -698,13 +828,15 @@ class _Damaged(ValueError):
     """The text is not a licence file: cut short, or not its layout."""
 
 
-def _load_checked() -> Tuple[Optional[dict], Optional[Tuple[str, str]]]:
+def _load_checked(wait: Optional[bool] = True) -> Tuple[Optional[dict], Optional[Tuple[str, str]]]:
     """(everything the file holds, None), see ``_parse``; or (None, problem)
     when the file is there but cannot be used: ``("unreadable", "")`` when it
     cannot be read just now, ``("damaged", what is wrong)`` when its text is
-    not a licence file."""
+    not a licence file. ``wait``: see ``_read_text`` (True for what changes
+    the file; None for what only shows it, which never waits in the QGIS
+    window)."""
     path = state_path()
-    text = _read_text(path)
+    text = _read_text(path, wait)
     if text is _UNREADABLE:
         return None, ("unreadable", "")
     try:
@@ -716,10 +848,10 @@ def _load_checked() -> Tuple[Optional[dict], Optional[Tuple[str, str]]]:
     return state, None
 
 
-def _load() -> Optional[dict]:
+def _load(wait: Optional[bool] = True) -> Optional[dict]:
     """Everything the file holds (see ``_parse``); None when the file is
     there but cannot be read just now, or is damaged."""
-    return _load_checked()[0]
+    return _load_checked(wait)[0]
 
 
 def _load_for_change() -> dict:
@@ -737,8 +869,9 @@ def _load_for_change() -> dict:
 def _read_file() -> dict:
     """Everything the file holds: ``{"instance_name", "licences", "leaving"}``
     (empty values when there is no file). While the file cannot be read or
-    is damaged, what was last read from it stands."""
-    state = _load()
+    is damaged, what was last read from it stands. Never waits in the QGIS
+    window (see ``_read_text``)."""
+    state = _load(wait=None)
     if state is None:
         last = _LAST_READ.get(str(state_path()))
         return copy.deepcopy(last) if last is not None else _parse(None)
@@ -797,14 +930,21 @@ def storage_problem() -> Optional[dict]:
     """None when the licence file is fine or absent. Otherwise what is wrong
     with it, for the licence window: ``{"kind": "damaged" or "unreadable",
     "path": the file, "text": a sentence for the user}``. A damaged file
-    refuses every change until ``start_fresh``."""
-    state, problem = _load_checked()
+    refuses every change until ``start_fresh``. Never waits in the QGIS
+    window: a file that cannot be read there is "unreadable" at once, and
+    is read again by a thread of its own (``when_read``)."""
+    state, problem = _load_checked(wait=None)
     if state is not None or not problem:
         return None
     path = state_path()
-    if problem[0] != "damaged":
-        return {"kind": "unreadable", "path": str(path), "text": _NOT_READ_TEXT.format(path=path)}
     known = _LAST_READ.get(str(path))
+    if problem[0] != "damaged":
+        shown = ("What is shown here is what was last read from it." if known is not None else
+                 "The keys it holds are shown as soon as it can be read.")
+        return {"kind": "unreadable", "path": str(path), "text": (
+            f"The licence file of this computer cannot be read just now ({path}): another "
+            f"program is holding it. {shown} It is being read again, and this view follows "
+            "by itself.")}
     still = (" The keys read before the damage stay in use until QGIS is closed."
              if known and known.get("licences") else
              " The keys it held cannot be read, so the members' models stay locked.")
@@ -825,7 +965,7 @@ def start_fresh() -> Path:
     its keys held at the relay stay taken: the same keys entered again take
     new ones, and ``free_places`` frees the old ones."""
     def damaged() -> bool:
-        state, problem = _load_checked()
+        state, problem = _load_checked(wait=True)
         return state is None and bool(problem) and problem[0] == "damaged"
 
     not_damaged = LicenceError("The licence file of this computer is not damaged: nothing "
@@ -1136,7 +1276,9 @@ def describe_entry(entry: dict, now: Optional[float] = None) -> Tuple[str, str]:
 
 def describe(now: Optional[float] = None) -> Tuple[str, str]:
     """(state, sentence for the user) of this computer: "none", "damaged"
-    (a licence file that cannot be used and no key known from before), or
+    (a licence file that cannot be used and no key known from before),
+    "reading" (a licence file held by another program just now, and no key
+    known from before: it is being read again), or
     the state of its best key ("active", then "check_needed", then "ended")."""
     entries = licences()
     if not entries:
@@ -1145,6 +1287,11 @@ def describe(now: Optional[float] = None) -> Tuple[str, str]:
             # Never "no licence" for a file that may hold keys.
             return "damaged", ("The licence file of this computer is damaged: the keys it "
                                "held cannot be read.")
+        if problem is not None and problem["kind"] == "unreadable":
+            # Held by another program, with nothing read from it before: never
+            # "no licence" either. Read again by itself (see storage_problem).
+            return "reading", ("The licence file of this computer is being read: another "
+                               "program is holding it just now. Trying again...")
         return "none", "No licence on this computer."
     now = time.time() if now is None else now
     described = [describe_entry(entry, now) for entry in entries]
@@ -1256,14 +1403,83 @@ def _apply(entry: dict, answer: dict, now: float) -> dict:
 
 
 def _replaced_by(old: dict, new: dict) -> bool:
-    """Is ``old`` a key the store replaced, for a model the key ``new`` now
-    unlocks? Its entry then leaves this computer with the activation of
-    ``new``: the relay refuses the former key for good and holds no place
-    for it (the places did not move to the new key), so nothing is left to
-    free and nothing to keep."""
+    """Is ``old`` a key the store replaced (the relay said so at its last
+    check), for models the key ``new`` unlocks, all of them? Its entry then
+    leaves this computer with the activation of ``new``, or at the first
+    check after it: the relay refuses the former key for good and holds no
+    place for it (the places did not move to the new key), so nothing is
+    left to free, and nothing is locked that ``new`` does not unlock."""
+    covered = set(old.get("entitlements") or [])
     return (old.get("key") != new.get("key") and old.get("status") != "active"
-            and old.get("why") == _KEY_REPLACED
-            and bool(set(old.get("entitlements") or []) & set(new.get("entitlements") or [])))
+            and old.get("why") == _KEY_REPLACED and bool(covered)
+            and covered <= set(new.get("entitlements") or []))
+
+
+def _superseded(entries: List[dict]) -> List[str]:
+    """The keys of ``entries`` that a key the store replaced them by, active
+    on this computer, makes of no use (``_replaced_by``)."""
+    active = [entry for entry in entries if entry.get("status") == "active"]
+    return [entry["key"] for entry in entries
+            if any(_replaced_by(entry, new) for new in active)]
+
+
+def _former_seats(state: dict, key: str) -> List[dict]:
+    """What goes with the activation of ``key`` as ``former``: the key, the
+    place and the proof of the other keys of this computer that have a proof
+    (whatever their state), at most ``_FORMER_MAX``, those the relay said
+    were replaced first. The relay finds among them the former key the store
+    replaced by ``key`` (a holder who rotates a key in the days of grace)
+    and ignores the others."""
+    def rank(entry):
+        if entry.get("why") == _KEY_REPLACED:
+            return 0
+        return 1 if entry.get("status") != "active" else 2
+    others = [entry for entry in state.get("licences") or []
+              if entry.get("key") != key and entry.get("proof") and entry.get("instance_id")]
+    others.sort(key=rank)
+    return [{"key": entry["key"], "instance_id": entry["instance_id"], "proof": entry["proof"]}
+            for entry in others[:_FORMER_MAX]]
+
+
+def _names_seat(said, seat: dict) -> bool:
+    """Does ``said`` (an item of the relay's ``replaced_keys``) name the
+    former key ``seat`` (an item of ``_former_seats``)? The relay names a
+    key as the store shows it, "****-" and its last six characters: the
+    key then ends with those characters. Also accepted: the key itself, its
+    form in this plugin's log (``mask``), and ``{"instance_id"}`` of its
+    place here. At least four characters of the key must be shown."""
+    key = str(seat.get("key") or "")
+    if isinstance(said, dict):
+        if said.get("instance_id") and said.get("instance_id") == seat.get("instance_id"):
+            return True
+        said = said.get("key") or said.get("masked") or ""
+    said = str(said or "").strip()
+    if not said or not key:
+        return False
+    if said == key or said == mask(key):
+        return True
+    shown = re.fullmatch(r"\*+-?(.+)", said)
+    if shown:                           # "****-ABCDEF": the last characters
+        tail = shown.group(1)
+        return len(tail) >= 4 and key.endswith(tail)
+    parts = re.split(r"\.\.\.|…", said)
+    if len(parts) != 2 or sum(len(part) for part in parts) < 4:
+        return False
+    return key.startswith(parts[0]) and key.endswith(parts[1])
+
+
+def _replaced_named(answer: dict, sent: List[dict]) -> List[str]:
+    """The keys of ``sent`` (the ``former`` of an activation: keys of this
+    computer only) that the relay's grant says the new key replaced
+    (``replaced_keys``, masked: "****-" and the last six characters)."""
+    listed = answer.get("replaced_keys")
+    if listed is None:
+        listed = answer.get("replaced")
+    if isinstance(listed, (str, dict)):
+        listed = [listed]
+    if not isinstance(listed, list):
+        return []
+    return [item["key"] for item in sent if any(_names_seat(said, item) for said in listed)]
 
 
 def _seat(entry: dict) -> dict:
@@ -1352,7 +1568,18 @@ def activate(key: str) -> dict:
     Inside ``stoppable``, when the task is cancelled, LicenceCancelled is
     raised and nothing is written from then on. The label saved before the
     request stays: had the relay received the request, the next activation
-    gets the same place."""
+    gets the same place.
+
+    The request carries ``former``, the other keys of this computer with
+    their places and proofs (``_former_seats``): when the store replaced one
+    of them by ``key``, the relay knows this computer had it (it is served in
+    the days of grace like a computer already activated) and names it in its
+    grant (``replaced_keys``, masked: "****-" and its last six characters).
+    A former key of this computer named so, or one the relay already
+    refused as replaced (``_replaced_by``), leaves this computer with the
+    activation; the returned entry lists them, in full, in its own
+    ``replaced_keys`` (for the caller's message; never stored). A refusal
+    changes nothing here."""
     key = str(key or "").strip()
     _raise_if_stopped()
     if not key:
@@ -1417,6 +1644,9 @@ def _activate_at_relay(key: str, base: dict, giving: set, now: float) -> dict:
     state = copy.deepcopy(base)
     label = state["instance_name"]
     same = [entry for entry in state["licences"] if entry.get("key") == key]
+    # The other keys of this computer, with their proofs: the relay may find
+    # among them the former key the store replaced by this one.
+    former = _former_seats(state, key)
     again = None
     try:
         # A place to give back comes first.
@@ -1437,7 +1667,15 @@ def _activate_at_relay(key: str, base: dict, giving: set, now: float) -> dict:
                     "bad_answer")
             break
         if again is None:
-            answer = _post("/v1/activate", {"key": key, "instance_name": label})
+            payload = {"key": key, "instance_name": label}
+            if former:
+                payload["former"] = former
+                # The relay reads a request of less than 8192 bytes.
+                while former and len(json.dumps(payload).encode("utf-8")) >= _FORMER_BYTES:
+                    former.pop()
+                if not former:
+                    payload.pop("former")
+            answer = _post("/v1/activate", payload)
     except LicenceUnreachable:
         # The label stays: the next attempt keeps its place. A place freed
         # meanwhile is not freed twice.
@@ -1457,7 +1695,10 @@ def _activate_at_relay(key: str, base: dict, giving: set, now: float) -> dict:
         _LOG.info("Licence %s active again on this computer.", mask(key))
         return dict(again, instance_name=label)
     if not answer.get("ok"):
-        _commit_quietly(base, state)
+        # Refused: nothing changes here, except a place given back first (kept
+        # as done) and a label made for this activation alone (not kept).
+        if state != base or not (state["licences"] or state["leaving"]):
+            _commit_quietly(base, state)
         if answer.get("code") == "expired":
             raise _ended_key_refusal(answer)
         raise _refusal(answer)
@@ -1468,8 +1709,12 @@ def _activate_at_relay(key: str, base: dict, giving: set, now: float) -> dict:
         _commit_quietly(base, state)
         raise LicenceUnreachable(
             "The licence service gave an incomplete answer. Try again in a moment.", "bad_answer")
-    # A former key the store replaced by this one leaves with it.
-    replaced = [other["key"] for other in state["licences"] if _replaced_by(other, entry)]
+    # A former key the store replaced by this one leaves with it: one the
+    # relay names in its answer (it found it among ``former``), and one the
+    # relay already refused as replaced, for models this key unlocks.
+    named = set(_replaced_named(answer, former))
+    replaced = [other["key"] for other in state["licences"] if other.get("key") != key
+                and (other.get("key") in named or _replaced_by(other, entry))]
     state["licences"] = [other for other in state["licences"]
                          if other.get("key") != key and other.get("key") not in replaced]
     state["licences"].append(entry)
@@ -1638,6 +1883,16 @@ def _ask_relay(state: dict, force: bool, freeing: set, asking: set,
             _LOG.info("Licence %s: %s", mask(entry["key"]), entry["status"])
         elif failure is None:
             failure = _refusal(answer)
+    # A key the relay refused as replaced by the store, when the key that
+    # replaced it is active here (entered before the former one was checked):
+    # of no use any more, it leaves this computer (it holds no place).
+    gone = _superseded(state["licences"])
+    if gone:
+        state["licences"] = [entry for entry in state["licences"] if entry.get("key") not in gone]
+        for former in gone:
+            _LOG.info("Licence %s, replaced in the store by a key active on this computer, "
+                      "removed from this computer.", mask(former))
+        changed = True
     return failure, changed
 
 

@@ -3023,6 +3023,358 @@ class LicenceChecks(unittest.TestCase):
         self.assertEqual(self.relay.handle('/v1/activate', {'key': 'DISABLED', 'instance_name': 'x'})['reason'],
                          'revoked')
 
+    # ------------------------------------------------------------------
+    # CL-10: a licence file held by another program never stops the window.
+    # CL-11 / SALE-02: a key rotated in the store, in both orders and in the
+    # days of grace.
+    # ------------------------------------------------------------------
+    def _hold_exclusively(self, path, seconds):
+        """Another program holds ``path`` for ``seconds``: on Windows an
+        exclusive handle (no sharing at all), opened now and closed by a
+        thread. Returns that thread, and what undoes the hold at the end of
+        the test (elsewhere, reads of the file are refused meanwhile)."""
+        if os.name != 'nt':
+            held, holding = self._hold_file(path)
+            holding.start()
+            held.append(1)
+            thread = threading.Timer(seconds, held.clear)
+            thread.start()
+            return thread, holding.stop
+        import ctypes
+        from ctypes import wintypes
+        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                                       wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+        kernel.CreateFileW.restype = wintypes.HANDLE
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        # GENERIC_READ, no sharing, OPEN_EXISTING.
+        handle = kernel.CreateFileW(str(path), 0x80000000, 0, None, 3, 0, None)
+        if handle == ctypes.c_void_p(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+
+        def release():
+            time.sleep(seconds)
+            kernel.CloseHandle(handle)
+        thread = threading.Thread(target=release, daemon=True)
+        thread.start()
+        return thread, lambda: None
+
+    def test_53_a_licence_file_held_by_another_program_never_stops_the_window(self):
+        """CL-10: with the licence file held for 2 s by another program (an
+        exclusive Windows handle), the licence window opens at once and a 50
+        ms timer of the QGIS window keeps firing. What was last read is
+        shown, with a line that says the file is being read again; once it
+        can be read, the window follows by itself. Never "no licence", and
+        the file is left as it was."""
+        from qgis.PyQt.QtCore import QTimer
+        licence.activate('RAIL-ONLY')
+        path = licence.state_path()
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        heard = []
+
+        def counted():
+            heard.append(time.monotonic())
+        licence.when_read(counted)
+        try:
+            # A status read while the file is held: at once, from what was last read.
+            thread, undo = self._hold_exclusively(path, 1.0)
+            try:
+                start = time.monotonic()
+                kind, _sentence = licence.describe()
+                locked = registry.RAILWAY.locked
+                problem = licence.storage_problem()
+                spent = time.monotonic() - start
+            finally:
+                thread.join()
+                undo()
+            print(f'RESULT held licence file, status read: {spent:.3f} s')
+            self.assertLess(spent, 0.1)
+            self.assertEqual(kind, 'active')
+            self.assertFalse(locked)
+            self.assertEqual(problem['kind'], 'unreadable')
+            self.assertIn('What is shown here is what was last read', problem['text'])
+            self.assertIn('being read again', problem['text'])
+            self.assertTrue(self._pump_until(lambda: not licence.rereading(), 10))
+            # The licence window opened while the file is held for 2 s, as the
+            # review measured it: a 50 ms timer, the window opened after 100 ms.
+            ticks, windows, opened = [], [], []
+
+            def open_window():
+                stamp = time.monotonic()
+                window = self._dialog_class()()
+                window.show()
+                windows.append(window)
+                opened.append(time.monotonic() - stamp)
+            timer = QTimer()
+            timer.setInterval(50)
+            timer.timeout.connect(lambda: ticks.append(time.monotonic()))
+            heard.clear()
+            thread, undo = self._hold_exclusively(path, 2.0)
+            try:
+                timer.start()
+                start = time.monotonic()
+                QTimer.singleShot(100, open_window)
+                during = None
+                while time.monotonic() - start < 3.0 or not windows:
+                    app.processEvents()
+                    if windows and during is None and thread.is_alive():
+                        window = windows[0]
+                        during = (window.problem_label.isHidden(), window.problem_label.text(),
+                                  window.keys_list.count(), window.state_label.text())
+                    time.sleep(0.003)
+                end = time.monotonic()
+                timer.stop()
+            finally:
+                thread.join()
+                undo()
+            moments = [start] + ticks + [end]
+            gap = max(later - earlier for earlier, later in zip(moments, moments[1:]))
+            print(f'RESULT held licence file 2 s, window opened in {opened[0]:.3f} s, '
+                  f'{len(ticks)} ticks of 50 ms, largest gap {gap:.3f} s')
+            window = windows[0]
+            try:
+                self.assertLess(gap, 0.1)
+                self.assertLess(opened[0], 0.1)
+                self.assertGreaterEqual(len(ticks), 40)
+                self.assertIsNotNone(during)
+                hidden, said, rows, state = during
+                self.assertFalse(hidden)
+                self.assertIn('cannot be read just now', said)
+                self.assertIn('being read again', said)
+                self.assertEqual(rows, 1)
+                self.assertIn('Licence active', state)
+                # Read again by itself once released: the window follows.
+                self.assertTrue(self._pump_until(lambda: window.problem_label.isHidden(), 10))
+                self.assertTrue(heard)
+                self.assertEqual(window.keys_list.count(), 1)
+            finally:
+                window.close()
+            self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), digest)
+            # Nothing read before (a QGIS started while the file is held): the
+            # window says the file is being read, never "no licence", and shows
+            # the key once it can be read.
+            self.assertTrue(self._pump_until(lambda: not licence.rereading(), 10))
+            licence._LAST_READ.clear()
+            heard.clear()
+            thread, undo = self._hold_exclusively(path, 1.5)
+            try:
+                start = time.monotonic()
+                window = self._dialog_class()()
+                spent = time.monotonic() - start
+                window.show()
+                kind = licence.describe()[0]
+                first = (window.state_label.text(), window.problem_label.text(), window.keys_list.count())
+            finally:
+                thread.join()
+                undo()
+            try:
+                print(f'RESULT held licence file, nothing read before: window opened in {spent:.3f} s')
+                self.assertLess(spent, 0.1)
+                self.assertEqual(kind, 'reading')
+                self.assertIn('being read', first[0])
+                self.assertNotIn('No licence', first[0])
+                self.assertIn('keys it holds are shown as soon as it can be read', first[1])
+                self.assertEqual(first[2], 0)
+                self.assertTrue(self._pump_until(lambda: window.keys_list.count() == 1, 10))
+                self.assertIn('Licence active', window.state_label.text())
+                self.assertTrue(window.problem_label.isHidden())
+                self.assertFalse(registry.RAILWAY.locked)
+            finally:
+                window.close()
+            self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), digest)
+            # A change asked for while the file is held still waits for it (in
+            # its task, never in the window) and refuses without writing.
+            thread, undo = self._hold_exclusively(path, 1.5)
+            try:
+                with self.assertRaises(licence.LicenceError) as caught:
+                    licence.activate('POWER-ONLY')
+                self.assertEqual(caught.exception.code, 'not_read')
+            finally:
+                thread.join()
+                undo()
+            self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), digest)
+        finally:
+            licence.stop_hearing(counted)
+            self._pump_until(lambda: not licence.rereading(), 10)
+
+    def test_54_a_key_rotated_in_the_store_leaves_this_computer_in_both_orders(self):
+        """CL-11: after a rotation in the store, the former key stops on each
+        computer at its next check with the licence service (the quiet check
+        asks nothing sooner). The former row leaves this computer whether the
+        new key is entered after the former one was checked or before."""
+        for name in ('ORDER1', 'ORDER2', 'ORDER3'):
+            self.relay.add_key(f'{name}-OLD-KEY', limit=2, entitlements=['railway'])
+        # 1. Checked first, then the new key entered.
+        self.use_state('order1.json')
+        licence.activate('ORDER1-OLD-KEY')
+        self.use_state('order1-other.json')            # another computer with the key
+        licence.activate('ORDER1-OLD-KEY')
+        self.use_state('order1.json')
+        self.relay.replace_key('ORDER1-OLD-KEY', 'ORDER1-NEW-KEY')
+        before = len(self.relay.requests)
+        licence.refresh()
+        self.assertEqual(len(self.relay.requests), before)    # not due: nothing asked
+        self.assertFalse(registry.RAILWAY.locked)              # until the next check
+        licence.refresh(force=True)
+        self.assertTrue(registry.RAILWAY.locked)
+        self.assertEqual(licence.licences()[0]['why'], 'key_replaced')
+        entry = licence.activate('ORDER1-NEW-KEY')
+        self.assertEqual(entry['replaced_keys'], ['ORDER1-OLD-KEY'])
+        self.assertEqual([item['key'] for item in licence.licences()], ['ORDER1-NEW-KEY'])
+        self.assertFalse(registry.RAILWAY.locked)
+        licence.refresh(force=True)
+        self.assertEqual([item['key'] for item in licence.licences()], ['ORDER1-NEW-KEY'])
+        # The other computer: the former key works until its next check, then stops
+        # there with the reason.
+        self.use_state('order1-other.json')
+        self.assertFalse(registry.RAILWAY.locked)
+        self.age_state(31)
+        asked = self.posts('/v1/validate')
+        licence.refresh()
+        self.assertEqual(self.posts('/v1/validate'), asked + 1)
+        self.assertTrue(registry.RAILWAY.locked)
+        self.assertIn('Enter the new key', licence.describe_entry(licence.licences()[0])[1])
+        # 2. The new key entered before the former one was checked: the relay
+        # finds the former key among those this computer sends, and names it.
+        self.use_state('order2.json')
+        old = licence.activate('ORDER2-OLD-KEY')
+        self.relay.replace_key('ORDER2-OLD-KEY', 'ORDER2-NEW-KEY')
+        self.assertFalse(registry.RAILWAY.locked)
+        deactivations = self.posts('/v1/deactivate')
+        entry = licence.activate('ORDER2-NEW-KEY')
+        self.assertEqual(self.relay.formers[-1], [{'key': 'ORDER2-OLD-KEY', 'instance_id': old['instance_id'],
+                                                   'proof': old['proof']}])
+        self.assertEqual(entry['replaced_keys'], ['ORDER2-OLD-KEY'])
+        self.assertEqual([item['key'] for item in licence.licences()], ['ORDER2-NEW-KEY'])
+        self.assertEqual(self.posts('/v1/deactivate'), deactivations)   # no place to free
+        licence.refresh(force=True)
+        self.assertEqual([item['key'] for item in licence.licences()], ['ORDER2-NEW-KEY'])
+        self.assertFalse(registry.RAILWAY.locked)
+        # 3. The same with a licence service that does not name the former key:
+        # both rows until the check, which finds the former key replaced and
+        # removes it, also from the window.
+        self.relay.report_replaced = False
+        self.use_state('order3.json')
+        licence.activate('ORDER3-OLD-KEY')
+        self.relay.replace_key('ORDER3-OLD-KEY', 'ORDER3-NEW-KEY')
+        entry = licence.activate('ORDER3-NEW-KEY')
+        self.assertEqual(entry['replaced_keys'], [])
+        self.assertEqual([item['key'] for item in licence.licences()], ['ORDER3-OLD-KEY', 'ORDER3-NEW-KEY'])
+        dialog = self._dialog_class()()
+        try:
+            self.assertEqual(dialog.keys_list.count(), 2)
+            dialog.check_button.click()
+            self.assertEqual(dialog.message.text(), 'Checked just now.')
+            self.assertEqual(dialog.keys_list.count(), 1)
+            self.assertIn(licence.mask('ORDER3-NEW-KEY'), dialog.keys_list.item(0).text())
+        finally:
+            dialog.close()
+        self.assertEqual([item['key'] for item in licence.licences()], ['ORDER3-NEW-KEY'])
+        self.assertEqual(self.posts('/v1/deactivate'), deactivations)
+        self.assertFalse(registry.RAILWAY.locked)
+
+    def test_55_a_key_rotated_in_its_days_of_grace_binds_through_the_former_proof(self):
+        """SALE-02: the store let the key expire at its end date and the holder
+        rotated it in the days of grace. A computer that had the former key
+        sends its proof with the activation of the new key: accepted, in the
+        days of grace, the model is served, and the former row leaves. A new
+        computer, and a computer with only an unrelated key, are refused as
+        expired, and nothing changes on them."""
+        content = b'railway weights, rotated in the days of grace ' * 256
+        self.relay.add_model(RAIL.id, content, entitlement='railway')
+        sha = hashlib.sha256(content).hexdigest()
+        self.relay.add_key('GRACE-OLD-KEY', limit=2, entitlements=['railway'],
+                           expires_at=time.time() + 300 * DAY)
+        self.use_state('former-computer.json')
+        old = licence.activate('GRACE-OLD-KEY')
+        self.use_state('unrelated-computer.json')
+        unrelated = licence.activate('RAIL-ONLY')
+        end = time.time() - 3 * DAY
+        self.relay.keys['GRACE-OLD-KEY']['expires_at'] = end
+        self.relay.replace_key('GRACE-OLD-KEY', 'GRACE-NEW-KEY')
+        until = time.strftime('%d %B %Y', time.localtime(end + 14 * DAY))
+        # (1) The computer that had the former key.
+        self.use_state('former-computer.json')
+        entry = licence.activate('GRACE-NEW-KEY')
+        self.assertEqual(self.relay.formers[-1], [{'key': 'GRACE-OLD-KEY', 'instance_id': old['instance_id'],
+                                                   'proof': old['proof']}])
+        self.assertEqual(entry['replaced_keys'], ['GRACE-OLD-KEY'])
+        self.assertEqual([item['key'] for item in licence.licences()], ['GRACE-NEW-KEY'])
+        stored = licence.licences()[0]
+        self.assertTrue(licence.in_grace(stored))
+        self.assertIn(f'usable until {until} (14 days of grace)', licence.describe()[1])
+        self.assertFalse(registry.RAILWAY.locked)
+        address = licence.model_download(RAIL.id, sha)
+        self.assertEqual((address['sha256'], address['in_grace']), (sha, True))
+        self.assertEqual(len(self.relay.keys['GRACE-NEW-KEY']['instances']), 1)
+        licence.refresh(force=True)
+        self.assertEqual(licence.licences()[0]['status'], 'active')
+        # The relay names the former key as the store shows it ("****-" and its
+        # last six characters), also when the same installation asks again.
+        seat = {'key': 'GRACE-OLD-KEY', 'instance_id': old['instance_id'], 'proof': old['proof']}
+        again = self.relay.handle('/v1/activate', {'key': 'GRACE-NEW-KEY', 'former': [seat],
+                                                   'instance_name': licence.load_state()['instance_name']})
+        self.assertEqual((again['ok'], again['instance_id'], again['replaced_keys']),
+                         (True, stored['instance_id'], ['****-' + 'GRACE-OLD-KEY'[-6:]]))
+        # (2) A new computer (no former proof): refused as expired, nothing kept.
+        self.use_state('new-computer.json')
+        with self.assertRaises(licence.LicenceError) as caught:
+            licence.activate('GRACE-NEW-KEY')
+        self.assertEqual(caught.exception.code, 'expired')
+        self.assertIsNone(self.relay.formers[-1])
+        self.assertFalse(licence.state_path().exists())
+        # (3) A computer whose only proof is of an unrelated key: refused, and
+        # its own key is left as it was.
+        self.use_state('unrelated-computer.json')
+        before = licence.state_path().read_text(encoding='utf-8')
+        with self.assertRaises(licence.LicenceError) as caught:
+            licence.activate('GRACE-NEW-KEY')
+        self.assertEqual(caught.exception.code, 'expired')
+        self.assertEqual(self.relay.formers[-1], [{'key': 'RAIL-ONLY', 'instance_id': unrelated['instance_id'],
+                                                   'proof': unrelated['proof']}])
+        self.assertEqual(licence.state_path().read_text(encoding='utf-8'), before)
+        self.assertEqual([item['key'] for item in licence.licences()], ['RAIL-ONLY'])
+        self.assertEqual(len(self.relay.keys['GRACE-NEW-KEY']['instances']), 1)
+        # A former proof serves once: the same former place again is refused.
+        replay = {'key': 'GRACE-NEW-KEY', 'instance_name': 'QGIS replay00',
+                  'former': [{'key': 'GRACE-OLD-KEY', 'instance_id': old['instance_id'], 'proof': old['proof']}]}
+        self.assertEqual(self.relay.handle('/v1/activate', replay)['code'], 'expired')
+
+    def test_56_an_activation_sends_at_most_eight_former_keys(self):
+        """The ``former`` of an activation: the other keys of this computer that
+        have a proof, at most eight, those refused as replaced first; nothing
+        else changes in the request, and the keys sent stay here."""
+        now = time.time()
+        entries = [{'key': f'SOME-KEY-{number:02d}', 'instance_id': f'i-{number}', 'status': 'active',
+                    'expires_at': now + 100 * DAY, 'entitlements': ['power_lines'], 'holder': '',
+                    'validated_at': now, 'activated_at': now, 'asked_at': now, 'proof': f'p-{number}'}
+                   for number in range(10)]
+        entries[9].update(status='disabled', why='key_replaced', reason='replaced')
+        entries.append({'key': 'NO-PROOF-KEY', 'instance_id': 'i-x', 'status': 'active', 'expires_at': None,
+                        'entitlements': ['power_lines'], 'validated_at': now, 'asked_at': now})
+        licence.state_path().write_text(json.dumps({'version': 2, 'instance_name': 'QGIS f0000001',
+                                                    'licences': entries}), encoding='utf-8')
+        sent = []
+        handle = self.relay.handle
+        self.relay.handle = lambda path, body: sent.append((path, dict(body))) or handle(path, body)
+        licence.activate('RAIL-ONLY')
+        path, body = sent[-1]
+        self.assertEqual(path, '/v1/activate')
+        self.assertEqual(set(body), {'key', 'instance_name', 'former'})
+        former = body['former']
+        self.assertEqual(len(former), 8)
+        self.assertEqual(former[0]['key'], 'SOME-KEY-09')               # the replaced one first
+        self.assertTrue(all(set(item) == {'key', 'instance_id', 'proof'} for item in former))
+        self.assertNotIn('NO-PROOF-KEY', [item['key'] for item in former])
+        self.assertNotIn('RAIL-ONLY', [item['key'] for item in former])
+        self.assertEqual(len(licence.licences()), 12)
+        # The relay's masked form names a former key; others do not.
+        seat = {'key': 'ABCDEFGHIJKL', 'instance_id': 'i-1'}
+        for said, named in (('****-GHIJKL', True), ('ABCDEFGHIJKL', True), ('ABCD...IJKL', True),
+                            ({'instance_id': 'i-1'}, True), ('****-GHIJKX', False), ('****-JKL', False),
+                            ('ABCD...WXYZ', False), ('***', False), ('', False), ({'key': 'OTHER'}, False)):
+            self.assertIs(licence._names_seat(said, seat), named, said)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

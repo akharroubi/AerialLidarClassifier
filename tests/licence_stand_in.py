@@ -54,7 +54,19 @@ with "expired" from the end date on. After the days of grace every
 request is refused. ``serve_grace = False`` plays a relay that refuses
 everything from the end date on.
 
-``replace_key(old, new)`` plays the rotation of a key in the store.
+``replace_key(old, new)`` plays the rotation of a key in the store. The
+computers that held ``old`` keep their proofs: an activation may carry
+``former``, a list of ``{"key", "instance_id", "proof"}`` (the other keys
+of that computer). One of them that is a place ``old`` held when it was
+replaced by the key being activated, with its proof, makes the computer one
+already activated: it is served in the days of grace (the store itself has
+let the key expire, so only the relay can bind the new key), and the grant
+names the former key in ``replaced_keys`` (masked as the store shows it:
+"****-" and its last six characters; only the first 8 items of ``former``
+are read, malformed ones skipped). A place serves one new installation; the
+same installation asking again is named the same. ``report_replaced =
+False`` plays a relay that grants without naming it. ``formers`` lists the
+``former`` of every activation (None when it had none).
 
 A model may have several versions (``add_model`` again puts a newer one
 in front); a download names the wanted one by its SHA-256. Bad networks
@@ -152,6 +164,8 @@ class StandInRelay:
         self.held = []              # the path of every POST that waits or waited
         self.released = []          # (path, "handled" or "lost") of those that waited
         self.after_get = None       # called with this relay after each GET
+        self.report_replaced = True  # a grant through a former key names it ("replaced")
+        self.formers = []           # the "former" of every activation (None when none)
         self._server = None
         self._thread = None
         self.base = ""
@@ -175,7 +189,10 @@ class StandInRelay:
         former = self.keys[old]
         self.keys[new] = dict(former, instances={}, removed=[], frees=list(former["frees"]),
                               replaced=None)
-        former.update(instances={}, replaced={"at": int(time.time() if at is None else at), "to": new})
+        # The places the former key held: each computer that had one may bring
+        # its proof with the activation of the new key ("former").
+        former.update(instances={}, replaced={"at": int(time.time() if at is None else at), "to": new,
+                                              "seats": dict(former["instances"])})
 
     def add_model(self, model_id, content: bytes, entitlement, plugin=""):
         """A model, or a newer version of one already here (``plugin``: the
@@ -275,9 +292,13 @@ class StandInRelay:
         if named and not record["replaced"] and instance not in record["instances"]:
             return self.refuse("instance_unknown")
         again = None
+        carried = []
         if path == "/v1/activate":
             again = next((seat for seat, name in record["instances"].items() if label and name == label), None)
-        refusal = self._refusal(record, seated=named or again is not None)
+            listed = body.get("former")
+            self.formers.append(None if listed is None else json.loads(json.dumps(listed)))
+            carried = [] if record["replaced"] else self._carried(key, listed)
+        refusal = self._refusal(record, seated=named or again is not None or bool(carried))
         if refusal and path == "/v1/free-places" and refusal["code"] == "expired" and "expires_at" in refusal:
             refusal = self._expired(record, freeing=True)
         if refusal:
@@ -286,13 +307,25 @@ class StandInRelay:
             return self._free_places(record)
         if path == "/v1/activate":
             if again is not None:
-                # The same installation asking again keeps its place.
-                return dict(self._granted(record), instance_id=again, proof=f"proof-of-{key}-{again}")
+                # The same installation asking again keeps its place (and its
+                # former key is named again).
+                granted = dict(self._granted(record), instance_id=again, proof=f"proof-of-{key}-{again}")
+                named = self._carried(key, body.get("former"), used=True)
+                if named and self.report_replaced:
+                    granted["replaced_keys"] = [self.masked(old) for old, _seat in named]
+                return granted
             if len(record["instances"]) >= record["limit"]:
                 return self.refuse("limit_reached")
             instance = str(uuid.uuid4())
             record["instances"][instance] = label
-            return dict(self._granted(record), instance_id=instance, proof=f"proof-of-{key}-{instance}")
+            granted = dict(self._granted(record), instance_id=instance, proof=f"proof-of-{key}-{instance}")
+            for old, seat in carried:
+                # Each former place serves one new installation.
+                mark = self.keys[old]["replaced"]
+                mark.setdefault("used", {})[seat] = mark["seats"].pop(seat, None)
+            if carried and self.report_replaced:
+                granted["replaced_keys"] = [self.masked(old) for old, _seat in carried]
+            return granted
         if path == "/v1/validate":
             self.checks.append(dict(body))
             # As the relay does: the holder's name comes with the first activation only.
@@ -323,6 +356,32 @@ class StandInRelay:
                     "in_grace": end is not None and time.time() >= end,
                     "grace_until": None if end is None else end + self.GRACE_S}
         return self.refuse("bad_request")
+
+    @staticmethod
+    def masked(key):
+        """A key as the store shows it in an answer: "****-" and its last six characters."""
+        return f"****-{key[-6:]}"
+
+    def _carried(self, key, listed, used=False):
+        """The (former key, place) of ``listed`` (the "former" of an
+        activation of ``key``; its first 8 items, malformed ones skipped)
+        that the store replaced by ``key``: a place the former key held when
+        it was replaced, with its proof. ``used``: also a place that already
+        served (the same installation asking again)."""
+        found = []
+        for item in (listed if isinstance(listed, list) else [])[:8]:
+            if not isinstance(item, dict):
+                continue
+            old = str(item.get("key") or "")
+            seat = str(item.get("instance_id") or "")
+            former = self.keys.get(old)
+            mark = former["replaced"] if former is not None else None
+            places = dict(mark.get("seats", {}), **(mark.get("used", {}) if used else {})) if mark else {}
+            if (not mark or mark["to"] != key or seat not in places
+                    or item.get("proof") != f"proof-of-{old}-{seat}"):
+                continue
+            found.append((old, seat))
+        return found
 
     def _free_places(self, record):
         """Remove every place of the key, at most FREES_PER_YEAR times in any

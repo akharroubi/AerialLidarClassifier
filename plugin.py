@@ -18,7 +18,7 @@ is cheap and does not depend on the AI stack being installed.
 import os
 import webbrowser
 
-from qgis.PyQt.QtCore import Qt
+from qgis.PyQt.QtCore import QObject, Qt, pyqtSignal
 from qgis.PyQt.QtGui import QIcon
 from qgis.PyQt.QtWidgets import QAction
 from qgis.core import QgsApplication, QgsFeedback, QgsTask, Qgis
@@ -164,6 +164,21 @@ class _QuietCheckTask(QgsTask):
                 _LOG.debug("Ignored non-fatal error", exc_info=True)
 
 
+class _LicenceFileWatcher(QObject):
+    """Brings to the QGIS window the news that the licence file, held by
+    another program when the window read it, was read again: ``heard`` is
+    called from another thread (utils.licence.when_read), and ``read`` is
+    delivered in the QGIS window."""
+
+    read = pyqtSignal()
+
+    def heard(self):
+        try:
+            self.read.emit()
+        except RuntimeError:            # deleted meanwhile (the plugin unloaded)
+            _LOG.debug("Ignored non-fatal error", exc_info=True)
+
+
 class AerialLidarClassifierPlugin:
     """QGIS plugin entry point."""
 
@@ -206,6 +221,10 @@ class AerialLidarClassifierPlugin:
         # The access notice of a locked members' classifier while it is on
         # screen (_show_access_dialog); None otherwise.
         self._access_notice = None
+        # Follows the licence file read again after another program held it
+        # (the buttons, menu and panel then follow it): see initGui.
+        self._licence_watcher = None
+        self._licence_heard = None
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -280,6 +299,13 @@ class AerialLidarClassifierPlugin:
                 self.open_licence_dialog,
             )
             self.iface.addPluginToMenu(MENU_LABEL, licence_action)
+            # The QGIS window never waits for a licence file held by another
+            # program: it is read again in a thread, and the locks follow then.
+            from .utils import licence
+            self._licence_watcher = _LicenceFileWatcher()
+            self._licence_watcher.read.connect(self.refresh_locks)
+            self._licence_heard = self._licence_watcher.heard
+            licence.when_read(self._licence_heard)
 
         about_action = self._add_action(
             QIcon(":/images/themes/default/mActionPropertiesWidget.svg"),
@@ -328,6 +354,16 @@ class AerialLidarClassifierPlugin:
             self._check_task.done = None
             self._check_task = None
         self._drop_licence_dialog()
+        if self._licence_watcher is not None:
+            try:
+                from .utils import licence
+                licence.stop_hearing(self._licence_heard)
+                self._licence_watcher.read.disconnect(self.refresh_locks)
+                self._licence_watcher.deleteLater()
+            except Exception:
+                _LOG.debug("Ignored non-fatal error", exc_info=True)
+            self._licence_watcher = None
+            self._licence_heard = None
         if self._access_notice is not None:
             try:
                 self._access_notice["dialog"].reject()

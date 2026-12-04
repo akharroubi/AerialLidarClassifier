@@ -21,7 +21,8 @@ holder asks for it in the licence window.
 
 The rules are meant to be generous to the holder of a licence: the
 internet is needed once, to activate the key and download the model.
-After that the licence works for a year without any contact. When the
+After that the licence works without any contact until its end date
+(one year after the purchase) and 14 days of grace. When the
 internet is there, the plugin asks the relay about once a month, quietly;
 an attempt that gets no answer changes nothing and is not repeated the
 same day.
