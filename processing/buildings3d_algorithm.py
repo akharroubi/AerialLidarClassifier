@@ -707,7 +707,6 @@ def patch_las_units(path, fx, fz) -> None:
 
 
 _EPSG_URL = "https://www.opengis.net/def/crs/EPSG/0/{}"
-_COMPOUND_URL = "https://www.opengis.net/def/crs-compound?1={}&2={}"
 
 
 def _compound_epsg_parts(crs):
@@ -740,41 +739,88 @@ def _compound_epsg_parts(crs):
 
 
 def reference_system_url(crs) -> str:
-    """The CityJSON reference system of ``crs``, or ''.
-
-    A CRS with one EPSG code gets the form roofer writes. A compound CRS
-    whose horizontal and vertical parts have EPSG codes (for example a
-    projected CRS with a depth system such as EPSG:5715) gets the OGC URL of
-    a compound CRS, so that the CityJSON file alone says how its Z is
-    measured, depth included."""
+    """The CityJSON reference system of ``crs``, or ''. CityJSON 2.0.2 takes
+    one OGC address of the form .../def/crs/EPSG/0/<code>: the code of the
+    CRS, the registered code of a compound CRS when PROJ knows one (for
+    example 7415), or else the code of its horizontal part (the vertical part
+    is then named by cityjson_reference)."""
     authid = (crs.authid() or "").strip()
     if authid.upper().startswith("EPSG:") and authid[5:].isdigit():
         return _EPSG_URL.format(int(authid[5:]))
     parts = _compound_epsg_parts(crs)
-    if parts:
-        return _COMPOUND_URL.format(_EPSG_URL.format(parts[0]), _EPSG_URL.format(parts[1]))
+    if not parts:
+        return ""
+    try:
+        import pyproj
+        code = pyproj.CRS.from_wkt(crs.toWkt(QgsCoordinateReferenceSystem.WKT2_2019)).to_epsg(
+            min_confidence=100)
+    except Exception:
+        code = None
+    return _EPSG_URL.format(int(code or parts[0]))
+
+
+def _vertical_direction(crs) -> str:
+    """'up' or 'down': the direction of the vertical axis of ``crs``, or ''."""
+    try:
+        import pyproj
+        found = pyproj.CRS.from_wkt(crs.toWkt(QgsCoordinateReferenceSystem.WKT2_2019))
+        parts = found.sub_crs_list or [found]
+        for part in parts:
+            for axis in part.axis_info:
+                direction = (axis.direction or "").lower()
+                if direction in ("up", "down"):
+                    return direction
+    except Exception:
+        _LOG.debug("Vertical axis direction not read", exc_info=True)
     return ""
 
 
-def cityjson_reference_system(crs, path) -> str:
-    """The CityJSON reference system for the point cloud ``path`` in ``crs``:
-    reference_system_url, made compound when the CRS holds only the
-    horizontal part and the file names its vertical CRS by the GeoTIFF key
-    alone (VerticalCSTypeGeoKey), so that a depth system is not lost."""
+def cityjson_reference(crs) -> dict:
+    """The metadata members of the CityJSON file that name the CRS ``crs``:
+    "referenceSystem" (see reference_system_url) and, for a CRS with a
+    vertical EPSG part, "+verticalReferenceSystem" (its address) and
+    "+verticalAxis" ("up" for heights, "down" for depths). The two members
+    start with "+", as CityJSON asks of added properties, and the file stays
+    valid against the CityJSON 2.0.2 schema."""
+    members = {}
     url = reference_system_url(crs)
-    if not url or "crs-compound" in url:
-        return url
+    if url:
+        members["referenceSystem"] = url
+    parts = _compound_epsg_parts(crs)
+    if parts:
+        members["+verticalReferenceSystem"] = _EPSG_URL.format(parts[1])
+        direction = _vertical_direction(crs)
+        if direction:
+            members["+verticalAxis"] = direction
+    return members
+
+
+def cloud_crs_with_vertical(crs, path):
+    """``crs`` with the vertical CRS that the LAS file ``path`` names by its
+    GeoTIFF key alone (VerticalCSTypeGeoKey, LAS 1.2 and 1.3): QGIS reads only
+    the horizontal part of such a file. The compound CRS is built from the two
+    EPSG codes, so that the outputs keep the vertical system and its
+    direction (a depth system included). ``crs`` itself in any other case."""
+    if crs.isGeographic() or _compound_epsg_parts(crs) is not None:
+        return crs
+    authid = (crs.authid() or "").strip()
+    if not (authid.upper().startswith("EPSG:") and authid[5:].isdigit()):
+        return crs
     try:
         _wkt, keys = las_crs_records(path)
     except (OSError, ValueError):
-        return url
+        return crs
     vertical = keys.get(4096)
     if vertical in (None, 0, 32767):
-        return url
-    vertical_crs = QgsCoordinateReferenceSystem(f"EPSG:{int(vertical)}")
-    if not vertical_crs.isValid() or crs.isGeographic():
-        return url
-    return _COMPOUND_URL.format(url, _EPSG_URL.format(int(vertical)))
+        return crs
+    try:
+        import pyproj
+        compound = pyproj.CRS(f"EPSG:{int(authid[5:])}+{int(vertical)}")
+        full = QgsCoordinateReferenceSystem.fromWkt(compound.to_wkt("WKT2_2019"))
+    except Exception:
+        _LOG.debug("Compound CRS from the GeoTIFF keys not built", exc_info=True)
+        return crs
+    return full if full.isValid() else crs
 
 
 # ---- where roofer works (see the module docstring) -------------------------
@@ -2562,7 +2608,11 @@ class Buildings3DAlgorithm(QgsProcessingAlgorithm):
         staging = raw / STAGING_NAME
         try:
             footprints = raw / "footprints.gpkg"
-            wkt = cloud_crs.toWkt()
+            # A LAS 1.2 file may name its vertical CRS by a GeoTIFF key alone:
+            # the outputs get the whole compound CRS (its direction included).
+            full_crs = cloud_crs_with_vertical(cloud_crs, source_path)
+            wkt = (cloud_crs.toWkt() if full_crs is cloud_crs
+                   else full_crs.toWkt(QgsCoordinateReferenceSystem.WKT2_2019))
             # The footprints of a metric twin are scaled like it and carry no
             # CRS: the CRS of the file would state the wrong unit for them.
             # Each footprint also gets the roof elevation of the LoD 1.1 block
@@ -2655,9 +2705,9 @@ class Buildings3DAlgorithm(QgsProcessingAlgorithm):
                 "units": {key: units[key] for key in (
                     "fx", "fz", "down", "horizontal", "vertical", "vertical_declared",
                     "vertical_from")},
-                # Used when roofer wrote no reference system (a metric twin,
-                # or a compound CRS roofer does not name).
-                "reference_system": cityjson_reference_system(cloud_crs, source_path),
+                # referenceSystem is used when roofer wrote none (a metric
+                # twin, or a compound CRS); the vertical members always.
+                "reference": cityjson_reference(full_crs),
                 "crs_wkt": wkt, "epsg": None,
                 "source": source_path.name, "lods": " + ".join(lods), "roofer": version,
                 "seconds": seconds,
