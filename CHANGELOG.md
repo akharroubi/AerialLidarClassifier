@@ -51,7 +51,10 @@ and the project follows [Semantic Versioning](https://semver.org/).
   weights file may not be passed on. The key is checked by a licence
   service of the plugin author; the plugin sends it the key (with the proof
   of its activation), a random label for the installation, and the name and
-  version of the model to download. The internet is needed to activate a
+  version of the model to download; when a key is entered, also the other
+  keys stored on the computer with the proof and identifier of their
+  activation there (up to 16), so that a key replacing one of them is
+  recognised. The internet is needed to activate a
   key and for the first run of its model in each QGIS profile; after that
   the licence works without contact until its end date (one year after the
   purchase, not after the activation), and offline a key stays usable

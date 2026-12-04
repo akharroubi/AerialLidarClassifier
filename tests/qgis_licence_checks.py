@@ -3251,8 +3251,9 @@ class LicenceChecks(unittest.TestCase):
         self.assertEqual([item['key'] for item in licence.licences()], ['ORDER2-NEW-KEY'])
         self.assertFalse(registry.RAILWAY.locked)
         # 3. The same with a licence service that does not name the former key:
-        # both rows until the check, which finds the former key replaced and
-        # removes it, also from the window.
+        # both rows stay, also after the check (another key of the same model is
+        # no sign of a replacement). The former one says that it was replaced,
+        # and is removed by hand.
         self.relay.report_replaced = False
         self.use_state('order3.json')
         licence.activate('ORDER3-OLD-KEY')
@@ -3265,12 +3266,17 @@ class LicenceChecks(unittest.TestCase):
             self.assertEqual(dialog.keys_list.count(), 2)
             dialog.check_button.click()
             self.assertEqual(dialog.message.text(), 'Checked just now.')
+            self.assertEqual(dialog.keys_list.count(), 2)
+            self.assertIn('replaced by a new one', dialog.keys_list.item(0).text())
+            dialog.keys_list.setCurrentRow(0)
+            dialog.remove_button.click()
+            self.assertIn('was removed from this computer', dialog.message.text())
             self.assertEqual(dialog.keys_list.count(), 1)
             self.assertIn(licence.mask('ORDER3-NEW-KEY'), dialog.keys_list.item(0).text())
         finally:
             dialog.close()
         self.assertEqual([item['key'] for item in licence.licences()], ['ORDER3-NEW-KEY'])
-        self.assertEqual(self.posts('/v1/deactivate'), deactivations)
+        self.assertEqual(licence.pending_removals(), 0)
         self.assertFalse(registry.RAILWAY.locked)
 
     def test_55_a_key_rotated_in_its_days_of_grace_binds_through_the_former_proof(self):
@@ -3314,8 +3320,8 @@ class LicenceChecks(unittest.TestCase):
         seat = {'key': 'GRACE-OLD-KEY', 'instance_id': old['instance_id'], 'proof': old['proof']}
         again = self.relay.handle('/v1/activate', {'key': 'GRACE-NEW-KEY', 'former': [seat],
                                                    'instance_name': licence.load_state()['instance_name']})
-        self.assertEqual((again['ok'], again['instance_id'], again['replaced_keys']),
-                         (True, stored['instance_id'], ['****-' + 'GRACE-OLD-KEY'[-6:]]))
+        self.assertEqual((again['ok'], again['instance_id'], again['replaced_keys'], again['replaced_former']),
+                         (True, stored['instance_id'], ['****-' + 'GRACE-OLD-KEY'[-6:]], [old['instance_id']]))
         # (2) A new computer (no former proof): refused as expired, nothing kept.
         self.use_state('new-computer.json')
         with self.assertRaises(licence.LicenceError) as caught:
@@ -3340,40 +3346,239 @@ class LicenceChecks(unittest.TestCase):
                   'former': [{'key': 'GRACE-OLD-KEY', 'instance_id': old['instance_id'], 'proof': old['proof']}]}
         self.assertEqual(self.relay.handle('/v1/activate', replay)['code'], 'expired')
 
-    def test_56_an_activation_sends_at_most_eight_former_keys(self):
-        """The ``former`` of an activation: the other keys of this computer that
-        have a proof, at most eight, those refused as replaced first; nothing
-        else changes in the request, and the keys sent stay here."""
-        now = time.time()
-        entries = [{'key': f'SOME-KEY-{number:02d}', 'instance_id': f'i-{number}', 'status': 'active',
-                    'expires_at': now + 100 * DAY, 'entitlements': ['power_lines'], 'holder': '',
-                    'validated_at': now, 'activated_at': now, 'asked_at': now, 'proof': f'p-{number}'}
-                   for number in range(10)]
-        entries[9].update(status='disabled', why='key_replaced', reason='replaced')
-        entries.append({'key': 'NO-PROOF-KEY', 'instance_id': 'i-x', 'status': 'active', 'expires_at': None,
-                        'entitlements': ['power_lines'], 'validated_at': now, 'asked_at': now})
-        licence.state_path().write_text(json.dumps({'version': 2, 'instance_name': 'QGIS f0000001',
+    def _write_entries(self, entries, label='QGIS f0000001'):
+        licence.state_path().write_text(json.dumps({'version': 2, 'instance_name': label,
                                                     'licences': entries}), encoding='utf-8')
+
+    @staticmethod
+    def _entries(count, proof_length=0, replaced=()):
+        now = time.time()
+        entries = [{'key': f'SOME-KEY-{number:02d}', 'instance_id': f'i-{number:02d}', 'status': 'active',
+                    'expires_at': now + 100 * DAY, 'entitlements': ['power_lines'], 'holder': '',
+                    'validated_at': now, 'activated_at': now, 'asked_at': now,
+                    'proof': f'p-{number:02d}'.ljust(proof_length, 'x')}
+                   for number in range(count)]
+        for number in replaced:
+            entries[number].update(status='disabled', why='key_replaced', reason='replaced')
+        return entries
+
+    def test_56_an_activation_sends_its_former_keys_in_at_most_two_bounded_batches(self):
+        """The ``former`` of an activation: the other keys of this computer that
+        have a proof, those refused as replaced first, at most 16 per request
+        and under 8192 bytes. Refused as expired with some left out, the
+        activation is asked once more with the next ones, and only then.
+        Nothing else changes in the request, and the keys sent stay here."""
+        entries = self._entries(20, replaced=(19,))
+        entries.append({'key': 'NO-PROOF-KEY', 'instance_id': 'i-x', 'status': 'active', 'expires_at': None,
+                        'entitlements': ['power_lines'], 'validated_at': time.time(), 'asked_at': time.time()})
+        self._write_entries(entries)
         sent = []
         handle = self.relay.handle
         self.relay.handle = lambda path, body: sent.append((path, dict(body))) or handle(path, body)
         licence.activate('RAIL-ONLY')
-        path, body = sent[-1]
-        self.assertEqual(path, '/v1/activate')
+        activations = [body for path, body in sent if path == '/v1/activate']
+        self.assertEqual(len(activations), 1)                   # accepted: asked once
+        body = activations[0]
         self.assertEqual(set(body), {'key', 'instance_name', 'former'})
         former = body['former']
-        self.assertEqual(len(former), 8)
-        self.assertEqual(former[0]['key'], 'SOME-KEY-09')               # the replaced one first
+        self.assertEqual(len(former), 16)
+        self.assertEqual(former[0]['key'], 'SOME-KEY-19')               # the replaced one first
+        self.assertEqual([item['key'] for item in former[1:]], [f'SOME-KEY-{n:02d}' for n in range(15)])
         self.assertTrue(all(set(item) == {'key', 'instance_id', 'proof'} for item in former))
         self.assertNotIn('NO-PROOF-KEY', [item['key'] for item in former])
-        self.assertNotIn('RAIL-ONLY', [item['key'] for item in former])
-        self.assertEqual(len(licence.licences()), 12)
-        # The relay's masked form names a former key; others do not.
-        seat = {'key': 'ABCDEFGHIJKL', 'instance_id': 'i-1'}
-        for said, named in (('****-GHIJKL', True), ('ABCDEFGHIJKL', True), ('ABCD...IJKL', True),
-                            ({'instance_id': 'i-1'}, True), ('****-GHIJKX', False), ('****-JKL', False),
-                            ('ABCD...WXYZ', False), ('***', False), ('', False), ({'key': 'OTHER'}, False)):
-            self.assertIs(licence._names_seat(said, seat), named, said)
+        self.assertEqual(len(licence.licences()), 22)
+        self.relay.handle = handle
+        # Long proofs: each request stays under the relay's 24576 bytes (a proof
+        # over 4096 characters, which the relay skips, is never sent); refused
+        # as expired, the next batch is sent once, and nothing is written.
+        self.use_state('long-proofs.json')
+        entries = self._entries(40, proof_length=2000)
+        entries.insert(0, dict(entries[0], key='TOO-LONG-PROOF', instance_id='i-long', proof='x' * 4097))
+        self._write_entries(entries)
+        before = licence.state_path().read_text(encoding='utf-8')
+        posted = []
+
+        def refuse(path, payload, timeout_ms=None):
+            posted.append((path, json.loads(json.dumps(payload))))
+            return {'ok': False, 'code': 'expired', 'message': 'This licence key has reached its end date.'}
+        with patch.object(licence, '_post', refuse):
+            with self.assertRaises(licence.LicenceError) as caught:
+                licence.activate('ENDED-KEY')
+        self.assertEqual(caught.exception.code, 'expired')
+        self.assertEqual(len(posted), 2)
+        first, second = (payload['former'] for _path, payload in posted)
+        for _path, payload in posted:
+            self.assertLess(len(json.dumps(payload).encode('utf-8')), 24576)
+            self.assertLess(len(json.dumps(dict(payload, former=[])).encode('utf-8')), 8192)
+            self.assertLessEqual(len(payload['former']), 16)
+        self.assertLess(len(first), 16)                                  # cut by the size
+        self.assertEqual([item['key'] for item in first + second],
+                         [f'SOME-KEY-{n:02d}' for n in range(len(first) + len(second))])
+        self.assertEqual(licence.state_path().read_text(encoding='utf-8'), before)
+        # Another refusal is not asked again.
+        posted.clear()
+
+        def full(path, payload, timeout_ms=None):
+            posted.append(path)
+            return {'ok': False, 'code': 'limit_reached', 'message': 'full'}
+        with patch.object(licence, '_post', full):
+            with self.assertRaises(licence.LicenceError):
+                licence.activate('FULL-KEY')
+        self.assertEqual(posted, ['/v1/activate'])
+        # What the relay's answer names: the places it matched, exactly; with
+        # only masked keys (a relay of before), a key only when one sent ends so.
+        sent = [{'key': 'ALPHA-SHARED', 'instance_id': 'i-a'}, {'key': 'BRAVO-SHARED', 'instance_id': 'i-b'},
+                {'key': 'CHARLIE-ONE1', 'instance_id': 'i-c'}]
+        for answer, keys, unclear in (
+                ({'replaced_former': ['i-b'], 'replaced_keys': ['****-SHARED']}, ['BRAVO-SHARED'], []),
+                ({'replaced_former': [], 'replaced_keys': ['****-SHARED']}, [], []),
+                ({'replaced_keys': ['****-SHARED']}, [], ['****-SHARED']),
+                ({'replaced_keys': ['****-IE-ONE1']}, ['CHARLIE-ONE1'], []),
+                ({'replaced_keys': ['****-ONE']}, [], []),             # too short to be a key's end
+                ({'replaced_keys': 'nonsense'}, [], []), ({}, [], [])):
+            found, said = licence._replaced_seats(answer, sent)
+            self.assertEqual(([seat['key'] for seat in found], said), (keys, unclear), answer)
+
+    def _grace_fixture(self, *keys, entitlements=('railway',)):
+        """Keys bought 300 days ahead, each for two computers."""
+        for key in keys:
+            self.relay.add_key(key, limit=2, entitlements=list(entitlements),
+                               expires_at=time.time() + 300 * DAY)
+
+    def _rotate_on_day_seven(self, old, new):
+        end = time.time() - 7 * DAY
+        self.relay.keys[old]['expires_at'] = end
+        self.relay.replace_key(old, new)
+        return end
+
+    def test_57_two_purchases_of_one_model_and_a_rotation_in_the_days_of_grace(self):
+        """Two separate purchases of the Railway model on one installation (K1,
+        K2). K1 is rotated in the store on day 7 of its days of grace. Whether
+        'Check now' comes first or the replacement is entered first, the
+        replacement is accepted in grace through K1's proof, K2 is untouched,
+        and only K1's row leaves (another key of the same model is no sign of a
+        replacement)."""
+        for order in ('CHECK', 'ENTER'):
+            k1, k2, new = f'{order}-PURCHASE-K1', f'{order}-PURCHASE-K2', f'{order}-ROTATED-K1'
+            self._grace_fixture(k1, k2)
+            self.use_state(f'two-purchases-{order}.json')
+            first = licence.activate(k1)
+            second = licence.activate(k2)
+            end = self._rotate_on_day_seven(k1, new)
+            until = time.strftime('%d %B %Y', time.localtime(end + 14 * DAY))
+            dialog = self._dialog_class()()
+            try:
+                if order == 'CHECK':
+                    dialog.check_button.click()
+                    self.assertEqual(dialog.message.text(), 'Checked just now.')
+                    rows = {item['key']: item for item in licence.licences()}
+                    self.assertEqual(list(rows), [k1, k2])               # K1 stays, with its proof
+                    self.assertEqual((rows[k1]['status'], rows[k1]['why']), ('disabled', 'key_replaced'))
+                    self.assertEqual(rows[k1]['proof'], first['proof'])
+                    self.assertEqual(dialog.keys_list.count(), 2)
+                    self.assertFalse(registry.RAILWAY.locked)            # K2 still unlocks it
+                dialog.key_edit.setText(new)
+                dialog.activate_button.click()
+                said = dialog.message.text()
+                self.assertIn('The key is activated on this computer.', said)
+                self.assertIn(f'The former key {licence.mask(k1)}, which it replaces in the store, '
+                              'was removed from this computer.', said)
+                self.assertNotIn(licence.mask(k2), said)
+                self.assertEqual(dialog.keys_list.count(), 2)
+            finally:
+                dialog.close()
+            sent = {item['key'] for item in self.relay.formers[-1]}
+            self.assertEqual(sent, {k1, k2})
+            rows = {item['key']: item for item in licence.licences()}
+            self.assertEqual(list(rows), [k2, new], order)
+            self.assertEqual((rows[k2]['status'], rows[k2]['instance_id'], rows[k2]['proof']),
+                             ('active', second['instance_id'], second['proof']))
+            self.assertTrue(licence.in_grace(rows[new]))
+            self.assertIn(f'usable until {until}', licence.describe_entry(rows[new])[1])
+            self.assertEqual(len(self.relay.keys[new]['instances']), 1)
+            self.assertEqual(list(self.relay.keys[k2]['instances']), [second['instance_id']])
+            licence.refresh(force=True)
+            self.assertEqual([item['key'] for item in licence.licences()], [k2, new])
+            self.assertFalse(registry.RAILWAY.locked)
+
+    def test_58_a_former_key_is_removed_only_when_named_without_doubt(self):
+        """Two keys of this computer that end with the same six characters. A
+        relay that names the place it matched removes exactly that row. A
+        relay of before, that names the masked key alone, removes none of
+        them and the window says so; with a single key ending so, that one."""
+        # The places named: exactly the one.
+        self._grace_fixture('ALPHA-SHARED', 'BRAVO-SHARED')
+        self.use_state('shared-named.json')
+        licence.activate('ALPHA-SHARED')
+        bravo = licence.activate('BRAVO-SHARED')
+        self._rotate_on_day_seven('ALPHA-SHARED', 'ALPHA-NEW-001')
+        entry = licence.activate('ALPHA-NEW-001')
+        self.assertEqual((entry['replaced_keys'], entry['unclear_replaced']), (['ALPHA-SHARED'], []))
+        self.assertEqual([item['key'] for item in licence.licences()], ['BRAVO-SHARED', 'ALPHA-NEW-001'])
+        self.assertEqual(licence.licences()[0]['instance_id'], bravo['instance_id'])
+        # A relay of before (masked keys alone): ambiguous, none removed, said.
+        self.relay.report_former_ids = False
+        self._grace_fixture('CHARLIE-SHARED', 'DELTA-SHARED')
+        self.use_state('shared-masked.json')
+        licence.activate('CHARLIE-SHARED')
+        licence.activate('DELTA-SHARED')
+        self._rotate_on_day_seven('CHARLIE-SHARED', 'CHARLIE-NEW-01')
+        dialog = self._dialog_class()()
+        try:
+            dialog.key_edit.setText('CHARLIE-NEW-01')
+            dialog.activate_button.click()
+            said = dialog.message.text()
+            self.assertIn('The key is activated on this computer.', said)
+            self.assertIn('replaces the key shown as ****-SHARED', said)
+            self.assertIn('several keys of this computer end the same way, so none of them was removed',
+                          said)
+            self.assertNotIn('was removed from this computer', said)
+            self.assertNotIn(chr(0x2014), said)
+        finally:
+            dialog.close()
+        self.assertEqual([item['key'] for item in licence.licences()],
+                         ['CHARLIE-SHARED', 'DELTA-SHARED', 'CHARLIE-NEW-01'])
+        # ... and a single key ending so: that one.
+        self._grace_fixture('ECHO-UNIQUE1', 'FOXTROT-OTHER')
+        self.use_state('unique-masked.json')
+        licence.activate('ECHO-UNIQUE1')
+        licence.activate('FOXTROT-OTHER')
+        self._rotate_on_day_seven('ECHO-UNIQUE1', 'ECHO-NEW-0001')
+        entry = licence.activate('ECHO-NEW-0001')
+        self.assertEqual((entry['replaced_keys'], entry['unclear_replaced']), (['ECHO-UNIQUE1'], []))
+        self.assertEqual([item['key'] for item in licence.licences()], ['FOXTROT-OTHER', 'ECHO-NEW-0001'])
+
+    def test_59_the_ninth_and_the_seventeenth_receipt(self):
+        """The former key of a key rotated in its days of grace is the ninth
+        key of this computer (its eight others, real activations of another
+        model, come first): sent at once. As the seventeenth, after sixteen
+        others: the first request is refused as expired, and the second, with
+        the next receipts, is accepted. The other keys stay as they are."""
+        for count, name in ((8, 'NINTH'), (16, 'SEVENTEENTH')):
+            others = [f'{name}-POWER-{number:02d}' for number in range(count)]
+            self._grace_fixture(*others, entitlements=('power_lines',))
+            target, new = f'{name}-TARGET-OLD', f'{name}-TARGET-NEW'
+            self._grace_fixture(target)
+            self.use_state(f'{name.lower()}.json')
+            for key in others:
+                licence.activate(key)
+            old = licence.activate(target)
+            self._rotate_on_day_seven(target, new)
+            asked = self.posts('/v1/activate')
+            entry = licence.activate(new)
+            self.assertEqual(entry['replaced_keys'], [target])
+            if count == 8:
+                self.assertEqual(self.posts('/v1/activate'), asked + 1)
+                self.assertEqual([item['key'] for item in self.relay.formers[-1]], others + [target])
+            else:
+                self.assertEqual(self.posts('/v1/activate'), asked + 2)
+                self.assertEqual([item['key'] for item in self.relay.formers[-2]], others)
+                self.assertEqual(self.relay.formers[-1], [{'key': target, 'instance_id': old['instance_id'],
+                                                           'proof': old['proof']}])
+            self.assertEqual([item['key'] for item in licence.licences()], others + [new])
+            self.assertTrue(licence.in_grace(licence.licences()[-1]))
+            self.assertFalse(registry.RAILWAY.locked)
+            self.assertTrue(all(item['status'] == 'active' for item in licence.licences()))
 
 
 if __name__ == '__main__':

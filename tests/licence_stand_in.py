@@ -61,9 +61,10 @@ of that computer). One of them that is a place ``old`` held when it was
 replaced by the key being activated, with its proof, makes the computer one
 already activated: it is served in the days of grace (the store itself has
 let the key expire, so only the relay can bind the new key), and the grant
-names the former key in ``replaced_keys`` (masked as the store shows it:
-"****-" and its last six characters; only the first 8 items of ``former``
-are read, malformed ones skipped). A place serves one new installation; the
+names the former key: ``replaced_former``, the ``instance_id`` of each
+item of ``former`` it matched, and ``replaced_keys``, the same keys masked
+as the store shows them ("****-" and the last six characters). Only the
+first 16 items of ``former`` are read, malformed ones skipped. A place serves one new installation; the
 same installation asking again is named the same. ``report_replaced =
 False`` plays a relay that grants without naming it. ``formers`` lists the
 ``former`` of every activation (None when it had none).
@@ -164,7 +165,8 @@ class StandInRelay:
         self.held = []              # the path of every POST that waits or waited
         self.released = []          # (path, "handled" or "lost") of those that waited
         self.after_get = None       # called with this relay after each GET
-        self.report_replaced = True  # a grant through a former key names it ("replaced")
+        self.report_replaced = True  # a grant through a former key names it
+        self.report_former_ids = True  # ... with "replaced_former" (False: a relay of before)
         self.formers = []           # the "former" of every activation (None when none)
         self._server = None
         self._thread = None
@@ -311,8 +313,7 @@ class StandInRelay:
                 # former key is named again).
                 granted = dict(self._granted(record), instance_id=again, proof=f"proof-of-{key}-{again}")
                 named = self._carried(key, body.get("former"), used=True)
-                if named and self.report_replaced:
-                    granted["replaced_keys"] = [self.masked(old) for old, _seat in named]
+                self._name_replaced(granted, named)
                 return granted
             if len(record["instances"]) >= record["limit"]:
                 return self.refuse("limit_reached")
@@ -323,8 +324,7 @@ class StandInRelay:
                 # Each former place serves one new installation.
                 mark = self.keys[old]["replaced"]
                 mark.setdefault("used", {})[seat] = mark["seats"].pop(seat, None)
-            if carried and self.report_replaced:
-                granted["replaced_keys"] = [self.masked(old) for old, _seat in carried]
+            self._name_replaced(granted, carried)
             return granted
         if path == "/v1/validate":
             self.checks.append(dict(body))
@@ -362,14 +362,22 @@ class StandInRelay:
         """A key as the store shows it in an answer: "****-" and its last six characters."""
         return f"****-{key[-6:]}"
 
+    def _name_replaced(self, granted, found):
+        """Name in a grant the former keys ``found`` ((key, place) pairs)."""
+        if not found or not self.report_replaced:
+            return
+        granted["replaced_keys"] = list(dict.fromkeys(self.masked(old) for old, _seat in found))
+        if self.report_former_ids:
+            granted["replaced_former"] = [seat for _old, seat in found]
+
     def _carried(self, key, listed, used=False):
         """The (former key, place) of ``listed`` (the "former" of an
-        activation of ``key``; its first 8 items, malformed ones skipped)
+        activation of ``key``; its first 16 items, malformed ones skipped)
         that the store replaced by ``key``: a place the former key held when
         it was replaced, with its proof. ``used``: also a place that already
         served (the same installation asking again)."""
         found = []
-        for item in (listed if isinstance(listed, list) else [])[:8]:
+        for item in (listed if isinstance(listed, list) else [])[:16]:
             if not isinstance(item, dict):
                 continue
             old = str(item.get("key") or "")
