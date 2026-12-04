@@ -706,13 +706,75 @@ def patch_las_units(path, fx, fz) -> None:
                 position += 60 + struct.unpack_from("<Q", entry, 20)[0]
 
 
+_EPSG_URL = "https://www.opengis.net/def/crs/EPSG/0/{}"
+_COMPOUND_URL = "https://www.opengis.net/def/crs-compound?1={}&2={}"
+
+
+def _compound_epsg_parts(crs):
+    """(horizontal EPSG code, vertical EPSG code) of a compound CRS whose two
+    parts have EPSG codes, or None."""
+    found = re.match(r"^EPSG:(\d+)\+(\d+)$", (crs.authid() or "").strip(), re.IGNORECASE)
+    if found:
+        return int(found.group(1)), int(found.group(2))
+    codes = []
+    for name in ("horizontalCrs", "verticalCrs"):          # QGIS 3.38 and later
+        part = getattr(crs, name, None)
+        try:
+            authid = (part().authid() or "").strip() if part is not None else ""
+        except Exception:
+            authid = ""
+        if authid.upper().startswith("EPSG:") and authid[5:].isdigit():
+            codes.append(int(authid[5:]))
+    if len(codes) == 2:
+        return tuple(codes)
+    try:
+        import pyproj
+        parts = pyproj.CRS.from_wkt(crs.toWkt(QgsCoordinateReferenceSystem.WKT2_2019)).sub_crs_list
+        codes = [part.to_epsg() for part in parts]
+    except Exception:
+        _LOG.debug("Compound CRS parts not read", exc_info=True)
+        return None
+    if len(codes) == 2 and all(codes):
+        return int(codes[0]), int(codes[1])
+    return None
+
+
 def reference_system_url(crs) -> str:
-    """The CityJSON reference system of ``crs`` (the form roofer writes for a
-    CRS with an EPSG code), or ''."""
+    """The CityJSON reference system of ``crs``, or ''.
+
+    A CRS with one EPSG code gets the form roofer writes. A compound CRS
+    whose horizontal and vertical parts have EPSG codes (for example a
+    projected CRS with a depth system such as EPSG:5715) gets the OGC URL of
+    a compound CRS, so that the CityJSON file alone says how its Z is
+    measured, depth included."""
     authid = (crs.authid() or "").strip()
     if authid.upper().startswith("EPSG:") and authid[5:].isdigit():
-        return f"https://www.opengis.net/def/crs/EPSG/0/{int(authid[5:])}"
+        return _EPSG_URL.format(int(authid[5:]))
+    parts = _compound_epsg_parts(crs)
+    if parts:
+        return _COMPOUND_URL.format(_EPSG_URL.format(parts[0]), _EPSG_URL.format(parts[1]))
     return ""
+
+
+def cityjson_reference_system(crs, path) -> str:
+    """The CityJSON reference system for the point cloud ``path`` in ``crs``:
+    reference_system_url, made compound when the CRS holds only the
+    horizontal part and the file names its vertical CRS by the GeoTIFF key
+    alone (VerticalCSTypeGeoKey), so that a depth system is not lost."""
+    url = reference_system_url(crs)
+    if not url or "crs-compound" in url:
+        return url
+    try:
+        _wkt, keys = las_crs_records(path)
+    except (OSError, ValueError):
+        return url
+    vertical = keys.get(4096)
+    if vertical in (None, 0, 32767):
+        return url
+    vertical_crs = QgsCoordinateReferenceSystem(f"EPSG:{int(vertical)}")
+    if not vertical_crs.isValid() or crs.isGeographic():
+        return url
+    return _COMPOUND_URL.format(url, _EPSG_URL.format(int(vertical)))
 
 
 # ---- where roofer works (see the module docstring) -------------------------
@@ -2593,7 +2655,9 @@ class Buildings3DAlgorithm(QgsProcessingAlgorithm):
                 "units": {key: units[key] for key in (
                     "fx", "fz", "down", "horizontal", "vertical", "vertical_declared",
                     "vertical_from")},
-                "reference_system": "" if units["metric"] else reference_system_url(cloud_crs),
+                # Used when roofer wrote no reference system (a metric twin,
+                # or a compound CRS roofer does not name).
+                "reference_system": cityjson_reference_system(cloud_crs, source_path),
                 "crs_wkt": wkt, "epsg": None,
                 "source": source_path.name, "lods": " + ".join(lods), "roofer": version,
                 "seconds": seconds,

@@ -2776,6 +2776,15 @@ class ToolChecks(unittest.TestCase):
             for point, wanted in zip(got["outline"], reference["outline"]):
                 distance = max(distance, *(abs(a - b) for a, b in zip(point, wanted)))
             self.assertLess(distance, 1e-6, label)
+            # The CityJSON file alone says that its Z is a depth: its reference
+            # system is the compound CRS of the file (OGC URL of a compound CRS).
+            city = json.loads(Path(result["CITYJSON"]).read_text(encoding="utf-8"))
+            vertical = 6358 if "ftUS" in label else 6357
+            self.assertEqual(
+                city["metadata"].get("referenceSystem"),
+                "https://www.opengis.net/def/crs-compound?"
+                "1=https://www.opengis.net/def/crs/EPSG/0/26918&"
+                f"2=https://www.opengis.net/def/crs/EPSG/0/{vertical}", label)
             # As delivered: depths, like the Z of the file (100 m of height is -100 m).
             buildings = QgsVectorLayer(result["BUILDINGS"], "buildings", "ogr")
             row = next(buildings.getFeatures())

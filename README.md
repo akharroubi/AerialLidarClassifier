@@ -627,7 +627,10 @@ metres, `pt_density` in points per square metre, `slope` and `aspect` in
 degrees. The run record states the units and their lengths. When the
 vertical CRS of the point cloud measures depth (its axis points down, as
 EPSG:5715 does), the heights are computed pointing up and the elevations are
-delivered as depths, like the Z of the file.
+delivered as depths, like the Z of the file. The CityJSON file names the CRS
+of the point cloud with its vertical part: a CRS made of a horizontal and a
+vertical EPSG system is written as an OGC compound CRS address, so that the
+file alone says whether its Z is a height or a depth.
 
 **Reading the result**
 
