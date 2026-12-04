@@ -124,7 +124,10 @@ its terms and its price) and an *I have a licence key* link.
 - Sent to the licence service of the plugin author: the key (with the proof
   of its activation on this computer), a random label for the installation
   (for example "QGIS a1b2c3d4"), and the name and version of the model to
-  download. The plugin does not send the user name, the computer name, file
+  download. When a key is entered, the plugin also sends the other keys
+  stored on this computer, each with the proof and the identifier of its
+  activation here (up to 16), so that the service can recognise a key that
+  replaces one of them. The plugin does not send the user name, the computer name, file
   names or usage data. As for any request on the internet, the service sees
   the address the request comes from; it does not record it. The payment is
   handled by the store that issues the key, which is the merchant of record;

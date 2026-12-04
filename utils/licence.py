@@ -165,10 +165,17 @@ _LISTENERS = _SHARED.listeners
 # read in the QGIS window starts it again).
 _REREAD_FOR_S = 120.0
 # At most this many former keys of this computer go with an activation.
-_FORMER_MAX = 8
-# The relay reads an activation of less than 8192 bytes: the former keys that
-# would make it longer are left out (the last ones first).
-_FORMER_BYTES = 8000
+# (The relay reads the first 16 items of "former".)
+_FORMER_MAX = 16
+# The relay reads an activation of up to 24576 bytes with "former" (8192 for its
+# other fields): a batch of former keys stops before that (the following ones go
+# with the next attempt). It skips a proof longer than 4096 characters (real
+# ones are about 450), so such an entry is never sent.
+_FORMER_BYTES = 24000
+_FORMER_PROOF_MAX = 4096
+# An activation refused as "expired" while former keys of this computer were
+# not sent yet is asked once more, with the next batch: at most two requests.
+_FORMER_TRIES = 2
 _STATE_FILE = "licence.json"
 # Next to the licence file: the lock between processes, and the mark that an
 # earlier version's licence file was dealt with (see state_path).
@@ -1402,84 +1409,87 @@ def _apply(entry: dict, answer: dict, now: float) -> dict:
     return entry
 
 
-def _replaced_by(old: dict, new: dict) -> bool:
-    """Is ``old`` a key the store replaced (the relay said so at its last
-    check), for models the key ``new`` unlocks, all of them? Its entry then
-    leaves this computer with the activation of ``new``, or at the first
-    check after it: the relay refuses the former key for good and holds no
-    place for it (the places did not move to the new key), so nothing is
-    left to free, and nothing is locked that ``new`` does not unlock."""
-    covered = set(old.get("entitlements") or [])
-    return (old.get("key") != new.get("key") and old.get("status") != "active"
-            and old.get("why") == _KEY_REPLACED and bool(covered)
-            and covered <= set(new.get("entitlements") or []))
-
-
-def _superseded(entries: List[dict]) -> List[str]:
-    """The keys of ``entries`` that a key the store replaced them by, active
-    on this computer, makes of no use (``_replaced_by``)."""
-    active = [entry for entry in entries if entry.get("status") == "active"]
-    return [entry["key"] for entry in entries
-            if any(_replaced_by(entry, new) for new in active)]
-
-
 def _former_seats(state: dict, key: str) -> List[dict]:
-    """What goes with the activation of ``key`` as ``former``: the key, the
-    place and the proof of the other keys of this computer that have a proof
-    (whatever their state), at most ``_FORMER_MAX``, those the relay said
-    were replaced first. The relay finds among them the former key the store
-    replaced by ``key`` (a holder who rotates a key in the days of grace)
-    and ignores the others."""
+    """What may go with the activation of ``key`` as ``former``: the key,
+    the place and the proof of every other key of this computer that has a
+    proof (whatever its state), those the relay refused as replaced first,
+    then those that ended, then the others, each group in the order of the
+    file. The relay finds among them the former key the store replaced by
+    ``key`` (a holder who rotates a key, also in its days of grace) and
+    ignores the others. ``_former_batches`` cuts the list in requests."""
     def rank(entry):
         if entry.get("why") == _KEY_REPLACED:
             return 0
         return 1 if entry.get("status") != "active" else 2
     others = [entry for entry in state.get("licences") or []
-              if entry.get("key") != key and entry.get("proof") and entry.get("instance_id")]
+              if entry.get("key") != key and entry.get("proof") and entry.get("instance_id")
+              and len(str(entry["proof"])) <= _FORMER_PROOF_MAX]
     others.sort(key=rank)
     return [{"key": entry["key"], "instance_id": entry["instance_id"], "proof": entry["proof"]}
-            for entry in others[:_FORMER_MAX]]
+            for entry in others]
 
 
-def _names_seat(said, seat: dict) -> bool:
-    """Does ``said`` (an item of the relay's ``replaced_keys``) name the
-    former key ``seat`` (an item of ``_former_seats``)? The relay names a
-    key as the store shows it, "****-" and its last six characters: the
-    key then ends with those characters. Also accepted: the key itself, its
-    form in this plugin's log (``mask``), and ``{"instance_id"}`` of its
-    place here. At least four characters of the key must be shown."""
-    key = str(seat.get("key") or "")
-    if isinstance(said, dict):
-        if said.get("instance_id") and said.get("instance_id") == seat.get("instance_id"):
-            return True
-        said = said.get("key") or said.get("masked") or ""
-    said = str(said or "").strip()
-    if not said or not key:
-        return False
-    if said == key or said == mask(key):
-        return True
-    shown = re.fullmatch(r"\*+-?(.+)", said)
-    if shown:                           # "****-ABCDEF": the last characters
-        tail = shown.group(1)
-        return len(tail) >= 4 and key.endswith(tail)
-    parts = re.split(r"\.\.\.|…", said)
-    if len(parts) != 2 or sum(len(part) for part in parts) < 4:
-        return False
-    return key.startswith(parts[0]) and key.endswith(parts[1])
+def _former_batches(payload: dict, seats: List[dict]) -> List[List[dict]]:
+    """``seats`` (``_former_seats``) cut in at most two batches for the
+    ``former`` of an activation whose other fields are ``payload``: each at
+    most ``_FORMER_MAX`` items, and the request under ``_FORMER_BYTES``. A
+    seat too long for a request on its own is left out."""
+    batches = []
+    rest = list(seats)
+    while rest and len(batches) < _FORMER_TRIES:
+        batch = []
+        while rest and len(batch) < _FORMER_MAX:
+            trial = dict(payload, former=batch + [rest[0]])
+            if len(json.dumps(trial).encode("utf-8")) >= _FORMER_BYTES:
+                if not batch:
+                    rest.pop(0)              # too long whatever goes with it
+                    continue
+                break
+            batch.append(rest.pop(0))
+        if batch:
+            batches.append(batch)
+    return batches
 
 
-def _replaced_named(answer: dict, sent: List[dict]) -> List[str]:
-    """The keys of ``sent`` (the ``former`` of an activation: keys of this
-    computer only) that the relay's grant says the new key replaced
-    (``replaced_keys``, masked: "****-" and the last six characters)."""
+def _shown_tail(said) -> str:
+    """The end of a key that the relay shows in ``replaced_keys`` ("****-"
+    and its last six characters): "" when ``said`` is not of that form or
+    shows fewer than four characters."""
+    shown = re.fullmatch(r"\*+-?(.+)", str(said or "").strip())
+    tail = shown.group(1) if shown else ""
+    return tail if len(tail) >= 4 else ""
+
+
+def _replaced_seats(answer: dict, sent: List[dict]) -> Tuple[List[dict], List[str]]:
+    """The seats of ``sent`` (the ``former`` of this activation: keys of
+    this computer only) that the relay's grant says the new key replaced,
+    and the masked keys it named that could not be told apart here.
+
+    The relay names them by the place of each, ``replaced_former`` (the
+    ``instance_id`` of the items of ``former`` it matched): exactly those
+    leave. A relay of before says only ``replaced_keys`` (masked, "****-"
+    and the last six characters): a seat leaves only when it is the one
+    item of ``sent`` that ends so; when several do, none leaves and the
+    masked key is returned in the second list (the caller says so)."""
+    places = answer.get("replaced_former")
+    if isinstance(places, list):
+        named = {str(place) for place in places if isinstance(place, str) and place}
+        return [seat for seat in sent if seat["instance_id"] in named], []
     listed = answer.get("replaced_keys")
-    if listed is None:
-        listed = answer.get("replaced")
-    if isinstance(listed, (str, dict)):
+    if isinstance(listed, str):
         listed = [listed]
     if not isinstance(listed, list):
-        return []
-    return [item["key"] for item in sent if any(_names_seat(said, item) for said in listed)]
+        return [], []
+    found, unclear = [], []
+    for said in listed:
+        tail = _shown_tail(said)
+        matching = [seat for seat in sent if tail and seat["key"].endswith(tail)]
+        if len(matching) == 1:
+            if matching[0] not in found:
+                found.append(matching[0])
+        elif matching:
+            unclear.append(str(said))
+    return found, unclear
 
 
 def _seat(entry: dict) -> dict:
@@ -1571,15 +1581,19 @@ def activate(key: str) -> dict:
     gets the same place.
 
     The request carries ``former``, the other keys of this computer with
-    their places and proofs (``_former_seats``): when the store replaced one
-    of them by ``key``, the relay knows this computer had it (it is served in
-    the days of grace like a computer already activated) and names it in its
-    grant (``replaced_keys``, masked: "****-" and its last six characters).
-    A former key of this computer named so, or one the relay already
-    refused as replaced (``_replaced_by``), leaves this computer with the
-    activation; the returned entry lists them, in full, in its own
-    ``replaced_keys`` (for the caller's message; never stored). A refusal
-    changes nothing here."""
+    their places and proofs (``_former_seats``, at most 16 per request and
+    under 24000 bytes; refused as "expired" with some left out, it is asked
+    once more with the next ones). When the store replaced one of them by
+    ``key``, the relay knows this computer had it (it is served in the days
+    of grace like a computer already activated) and names it in its grant:
+    ``replaced_former``, the places it matched, or with a relay of before
+    ``replaced_keys`` alone (masked, "****-" and the last six characters).
+    The former keys named so leave this computer with the activation, and
+    no other key does (``_replaced_seats``). The returned entry lists them,
+    in full, in its own ``replaced_keys``, and in ``unclear_replaced`` the
+    masked keys that several keys of this computer match (none of those is
+    removed); both are for the caller's message and never stored. A
+    refusal changes nothing here."""
     key = str(key or "").strip()
     _raise_if_stopped()
     if not key:
@@ -1647,6 +1661,7 @@ def _activate_at_relay(key: str, base: dict, giving: set, now: float) -> dict:
     # The other keys of this computer, with their proofs: the relay may find
     # among them the former key the store replaced by this one.
     former = _former_seats(state, key)
+    sent = []
     again = None
     try:
         # A place to give back comes first.
@@ -1668,14 +1683,17 @@ def _activate_at_relay(key: str, base: dict, giving: set, now: float) -> dict:
             break
         if again is None:
             payload = {"key": key, "instance_name": label}
-            if former:
-                payload["former"] = former
-                # The relay reads a request of less than 8192 bytes.
-                while former and len(json.dumps(payload).encode("utf-8")) >= _FORMER_BYTES:
-                    former.pop()
-                if not former:
-                    payload.pop("former")
-            answer = _post("/v1/activate", payload)
+            batches = _former_batches(payload, former)
+            for number, batch in enumerate(batches or [[]]):
+                asked = dict(payload, former=batch) if batch else payload
+                answer = _post("/v1/activate", asked)
+                sent = batch
+                # Refused as ended while former keys of this computer were left
+                # out (the request has a limit): asked once more with the next
+                # ones, since the former key of a key rotated in its days of
+                # grace may be among them.
+                if answer.get("ok") or answer.get("code") != "expired" or number + 1 >= len(batches):
+                    break
     except LicenceUnreachable:
         # The label stays: the next attempt keeps its place. A place freed
         # meanwhile is not freed twice.
@@ -1709,14 +1727,16 @@ def _activate_at_relay(key: str, base: dict, giving: set, now: float) -> dict:
         _commit_quietly(base, state)
         raise LicenceUnreachable(
             "The licence service gave an incomplete answer. Try again in a moment.", "bad_answer")
-    # A former key the store replaced by this one leaves with it: one the
-    # relay names in its answer (it found it among ``former``), and one the
-    # relay already refused as replaced, for models this key unlocks.
-    named = set(_replaced_named(answer, former))
-    replaced = [other["key"] for other in state["licences"] if other.get("key") != key
-                and (other.get("key") in named or _replaced_by(other, entry))]
+    # A former key the store replaced by this one leaves with it, when the
+    # relay names it in this answer (it found it among ``former``), and only
+    # then: another key of this computer for the same models is no sign of a
+    # replacement (two purchases), and a key refused as replaced keeps its
+    # row, its message and its proof until then (or until removed by hand).
+    gone, unclear = _replaced_seats(answer, sent)
+    gone_idents = {(seat["key"], seat["instance_id"]) for seat in gone}
+    replaced = [other["key"] for other in state["licences"] if _ident(other) in gone_idents]
     state["licences"] = [other for other in state["licences"]
-                         if other.get("key") != key and other.get("key") not in replaced]
+                         if other.get("key") != key and _ident(other) not in gone_idents]
     state["licences"].append(entry)
     # The relay may give back the place of this key removed here without
     # internet: it is this computer's again, never to be freed later.
@@ -1731,8 +1751,11 @@ def _activate_at_relay(key: str, base: dict, giving: set, now: float) -> dict:
     _LOG.info("Licence %s activated on this computer.", mask(key))
     for former in replaced:
         _LOG.info("Licence %s, replaced in the store, removed from this computer.", mask(former))
-    # "replaced_keys" is for the caller's message: it is not stored.
-    return dict(entry, instance_name=label, replaced_keys=replaced)
+    for said in unclear:
+        _LOG.info("The licence service named %s as replaced; several keys of this computer end "
+                  "so, and none was removed.", said)
+    # "replaced_keys" and "unclear_replaced" are for the caller's message: not stored.
+    return dict(entry, instance_name=label, replaced_keys=replaced, unclear_replaced=unclear)
 
 
 def _give_back(key: str, instance: str) -> None:
@@ -1883,16 +1906,10 @@ def _ask_relay(state: dict, force: bool, freeing: set, asking: set,
             _LOG.info("Licence %s: %s", mask(entry["key"]), entry["status"])
         elif failure is None:
             failure = _refusal(answer)
-    # A key the relay refused as replaced by the store, when the key that
-    # replaced it is active here (entered before the former one was checked):
-    # of no use any more, it leaves this computer (it holds no place).
-    gone = _superseded(state["licences"])
-    if gone:
-        state["licences"] = [entry for entry in state["licences"] if entry.get("key") not in gone]
-        for former in gone:
-            _LOG.info("Licence %s, replaced in the store by a key active on this computer, "
-                      "removed from this computer.", mask(former))
-        changed = True
+    # A key refused as replaced stays here, locked, with its message and its
+    # proof: the proof lets this computer enter the key that replaced it
+    # (also in the days of grace), and only the relay's answer to that
+    # activation says which key it replaced (see activate).
     return failure, changed
 
 

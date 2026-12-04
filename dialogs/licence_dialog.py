@@ -304,8 +304,9 @@ class LicenceDialog(QDialog):
             f"latest {licence.grace_days()} days after the end date. When the internet is there, the "
             "plugin checks the key with the licence service about once a month. Sent to "
             "the licence service: the key (with the proof of its activation on this computer), "
-            "the other keys of this computer with their proofs when a key is activated (so that "
-            "a key that replaces one of them is recognised), a random label for this "
+            "when a key is activated, the other keys of this computer with the identifier and "
+            "proof of their activation here (so that a key that replaces one of them is "
+            "recognised), a random label for this "
             "installation, and the name and version of the model to download. Nothing else is "
             "sent: names, file names and usage data stay on this computer.")
         note.setWordWrap(True)
@@ -698,6 +699,16 @@ class LicenceDialog(QDialog):
             elif former:
                 said += (" The former keys " + ", ".join(licence.mask(item) for item in former)
                          + ", which it replaces in the store, were removed from this computer.")
+            unclear = [] if error else list((entry or {}).get("unclear_replaced") or [])
+            if unclear:
+                # The service named the former key by its last characters only,
+                # and several keys of this computer end with them: none is
+                # removed rather than the wrong one.
+                said += (f" The licence service says that it replaces the key shown as "
+                         f"{', '.join(unclear)}, but several keys of this computer end the same "
+                         "way, so none of them was removed. Press 'Check now': the former key is "
+                         "then marked as replaced, and 'Remove this key from this computer' "
+                         "removes it.")
             self._say(f"{before}\n{said}" if before else said)
             self._show_state(select=None if error else key)
             if not error or before:
