@@ -75,7 +75,7 @@ this file.
 
 ## roofer (3D buildings tool, since 1.4.0)
 
-The 3D buildings tool runs roofer 1.0.0 (https://github.com/3DBAG/roofer),
+The 3D buildings tool runs roofer 1.1.0-beta.2 (https://github.com/3DBAG/roofer),
 the building reconstruction program of the 3DBAG project, developed by 3DGI
 and the 3D geoinformation research group of TU Delft. roofer is licensed
 under the GNU General Public License, version 3.
@@ -83,11 +83,11 @@ under the GNU General Public License, version 3.
 roofer is not included in this plugin and is not modified by it. The plugin
 downloads the unmodified official release archive for the user's system from
 the roofer repository at the first run of the tool
-(`roofer-windows-x86_64-v1.0.0.zip`, `roofer-linux-x86_64-v1.0.0.tar.gz` or
-`roofer-macOS-arm64-v1.0.0.tar.gz`), checks its SHA-256 against the value
+(`roofer-windows-x86_64-v1.1.0-beta.2.zip`, `roofer-linux-x86_64-v1.1.0-beta.2.tar.gz`
+or `roofer-macOS-arm64-v1.1.0-beta.2.tar.gz`), checks its SHA-256 against the value
 recorded in `core/roofer_config.py`, and runs it as a separate program. Its
 source code, licence and the notices of the libraries it contains are those
-of its repository at tag `v1.0.0`.
+of its repository at tag `v1.1.0-beta.2`.
 
 The step that turns roofer's output into the CityJSON and GeoPackage files
 runs in the tools environment with NumPy, Shapely and pyogrio, which retain

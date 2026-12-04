@@ -12,11 +12,19 @@ and the project follows [Semantic Versioning](https://semver.org/).
   classified airborne point cloud and a layer of building footprints, written
   as CityJSON 2.0 and as a GeoPackage (buildings with heights, roof type,
   volume and a review flag; 3D roof, wall and ground surfaces with slope and
-  aspect). The reconstruction is done by roofer 1.0.0 of the 3DBAG project
-  (3DGI and TU Delft, GNU GPL version 3). roofer is not part of the plugin:
-  its official release is downloaded at the first run, its checksum verified,
-  and it runs as a separate program. One version is pinned; a newer one comes
-  with a new version of the plugin.
+  aspect). The reconstruction is done by roofer 1.1.0-beta.2 of the 3DBAG
+  project (3DGI and TU Delft, GNU GPL version 3). roofer is not part of the
+  plugin: its official release is downloaded at the first run, its checksum
+  verified, and it runs as a separate program. One version is pinned; a newer
+  one comes with a new version of the plugin. This beta of roofer 1.1.0 is
+  pinned rather than roofer 1.0.0: on about 2,400 test buildings its runs
+  gave identical results every time and no solid with geometry errors, where
+  1.0.0 changed results between runs (the ground around the buildings was
+  sometimes left out) and left about 4 percent of the solids with errors.
+  The plane detection values reach roofer through a configuration file, as
+  roofer 1.1 expects. A building in which roofer finds no roof plane gets a
+  simple block (LoD 1.1, flagged for review) from a roof elevation the tool
+  reads from the point cloud, so it is modelled in every run.
 
 - **Building footprints: several tiles in one run.** Add the other tiles of a
   survey (loaded layers or files, new parameter `TILES`) and get one delivery
