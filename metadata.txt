@@ -10,9 +10,9 @@ license=GPL-3.0-or-later
 
 about=Classifies airborne and mobile mapping LiDAR point clouds
     (LAS / LAZ / COPC) with deep-learning models. Two free classifiers:
-    Airborne (LitePT-L at 10 cm on NVIDIA GPUs, the UrbanFiltering 3D
+    Airborne (LitePT-L on NVIDIA GPUs, the UrbanFiltering 3D
     SegFormer from NRCan's TreeAIBox on other computers; standard ASPRS
-    codes) and Mobile mapping (LitePT-L at 5 cm: ground, low and high
+    codes) and Mobile mapping (LitePT-L: ground, low and high
     vegetation, buildings, pole-like objects, vehicles, fences and
     barriers, wires; editable class codes; NVIDIA CUDA GPU required).
     The Railway classifier (rails, masts, wires, ground, vegetation,
@@ -66,8 +66,8 @@ changelog=
           lists the keys of the computer, removing one asks for a
           confirmation, and the places of lost computers can be freed from
           it twice a year.
-        - Power lines classifier: its model now runs in the plugin (LitePT-L
-          at 20 cm, airborne or drone corridors, six classes, editable
+        - Power lines classifier: its model now runs in the plugin (LitePT-L,
+          airborne or drone corridors, six classes, editable
           output codes, NVIDIA CUDA GPU). With Tile large files unticked a
           file is classified in one piece, the reference result; tiled
           runs, for files that do not fit in memory, can give a small share
@@ -212,7 +212,7 @@ changelog=
           with SegFormer 3D on the GPU there (spconv, needed by LitePT-L, has
           no CUDA 12.8 build yet).
     1.3.0
-        - New Railway classifier: LitePT-L Railway (5 cm, XYZ only) with
+        - New Railway classifier: LitePT-L Railway (XYZ only) with
           seven classes: ground and track bed, rail, pole (catenary masts,
           portals, supports), wire, vegetation, fence, other. Default codes
           follow ASPRS where a class exists (Rail 10, Wire conductor 14,
@@ -244,7 +244,7 @@ changelog=
         - The LitePT status names this mismatch and the steps to fix it.
     1.2.0
         - New model for mobile mapping LiDAR: LitePT-L Mobile Mapping
-          (MLS, 5 cm), nine classes, NVIDIA CUDA. Weights download
+          (MLS), nine classes, NVIDIA CUDA. Weights download
           automatically on first use and are SHA-256 verified.
         - Fix a Processing shutdown crash after a first-use model
           download by retiring download progress callbacks safely.
@@ -277,7 +277,7 @@ changelog=
           once on Windows.
     1.1.0
         - New default model on NVIDIA GPUs: LitePT-L Airborne, a point
-          transformer with 10 cm voxels and 8 classes. The 3D
+          transformer with 8 classes. The 3D
           SegFormer stays available and is the model on CPU and Apple
           Silicon. Model selector in the dock, MODEL parameter in
           Processing.

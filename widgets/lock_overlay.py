@@ -4,29 +4,54 @@ When the classifier on screen has an ``access`` text (core/registry.py) the
 panel keeps its controls where they are, greyed out, and this overlay covers
 them with a translucent veil: a padlock, the classifier's name, one line
 saying what unlocks the model, one button that opens the page presenting the
-licence in the browser, and a link to enter a licence key. The screen has no colour of its own: the padlock is a thin outline
-and the button a plain block, both in the text colour of the theme. Nothing opens by itself and the screen cannot be dismissed: it is
-the run gate of that classifier, so the "hide Cohort invitation" setting of
-the cohort card has nothing to do with it.
+licence in the browser, and a link to enter a licence key. Nothing opens by
+itself and the screen cannot be dismissed: it is the run gate of that
+classifier, so the "hide Cohort invitation" setting of the cohort card has
+nothing to do with it.
 
-``LockNotice`` is the content alone (also shown in a dialog when the
-classification environment is not installed yet); ``LockOverlay`` is the
-veil that carries it over a panel.
+The screen is drawn in two colours, an ink and a paper, both taken from one
+place (``gui.theme.card_colours``: the ink of the plugin's icons for the
+theme, and the paper it is readable on). The card is the paper; the text,
+the padlock (a thin outline), the button (a plain block of ink with its
+text in paper) and the link are the ink; the veil is the paper let through.
+Nothing is read from the palette or left to the style sheet of a QGIS UI
+theme: under such a theme the palette no longer says what the background
+of a panel is, and a colour of the palette next to a colour of the theme
+gave dark text on a dark card. The colours are taken again when the theme
+changes while QGIS runs.
+
+``LockNotice`` is the card (also shown in a dialog when the classification
+environment is not installed yet); ``LockOverlay`` is the veil that carries
+it over a panel.
 """
-from qgis.PyQt.QtCore import QEvent, QPointF, QRectF, QUrl, Qt, pyqtSignal
+from qgis.PyQt.QtCore import QEvent, QPointF, QRectF, QSize, QUrl, Qt, pyqtSignal
 from qgis.PyQt.QtGui import QColor, QDesktopServices, QPainter, QPainterPath, QPen
 from qgis.PyQt.QtWidgets import QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
 _VEIL = 0.74          # opacity of the veil over the greyed-out controls
 _CARD_MARGIN = 18     # space between the notice and the edge of its card
 _NOTICE_WIDTH = 300
-# Monochrome: a block in the text colour of the theme, outlined when hovered.
-_BUTTON_STYLE = (
-    "QPushButton#lockEnrol { background: palette(text); color: palette(window);"
-    " border: 1px solid palette(text); border-radius: 6px; padding: 7px 22px; }"
-    "QPushButton#lockEnrol:hover { background: transparent; color: palette(text); }"
-    "QPushButton#lockEnrol:pressed { background: transparent; color: palette(text); }"
+_CARD_WIDTH = 270     # the card as it is offered to its layout
+_OVERLAY_MARGIN = 24  # space kept between the card and the edges of the panel
+_THEME_EVENTS = tuple(
+    getattr(QEvent.Type, name) for name in
+    ("PaletteChange", "ApplicationPaletteChange", "StyleChange", "ThemeChange")
+    if hasattr(QEvent.Type, name)
 )
+
+
+def _notice_style(ink: str, paper: str) -> str:
+    """Style of the notice in its two colours. Monochrome: the button is a
+    block of ink with its text in paper, outlined when hovered or pressed."""
+    return (
+        f"QWidget#lockNotice QLabel {{ color: {ink}; background: transparent; }}"
+        f"QPushButton#lockEnrol {{ background: {ink}; color: {paper};"
+        f" border: 1px solid {ink}; border-radius: 6px; padding: 7px 22px; }}"
+        f"QPushButton#lockEnrol:hover {{ background: transparent; color: {ink}; }}"
+        f"QPushButton#lockEnrol:pressed {{ background: transparent; color: {ink}; }}"
+        f"QPushButton#lockKey {{ background: transparent; border: none; color: {ink};"
+        " text-decoration: underline; padding: 2px 6px; }"
+    )
 
 
 def access_url(classifier):
@@ -42,11 +67,12 @@ def open_access_page(classifier):
 
 
 class _Padlock(QWidget):
-    """A padlock drawn as a thin outline in the text colour of the theme."""
+    """A padlock drawn as a thin outline in ``colour`` (the ink of the notice)."""
 
     def __init__(self, size=44, parent=None):
         super().__init__(parent)
         self.setFixedSize(size, size)
+        self.colour = QColor(0, 0, 0)
 
     def paintEvent(self, _event):  # noqa: N802 - Qt API
         painter = QPainter(self)
@@ -54,7 +80,7 @@ class _Padlock(QWidget):
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             unit = self.width() / 44.0
             painter.scale(unit, unit)
-            pen = QPen(self.palette().text().color(), 2.0)
+            pen = QPen(QColor(self.colour), 2.0)
             pen.setCapStyle(Qt.PenCapStyle.RoundCap)
             pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
             painter.setPen(pen)
@@ -71,26 +97,25 @@ class _Padlock(QWidget):
             painter.end()
 
 
-_LINK_STYLE = (
-    "QPushButton#lockKey { background: transparent; border: none; color: palette(text);"
-    " text-decoration: underline; padding: 2px 6px; }"
-)
-
-
 class LockNotice(QWidget):
-    """Padlock, name, one line and the button; ``set_classifier`` fills it.
-    ``key_requested`` is emitted by "I have a licence key"."""
+    """The card: padlock, name, one line and the button; ``set_classifier``
+    fills it. ``key_requested`` is emitted by "I have a licence key".
+    ``ink`` and ``paper`` are its two colours (see ``refresh_colours``)."""
 
     key_requested = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._classifier = None
+        self.setObjectName("lockNotice")
+        self.ink = QColor(0, 0, 0)
+        self.paper = QColor(255, 255, 255)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setContentsMargins(_CARD_MARGIN, _CARD_MARGIN, _CARD_MARGIN, _CARD_MARGIN)
         layout.setSpacing(8)
 
-        layout.addWidget(_Padlock(parent=self), 0, Qt.AlignmentFlag.AlignHCenter)
+        self.padlock = _Padlock(parent=self)
+        layout.addWidget(self.padlock, 0, Qt.AlignmentFlag.AlignHCenter)
 
         self.title = QLabel("")
         self.title.setAlignment(Qt.AlignmentFlag.AlignHCenter)
@@ -109,7 +134,6 @@ class LockNotice(QWidget):
         layout.addSpacing(6)
         self.button = QPushButton("")
         self.button.setObjectName("lockEnrol")
-        self.button.setStyleSheet(_BUTTON_STYLE)
         self.button.setAutoDefault(False)
         self.button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.button.clicked.connect(self._open)
@@ -118,7 +142,6 @@ class LockNotice(QWidget):
         # Shown only when this build knows a licence service.
         self.key_button = QPushButton("I have a licence key")
         self.key_button.setObjectName("lockKey")
-        self.key_button.setStyleSheet(_LINK_STYLE)
         self.key_button.setFlat(True)
         self.key_button.setAutoDefault(False)
         self.key_button.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -126,11 +149,63 @@ class LockNotice(QWidget):
         layout.addWidget(self.key_button, 0, Qt.AlignmentFlag.AlignHCenter)
         self.key_button.hide()
 
-        self.setMaximumWidth(_NOTICE_WIDTH)
+        self.setMaximumWidth(_NOTICE_WIDTH + 2 * _CARD_MARGIN)
         self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
+        self.refresh_colours()
+        # Again once a theme change is over: its style and palette events come
+        # one after the other, and the first may arrive before the new palette.
+        from ..gui import theme
+        theme.on_change(self.refresh_colours)
+
+    def refresh_colours(self) -> bool:
+        """Take the two colours of the notice again (the theme may have
+        changed) and draw everything in them. Returns True when they changed."""
+        from ..gui import theme
+        ink, paper = theme.card_colours()
+        style = _notice_style(ink.name(), paper.name())
+        changed = (ink, paper) != (self.ink, self.paper) or self.styleSheet() != style
+        self.ink, self.paper = ink, paper
+        self.padlock.colour = QColor(ink)
+        if self.styleSheet() != style:
+            self.setStyleSheet(style)
+        if changed:
+            self.padlock.update()
+            self.update()
+            if self.parentWidget() is not None:
+                self.parentWidget().update()     # the veil is in the same paper
+        return changed
+
+    def changeEvent(self, event):  # noqa: N802 - Qt API
+        super().changeEvent(event)
+        if event.type() in _THEME_EVENTS:
+            self.refresh_colours()
+
+    def sizeHint(self):  # noqa: N802 - Qt API
+        """The card at its width, as tall as its wrapped lines need there (a
+        layout that centres the card asks for this size, not for a height at
+        the width it gives)."""
+        width = min(self.maximumWidth(), _CARD_WIDTH)
+        return QSize(width, self.layout().totalHeightForWidth(width))
+
+    def minimumSizeHint(self):  # noqa: N802 - Qt API
+        return self.sizeHint()
+
+    def paintEvent(self, _event):  # noqa: N802 - Qt API
+        """The card: a plain block of paper under the notice, with a hairline of ink."""
+        painter = QPainter(self)
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            border = QColor(self.ink)
+            border.setAlphaF(0.14)
+            painter.setPen(QPen(border, 1.0))
+            painter.setBrush(QColor(self.paper))
+            painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 12.0, 12.0)
+        finally:
+            painter.end()
 
     def set_classifier(self, classifier):
         self._classifier = classifier
+        self.refresh_colours()
         if classifier is None:
             return
         from ..core import licence_config
@@ -165,12 +240,9 @@ class LockOverlay(QWidget):
         self._host = host
         self._below = below
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 24, 24, 24)
-        layout.addStretch(2)
+        # Placed by hand (_place): centred, a little above the middle, at the
+        # size its lines need with the fonts of the theme.
         self.notice = LockNotice(parent=self)
-        layout.addWidget(self.notice, 0, Qt.AlignmentFlag.AlignHCenter)
-        layout.addStretch(3)
         host.installEventFilter(self)
         if below is not None:
             below.installEventFilter(self)
@@ -202,12 +274,20 @@ class LockOverlay(QWidget):
         self._place()
         self.show()
         self.raise_()
+        self._place()                       # again with the fonts the theme gives once shown
 
     def _place(self):
         top = 0
         if self._below is not None and not self._below.isHidden():
             top = self._below.geometry().bottom() + 1
         self.setGeometry(0, top, self._host.width(), max(0, self._host.height() - top))
+        self.notice.ensurePolished()
+        size = self.notice.sizeHint()
+        width = min(size.width(), max(0, self.width() - 2 * _OVERLAY_MARGIN))
+        height = self.notice.layout().totalHeightForWidth(width)
+        free = max(0, self.height() - 2 * _OVERLAY_MARGIN - height)
+        self.notice.setGeometry((self.width() - width) // 2, _OVERLAY_MARGIN + free * 2 // 5,
+                                width, height)
 
     def eventFilter(self, _watched, event):  # noqa: N802 - Qt API
         if event.type() in (QEvent.Type.Resize, QEvent.Type.Move, QEvent.Type.Show,
@@ -217,24 +297,24 @@ class LockOverlay(QWidget):
         return False
 
     def paintEvent(self, _event):  # noqa: N802 - Qt API
+        """The veil: the paper of the notice, let through over the controls.
+        The notice draws its own card."""
         painter = QPainter(self)
         try:
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            veil = QColor(self.palette().window().color())
+            veil = QColor(self.notice.paper)
             veil.setAlphaF(_VEIL)
             painter.fillRect(self.rect(), veil)
-            # A plain card behind the notice keeps its text readable.
-            card = QRectF(self.notice.geometry()).adjusted(
-                -_CARD_MARGIN, -_CARD_MARGIN, _CARD_MARGIN, _CARD_MARGIN)
-            fill = QColor(self.palette().base().color())
-            fill.setAlphaF(0.96)
-            border = QColor(self.palette().text().color())
-            border.setAlphaF(0.14)
-            painter.setPen(QPen(border, 1.0))
-            painter.setBrush(fill)
-            painter.drawRoundedRect(card, 12.0, 12.0)
         finally:
             painter.end()
+
+    def refresh_colours(self) -> bool:
+        """The theme changed: the notice and the veil take their colours again
+        (and the card its size: a theme may change the fonts)."""
+        changed = self.notice.refresh_colours()
+        if not self.isHidden():
+            self._place()
+        self.update()
+        return changed
 
     # Clicks on the veil stop here: nothing under it reacts.
     def mousePressEvent(self, event):  # noqa: N802 - Qt API

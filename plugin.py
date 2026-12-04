@@ -21,7 +21,7 @@ import webbrowser
 from qgis.PyQt.QtCore import Qt
 from qgis.PyQt.QtGui import QIcon
 from qgis.PyQt.QtWidgets import QAction
-from qgis.core import QgsApplication, QgsTask, Qgis
+from qgis.core import QgsApplication, QgsFeedback, QgsTask, Qgis
 
 from . import tr
 from .config import PLUGIN_NAME
@@ -88,11 +88,20 @@ class _FreePlacesTask(QgsTask):
         super().__init__("Free the licence places of removed keys", _task_flags())
         self.done = None
         self.freed = False
+        # Cancelled with the task (QGIS is closing): the request under way
+        # stops waiting for the licence service and writes nothing more
+        # (utils.licence.stoppable); the places are asked again at the next start.
+        self.stop = QgsFeedback()
+
+    def cancel(self):
+        self.stop.cancel()
+        super().cancel()
 
     def run(self):
         try:
             from .utils import licence
-            self.freed = bool(licence.free_pending_removals_quietly())
+            with licence.stoppable(self.stop):
+                self.freed = bool(licence.free_pending_removals_quietly())
         except Exception:
             _LOG.debug("Ignored non-fatal error", exc_info=True)
             self.freed = False
@@ -128,11 +137,19 @@ class _QuietCheckTask(QgsTask):
     def __init__(self):
         super().__init__("Check the licence of the members' models", _task_flags())
         self.done = None
+        # As _FreePlacesTask: a cancelled check stops waiting and writes
+        # nothing; the keys are asked about again at the next check.
+        self.stop = QgsFeedback()
+
+    def cancel(self):
+        self.stop.cancel()
+        super().cancel()
 
     def run(self):
         try:
             from .utils import licence
-            licence.refresh_quietly()
+            with licence.stoppable(self.stop):
+                licence.refresh_quietly()
         except Exception:
             _LOG.debug("Ignored non-fatal error", exc_info=True)
         return True
@@ -407,6 +424,13 @@ class AerialLidarClassifierPlugin:
         self.classifier_actions = {}
         self.tool_actions = {}
         self._pending_open = None
+
+        # Nothing of the unloaded plugin follows the theme any more.
+        try:
+            from .gui import theme
+            theme.shutdown()
+        except Exception:
+            _LOG.debug("Ignored non-fatal error", exc_info=True)
 
     # ------------------------------------------------------------------
     # Classifier buttons (one shared panel, with dependency gate)

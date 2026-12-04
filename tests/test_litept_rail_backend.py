@@ -114,7 +114,7 @@ def test_recovery_advice_offers_segformer_only_for_airborne_data():
     for card in ("litept_l_mls_5cm", "litept_l_rail_5cm"):
         assert "SegFormer" not in messages[card], messages[card]
         assert "Airborne" not in messages[card], messages[card]
-    assert messages["litept_l_rail_5cm"].startswith("LitePT-L Railway (5 cm) runs on NVIDIA CUDA GPUs only")
+    assert messages["litept_l_rail_5cm"].startswith("LitePT-L Railway runs on NVIDIA CUDA GPUs only")
 
 
 def _released_weights():

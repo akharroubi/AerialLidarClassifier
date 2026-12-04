@@ -9,32 +9,26 @@ Architecture and vendored implementation: Photogrammetry and Remote Sensing
 Lab, ETH Zurich, https://github.com/prs-eth/LitePT. The upstream MIT notice is
 retained in `core/litept/LICENSE.upstream`.
 
-The LitePT-L Airborne weights are © 2026 Abderrazzaq Kharroubi, GeoScITY Lab, University of Liège. The release retains the maintainer's
+The LitePT-L Airborne weights are © 2026 Abderrazzaq Kharroubi. The release retains the maintainer's
 existing CC BY-NC 4.0 designation for these weights (research and other
 non-commercial use).
-
-Weight file: `litept_l_dales_10cm_ema_fp16.pth`
 
 SHA-256: starts with `849ba5089e62` (full value in `core/registry.py`).
 
 ## LitePT-L Mobile Mapping
 
-The LitePT-L Mobile Mapping weights are © 2026 Abderrazzaq Kharroubi, GeoScITY Lab, University of Liège. They are released under CC BY-NC 4.0
+The LitePT-L Mobile Mapping weights are © 2026 Abderrazzaq Kharroubi. They are released under CC BY-NC 4.0
 (research and other non-commercial use).
-
-Weight file: `litept_l_mls_5cm_fp16.pth`
 
 SHA-256: starts with `d2fd555c9147` (full value in `core/registry.py`).
 
 ## LitePT-L Railway
 
-The LitePT-L Railway weights are © 2026 Abderrazzaq Kharroubi, GeoScITY Lab, University of Liège. Since plugin version 1.4.0 they are
+The LitePT-L Railway weights are © 2026 Abderrazzaq Kharroubi. Since plugin version 1.4.0 they are
 delivered to the holders of a licence key under the licence of the members'
 models (MEMBERS_MODELS_LICENCE.md): any use, commercial work included, no
 redistribution. The file once published with plugin version 1.3 was released
 under CC BY-NC-SA 4.0, and that grant stays valid for that file.
-
-Weight file: `litept_l_rail_5cm_fp16.pth`
 
 SHA-256: starts with `bd3356898bcf` (full value in `core/registry.py`).
 
@@ -44,8 +38,6 @@ The LitePT-L Power lines weights are © 2026 Abderrazzaq Kharroubi. They are
 delivered to the holders of a licence key under the licence of the members'
 models (MEMBERS_MODELS_LICENCE.md): any use, commercial work included, no
 redistribution.
-
-Weight file: `litept_l_power_20cm_fp16.pth`
 
 SHA-256: starts with `e63bf9c8af8e` (full value in `core/registry.py`).
 

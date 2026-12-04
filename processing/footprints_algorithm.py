@@ -1229,8 +1229,13 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
     def _report(self, final, name, run_record, output_folder, parameters, context, feedback):
         """The numbers of the delivery in the log, the layers to load, the outputs."""
         buildings = int(run_record.get("n_buildings") or 0)
-        located = QgsVectorLayer(f"{final}|layername=rejected_groups", "rejected", "ogr")
-        rejected = int(located.featureCount()) if located.isValid() else 0
+        # The layer is written only when there is something in it. It is opened by name
+        # only when the delivery has it: asking OGR for a layer that is not there writes
+        # "Cannot find layer rejected_groups" in the log of QGIS at every run.
+        rejected = 0
+        if "rejected_groups" in _layer_names(final):
+            located = QgsVectorLayer(f"{final}|layername=rejected_groups", "rejected", "ogr")
+            rejected = int(located.featureCount()) if located.isValid() else 0
         feedback.pushInfo(
             f"Buildings: {buildings:,}; ground available: {run_record.get('ground_supported')}; "
             f"groups of building points without a building: {rejected:,} (layer "

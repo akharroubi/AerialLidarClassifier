@@ -471,9 +471,9 @@ class LitePTBackend:
                 if not len(selected):
                     selected = np.array([index], dtype=np.int64)
                 if cloud_heights is not None:
-                    # These models were trained and released with each crop
-                    # in cloud order (the other models keep the order of the
-                    # search, as in the published versions).
+                    # These models take each crop in cloud order (the other
+                    # models keep the order of the search, as in the
+                    # published versions).
                     selected = np.sort(selected)
                 try:
                     probabilities = forward_crop(selected, center)

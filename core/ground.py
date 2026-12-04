@@ -1,9 +1,8 @@
 """Ground filter (SMRF, Pingel, Clarke and McBride 2013) and height above ground.
 
 Numpy and scipy only. Some models take the height of each point above the
-ground as an input: this module computes it, with the same code and the
-same settings as when those models were trained, so the input a model sees
-in the plugin is the one it learned from. The settings are in the card of
+ground as an input: this module computes it, with the code and the
+settings that each such model expects. The settings are in the card of
 the model (``smrf``): cell 1 m, slope 0.15, window 18 m, threshold 0.5 m,
 scalar 1.25.
 

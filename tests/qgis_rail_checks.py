@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import qgis_mls_checks as base  # noqa: E402
 
 import json  # noqa: E402
+import re  # noqa: E402
 import tempfile  # noqa: E402
 import unittest  # noqa: E402
 from contextlib import ExitStack  # noqa: E402
@@ -402,7 +403,8 @@ class RailChecks(unittest.TestCase):
             # 1.0 - 1.2 algorithm: MODEL selects that exact engine, never another.
             legacy = {k: v for k, v in airborne.items() if k != 'CLASSIFIER'}
             # MODEL=3 (LitePT-L Railway) is refused with the access page since 1.3.4.
-            with self.assertRaisesRegex(QgsProcessingException, 'LitePT-L Railway \\(5 cm\\) is locked on this computer'):
+            with self.assertRaisesRegex(QgsProcessingException,
+                                        re.escape(RAIL.display_name) + ' is locked on this computer'):
                 self.run_processing(dict(legacy, MODEL=3), legacy=True)
             with self.assertRaisesRegex(QgsProcessingException, ACCESS_URL):
                 self.run_processing(dict(legacy, MODEL='3'), legacy=True)
@@ -417,9 +419,19 @@ class RailChecks(unittest.TestCase):
                     engine, warnings, _ = self.run_processing(params, legacy=True)
                     self.assertEqual(engine, expected)
                     self.assertFalse([w for w in warnings if 'engine' in w], warnings)
-            # MODEL=0 keeps its 1.2 meaning even without CUDA: LitePT-L, refused on the CPU.
+                    # 1.4.0: a call without MODEL is told it runs the default of 1.1+.
+                    self.assertEqual(len([w for w in warnings if 'does not set MODEL' in w]),
+                                     1 if index is None else 0, warnings)
+            # 1.4.0: MODEL=0 on the CPU runs the Airborne classifier's SegFormer 3D
+            # engine, as classify_point_cloud does, with a warning (it was refused).
+            engine, warnings, _ = self.run_processing(dict(legacy, MODEL=0, **{algorithm.DEVICE: 2}),
+                                                      legacy=True)
+            self.assertEqual(engine, 'segformer3d_urbanfiltering')
+            self.assertTrue(any("does not run on 'cpu'" in w and 'MODEL=1' in w for w in warnings),
+                            warnings)
+            # Mobile mapping (MODEL=2) has no other engine: still refused on the CPU.
             with self.assertRaisesRegex(QgsProcessingException, "does not run on 'cpu'"):
-                self.run_processing(dict(legacy, MODEL=0, **{algorithm.DEVICE: 2}), legacy=True)
+                self.run_processing(dict(legacy, MODEL=2, **{algorithm.DEVICE: 2}), legacy=True)
 
     def test_out_of_range_or_invalid_choices_are_refused_also_from_expressions(self):
         """An index no version ever had is refused, never mapped to the default."""
@@ -450,7 +462,8 @@ class RailChecks(unittest.TestCase):
             # 4 is the Power lines model: a valid choice, refused for lack of access.
             for value in (4, QgsProperty.fromExpression('1 + 3')):
                 with self.subTest(locked_model=value), self.assertRaisesRegex(
-                        QgsProcessingException, r'LitePT-L Power lines \(20 cm\) is locked on this computer'):
+                        QgsProcessingException,
+                        re.escape(registry.MODELS[4].display_name) + ' is locked on this computer'):
                     self.run_processing(dict(legacy, MODEL=value), legacy=True)
             from qgis.PyQt.QtCore import QVariant
             inactive = QgsProperty.fromExpression('2')
@@ -768,12 +781,12 @@ class RailChecks(unittest.TestCase):
                 # Class lists: every selector item, the selector and the status line.
                 from qgis.PyQt.QtCore import Qt
                 tips = list(panel.classifier_tooltips().values())
-                self.assertIn('On this computer: SegFormer 3D Airborne (30 cm), 7 classes', tips[0])
+                self.assertIn('On this computer: SegFormer 3D Airborne, 7 classes', tips[0])
                 self.assertIn('Building</td><td align=\'right\'>&nbsp;&nbsp;6<', tips[0])
                 self.assertIn('Pole like</td><td align=\'right\'>&nbsp;&nbsp;99<', tips[1])
                 self.assertNotIn('<i>', tips[0])
                 self.assertNotIn('<i>', tips[1])
-                self.assertIn('LitePT-L Railway (5 cm), 7 classes', tips[2])
+                self.assertIn('LitePT-L Railway, 7 classes', tips[2])
                 self.assertIn("Rail</td><td align='right'>&nbsp;&nbsp;10</td><td>&nbsp;&nbsp;Rail<", tips[2])
                 # The saved custom fence code (65) shows at once, with its meaning.
                 self.assertIn("Fence</td><td align='right'>&nbsp;&nbsp;65</td><td>&nbsp;&nbsp;User definable", tips[2])
@@ -782,7 +795,7 @@ class RailChecks(unittest.TestCase):
                 self.assertIn('<b>Power lines classifier</b>', tips[3])
                 self.assertIn('<i>The Power lines model is unlocked by a licence key', tips[3])
                 # Power lines has a model now: its six classes are listed like the others.
-                self.assertIn('LitePT-L Power lines (20 cm), 6 classes', tips[3])
+                self.assertIn('LitePT-L Power lines, 6 classes', tips[3])
                 self.assertIn("Wire</td><td align='right'>&nbsp;&nbsp;14<", tips[3])
                 self.assertIn("Pole</td><td align='right'>&nbsp;&nbsp;15<", tips[3])
                 self.assertEqual(panel.classifier_label.toolTip(), tips[3])
@@ -824,6 +837,293 @@ class RailChecks(unittest.TestCase):
                 dialog.close()
             finally:
                 restored.close()
+
+
+LITEPT_AIR = registry.LITEPT_L_DALES
+SEGFORMER = registry.SEGFORMER3D_URBANFILTERING
+
+
+_KEEP = []
+
+
+class LegacyCallChecks(unittest.TestCase):
+    """1.4.0: calls and saved models of version 1.0 through aeriallidar:classify_lidar.
+
+    Version 1.0 had one model, SegFormer 3D, and no MODEL parameter; 1.1 added
+    MODEL with LitePT-L Airborne (0) as its default, so a 1.0 call asks for
+    LitePT-L Airborne. Where it cannot run, the Airborne classifier's other
+    engine runs, chosen as classify_point_cloud chooses it, with a warning;
+    where it runs, a call without MODEL keeps that default with a warning.
+    Inference is stubbed (the labels of real runs are compared with 1.0's
+    outside this suite)."""
+
+    def call_1_0(self, source, folder, device):
+        """A call written for 1.0: its parameter names, no MODEL."""
+        return {'INPUT': str(source), 'OUTPUT_FOLDER': str(folder), 'SUFFIX': '_proc',
+                'DEVICE': device, 'FIELD_NAME': 'classification', 'LOAD_AS_LAYER': False,
+                'TILE_ENABLED': False}
+
+    def run_alg(self, parameters, cuda=True, mps=False, litept_ready=True, current=False):
+        """Run one algorithm with stubbed inference.
+
+        Returns (engine id, warnings, infos, devices the backend was loaded on,
+        classification written)."""
+        algorithm = (processing.ClassifyPointCloudAlgorithm() if current
+                     else processing.ClassifyLidarAlgorithm())
+        algorithm.initAlgorithm()
+        readiness = module('utils.backend_readiness')
+        backends = module('core.backends')
+        venv = module('utils.venv_manager')
+        import types
+        with ExitStack() as stack:
+            backend = RailStubBackend()
+            fake_torch = types.SimpleNamespace(
+                cuda=types.SimpleNamespace(is_available=lambda: cuda),
+                backends=types.SimpleNamespace(mps=types.SimpleNamespace(is_available=lambda: mps)))
+            stack.enter_context(patch.dict(sys.modules, {'torch': fake_torch}))
+            stack.enter_context(patch.object(venv, 'get_venv_status', return_value=(True, 'ready')))
+            stack.enter_context(patch.object(venv, 'ensure_venv_packages_available'))
+            stack.enter_context(patch.object(manager_module.ModelManager, 'is_model_available',
+                                             return_value=True))
+            stack.enter_context(patch.object(manager_module.ModelManager, 'get_model_path',
+                                             return_value=Path('unused.pt')))
+            factory = stack.enter_context(patch.object(backends, 'create_backend', return_value=backend))
+            self.last_factory = factory
+            stack.enter_context(patch.object(readiness, 'litept_dependency_status',
+                                             return_value=(litept_ready, '' if litept_ready
+                                                           else 'spconv missing')))
+            warnings = []
+
+            class Feedback(RecordingFeedback):
+                def pushWarning(self, warning):  # noqa: N802
+                    # The warnings about the model (the synthetic file also gets the
+                    # 'no CRS' one, a second run the 'overwriting' one).
+                    if 'MODEL' in warning or 'engine' in warning:
+                        warnings.append(warning)
+                    super().pushWarning(warning)
+
+            feedback = Feedback()
+            result = algorithm.processAlgorithm(parameters, QgsProcessingContext(), feedback)
+            written = laspy.read(result['OUTPUT_FILE'])
+            return (factory.call_args.args[0].id, warnings, feedback.messages, backend.loaded,
+                    np.asarray(written.classification))
+
+    @staticmethod
+    def model_warnings(warnings):
+        return [w for w in warnings if 'MODEL' in w]
+
+    def test_1_0_cpu_call_runs_segformer_like_classify_point_cloud(self):
+        """The CPU call of 1.0 (no MODEL, DEVICE=2 CPU) was refused since 1.1:
+        it runs SegFormer 3D Airborne, labels as classify_point_cloud's
+        Airborne classifier on the CPU (whose own run and text are unchanged)."""
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            source = folder / 'input.las'
+            base.make_source(source)
+            engine, warnings, infos, loaded, labels = self.run_alg(
+                self.call_1_0(source, folder / 'legacy', 2))
+            self.assertEqual(engine, SEGFORMER.id)
+            self.assertEqual(loaded, ['cpu'])
+            self.assertIn(f'Model: {SEGFORMER.display_name}', infos)
+            self.assertEqual(len(warnings), 1, warnings)
+            warning = warnings[0]
+            for part in ('This call does not set MODEL', f'the default model, {LITEPT_AIR.display_name}',
+                         f"{LITEPT_AIR.display_name} does not run on 'cpu'",
+                         f'{SEGFORMER.display_name} ran instead', 'versions 1.0.x',
+                         "'Classify LiDAR point cloud'", 'MODEL=1', 'MODEL=0'):
+                self.assertIn(part, warning)
+            current = dict(self.call_1_0(source, folder / 'current', 2), CLASSIFIER=0)
+            c_engine, c_warnings, _, c_loaded, c_labels = self.run_alg(current, current=True)
+            self.assertEqual((c_engine, c_loaded), (engine, loaded))
+            np.testing.assert_array_equal(labels, c_labels)
+            self.assertEqual(c_warnings, [
+                f"Airborne classifier: {LITEPT_AIR.display_name} does not run on 'cpu' "
+                f"(NVIDIA CUDA GPU required). Using the {SEGFORMER.display_name} engine "
+                f"({len(SEGFORMER.class_mapping)} classes)."])
+
+    def test_model_0_where_litept_cannot_run_uses_the_engine_classify_point_cloud_uses(self):
+        """MODEL=0 given, or left to its default, on a device LitePT-L Airborne
+        does not run on, or without its dependencies: the other engine, the one
+        classify_point_cloud picks in the same case, with one warning."""
+        cases = (  # device, CUDA, Apple MPS, LitePT-L dependencies, reason in the warning
+            (2, True, False, True, "does not run on 'cpu'"),
+            (0, False, False, True, "does not run on 'cpu'"),
+            (3, False, True, True, "does not run on 'mps'"),
+            (0, True, False, False, 'spconv missing'))
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            source = folder / 'input.las'
+            base.make_source(source)
+            for device, cuda, mps, ready, reason in cases:
+                for model in (0, None):
+                    with self.subTest(device=device, cuda=cuda, litept=ready, model=model):
+                        call = self.call_1_0(source, folder / f'{device}{cuda}{ready}{model}', device)
+                        if model is not None:
+                            call['MODEL'] = model
+                        engine, warnings, _, loaded, _ = self.run_alg(call, cuda=cuda, mps=mps,
+                                                                  litept_ready=ready)
+                        current = dict(call, CLASSIFIER=0, OUTPUT_FOLDER=str(folder / 'c'))
+                        current.pop('MODEL', None)
+                        expected, _, _, _, _ = self.run_alg(current, cuda=cuda, mps=mps,
+                                                        litept_ready=ready, current=True)
+                        self.assertEqual(engine, expected)
+                        self.assertEqual(engine, SEGFORMER.id)
+                        self.assertEqual(loaded, ['cpu' if device == 2 else 'cuda' if cuda
+                                                  else 'mps' if mps else 'cpu'])
+                        self.assertEqual(len(warnings), 1, warnings)
+                        self.assertIn(reason, warnings[0])
+                        self.assertIn(f'{SEGFORMER.display_name} ran instead', warnings[0])
+                        self.assertTrue(warnings[0].startswith(
+                            'MODEL=0 asks for' if model == 0 else 'This call does not set MODEL'),
+                            warnings[0])
+
+    def test_1_0_auto_call_on_cuda_keeps_litept_and_says_so(self):
+        """No MODEL with a CUDA GPU (Auto, or GPU): LitePT-L Airborne as since
+        1.1, with one warning naming how to keep the model of 1.0. An explicit
+        MODEL=0 runs the same without a warning."""
+        from qgis.core import QgsProperty
+        from qgis.PyQt.QtCore import QVariant
+        inactive = QgsProperty.fromExpression('1')
+        inactive.setActive(False)
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            source = folder / 'input.las'
+            base.make_source(source)
+            for device in (0, 1):
+                for omitted in ('absent', None, '', inactive, QVariant()):
+                    with self.subTest(device=device, model=omitted):
+                        call = self.call_1_0(source, folder / 'auto', device)
+                        if omitted != 'absent':
+                            call['MODEL'] = omitted
+                        engine, warnings, infos, loaded, _ = self.run_alg(call)
+                        self.assertEqual(engine, LITEPT_AIR.id)
+                        self.assertEqual(loaded, ['cuda'])
+                        self.assertIn(f'Model: {LITEPT_AIR.display_name}', infos)
+                        self.assertEqual(len(warnings), 1, warnings)
+                        for part in ('This call does not set MODEL',
+                                     f'the default model, {LITEPT_AIR.display_name}',
+                                     'since version 1.1', SEGFORMER.display_name,
+                                     'labels differ', 'MODEL=1',
+                                     'aeriallidar:classify_point_cloud', 'DEVICE=2', 'MODEL=0'):
+                            self.assertIn(part, warnings[0])
+                engine, warnings, _, _, _ = self.run_alg(dict(self.call_1_0(source, folder / 'm0', device),
+                                                          MODEL=0))
+                self.assertEqual((engine, warnings), (LITEPT_AIR.id, []))
+
+    def test_model_1_and_members_models_are_unchanged_next_to_the_fallback(self):
+        """On the CPU, MODEL=0 now runs (the other engine) while MODEL=1 runs
+        SegFormer 3D without any warning, Mobile mapping (2) is still refused
+        and the members' models (3, 4) are still refused with the licence
+        message, before any inference."""
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            source = folder / 'input.las'
+            base.make_source(source)
+            engine, _, _, _, labels_0 = self.run_alg(dict(self.call_1_0(source, folder / 'm0', 2), MODEL=0))
+            self.assertEqual(engine, SEGFORMER.id)
+            for device, cuda in ((2, True), (0, True), (0, False)):
+                with self.subTest(model=1, device=device, cuda=cuda):
+                    engine, warnings, _, _, labels_1 = self.run_alg(
+                        dict(self.call_1_0(source, folder / 'm1', device), MODEL=1), cuda=cuda)
+                    self.assertEqual(engine, SEGFORMER.id)
+                    self.assertEqual(warnings, [])
+                    np.testing.assert_array_equal(labels_1, labels_0)
+            with self.assertRaisesRegex(QgsProcessingException, "does not run on 'cpu'"):
+                self.run_alg(dict(self.call_1_0(source, folder / 'm2', 2), MODEL=2))
+            for model, spec in ((3, RAIL), (4, registry.MODELS[4])):
+                for device in (0, 1, 2):
+                    with self.subTest(model=model, device=device):
+                        with self.assertRaisesRegex(
+                                QgsProcessingException,
+                                re.escape(spec.display_name) + ' is locked on this computer.*'
+                                + re.escape(ACCESS_URL)):
+                            self.run_alg(dict(self.call_1_0(source, folder / 'm34', device), MODEL=model))
+                        self.last_factory.assert_not_called()
+
+    def test_model_step_saved_by_1_0_reaches_the_algorithm_without_model(self):
+        """A Graphical Modeler model saved by 1.0 stores the step's parameters
+        of 1.0 only. QGIS passes a child step only the parameters it stores
+        (no default is filled in for MODEL), so the step asks for the default
+        model: on the CPU it now runs SegFormer 3D Airborne with the warning."""
+        from qgis.core import (QgsApplication, QgsProcessingModelAlgorithm,
+                               QgsProcessingModelChildAlgorithm,
+                               QgsProcessingModelChildParameterSource, QgsProcessingModelOutput)
+        provider = module('processing.provider').AerialLidarProvider()
+        registry_ = QgsApplication.processingRegistry()
+        if registry_.providerById(provider.id()) is None:
+            registry_.addProvider(provider)
+            # Kept: a provider whose Python object is collected cannot create
+            # its algorithms for the next checks.
+            _KEEP.append(provider)
+        received = []
+        requested = processing.ClassifyLidarAlgorithm._requested_engines
+
+        def recording(algorithm, parameters, context, feedback):
+            received.append(dict(parameters))
+            return requested(algorithm, parameters, context, feedback)
+
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            source = folder / 'input.las'
+            base.make_source(source)
+            # Built as 1.0 built it: the 1.0 parameters of the step, no MODEL.
+            model = QgsProcessingModelAlgorithm('legacy_1_0', 'checks')
+            child = QgsProcessingModelChildAlgorithm('aeriallidar:classify_lidar')
+            child.setChildId('classify')
+            for key, value in self.call_1_0(source, folder, 2).items():
+                if key != 'OUTPUT_FOLDER':
+                    child.addParameterSources(
+                        key, [QgsProcessingModelChildParameterSource.fromStaticValue(value)])
+            output = QgsProcessingModelOutput('outfolder', 'outfolder')
+            output.setChildOutputName('OUTPUT_FOLDER')
+            output.setChildId('classify')
+            child.setModelOutputs({'outfolder': output})
+            model.addChildAlgorithm(child)
+            model.updateDestinationParameters()
+            path = folder / 'legacy_1_0.model3'
+            self.assertTrue(model.toFile(str(path)))
+            self.assertNotIn('"MODEL"', path.read_text(encoding='utf-8'))
+            saved = QgsProcessingModelAlgorithm()
+            self.assertTrue(saved.fromFile(str(path)))
+            warnings = []
+
+            class Feedback(QgsProcessingFeedback):
+                def pushWarning(self, warning):  # noqa: N802
+                    warnings.append(warning)
+
+            import types
+            backends = module('core.backends')
+            readiness = module('utils.backend_readiness')
+            venv = module('utils.venv_manager')
+            with ExitStack() as stack:
+                fake_torch = types.SimpleNamespace(
+                    cuda=types.SimpleNamespace(is_available=lambda: True),
+                    backends=types.SimpleNamespace(mps=types.SimpleNamespace(is_available=lambda: False)))
+                stack.enter_context(patch.dict(sys.modules, {'torch': fake_torch}))
+                stack.enter_context(patch.object(venv, 'get_venv_status', return_value=(True, 'ready')))
+                stack.enter_context(patch.object(venv, 'ensure_venv_packages_available'))
+                stack.enter_context(patch.object(manager_module.ModelManager, 'is_model_available',
+                                                 return_value=True))
+                stack.enter_context(patch.object(manager_module.ModelManager, 'get_model_path',
+                                                 return_value=Path('unused.pt')))
+                factory = stack.enter_context(patch.object(backends, 'create_backend',
+                                                           return_value=RailStubBackend()))
+                stack.enter_context(patch.object(readiness, 'litept_dependency_status',
+                                                 return_value=(True, '')))
+                stack.enter_context(patch.object(processing.ClassifyLidarAlgorithm,
+                                                 '_requested_engines', recording))
+                out = folder / 'out'
+                results, ok = saved.run({'outfolder': str(out)}, QgsProcessingContext(), Feedback())
+            self.assertTrue(ok, warnings)
+            self.assertEqual(len(received), 1)
+            print(f'MEASURE parameters QGIS passed to the step of a 1.0 model: {sorted(received[0])}',
+                  flush=True)
+            self.assertNotIn('MODEL', received[0])
+            self.assertEqual(received[0]['DEVICE'], 2)
+            self.assertEqual(factory.call_args.args[0].id, SEGFORMER.id)
+            self.assertTrue(any(w.startswith('This call does not set MODEL') for w in warnings),
+                            warnings)
+            self.assertTrue(list(out.glob('input_proc.la*')), list(out.iterdir()))
 
 
 if __name__ == '__main__':

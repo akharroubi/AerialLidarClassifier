@@ -30,7 +30,7 @@ a button puts it aside (kept under another name) to start again.
 
 import logging
 
-from qgis.core import QgsApplication, QgsTask
+from qgis.core import QgsApplication, QgsFeedback, QgsTask
 from qgis.PyQt.QtCore import QSize, Qt, QTimer, QUrl, pyqtSignal
 from qgis.PyQt.QtGui import QDesktopServices
 from qgis.PyQt.QtWidgets import (
@@ -66,7 +66,12 @@ def _task_flags():
 class _RequestTask(QgsTask):
     """One request of the licence window (``call``), in a thread of the QGIS
     task manager. ``result`` or ``error`` hold what it gave; ``done(task)``
-    is then called in the QGIS window, unless it was set to None."""
+    is then called in the QGIS window, unless it was set to None.
+
+    When QGIS cancels the task (it is closing, and the user chose to cancel
+    the tasks still running), the request stops waiting for the licence
+    service at once and writes nothing more (utils.licence.stoppable), so
+    the task ends within a moment and QGIS can close."""
 
     def __init__(self, description, call):
         super().__init__(description, _task_flags())
@@ -75,11 +80,21 @@ class _RequestTask(QgsTask):
         self.ran = False
         self.result = None
         self.error = None
+        self.stop = QgsFeedback()
+
+    def cancel(self):
+        self.stop.cancel()
+        super().cancel()
+
+    def stopped(self) -> bool:
+        """Was the task cancelled (whatever its request had done by then)?"""
+        return bool(self.stop.isCanceled())
 
     def run(self):
         self.ran = True
         try:
-            self.result = self.call()
+            with licence.stoppable(self.stop):
+                self.result = self.call()
         except Exception as error:      # shown by the window, never lost in a thread
             self.error = error
         return True
@@ -111,6 +126,8 @@ class LicenceDialog(QDialog):
         super().__init__(parent)
         self._classifier_id = classifier_id
         self._error_code = ""
+        # Was the last request stopped by QGIS (its task cancelled)?
+        self._request_stopped = False
         # The request under way (None when none) and what it is doing.
         self._task = None
         self._damaged = False
@@ -562,9 +579,17 @@ class LicenceDialog(QDialog):
         if self._task is task:
             self._task = None
         error = ""
+        self._request_stopped = task.stopped()
         if not task.ran:
             self._error_code = "cancelled"
             error = "The request was not sent: QGIS cancelled it. Nothing was changed. Try again."
+        elif isinstance(task.error, licence.LicenceCancelled):
+            # Stopped while it waited for the licence service (QGIS was asked
+            # to close and to cancel its tasks). Said for the case where QGIS
+            # stays open after all.
+            self._error_code = "cancelled"
+            error = ("QGIS cancelled the request before the licence service answered. Nothing "
+                     "was written on this computer. Try again.")
         elif isinstance(task.error, licence.LicenceError):
             self._error_code = task.error.code
             error = str(task.error)
@@ -794,6 +819,12 @@ class LicenceDialog(QDialog):
                 self._say(error)
             elif freed:
                 self._say(removed + " It can be activated again here or on another computer.")
+            elif self._request_stopped:
+                # The key is off this computer, and the request to the service
+                # was stopped with its task. The line under the message says
+                # how the place is freed.
+                self._say(removed + " QGIS cancelled the request before the licence service "
+                          "answered, so this computer's place for the key is not free yet.")
             else:
                 # Never said to be free when it is not: the service did not confirm.
                 # The line under the message says how the place is freed.

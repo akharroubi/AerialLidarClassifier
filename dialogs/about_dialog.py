@@ -8,6 +8,7 @@ from qgis.PyQt.QtWidgets import (
 )
 
 from ..config import PLUGIN_NAME, PLUGIN_VERSION
+from ..gui import theme
 
 
 REPO_URL = "https://github.com/akharroubi/AerialLidarClassifier"
@@ -137,6 +138,7 @@ class AboutDialog(QDialog):
             )
             model_block.setWordWrap(True)
             model_block.setOpenExternalLinks(True)
+            theme.set_links(model_block)
             model_block.setTextInteractionFlags(
                 Qt.TextInteractionFlag.TextBrowserInteraction
             )
@@ -160,6 +162,7 @@ class AboutDialog(QDialog):
         license_lbl.setWordWrap(True)
         license_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         license_lbl.setOpenExternalLinks(True)
+        theme.set_links(license_lbl)
         layout.addWidget(license_lbl)
 
         # The terms that came with this version, readable without internet.
@@ -190,6 +193,7 @@ class AboutDialog(QDialog):
         plugin_block.setWordWrap(True)
         plugin_block.setAlignment(Qt.AlignmentFlag.AlignCenter)
         plugin_block.setOpenExternalLinks(True)
+        theme.set_links(plugin_block)
         layout.addWidget(plugin_block)
 
         # Commercial use: the free weights are non-commercial, the members'

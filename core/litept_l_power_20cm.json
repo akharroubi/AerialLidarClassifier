@@ -1,6 +1,6 @@
 {
   "id": "litept_l_power_20cm",
-  "display_name": "LitePT-L Power lines (20 cm)",
+  "display_name": "LitePT-L Power lines",
   "copyright": "© 2026 Abderrazzaq Kharroubi",
   "family": "litept",
   "weights_file": "litept_l_power_20cm_fp16.pth",

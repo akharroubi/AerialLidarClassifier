@@ -40,7 +40,7 @@ from qgis.gui import (
     QgsProcessingParameterWidgetContext,
 )
 from qgis.PyQt.QtCore import Qt, QUrl, pyqtSignal
-from qgis.PyQt.QtGui import QDesktopServices
+from qgis.PyQt.QtGui import QDesktopServices, QPalette
 from qgis.PyQt.QtWidgets import (
     QAbstractItemView,
     QDockWidget,
@@ -385,9 +385,10 @@ class ToolDock(QDockWidget):
     # ------------------------------------------------------------------
     # Form
     # ------------------------------------------------------------------
-    def _secondary(self, widget) -> str:
-        from .main_panel import _secondary_text
-        return _secondary_text(widget)
+    def _secondary(self, widget) -> None:
+        """Muted text, following the theme (gui.theme)."""
+        from . import theme
+        theme.set_muted(widget)
 
     def _build(self, summary, icon):
         from .main_panel import _qgis_icon
@@ -413,7 +414,7 @@ class ToolDock(QDockWidget):
         text.addWidget(name)
         line = QLabel(summary)
         line.setWordWrap(True)
-        line.setStyleSheet(self._secondary(line))
+        self._secondary(line)
         line.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         text.addWidget(line)
         head.addLayout(text, 1)
@@ -527,12 +528,11 @@ class ToolDock(QDockWidget):
         bottom = QVBoxLayout(foot)
         bottom.setContentsMargins(8, 6, 8, 8)
         bottom.setSpacing(4)
-        self.status = QLabel("Ready")
-        self.status.setWordWrap(True)
-        self.status.setTextFormat(Qt.TextFormat.PlainText)
-        self.status.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.status.setStyleSheet(self._secondary(self.status))
+        # Plain text that can be selected. It may name a file or a folder: a
+        # word longer than the line is broken where the line ends.
+        from ..widgets.panel_messages import WrappedText
+        self.status = WrappedText("Ready", plain=True)
+        self._secondary(self.status)
         bottom.addWidget(self.status)
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
@@ -588,7 +588,12 @@ class ToolDock(QDockWidget):
     # ------------------------------------------------------------------
     def _set_status(self, text, colour=None):
         self.status.setText(text)
-        self.status.setStyleSheet(f"color: {colour};" if colour else self._secondary(self.status))
+        if colour:
+            # Readable on the theme, and coloured again when the theme changes.
+            from . import theme
+            theme.set_tone(self.status, colour)
+        else:
+            self._secondary(self.status)
 
     def parameter_values(self) -> dict:
         """What the form holds, as the algorithm's parameter dictionary."""
@@ -801,11 +806,19 @@ class ToolDock(QDockWidget):
                 _LOG.debug("Ignored non-fatal error", exc_info=True)
 
     def _append(self, kind, text):
-        if kind == "warning":
-            self.log.appendHtml(f"<span style='color:#b26a00;'>Warning: "
-                                f"{html.escape(text)}</span>")
-        elif kind == "error":
-            self.log.appendHtml(f"<span style='color:#c62828;'>{html.escape(text)}</span>")
+        if kind in ("warning", "error"):
+            # On the background of the log itself, which a theme may give
+            # another colour than the panel.
+            from . import theme
+            palette = self.log.palette()
+            paper = palette.color(QPalette.ColorRole.Base)
+            ink = palette.color(QPalette.ColorRole.Text)
+            if paper.alpha() < 255:
+                # A theme that leaves the log transparent: the panel shows through.
+                ink, paper = theme.surface()
+            colour = theme.tone("#b26a00" if kind == "warning" else "#c62828", ink, paper).name()
+            start = "Warning: " if kind == "warning" else ""
+            self.log.appendHtml(f"<span style='color:{colour};'>{start}{html.escape(text)}</span>")
         else:
             self.log.appendPlainText(text)
 

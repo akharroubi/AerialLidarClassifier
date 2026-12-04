@@ -8,22 +8,22 @@ free; the railway and power line models are members' models, each unlocked by
 a licence key (see *Members' models* below):
 
 - **Airborne classifier**: LitePT-L Airborne, a point transformer from
-  [prs-eth/LitePT](https://github.com/prs-eth/LitePT) using 10 cm voxels and
-  eight classes, on NVIDIA GPUs. On computers where LitePT-L cannot run (no
+  [prs-eth/LitePT](https://github.com/prs-eth/LitePT), with eight classes,
+  on NVIDIA GPUs. On computers where LitePT-L cannot run (no
   NVIDIA GPU, Apple Silicon) it uses its second engine,
   SegFormer 3D (UrbanFiltering, [TreeAIBox](https://github.com/NRCan/TreeAIBox),
-  Natural Resources Canada), a voxel transformer at 30 cm that also runs on the
+  Natural Resources Canada), a voxel transformer that also runs on the
   CPU. The dock and the log say which engine runs.
 - **Mobile mapping classifier**: LitePT-L Mobile Mapping, the same
-  architecture with 5 cm voxels. Nine classes (ground, low vegetation,
+  architecture. Nine classes (ground, low vegetation,
   high vegetation, building, pole-like, vehicle, fence/barrier, wire, unknown),
   XYZ only, with editable output codes. NVIDIA GPU required.
 - **Railway classifier** (since 1.3, a members' model since 1.3.4):
-  LitePT-L Railway, 5 cm voxels. Seven classes (ground and track bed, rail,
+  LitePT-L Railway. Seven classes (ground and track bed, rail,
   pole, wire, vegetation, fence, other), XYZ only, editable output codes,
   NVIDIA GPU required. Unlocked by a licence key.
 - **Power lines classifier** (a members' model, run by the plugin since 1.4):
-  LitePT-L Power lines, 20 cm voxels, for airborne or drone LiDAR of power
+  LitePT-L Power lines, for airborne or drone LiDAR of power
   line corridors. Six classes (ground, vegetation, building, wire, pole,
   other), XYZ only, editable output codes, NVIDIA GPU required. Not meant for
   city centres: the upper parts of towers higher than about 60 m can be
@@ -370,8 +370,12 @@ panel.
 **Scripts and models from versions 1.0 to 1.2** keep working: they use the
 algorithm `aeriallidar:classify_lidar`, whose `MODEL` parameter selects one
 model by index (`0` LitePT-L Airborne, `1` SegFormer 3D Airborne, `2` LitePT-L
-Mobile Mapping, `3` LitePT-L Railway, `4` LitePT-L Power lines) and runs exactly
-that model; `3` and `4` need a licence key and stop without one. It is
+Mobile Mapping, `3` LitePT-L Railway, `4` LitePT-L Power lines); `3` and `4`
+need a licence key and stop without one. `0` needs an NVIDIA CUDA GPU:
+elsewhere the run uses SegFormer 3D Airborne, as the Airborne classifier does,
+with a warning. A call without `MODEL`, as written for 1.0, gives the labels of
+1.0 on the CPU; on a CUDA GPU it runs LitePT-L Airborne (the default since
+1.1) and says which model ran and how to keep the 1.0 one (`MODEL=1`). It is
 hidden from the Toolbox but still runs from saved models, Python and
 `qgis_process`, and a saved model step keeps its model when edited.
 
@@ -926,8 +930,8 @@ between runs.
 ## How it works
 
 **LitePT-L Airborne** works on points. Per tile the plugin removes an integer origin,
-keeps one representative per occupied 10 cm voxel (with an exact map back to
-every raw point), and covers the representatives with crops of at most 70,000
+keeps one representative per occupied cell of the model's grid (with an exact
+map back to every raw point), and covers the representatives with crops of at most 70,000
 points within 30 m. Each crop is centred, floor-referenced and voxelised;
 the network's class probabilities are averaged over every
 visit of a point, and the best class is projected back to the raw points. The
@@ -937,12 +941,12 @@ compiled dependency.
 
 **SegFormer 3D** is the UrbanFiltering 3D SegFormer
 ([Xi et al., TreeAIBox](https://github.com/NRCan/TreeAIBox)). Points are
-voxelised on a 0.3 x 0.3 x 0.2 m grid (occupancy only), the grid is cut into
-overlapping blocks of 112 x 112 x 256 voxels, the network labels every occupied
-voxel (7 classes), and each point takes the label of its voxel.
+voxelised (occupancy only), the grid is cut into overlapping blocks, the
+network labels every occupied voxel (7 classes), and each point takes the
+label of its voxel.
 
 **LitePT-L Mobile Mapping** and **LitePT-L Railway** use the same
-architecture and the same steps with 5 cm voxels and crops of at most 240,000
+architecture and the same steps, with crops of at most 240,000
 points within 12 m (centres 11 m apart), one pass. Their features are
 geometric only (height above the crop), so intensity, colour and returns are
 not needed.
@@ -1110,51 +1114,51 @@ PDAL (the official Windows and macOS installers do).
 
 The weights download automatically. The URLs below are for offline machines.
 
-**LitePT-L Railway (5 cm)**: Railway classifier
+**LitePT-L Railway**: Railway classifier
 
 | Field         | Value |
 |---------------|-------|
-| File          | `litept_l_rail_5cm_fp16.pth` (stored as float16, run in float32) |
+| Storage       | float16, run in float32 |
 | Size          | ~172 MB |
 | SHA-256       | starts with `bd3356898bcf`; the full value is in `core/registry.py` and the plugin checks it automatically |
 | URL           | Not public: delivered by the plugin's licence service to the holders of a licence key (see *Members' models*) |
 | License       | [Licence of the members' models](MEMBERS_MODELS_LICENCE.md): any use, commercial work included, on the key's computers for its year; no redistribution. The file once published with plugin 1.3 also stays under [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/) |
-| Copyright     | © 2026 Abderrazzaq Kharroubi, GeoScITY Lab, University of Liège |
+| Copyright     | © 2026 Abderrazzaq Kharroubi |
 
-**LitePT-L Power lines (20 cm)**: Power lines classifier
+**LitePT-L Power lines**: Power lines classifier
 
 | Field         | Value |
 |---------------|-------|
-| File          | `litept_l_power_20cm_fp16.pth` (stored as float16, run in float32) |
+| Storage       | float16, run in float32 |
 | Size          | ~172 MB |
 | SHA-256       | starts with `e63bf9c8af8e`; the full value is in `core/registry.py` and the plugin checks it automatically |
 | URL           | Not public: delivered by the plugin's licence service to the holders of a licence key (see *Members' models*) |
 | License       | [Licence of the members' models](MEMBERS_MODELS_LICENCE.md): any use, commercial work included, on the key's computers for its year; no redistribution |
 | Copyright     | © 2026 Abderrazzaq Kharroubi |
 
-**LitePT-L Mobile Mapping (MLS, 5 cm)**: Mobile mapping classifier
+**LitePT-L Mobile Mapping**: Mobile mapping classifier
 
 | Field         | Value |
 |---------------|-------|
-| File          | `litept_l_mls_5cm_fp16.pth` (stored as float16, run in float32) |
+| Storage       | float16, run in float32 |
 | Size          | ~172 MB |
 | SHA-256       | starts with `d2fd555c9147`; the full value is in `core/registry.py` and the plugin checks it automatically |
 | URL           | [release v1.2 of this repository](https://github.com/akharroubi/AerialLidarClassifier/releases/tag/v1.2) |
 | License       | [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/) |
-| Copyright     | © 2026 Abderrazzaq Kharroubi, GeoScITY Lab, University of Liège |
+| Copyright     | © 2026 Abderrazzaq Kharroubi |
 
-**LitePT-L Airborne (10 cm)**: Airborne classifier on NVIDIA GPUs
+**LitePT-L Airborne**: Airborne classifier on NVIDIA GPUs
 
 | Field         | Value |
 |---------------|-------|
-| File          | `litept_l_dales_10cm_ema_fp16.pth` (stored as float16, run in float32) |
+| Storage       | float16, run in float32 |
 | Size          | ~172 MB |
 | SHA-256       | starts with `849ba5089e62`; the full value is in `core/registry.py` and the plugin checks it automatically |
 | URL           | [release v1.1 of this repository](https://github.com/akharroubi/AerialLidarClassifier/releases/tag/v1.1) |
 | License       | [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/) |
-| Copyright     | © 2026 Abderrazzaq Kharroubi, GeoScITY Lab, University of Liège |
+| Copyright     | © 2026 Abderrazzaq Kharroubi |
 
-**SegFormer 3D Airborne (UrbanFiltering, 30 cm)**: Airborne classifier elsewhere
+**SegFormer 3D Airborne (UrbanFiltering)**: Airborne classifier elsewhere
 
 | Field         | Value |
 |---------------|-------|
@@ -1216,14 +1220,14 @@ And, optionally, the plugin itself:
   ETH Zurich (see `core/litept/LICENSE.upstream`).
 - **Model weights of the free classifiers** (Airborne, Mobile mapping):
   [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/). The LitePT-L
-  weights (Airborne, Mobile Mapping, Railway) are © 2026 Abderrazzaq
-  Kharroubi, GeoScITY Lab, University of Liège.
+  weights (Airborne, Mobile Mapping, Railway, Power lines) are © 2026
+  Abderrazzaq Kharroubi.
 - **Model weights of the members' models** (Railway, Power lines): the
   [licence of the members' models](MEMBERS_MODELS_LICENCE.md), granted with a
   licence key: any use, commercial work included, on the key's computers for
   its year; no redistribution. The Railway file once published with plugin
   1.3 also stays under [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/)
-  for that file. The Power lines weights are © 2026 Abderrazzaq Kharroubi.
+  for that file.
 - The SegFormer 3D
   weights are distributed unchanged from TreeAIBox, whose authors permitted
   their use in this plugin. See
@@ -1236,8 +1240,8 @@ And, optionally, the plugin itself:
 **LitePT-L.** Architecture and reference implementation by the Photogrammetry
 and Remote Sensing Lab, ETH Zurich ([prs-eth/LitePT](https://github.com/prs-eth/LitePT)).
 Plugin integration by Abderrazzaq Kharroubi, GeoScITY Lab, University of Liège.
-The LitePT-L Airborne, Mobile Mapping and Railway model weights are
-© 2026 Abderrazzaq Kharroubi, GeoScITY Lab, University of Liège.
+The LitePT-L Airborne, Mobile Mapping, Railway and Power lines model
+weights are © 2026 Abderrazzaq Kharroubi.
 
 **SegFormer 3D.** The UrbanFiltering 3D SegFormer was developed by
 **Zhouxin Xi** (tested by **Charumitha Selvaraj**) at the Canadian Forest

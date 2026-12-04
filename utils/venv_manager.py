@@ -1576,8 +1576,8 @@ def _linux_python_advice() -> str:
     install = (
         "Install Python {v} with its venv module (for example: sudo apt install "
         "python{v} python{v}-venv), or restore the internet access so that the "
-        "plugin can download its own Python, then click Install Dependencies "
-        "again.".format(v=wanted))
+        "plugin can download its own Python, then click Reinstall Dependencies "
+        "in the Setup panel.".format(v=wanted))
     if found:
         listed = ", ".join("{} ({})".format(version, path) for path, version in found)
         return (
@@ -1744,7 +1744,7 @@ def _get_system_python() -> str:
             + _linux_python_advice())
     raise RuntimeError(
         "Python standalone not installed. "
-        "Please click 'Install Dependencies' to download Python automatically."
+        "Click Reinstall Dependencies in the Setup panel to download it again."
     )
 
 
@@ -4044,9 +4044,10 @@ def get_venv_status() -> Tuple[bool, str]:
             Qgis.MessageLevel.Warning,
         )
         return False, (
-            "An older version of the plugin built this environment. "
-            "Please click Reinstall Dependencies to rebuild it with "
-            "the current install code."
+            "An older version of the plugin installed these AI dependencies, "
+            "and this version has to install them again: click Reinstall "
+            f"Dependencies in the Setup panel (Plugins > {PLUGIN_NAME} > "
+            "Repair dependencies opens it)."
         )
 
     marker_schema = marker.get("install_schema_version")
@@ -4060,9 +4061,10 @@ def get_venv_status() -> Tuple[bool, str]:
             Qgis.MessageLevel.Warning,
         )
         return False, (
-            f"This environment was built by an older install pipeline "
-            f"(plugin {marker_plugin}). Please click Reinstall "
-            f"Dependencies so the current pipeline rebuilds it."
+            f"An older version of the plugin ({marker_plugin}) installed these AI "
+            "dependencies, and this version has to install them again: click "
+            f"Reinstall Dependencies in the Setup panel (Plugins > {PLUGIN_NAME} > "
+            "Repair dependencies opens it)."
         )
 
     is_present, msg = _quick_check_packages()
@@ -4165,18 +4167,18 @@ def completion_status_message() -> str:
     if retry:
         error = str(marker.get("spconv_error") or "")[:160]
         return (
-            f"An earlier attempt to add {', '.join(retry)} failed ({error}). Click the "
-            "button to try again: only spconv is downloaded; PyTorch and the other "
-            "packages are kept.")
+            f"An earlier attempt to add {', '.join(retry)} failed ({error}). Click Add "
+            "missing packages to try again: only spconv is downloaded; PyTorch and the "
+            "other packages are kept.")
     return ""
 
 
 def completion_message(missing: List[str]) -> str:
     return (
         "This environment was set up before the plugin could install "
-        f"{', '.join(missing)} for this GPU (RTX 50 series). Click the button "
-        "to add it to the existing environment; PyTorch and the other packages "
-        "are kept."
+        f"{', '.join(missing)} for this GPU (RTX 50 series). Click Add missing "
+        "packages to add it to the existing environment; PyTorch and the other "
+        "packages are kept."
     )
 
 

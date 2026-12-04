@@ -197,7 +197,9 @@ def test_locked_classifiers_point_to_the_course_and_keep_their_models():
         assert classifier.access_line == "A licence key unlocks this model for one year."
     assert registry.RAILWAY.access_url != registry.POWER_LINES.access_url
     assert licence_config.RELAY_URL.startswith("https://")
-    assert "20 cm" in registry.POWER_LINES.description
+    # No resolution is shown for any model.
+    assert all(" cm" not in spec.display_name + spec.description for spec in registry.MODELS)
+    assert all(" cm" not in classifier.description for classifier in registry.CLASSIFIERS)
     assert registry.model_locked(registry.LITEPT_L_RAIL.id)
     assert registry.model_locked(registry.LITEPT_L_POWER.id)
     for spec in (registry.LITEPT_L_DALES, registry.SEGFORMER3D_URBANFILTERING, registry.LITEPT_L_MLS):
