@@ -192,8 +192,9 @@ def test_locked_classifiers_point_to_the_course_and_keep_their_models():
         assert "licence key" in classifier.access and "one year" in classifier.access
         for text in (classifier.access, classifier.access_line, classifier.access_button):
             assert "Cohort" not in text and "Maven" not in text and "subscription" not in text
-        assert classifier.access_message().endswith(" About the licence: " + classifier.access_url)
-        assert classifier.access_button == "About the licence"
+        assert (" 1. Buy a licence: " + classifier.access_url + " 2. Enter your key") in classifier.access_message()
+        assert classifier.access_button == "Buy a licence"
+        assert licence_config.KEY_BUTTON == "Enter your key"
         assert classifier.access_line == "A licence key unlocks this model for one year."
     assert registry.RAILWAY.access_url != registry.POWER_LINES.access_url
     assert licence_config.RELAY_URL.startswith("https://")

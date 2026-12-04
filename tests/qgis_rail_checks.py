@@ -725,10 +725,10 @@ class RailChecks(unittest.TestCase):
                 self.assertEqual(panel.lock_overlay.text.text(), 'A licence key unlocks this model for one year.')
                 self.assertEqual(panel.lock_overlay.text.toolTip(), registry.RAILWAY.access)
                 self.assertEqual(registry.RAILWAY.access, 'The Railway model is unlocked by a licence key, valid for one year.')
-                self.assertEqual(panel.lock_overlay.button.text(), 'About the licence \u2197')
+                self.assertEqual(panel.lock_overlay.button.text(), '1. Buy a licence \u2197')
                 self.assertIn(registry.RAILWAY.access_url, panel.lock_overlay.button.toolTip())
                 self.assertFalse(panel.lock_overlay.key_button.isHidden())
-                self.assertEqual(panel.lock_overlay.key_button.text(), 'I have a licence key')
+                self.assertEqual(panel.lock_overlay.key_button.text(), '2. Enter your key')
                 # Only the classifier's name stays above the veil; the status row,
                 # the import button and every control under it are off.
                 self.assertTrue(panel.status_row.isHidden())

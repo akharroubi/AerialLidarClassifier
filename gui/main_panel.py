@@ -99,6 +99,13 @@ def _std_icon(style_enum) -> QIcon:
     return QgsApplication.style().standardIcon(style_enum)
 
 
+def _has_licence_window(classifier) -> bool:
+    """A members' classifier (``access`` set) in a plugin that has the licence
+    service: its panel offers the licence window (the "Licence key" button)."""
+    from ..core import licence_config
+    return bool(classifier.access) and licence_config.available()
+
+
 def _qgis_icon(theme_path: str, fallback) -> QIcon:
     """Return a QGIS-themed icon by path with a Qt-standard fallback."""
     icon = QIcon(f":/images/themes/default/{theme_path}")
@@ -143,7 +150,8 @@ class ClassifierDockWidget(QDockWidget):
     # Emitted with the classifier id when another classifier is shown (a
     # toolbar button of the plugin; there is no selector in the panel).
     classifier_changed = pyqtSignal(str)
-    # "I have a licence key" on the lock screen: the plugin opens the dialog.
+    # "2. Enter your key" on the lock screen, or the "Licence key" button of an
+    # unlocked members' panel: the plugin opens the licence window.
     licence_requested = pyqtSignal()
 
     def __init__(self, iface, parent=None):
@@ -539,6 +547,21 @@ class ClassifierDockWidget(QDockWidget):
         self.classifier_label.setSizePolicy(
             QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         row.addWidget(self.classifier_label, 1)
+
+        # Members' classifiers, once unlocked: the licence window (check the
+        # key, or remove it from this computer) one click away, not only in
+        # the Plugins menu. A locked one has "2. Enter your key" instead.
+        self.licence_btn = QToolButton()
+        self.licence_btn.setText("Licence key")
+        self.licence_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self.licence_btn.setToolTip(
+            "Your licence key on this computer: check it, or remove it "
+            "from this computer to free its place.")
+        # Framed (not auto-raised) so that it reads as a button, not as text.
+        self.licence_btn.setAutoRaise(False)
+        self.licence_btn.setVisible(False)
+        self.licence_btn.clicked.connect(self.licence_requested)
+        row.addWidget(self.licence_btn)
 
         # Weights download by themselves (Setup, then the first run of a
         # model). Importing a file is only for machines without internet.
@@ -1314,6 +1337,7 @@ class ClassifierDockWidget(QDockWidget):
             self._drop_lock_notice()
         self.status_row.setVisible(not locked)
         self.import_btn.setVisible(not locked)
+        self.licence_btn.setVisible(_has_licence_window(classifier) and not locked)
         for widget in self._lockable:
             widget.setEnabled(not locked)
         self.lock_overlay.set_classifier(classifier if locked else None)
@@ -1764,7 +1788,7 @@ class ClassifierDockWidget(QDockWidget):
         if classifier.locked:
             # Before the file and folder advice: nothing runs this classifier.
             return (f"{classifier.display_name}: members only. "
-                    f"Use the {classifier.access_button} button.")
+                    "1. Buy a licence, 2. Enter your key (buttons above).")
         if not self.files:
             return "Add LAS / LAZ / COPC files to the list above."
         if not self.output_widget.filePath():

@@ -40,7 +40,9 @@ PURCHASE_URLS = {
     "railway": "https://buy.polar.sh/polar_cl_536ExruPHFBspoLAKRjmromNQqGbiGlek51Hm2Carrw",
     "power_lines": "https://buy.polar.sh/polar_cl_hWvuHSF4ridoXgMQoCGjekXdDLfRgkKWOWuD103XebR",
 }
-PURCHASE_BUTTON = "About the licence"
+# The lock screen shows two steps: "1. Buy a licence", then "2. Enter your key".
+PURCHASE_BUTTON = "Buy a licence"
+KEY_BUTTON = "Enter your key"
 
 # The customer page of the store: the holder's key, order and invoice. A
 # licence is one payment for one year: nothing renews, so there is nothing

@@ -155,7 +155,8 @@ class LicenceChecks(unittest.TestCase):
             notice = module('widgets.lock_overlay').LockNotice()
             notice.set_classifier(registry.RAILWAY)
             self.assertTrue(notice.key_button.isHidden())
-            self.assertEqual(notice.button.text(), 'About the licence ↗')
+            # No licence service: one step only, without a number.
+            self.assertEqual(notice.button.text(), 'Buy a licence ↗')
             self.assertEqual(notice.text.text(), 'A licence key unlocks this model for one year.')
         # Only HTTPS, or this computer itself.
         for url, accepted in (('http://example.org', False), ('ftp://example.org', False),
@@ -438,7 +439,14 @@ class LicenceChecks(unittest.TestCase):
                 self.assertEqual(panel.classifier_id, 'railway')
                 self.assertFalse(panel.lock_overlay.isHidden())
                 self.assertFalse(panel.lock_overlay.key_button.isHidden())
-                self.assertEqual(panel.lock_overlay.key_button.text(), 'I have a licence key')
+                # Two numbered steps, the same width, one above the other.
+                self.assertEqual(panel.lock_overlay.button.text(), '1. Buy a licence ↗')
+                self.assertEqual(panel.lock_overlay.key_button.text(), '2. Enter your key')
+                self.assertEqual(panel.lock_overlay.button.minimumWidth(),
+                                 panel.lock_overlay.key_button.minimumWidth())
+                self.assertGreater(panel.lock_overlay.key_button.minimumWidth(), 0)
+                # Locked: only the lock screen's button leads to the licence window.
+                self.assertTrue(panel.licence_btn.isHidden())
                 panel.lock_overlay.key_button.click()
                 self.assertEqual(asked, [1])
                 licence.activate('GOOD-KEY')
@@ -449,18 +457,32 @@ class LicenceChecks(unittest.TestCase):
                 for widget in panel._lockable:
                     self.assertTrue(widget.isEnabled())
                 self.assertNotIn('Members only', panel.model_label.text())
-                # Power lines: the key covers it too.
+                # Unlocked: the header's "Licence key" button opens the licence
+                # window (check the key, or remove it from this computer).
+                self.assertFalse(panel.licence_btn.isHidden())
+                self.assertEqual(panel.licence_btn.text(), 'Licence key')
+                self.assertIn('remove it', panel.licence_btn.toolTip())
+                panel.licence_btn.click()
+                self.assertEqual(asked, [1, 1])
+                # Power lines: the key covers it too, and it has the button.
                 panel.set_classifier('power_lines')
                 self.assertTrue(panel.lock_overlay.isHidden())
                 self.assertEqual(panel.classifier_label.text(), 'Power lines classifier')
                 self.assertIs(panel._current_spec(), registry.LITEPT_L_POWER)
+                self.assertFalse(panel.licence_btn.isHidden())
+                # The free classifiers have no licence: no button.
+                for free in ('airborne', 'mobile_mapping'):
+                    panel.set_classifier(free)
+                    self.assertTrue(panel.licence_btn.isHidden(), free)
                 panel.set_classifier('railway')
                 self.assertTrue(panel.lock_overlay.isHidden())
+                self.assertFalse(panel.licence_btn.isHidden())
                 licence.deactivate()
                 panel.refresh_lock()
                 self.assertFalse(panel.lock_overlay.isHidden())
                 self.assertFalse(panel.lock_overlay.button.isHidden())
                 self.assertEqual(panel.classifier_label.text(), 'Railway classifier (members only)')
+                self.assertTrue(panel.licence_btn.isHidden())
                 for widget in panel._lockable:
                     self.assertFalse(widget.isEnabled())
             finally:
@@ -626,7 +648,8 @@ class LicenceChecks(unittest.TestCase):
             self.assertEqual(licence_config.purchase_url('airborne'), '')
             notice = notice_module.LockNotice()
             notice.set_classifier(registry.RAILWAY)
-            self.assertEqual(notice.button.text(), 'About the licence ↗')
+            self.assertEqual(notice.button.text(), '1. Buy a licence ↗')
+            self.assertEqual(notice.key_button.text(), '2. Enter your key')
             self.assertIn(pages['railway'], notice.button.toolTip())
             notice.set_classifier(registry.POWER_LINES)
             self.assertIn(pages['power_lines'], notice.button.toolTip())
