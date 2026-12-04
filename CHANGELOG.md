@@ -127,6 +127,20 @@ and the project follows [Semantic Versioning](https://semver.org/).
   the points another label with the LitePT-L models.
 
 ### Fixed
+- **Heights on a downward vertical axis.** When the vertical CRS of a file
+  measures depth (its axis points down, as EPSG:5715 does), Building
+  footprints, 3D buildings and the classifiers now read Z as a depth and
+  turn it into heights; before, footprints and 3D models were missing for
+  such a file. Building footprints gives heights pointing up, 3D buildings
+  delivers elevations as depths like the Z of the file, and the classifiers
+  leave the Z values of the file unchanged. Tiles with upward and downward
+  axes on one vertical datum can be used together.
+- 3D buildings: a building delivered as a simple block is labelled LoD 1.1
+  in the CityJSON file and in the GeoPackage; the new field `lod_requested`
+  keeps the level asked for.
+- A file that holds fewer points than its header declares is refused with
+  its name and both point counts by every tool and classifier, and nothing
+  is written.
 - **Faster LitePT-L runs on Windows when the GPU memory runs short.** With
   the standard allocator (the automatic choice on Windows since 1.3.3), the
   reservation could grow past the card into shared system memory: 25.8 GB

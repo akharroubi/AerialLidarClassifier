@@ -839,6 +839,90 @@ def test_tiles_are_read_each_with_its_own_unit_of_z_and_two_datums_are_refused(t
             "b_ngvd29.las", "National Geodetic Vertical Datum 1929")
 
 
+def test_a_vertical_axis_pointing_down_is_read_as_heights(tmp_path):
+    """GEO-10: a vertical CRS that measures depth (EPSG:6357 NAVD88 depth, EPSG:6358 in US
+    survey feet, EPSG:5715 MSL depth) has Z growing downwards. Its heights are -Z times the
+    unit: the reader gives the heights of the twin whose axis points up, alone, mixed with up
+    files on one datum, and through the reader of a set; the record says which file points
+    down. The GeoTIFF vertical CRS key says the direction too."""
+    from footprints import cli
+    from footprints.cli import SetReader, resolve_vertical
+    from footprints.io_las import header_vertical, las_vertical, read_las
+    from pyproj import CRS
+    west = _cloud(0, 0, 100, 100, n=3000, seed=21)
+    east = _cloud(100, 0, 200, 100, n=3000, seed=22)
+    west.z[:] = np.linspace(40.0, 60.0, len(west))
+    east.z[:] = np.linspace(40.0, 60.0, len(east))
+    up = _las_with_crs(tmp_path / "a_up.las", west, vertical=5703)
+    down = _las_with_crs(tmp_path / "a_down.las", west, vertical=6357, z_factor=-1.0)
+    down_ft = _las_with_crs(tmp_path / "a_down_ft.las", west, vertical=6358, z_factor=-FT_US)
+    east_down = _las_with_crs(tmp_path / "b_down.las", east, vertical=6357, z_factor=-1.0)
+    import laspy
+    assert float(np.asarray(laspy.read(down).z).max()) < -39.0, "the file holds depths"
+    v = las_vertical(down)
+    assert v.declared and v.down and v.axis == "down" and v.factor == -1.0 and v.epsg == 6357
+    assert "axis pointing down" in v.label() and v.record()["axis"] == "down"
+    v = las_vertical(down_ft)
+    assert v.down and abs(v.factor + FT_US) < 1e-15 and v.unit == "US survey foot"
+    assert not las_vertical(up).down and las_vertical(up).factor == 1.0
+    assert las_vertical(up).same_datum(las_vertical(down)), "one datum, two directions"
+    assert not las_vertical(up).same(las_vertical(down)), "a depth is not the same vertical CRS"
+    reference = np.sort(read_las(up).z)
+    for path in (down, down_ft):
+        assert np.allclose(np.sort(read_las(path).z), reference, atol=0.002), path
+    assert float(read_las(down, z_to_metre=1.0).z.max()) < 0, "a factor given is used as it is"
+    # alone: the record and the note say the axis points down
+    heights, rec = resolve_vertical([down], None)
+    assert heights.factor(down) == -1.0 and rec["down"] and rec["axis"] == "down"
+    assert rec["converted"] and rec["files_pointing_down"] == ["a_down.las"]
+    assert "points down" in rec["note"] and "read as -Z" in rec["note"] and "pointing up" in rec["note"]
+    units = cli.units_record("metre", 1.0, rec)
+    assert units["z_axis"] == "down" and "read as -Z" in units["heights"]
+    heights, rec = resolve_vertical([down_ft], None)
+    assert "converted from US survey foot to metres" in rec["note"]
+    # up and down on one datum: accepted, each file with its own direction
+    heights, rec = resolve_vertical([up, down, down_ft], None)
+    assert rec["mixed_units"] and rec["down"] and rec["axis"] is None
+    assert heights.factor(up) == 1.0 and heights.factor(down) == -1.0
+    assert abs(heights.factor(down_ft) + FT_US) < 1e-15
+    assert sorted(rec["files_pointing_down"]) == ["a_down.las", "a_down_ft.las"]
+    for words in ("do not have their heights in one unit and on one vertical axis direction",
+                  "a_up.las: metre", "a_down.las: metre", "vertical axis pointing down (depth): heights are -Z",
+                  "with its own unit and direction of the vertical axis", "pointing up"):
+        assert words in rec["note"], (words, rec["note"])
+    heights, rec = resolve_vertical([up, down], None)
+    assert "do not have their heights on one vertical axis direction" in rec["note"]
+    assert rec["unit"] == "metre" and rec["to_metre"] == 1.0 and rec["axis"] is None
+    # a set of tiles, one pointing up and one pointing down: the reader gives heights
+    window = (X0 - 10, Y0 - 10, X0 + 210, Y0 + 110)
+    index = tile_set.plan([dict(id="a", path=up), dict(id="b", path=east_down)])
+    z = index["z_unit"]
+    assert z["mixed_units"] and z["down"] and z["files_pointing_down"] == ["b_down.las"]
+    for tile in (up, east_down):
+        heights, _rec = resolve_vertical([tile], None)
+        got = SetReader(index, window, None, heights.first)(window)
+        assert len(got) == 6000 and 39.99 < float(got.z.min()) and float(got.z.max()) < 60.01, tile
+
+    # GeoTIFF keys: the vertical CRS key gives the direction, the unit key alone does not
+    class GeoKeyDirectoryVlr:
+        def __init__(self, keys):
+            self.geo_keys = [type("Key", (), dict(id=k, tiff_tag_location=0, value_offset=val))()
+                             for k, val in keys.items()]
+
+    class Header:
+        def __init__(self, keys, crs=None):
+            self.vlrs, self.evlrs, self._crs = [GeoKeyDirectoryVlr(keys)], [], crs
+
+        def parse_crs(self):
+            return self._crs
+
+    utm = CRS.from_epsg(32631)
+    v = header_vertical(Header({3072: 32631, 4096: 5715, 4099: 9001}, utm), "k.las")
+    assert v.down and v.factor == -1.0 and v.epsg == 5715
+    assert not header_vertical(Header({3072: 32631, 4099: 9001}, utm), "k.las").down
+    assert not header_vertical(Header({3072: 32631, 4096: 5714}, utm), "k.las").down
+
+
 def test_coordinates_in_feet_are_read_and_planned_as_their_twin_in_metres(tmp_path):
     """X, Y and Z in US survey feet (a CRS in feet with no vertical CRS: Z is in the unit of X
     and Y): the reader gives metres, the planner of a set works in the unit of the tiles with its

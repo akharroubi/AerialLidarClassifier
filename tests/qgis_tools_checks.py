@@ -294,7 +294,8 @@ xyz = np.vstack([g, r])
 cls = np.r_[np.full(len(g), 2, np.uint8), np.full(len(r), 6, np.uint8)]
 
 
-def write(name, fx, fz, crs=None, exact=True, keys=None):
+def write(name, fx, fz, crs=None, exact=True, keys=None, sign=1):
+    # sign -1: a vertical axis pointing down (a depth): the same integers, negated
     old = keys is not None
     header = laspy.LasHeader(point_format=1 if old else 6, version="1.2" if old else "1.4")
     if exact:
@@ -316,7 +317,7 @@ def write(name, fx, fz, crs=None, exact=True, keys=None):
     if exact:
         las.X = np.rint((xyz[:, 0] - x0) / 0.001).astype(np.int32)
         las.Y = np.rint((xyz[:, 1] - y0) / 0.001).astype(np.int32)
-        las.Z = np.rint(xyz[:, 2] / 0.001).astype(np.int32)
+        las.Z = sign * np.rint(xyz[:, 2] / 0.001).astype(np.int32)
     else:
         las.x, las.y, las.z = xyz[:, 0] / fx, xyz[:, 1] / fx, xyz[:, 2] / fz
     las.classification = cls
@@ -341,6 +342,13 @@ write("f_unknown_unit.las", 1.0, FT, keys=[(1024, 1), (3072, 26918), (4099, 9999
 write("h_keys_z_clarke.las", 1.0, 0.3047972654, keys=[(1024, 1), (3072, 26918), (4099, 9005)])
 write("b_z_feet_survey.laz", 1.0, FT, z_feet, exact=False)
 write("c_feet_survey.laz", FT, FT, feet, exact=False)
+# Depths (a vertical axis pointing down, on NAVD88): EPSG:6357 in metres, EPSG:6358 in US
+# survey feet, and the vertical CRS named by its GeoTIFF key alone (LAS 1.2).
+write("i_depth.las", 1.0, 1.0, CompoundCRS("NAD83 / UTM zone 18N + NAVD88 depth",
+                                           [utm, CRS.from_epsg(6357)]), sign=-1)
+write("j_depth_feet.laz", 1.0, FT, CompoundCRS("NAD83 / UTM zone 18N + NAVD88 depth (ftUS)",
+                                               [utm, CRS.from_epsg(6358)]), sign=-1)
+write("k_keys_depth.las", 1.0, 1.0, keys=[(1024, 1), (3072, 26918), (4096, 6357)], sign=-1)
 """
 
 # What pyproj says of the units of a list of CRS, in three spellings of WKT.
@@ -394,14 +402,63 @@ same_records = bool(np.array_equal(original.X, twin.X) and np.array_equal(origin
 worst = max(float(np.abs(np.asarray(twin.x) - np.asarray(original.x) * fx).max()),
             float(np.abs(np.asarray(twin.y) - np.asarray(original.y) * fx).max()),
             float(np.abs(np.asarray(twin.z) - np.asarray(original.z) * fz).max()))
-extent = max(float(np.abs(np.asarray(twin.header.mins) - np.asarray(original.header.mins)
-                          * np.array([fx, fx, fz])).max()),
-             float(np.abs(np.asarray(twin.header.maxs) - np.asarray(original.header.maxs)
-                          * np.array([fx, fx, fz])).max()))
+# fz < 0 (a depth): the smallest and largest z change places
+ends = (np.asarray(original.header.mins) * np.array([fx, fx, fz]),
+        np.asarray(original.header.maxs) * np.array([fx, fx, fz]))
+extent = max(float(np.abs(np.asarray(twin.header.mins) - np.minimum(*ends)).max()),
+             float(np.abs(np.asarray(twin.header.maxs) - np.maximum(*ends)).max()))
 print(json.dumps({"points": int(len(twin.points)), "same_records": same_records,
                   "worst": worst, "extent": extent, "crs": str(twin.header.parse_crs()),
                   "original_crs": original.header.parse_crs() is not None}))
 """
+
+
+def newell(ring):
+    """Normal of a ring of (x, y, z) points (Newell; closed or not), right-hand rule
+    in the coordinates given."""
+    normal = [0.0, 0.0, 0.0]
+    count = len(ring)
+    for index in range(count):
+        (x0, y0, z0), (x1, y1, z1) = ring[index], ring[(index + 1) % count]
+        normal[0] += (y0 - y1) * (z0 + z1)
+        normal[1] += (z0 - z1) * (x0 + x1)
+        normal[2] += (x0 - x1) * (y0 + y1)
+    return normal
+
+
+def shell_volumes(city):
+    """Signed volume of every shell of every Solid of a CityJSON object, from the
+    coordinates it delivers (its vertices through its transform), around the centre of
+    its vertices: positive when the faces are oriented outwards (right-hand rule)."""
+    scale, translate = city["transform"]["scale"], city["transform"]["translate"]
+    points = [[v[axis] * scale[axis] + translate[axis] for axis in range(3)]
+              for v in city["vertices"]]
+    centre = [sum(p[axis] for p in points) / len(points) for axis in range(3)]
+    points = [[p[axis] - centre[axis] for axis in range(3)] for p in points]
+    found = []
+    for identifier, city_object in city["CityObjects"].items():
+        for geometry in city_object.get("geometry") or []:
+            if geometry.get("type") != "Solid":
+                continue
+            for shell in geometry["boundaries"]:
+                volume = 0.0
+                for surface in shell:
+                    for ring in surface:           # holes are oriented the other way
+                        a = points[ring[0]]
+                        for b, c in zip(ring[1:-1], ring[2:]):
+                            b, c = points[b], points[c]
+                            volume += (a[0] * (b[1] * c[2] - b[2] * c[1])
+                                       - a[1] * (b[0] * c[2] - b[2] * c[0])
+                                       + a[2] * (b[0] * c[1] - b[1] * c[0])) / 6.0
+                found.append((identifier, geometry.get("lod"), volume))
+    return found
+
+
+def reversed_rings(boundaries):
+    """Every ring of a CityJSON boundary walked the other way from its first vertex."""
+    if boundaries and all(isinstance(value, int) for value in boundaries):
+        return boundaries[:1] + boundaries[:0:-1]
+    return [reversed_rings(item) for item in boundaries]
 
 
 def tools_script(code, *arguments):
@@ -2380,7 +2437,8 @@ class ToolChecks(unittest.TestCase):
     def _unit_scenes(self):
         folder = self.out / "unit_scenes"
         if not all((folder / name).is_file() for name in (
-                "c_feet_survey.laz", "g_xy_feet.las", "h_keys_z_clarke.las")):
+                "c_feet_survey.laz", "g_xy_feet.las", "h_keys_z_clarke.las", "i_depth.las",
+                "j_depth_feet.laz", "k_keys_depth.las")):
             folder.mkdir(exist_ok=True)
             tools_script(_UNIT_SCENES, folder)
         return folder
@@ -2413,7 +2471,12 @@ class ToolChecks(unittest.TestCase):
                 "area": feature["area"], "z_min": float(feature["z_min"]) * fz,
                 "z_max": float(feature["z_max"]) * fz,
                 "xyz": [(v.x() * fx, v.y() * fx, v.z() * fz)
-                        for v in feature.geometry().vertices()]})
+                        for v in feature.geometry().vertices()],
+                # each ring as written (closed), in the coordinates of the file
+                "rings": [[(v.x(), v.y(), v.z()) for v in ring.vertices()]
+                          for part in feature.geometry().constParts()
+                          for ring in [part.exteriorRing()] + [
+                              part.interiorRing(i) for i in range(part.numInteriorRings())]]})
         city = json.loads(Path(result["CITYJSON"]).read_text(encoding="utf-8"))
         crs = (buildings.crs().description(), surfaces.crs().description())
         del row, buildings, surfaces
@@ -2615,7 +2678,10 @@ class ToolChecks(unittest.TestCase):
                              ("b_z_feet.las", 1.0, foot), ("b_z_feet_survey.laz", 1.0, foot),
                              ("g_xy_feet.las", foot, 1.0),
                              ("e_keys_z_feet.las", 1.0, foot),
-                             ("h_keys_z_clarke.las", 1.0, 0.3047972654)):
+                             ("h_keys_z_clarke.las", 1.0, 0.3047972654),
+                             # depths: the z factor is negative, the copy reads heights
+                             ("i_depth.las", 1.0, -1.0), ("j_depth_feet.laz", 1.0, -foot),
+                             ("k_keys_depth.las", 1.0, -1.0)):
             twin = scratch / name
             shutil.copyfile(scenes / name, twin)
             algorithm.patch_las_units(twin, fx, fz)
@@ -2632,6 +2698,263 @@ class ToolChecks(unittest.TestCase):
                 self.assertTrue(seen["original_crs"], name)
             print(f"metric copy of {name}: largest difference {seen['worst']:.2e} m",
                   flush=True)
+
+    def test_58d_depth_axis_gives_the_model_of_its_twin_with_heights_up(self):
+        """GEO-10: a point cloud whose vertical CRS measures depth (its axis
+        points down: NAVD88 depth in metres, in US survey feet, and named by
+        its GeoTIFF key alone) holds the same building as the file whose
+        heights point up, with every Z negated. Each gives the same model: the
+        same measures, the same geometry once its z is turned back into a
+        height, an 8 m ridge and never a building under the ground. The
+        delivery keeps the convention of the file: its elevations are depths,
+        the integer vertices of the CityJSON are those of the model with z
+        negated under a positive scale."""
+        algorithm = module("processing.buildings3d_algorithm")
+        scenes = self._unit_scenes()
+        foot = 1200.0 / 3937.0
+        before = work_folders()
+        hashes = tree_hashes(scenes)
+        # The axis direction as read from the records of each file.
+        for name, metres in (("i_depth.las", 1.0), ("j_depth_feet.laz", foot),
+                             ("k_keys_depth.las", 1.0)):
+            unit = algorithm.declared_vertical_unit(*algorithm.las_crs_records(scenes / name))
+            self.assertTrue(algorithm.vertical_points_down(unit), f"{name}: {unit}")
+            self.assertEqual(algorithm.unit_metres(unit), metres, name)
+        self.assertFalse(algorithm.vertical_points_down(algorithm.declared_vertical_unit(
+            *algorithm.las_crs_records(scenes / "a_metre.las"))))
+        result, feedback = self._unit_run(scenes / "a_metre.las", "EPSG:26918", 1.0,
+                                          self.out / "depth_ref")
+        self.assertEqual(result["MODELLED"], 1, feedback.text()[-2000:])
+        reference = self._unit_result(result)
+        record_up = json.loads((self.out / "depth_ref" / "a_metre_buildings_run.json")
+                               .read_text(encoding="utf-8"))
+        numbers = {}
+        for label, name, fz, exact in (("depth m", "i_depth.las", 1.0, True),
+                                       ("depth ftUS laz", "j_depth_feet.laz", foot, True),
+                                       ("depth key", "k_keys_depth.las", 1.0, True)):
+            folder = self.out / f"depth_{label.replace(' ', '_')}"
+            result, feedback = self._unit_run(scenes / name, "EPSG:26918", 1.0, folder)
+            text = feedback.text()
+            self.assertEqual(result["MODELLED"], 1, f"{label}: {text[-2000:]}")
+            self.assertTrue([w for w in feedback.warnings if "axis points down" in w
+                             and "delivered in the units and the vertical direction" in w],
+                            f"{label}: {feedback.warnings}")
+            # z of the file times -fz: a height in metres, pointing up
+            got = self._unit_result(result, 1.0, -fz)
+            for key, value in reference["measures"].items():
+                self.assertEqual(got["measures"][key], value, f"{label} {key}")
+            self.assertAlmostEqual(float(got["measures"]["height_max"]), 8.0, delta=0.3)
+            for key, value in reference["elevations"].items():
+                if value is None:
+                    self.assertIsNone(got["elevations"][key], f"{label} {key}")
+                else:
+                    self.assertAlmostEqual(got["elevations"][key], value, delta=1e-6,
+                                           msg=f"{label} {key}")
+            distance = 0.0
+            self.assertEqual([f["type"] for f in got["faces"]],
+                             [f["type"] for f in reference["faces"]], label)
+            for face, expected in zip(got["faces"], reference["faces"]):
+                # z negated mirrors the surface: each ring is written walked the other way
+                # from the same first vertex, so its normal in the coordinates of the file
+                # still points out of the building
+                self.assertEqual(len(face["rings"]), len(expected["rings"]), label)
+                for ring, wanted in zip(face["rings"], expected["rings"]):
+                    self.assertEqual(len(ring), len(wanted), label)
+                    heights = [(x, y, z * -fz) for x, y, z in ring]
+                    for point, target in zip(heights, list(reversed(wanted))):
+                        distance = max(distance, *(abs(a - b) for a, b in zip(point, target)))
+                    n_up, n_file = newell(wanted), newell(ring)
+                    outward = n_file[0] * n_up[0] + n_file[1] * n_up[1] - n_file[2] * n_up[2]
+                    self.assertGreater(outward, 0, f"{label} {face['type']}: normal {n_file} "
+                                                   f"against {n_up} in the up twin")
+                # the lowest depth is the highest point
+                self.assertAlmostEqual(face["z_min"], expected["z_max"], delta=0.0012, msg=label)
+                self.assertAlmostEqual(face["z_max"], expected["z_min"], delta=0.0012, msg=label)
+                # slope, aspect and area are the physical ones: those of the up twin
+                for key in ("slope", "aspect", "area"):
+                    self.assertEqual(face[key], expected[key], f"{label} {key}")
+            for point, wanted in zip(got["outline"], reference["outline"]):
+                distance = max(distance, *(abs(a - b) for a, b in zip(point, wanted)))
+            self.assertLess(distance, 1e-6, label)
+            # As delivered: depths, like the Z of the file (100 m of height is -100 m).
+            buildings = QgsVectorLayer(result["BUILDINGS"], "buildings", "ogr")
+            row = next(buildings.getFeatures())
+            self.assertAlmostEqual(float(row["h_ground"]), -100.0 / fz, delta=0.05, msg=label)
+            self.assertLess(float(row["h_roof_max"]), float(row["h_ground"]), label)
+            delivered = (float(row["h_ground"]), float(row["h_roof_max"]), float(row["height"]))
+            del row, buildings
+            city, wanted = got["city"], reference["city"]
+            self.assertEqual([[x, y, -z] for x, y, z in city["vertices"]], wanted["vertices"], label)
+            # every ring of every surface geometry (every level of detail, the outline
+            # too) walked the other way, and every closed shell has a positive signed
+            # volume from the coordinates delivered, as in the up twin
+            for identifier, city_object in wanted["CityObjects"].items():
+                for geometry, mine in zip(city_object.get("geometry") or [],
+                                          city["CityObjects"][identifier].get("geometry") or []):
+                    self.assertEqual(mine["boundaries"], reversed_rings(geometry["boundaries"]),
+                                     f"{label} {identifier} LoD {geometry.get('lod')}")
+            shells_up, shells = shell_volumes(wanted), shell_volumes(city)
+            self.assertTrue(shells_up, label)
+            self.assertEqual(len(shells), len(shells_up), label)
+            for (identifier, lod, volume), (_i, _l, volume_up) in zip(shells, shells_up):
+                self.assertGreater(volume_up, 0, f"up twin {identifier} LoD {lod}")
+                self.assertGreater(volume, 0, f"{label} {identifier} LoD {lod}")
+                # in the unit of the file: cubic metres divided by fz (z only)
+                self.assertAlmostEqual(volume * fz, volume_up, delta=1e-6 * volume_up,
+                                       msg=f"{label} {identifier}")
+            numbers.setdefault("signed shell volumes, up twin", [round(v, 3) for _i, _l, v in shells_up])
+            self.assertGreater(city["transform"]["scale"][2], 0, label)
+            self.assertAlmostEqual(city["transform"]["scale"][2] * fz,
+                                   wanted["transform"]["scale"][2], delta=1e-16, msg=label)
+            self.assertAlmostEqual(city["transform"]["translate"][2] * -fz,
+                                   wanted["transform"]["translate"][2], delta=1e-9, msg=label)
+            extent, extent_up = (city["metadata"]["geographicalExtent"],
+                                 wanted["metadata"]["geographicalExtent"])
+            self.assertAlmostEqual(extent[2] * -fz, extent_up[5], delta=0.002, msg=label)
+            self.assertAlmostEqual(extent[5] * -fz, extent_up[2], delta=0.002, msg=label)
+            attributes = city["CityObjects"]["gable"]["attributes"]
+            expected = wanted["CityObjects"]["gable"]["attributes"]
+            self.assertAlmostEqual(attributes["rf_h_ground"] * -fz, expected["rf_h_ground"],
+                                   delta=1e-6, msg=label)
+            self.assertEqual(attributes["rf_volume_lod22"], expected["rf_volume_lod22"], label)
+            box = city["CityObjects"]["gable"]["geographicalExtent"]
+            self.assertLess(box[2], box[5], label)
+            self.assertAlmostEqual(box[5] * -fz, 100.0, delta=0.05, msg=label)
+            record = json.loads(next(folder.glob("*_buildings_run.json")).read_text(
+                encoding="utf-8"))
+            self.assertIn("-Z", record["units"]["computed_in"], label)
+            self.assertTrue(record["units"]["vertical_axis"].startswith("down"), label)
+            for key in ("height_max_m", "height_median_m", "volume_m3", "roof_area_m2"):
+                self.assertEqual(record[key], record_up[key], f"{label} {key}")
+            self.assertEqual(work_folders(), before, f"{label}: a work folder was left")
+            numbers[label] = {"h_ground": delivered[0], "h_roof_max": delivered[1],
+                              "height": delivered[2], "largest_distance_m": distance,
+                              "shell_volumes": [round(v, 3) for _i, _l, v in shells]}
+        print("depth twins of the 3D model:", numbers, "height of the up file:",
+              reference["measures"]["height"], flush=True)
+        self.assertEqual(tree_hashes(scenes), hashes)
+
+    # ---- GEO-11: a simple block is labelled with the level it has ---------
+    def test_60_simple_block_is_labelled_lod_1_1_in_both_files(self):
+        """roofer labels the block it builds for a building whose roof it
+        cannot model (rf_extrusion_mode lod11_fallback) with the level asked
+        for. Delivered, that building says LoD 1.1 in the CityJSON file and
+        in the GeoPackage (field lod, and the surfaces), the level asked for
+        stays in lod_requested, it is flagged SIMPLE_EXTRUSION, and a warning
+        says so. A normal building keeps the level asked for. When several
+        levels are asked for, the block roofer writes for each is kept
+        once."""
+        x0, y0, _x1, _y1 = self.roof
+        names = ["detailed", "block", "forced"]
+        boxes = [box_wkt(x0 + 6 * n, y0, x0 + 6 * n + 4, y0 + 4) for n in range(3)]
+
+        def features(levels):
+            made = [stand_in_feature("f0000001"), stand_in_feature("f0000002", corner=(6, 0)),
+                    stand_in_feature("f0000003", corner=(12, 0))]
+            for feature, forced in ((made[1], False), (made[2], True)):
+                identifier = feature["id"]
+                feature["CityObjects"][identifier]["attributes"].update(
+                    {"rf_extrusion_mode": "lod11_fallback", "rf_roof_type": "no planes",
+                     "rf_force_lod11": forced})
+                part = feature["CityObjects"][f"{identifier}-0"]
+                solid = part["geometry"][0]
+                part["geometry"] = [dict(solid, lod=level) for level in levels]
+            made[0]["CityObjects"]["f0000001-0"]["geometry"] = [
+                dict(made[0]["CityObjects"]["f0000001-0"]["geometry"][0], lod=level)
+                for level in levels]
+            return made
+
+        for label, lod, levels, asked in (("one", 0, ("2.2",), "2.2"),
+                                          ("all", 3, ("1.2", "1.3", "2.2"), "1.2 + 1.3 + 2.2")):
+            program = stand_in_roofer(self.out / f"stand_in_block_{label}", features(levels))
+            folder = self.out / f"buildings3d_block_{label}"
+            result, feedback = run("aeriallidar:buildings3d", {
+                "INPUT": str(SOURCE), "FOOTPRINTS": identified_layer(boxes, names),
+                "ID_FIELD": "bid", "OUTPUT": str(folder), "ROOFER": str(program), "LOD": lod,
+                "LOAD_AS_LAYER": False})
+            self.assertEqual((result["MODELLED"], result["TO_REVIEW"]), (3, 2),
+                             feedback.text()[-2000:])
+            layer = QgsVectorLayer(result["BUILDINGS"], "buildings", "ogr")
+            rows = {f["id"]: (f["lod"], f["lod_requested"], f["mode"], f["review_why"])
+                    for f in layer.getFeatures()}
+            del layer
+            top = max(levels, key=float)
+            self.assertEqual(rows["detailed"], (top, asked, "standard", ""), label)
+            for name in ("block", "forced"):
+                self.assertEqual(rows[name][:3], ("1.1", asked, "lod11_fallback"), label)
+                self.assertIn("SIMPLE_EXTRUSION", rows[name][3], label)
+            surfaces = QgsVectorLayer(result["SURFACES"], "surfaces", "ogr")
+            levels_of = {}
+            for feature in surfaces.getFeatures():
+                levels_of.setdefault(feature["building"], set()).add(feature["lod"])
+            del surfaces
+            self.assertEqual(levels_of, {"detailed": {top}, "block": {"1.1"},
+                                         "forced": {"1.1"}}, label)
+            city = json.loads(Path(result["CITYJSON"]).read_text(encoding="utf-8"))
+            for name in ("block", "forced"):
+                geometry = city["CityObjects"][f"{name}-0"]["geometry"]
+                self.assertEqual([(g["type"], g["lod"]) for g in geometry], [("Solid", "1.1")],
+                                 f"{label} {name}")
+            self.assertEqual([g["lod"] for g in city["CityObjects"]["detailed-0"]["geometry"]],
+                             list(levels), label)
+            said = [w for w in feedback.warnings if "simple block" in w]
+            self.assertEqual(len(said), 1, feedback.warnings)
+            self.assertIn("2 building(s) are delivered as a simple block", said[0])
+            self.assertIn("1.1", said[0])
+            record = json.loads(next(folder.glob("*_buildings_run.json")).read_text(
+                encoding="utf-8"))
+            self.assertEqual(record["simple_blocks"], 2, label)
+            print(f"LoD of the simple blocks ({label}): GeoPackage {rows['block'][0]} "
+                  f"(asked {rows['block'][1]}), CityJSON "
+                  f"{city['CityObjects']['block-0']['geometry'][0]['lod']}", flush=True)
+
+    # ---- GEO-02: a file cut short, on the three tools ---------------------
+    def test_61_cut_file_is_named_on_every_tool_and_nothing_is_written(self):
+        """A LAS file whose last points were cut off (a copy that did not end)
+        is refused by Building footprints, 3D buildings and Class from
+        polygons with a message that names the file and gives both point
+        counts, never a traceback, and nothing is written."""
+        cut = self.out / "cut_tile.las"
+        data = SOURCE.read_bytes()
+        cut.write_bytes(data[: len(data) - 2000 * 30])
+        proc = module("utils.proc")
+        counts = json.loads(proc.run(
+            [tools_env.tools_python(), "-c",
+             "import json, sys, os, laspy\n"
+             "h = laspy.open(sys.argv[1]).header\n"
+             "room = (os.path.getsize(sys.argv[1]) - h.offset_to_point_data) // h.point_format.size\n"
+             "print(json.dumps([int(h.point_count), int(room)]))", str(cut)],
+            timeout=300, env=module("utils.tool_process").tool_environment()).stdout.strip()
+            .splitlines()[-1])
+        declared, present = counts
+        self.assertLess(present, declared)
+        polygons = self.out / "cut_polygons.gpkg"
+        polygon_layer(polygons, [box_wkt(*self.roof)])
+        routes = [
+            ("footprints", "aeriallidar:buildingfootprints",
+             {"OUTPUT": str(self.out / "cut_footprints"), "WORKERS": 1}, "cut_footprints"),
+            ("3D", "aeriallidar:buildings3d",
+             {"OUTPUT": str(self.out / "cut_3d"), "LOAD_AS_LAYER": False,
+              "FOOTPRINTS": str(polygons)}, "cut_3d"),
+            ("polygons", "aeriallidar:classfrompolygons",
+             {"OUTPUT": str(self.out / "cut_polygons.las"), "POLYGONS": str(polygons),
+              "TARGET_CLASS": 9}, "cut_polygons.las"),
+        ]
+        said = {}
+        for label, algorithm_id, parameters, target in routes:
+            with self.assertRaises(QgsProcessingException, msg=label) as caught:
+                run(algorithm_id, dict(parameters, INPUT=str(cut)))
+            message = str(caught.exception)
+            self.assertIn("cut_tile.las", message, f"{label}: {message}")
+            self.assertIn(f"{declared:,}", message, f"{label}: {message}")
+            self.assertIn(f"{present:,}", message, f"{label}: {message}")
+            self.assertNotIn("Traceback", message, label)
+            written = self.out / target
+            left = ([p for p in written.rglob("*") if p.is_file()] if written.is_dir()
+                    else [written] if written.exists() else [])
+            self.assertEqual(left, [], f"{label}: {left}")
+            said[label] = message.splitlines()[0][:160]
+        print("cut file, messages:", said, flush=True)
 
     # ---- 3D buildings inside the QGIS GUI executable (review 2, #8) -------
     def test_59_runs_inside_the_qgis_gui_executable(self):

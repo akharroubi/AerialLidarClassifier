@@ -58,7 +58,11 @@ transform divided by the same lengths), and gets the CRS of the file.
 Positions and elevations are delivered in the units of the file; measures
 (height, area, volume, RMSE, density, slope) in metres, square metres,
 cubic metres, points per square metre and degrees. A unit that is declared
-but whose length is not known is refused.
+but whose length is not known is refused. A vertical CRS whose axis points
+down (a depth, as EPSG:5715) is read from the same records: the twin then
+reads -Z (its z scale factor and offset change sign, the records are the
+same bytes), roofer models heights pointing up, and the delivery goes back
+to depths, like the Z of the file (see tools/buildings3d.py, to_file_units).
 
 The output folder changes only at the very end, and as a whole: the three
 files of the result, and the raw output of roofer when it is kept
@@ -276,11 +280,35 @@ def _walk(node):
             yield from _walk(item)
 
 
+def _points_down(node) -> bool:
+    """True when the vertical CRS ``node`` measures depth: its axis points
+    down (WKT 1 and 2: AXIS["Depth",DOWN]; the Esri spelling:
+    PARAMETER["Direction",-1])."""
+    for axis in _nodes(node, ("AXIS",)):
+        direction = [str(item).lower() for item in axis[1:] if isinstance(item, _Word)]
+        if "down" in direction:
+            return True
+        if "up" in direction:
+            return False
+    for parameter in _nodes(node, ("PARAMETER",)):
+        if _name(parameter).strip().lower() != "direction":
+            continue
+        for item in parameter[1:]:
+            if isinstance(item, _Word):
+                try:
+                    return float(item) < 0
+                except ValueError:
+                    break
+    return False
+
+
 def wkt_vertical_unit(text):
-    """(unit name, metres per unit or None, name of what declares it) of the
-    heights of the CRS ``text`` (WKT): the unit of its vertical CRS, else of
-    the vertical axis of a CRS with three axes. None when the CRS says
-    nothing about heights or is not readable."""
+    """(unit name, metres per unit or None, name of what declares it, True
+    when the axis points down) of the heights of the CRS ``text`` (WKT): the
+    unit and direction of its vertical CRS, else of the vertical axis of a
+    CRS with three axes. A vertical axis pointing down (a depth, as EPSG:5715
+    "MSL depth") gives Z values that grow downwards: the heights are -Z.
+    None when the CRS says nothing about heights or is not readable."""
     tree = parse_wkt(text)
     if tree is None:
         return None
@@ -290,7 +318,7 @@ def wkt_vertical_unit(text):
         for holder in _nodes(node, ("AXIS",)) + [node]:
             unit = _length_unit(holder)
             if unit is not None:
-                return unit[0], unit[1], f"vertical CRS '{_name(node)}'"
+                return unit[0], unit[1], f"vertical CRS '{_name(node)}'", _points_down(node)
     for node in _walk(tree):
         systems = _nodes(node, ("CS",))
         if not systems or "3" not in [str(item) for item in systems[0][1:]]:
@@ -300,8 +328,15 @@ def wkt_vertical_unit(text):
             if "up" in direction or "down" in direction:
                 unit = _length_unit(axis) or _length_unit(node)
                 if unit is not None:
-                    return unit[0], unit[1], f"third axis of the CRS '{_name(node)}'"
+                    return (unit[0], unit[1], f"third axis of the CRS '{_name(node)}'",
+                            "down" in direction)
     return None
+
+
+def vertical_points_down(unit) -> bool:
+    """True when the heights declared as ``unit`` (see declared_vertical_unit)
+    are on a vertical axis pointing down."""
+    return bool(unit is not None and len(unit) > 3 and unit[3])
 
 
 def wkt_horizontal_unit(text):
@@ -488,7 +523,8 @@ def crs_vertical_unit(crs):
 
 
 def declared_vertical_unit(wkt, keys, declared=None):
-    """(unit name, metres per unit or None, where it is declared) of the
+    """(unit name, metres per unit or None, where it is declared, True when
+    the vertical axis points down) of the
     heights of a point cloud whose header holds the CRS records ``wkt`` and
     ``keys`` (see las_crs_records), or None when nothing says in which unit
     the heights are. ``declared`` (the CRS parameter) counts only for a file
@@ -500,24 +536,28 @@ def declared_vertical_unit(wkt, keys, declared=None):
     if wkt:
         unit = crs_vertical_unit(QgsCoordinateReferenceSystem.fromWkt(wkt))
         if unit is not None:
-            found.append((unit[0], unit[1], f"{unit[2]} in the CRS of the file"))
+            found.append((unit[0], unit[1], f"{unit[2]} in the CRS of the file", unit[3]))
         unit = wkt_vertical_unit(wkt)
         if unit is not None:
-            found.append((unit[0], unit[1], f"{unit[2]} in the CRS of the file"))
+            found.append((unit[0], unit[1], f"{unit[2]} in the CRS of the file", unit[3]))
     code = keys.get(4099)                   # VerticalUnitsGeoKey
+    vertical_code = keys.get(4096)          # VerticalCSTypeGeoKey: an EPSG vertical CRS
+    by_code = None
+    if vertical_code not in (None, 0, 32767):
+        by_code = crs_vertical_unit(QgsCoordinateReferenceSystem(f"EPSG:{int(vertical_code)}"))
     if code not in (None, 0, 32767):
         name, metres = length_unit_of_code(code)
-        found.append((name, metres, "vertical unit key in the header of the file"))
-    code = keys.get(4096)                   # VerticalCSTypeGeoKey: an EPSG vertical CRS
-    if code not in (None, 0, 32767):
-        unit = crs_vertical_unit(QgsCoordinateReferenceSystem(f"EPSG:{int(code)}"))
-        if unit is not None:
-            found.append((unit[0], unit[1],
-                          f"{unit[2]} (EPSG:{int(code)}) in the header of the file"))
+        # A unit key says nothing of the direction: the vertical CRS key does.
+        found.append((name, metres, "vertical unit key in the header of the file",
+                      vertical_points_down(by_code)))
+    if by_code is not None:
+        found.append((by_code[0], by_code[1],
+                      f"{by_code[2]} (EPSG:{int(vertical_code)}) in the header of the file",
+                      by_code[3]))
     if not wkt and not keys and declared is not None and declared.isValid():
         unit = crs_vertical_unit(declared)
         if unit is not None:
-            found.append((unit[0], unit[1], f"{unit[2]} given in the CRS parameter"))
+            found.append((unit[0], unit[1], f"{unit[2]} given in the CRS parameter", unit[3]))
     return found[0] if found else None
 
 
@@ -526,7 +566,7 @@ def vertical_unit_problem(unit) -> str:
     modelled: '' unless the length of the unit is not known."""
     if unit is None or unit_metres(unit) is not None:
         return ""
-    name, _metres, where = unit
+    name, _metres, where = unit[:3]
     return (f"The point cloud gives the unit of its heights as '{name}' ({where}), and the "
             "length of that unit in metres is not known to this tool, so the heights cannot "
             "be converted safely. Write into the file a vertical CRS whose unit is a unit of "
@@ -559,8 +599,12 @@ def cloud_units(crs, vertical) -> dict:
     nothing declared). ``fx`` and ``fz`` are the lengths in metres of the
     horizontal unit and of the unit of the heights. Heights without a
     declared unit are in metres when the CRS is in metres, else in the
-    horizontal unit of the CRS. Raises QgsProcessingException when a unit
-    has no known length."""
+    horizontal unit of the CRS. ``down`` is True when the vertical axis
+    points down (a depth): the heights are then -Z, and ``sz`` (the signed
+    factor that turns Z into a height in metres) is -fz; roofer runs on a
+    copy whose heights point up, and the result goes back to the file's
+    convention. Raises QgsProcessingException when a unit has no known
+    length."""
     name, fx = horizontal_unit(crs)
     if fx is None:
         raise QgsProcessingException(
@@ -579,9 +623,12 @@ def cloud_units(crs, vertical) -> dict:
     else:
         fz, vertical_name = unit_metres(vertical), vertical[0]
         origin = f"from the {vertical[2]}"
-    return {"fx": fx, "fz": fz, "horizontal": name, "vertical": vertical_name,
-            "vertical_declared": vertical is not None, "vertical_from": origin,
-            "metric": fx == 1.0 and fz == 1.0}
+    down = vertical_points_down(vertical)
+    if down:
+        origin += "; its axis points down (Z is a depth), so the heights are -Z"
+    return {"fx": fx, "fz": fz, "down": down, "sz": -fz if down else fz, "horizontal": name,
+            "vertical": vertical_name, "vertical_declared": vertical is not None,
+            "vertical_from": origin, "metric": fx == 1.0 and fz == 1.0 and not down}
 
 
 def units_text(units) -> str:
@@ -609,7 +656,16 @@ def patch_las_units(path, fx, fz) -> None:
     reads as a plain LAS / LAZ file. roofer (1.0.0 and 1.1.0) finds a WKT
     record by its record number alone and still reads this one; it
     transforms nothing with it, and runs with the WKT in feet and in metres
-    gave the same model."""
+    gave the same model.
+
+    ``fz`` is signed: for a point cloud whose vertical axis points down (a
+    depth), it is minus the length of the unit, so that the copy reads
+    heights pointing up (the scale factor and offset of z change sign, and
+    the largest and smallest z of the extent change places). The records
+    are still the same bytes: the heights of the copy are exactly -Z times
+    the length of the unit. roofer (1.1.0) and laspy read such a header."""
+    if not (fx > 0 and fz != 0 and abs(fz) < float("inf")):
+        raise ValueError(f"invalid unit lengths for a metric copy: {fx!r}, {fz!r}")
     with open(path, "r+b") as stream:
         head = stream.read(375)
         if len(head) < 227 or head[:4] != b"LASF":
@@ -620,6 +676,9 @@ def patch_las_units(path, fx, fz) -> None:
         changed = [values[axis] * by_axis[axis] for axis in range(3)]
         changed += [values[3 + axis] * by_axis[axis] for axis in range(3)]
         changed += [values[6 + index] * by_axis[index // 2] for index in range(6)]
+        if fz < 0:
+            # max z and min z: their order changes with the sign
+            changed[10], changed[11] = changed[11], changed[10]
         stream.seek(131)
         stream.write(struct.pack("<12d", *changed))
         header_size = struct.unpack_from("<H", head, 94)[0]
@@ -1793,13 +1852,17 @@ class Buildings3DAlgorithm(QgsProcessingAlgorithm):
         return icon_path("buildings3d")
 
     def shortDescription(self) -> str:  # noqa: N802
-        return ("Reconstructs a 3D model of each building (LoD 1.2, 1.3 or 2.2) from a "
-                "classified airborne point cloud and building footprints, with roofer.")
+        return ("Attempts a 3D model (LoD 1.2, 1.3 or 2.2) of each building footprint from a "
+                "classified airborne point cloud, with roofer. A building that cannot be "
+                "modelled is delivered with a flag giving the reason.")
 
     def shortHelpString(self) -> str:  # noqa: N802
         return (
-            "<p>Builds a 3D model of each building from an airborne LiDAR point cloud and a "
-            "layer of building footprints. The result is a <b>draft for expert review</b>: "
+            "<p>Attempts a 3D model of each building from an airborne LiDAR point cloud and a "
+            "layer of building footprints. A building that cannot be modelled is delivered "
+            "with its footprint and a flag giving the reason; a building whose detailed roof "
+            "could not be reconstructed is delivered as a simple block, labelled LoD 1.1 "
+            "and flagged SIMPLE_EXTRUSION. The result is a <b>draft for expert review</b>: "
             "every building carries a review flag and the reason for it.</p>"
             "<p><b>What you need.</b> A LAS / LAZ file whose ground points are in class 2 "
             "and building points in class 6 (ASPRS codes; classify it first with the "
@@ -1812,8 +1875,10 @@ class Buildings3DAlgorithm(QgsProcessingAlgorithm):
             "<li><b>*_buildings.city.json</b>: every building as CityJSON 2.0;</li>"
             "<li><b>*_buildings.gpkg</b>, layer <b>buildings</b>: the outline used for each "
             "building with its heights, roof type, volume, fit to the points (<code>rmse</code>) "
-            "and the review flag; layer <b>surfaces_3d</b>: each roof, wall and ground "
-            "surface as a 3D polygon, with the slope and aspect of the roof planes.</li></ul>"
+            "and the review flag, the level of detail delivered (<code>lod</code>) and the "
+            "one asked for (<code>lod_requested</code>); layer <b>surfaces_3d</b>: each roof, "
+            "wall and ground surface as a 3D polygon, with the slope and aspect of the roof "
+            "planes.</li></ul>"
             "<p><b>Units.</b> The geometry and the elevations (<code>h_ground</code>, "
             "<code>h_roof_*</code>, <code>h_ridge</code>, <code>z_min</code>, "
             "<code>z_max</code>) are in the units of the point cloud. The measures are metric "
@@ -1822,7 +1887,9 @@ class Buildings3DAlgorithm(QgsProcessingAlgorithm):
             "<code>volume</code> in cubic metres, <code>slope</code> and <code>aspect</code> "
             "in degrees. A point cloud in feet is modelled in metres, on a copy whose header "
             "alone is changed, and delivered in feet with its own CRS; the log gives the "
-            "units found.</p>"
+            "units found. A point cloud whose vertical CRS measures depth (its axis points "
+            "down) is modelled with heights pointing up and delivered as depths, like its "
+            "own Z; the measures stay positive.</p>"
             "<p><b>Reading the result.</b> <code>modelled = 0</code>: no 3D model could be "
             "built (<code>roof_type</code> says why). <code>review = 1</code>: check the "
             "model; <code>review_why</code> and <code>review_hint</code> say what. The other "
@@ -2112,12 +2179,14 @@ class Buildings3DAlgorithm(QgsProcessingAlgorithm):
                             feedback.pushInfo(
                                 f"The point cloud is copied into {folder} ({size / 1e6:,.0f} "
                                 "MB) and the header of the copy is changed so that it reads "
-                                "in metres; its points are not rewritten. The copy is deleted "
+                                "in metres" + (", with heights pointing up"
+                                               if units.get("down") else "")
+                                + "; its points are not rewritten. The copy is deleted "
                                 "after the run.")
                         started = time.monotonic()
                         copy_file(source_path, cloud, feedback.isCanceled)
                         if units is not None:
-                            patch_las_units(cloud, units["fx"], units["fz"])
+                            patch_las_units(cloud, units["fx"], units.get("sz", units["fz"]))
                             feedback.pushInfo(
                                 f"Metric copy ready in {time.monotonic() - started:.1f} s.")
                 data = None
@@ -2363,6 +2432,15 @@ class Buildings3DAlgorithm(QgsProcessingAlgorithm):
         units = cloud_units(cloud_crs, vertical)
         if units["metric"]:
             feedback.pushInfo(f"Units of the point cloud: {units_text(units)}.")
+        elif units.get("down"):
+            feedback.pushWarning(
+                f"Units of the point cloud: {units_text(units)}. roofer works in metres with "
+                "heights pointing up: the model is computed on a metric copy of the inputs "
+                "whose heights are -Z, and delivered in the units and the vertical direction of "
+                "the file. Positions and elevations (the geometry, h_ground, h_roof_*, h_ridge, "
+                "z_min, z_max) are in the units of the file and are depths, like its Z; height, "
+                "height_max and rmse are in metres, area in square metres, volume in cubic "
+                "metres.")
         else:
             feedback.pushInfo(
                 f"Units of the point cloud: {units_text(units)}. roofer works in metres: the "
@@ -2513,7 +2591,7 @@ class Buildings3DAlgorithm(QgsProcessingAlgorithm):
                 "raw": str(results), "out_dir": str(staging), "name": name, "id_field": "bid",
                 "footprints": str(footprints),
                 "units": {key: units[key] for key in (
-                    "fx", "fz", "horizontal", "vertical", "vertical_declared",
+                    "fx", "fz", "down", "horizontal", "vertical", "vertical_declared",
                     "vertical_from")},
                 "reference_system": "" if units["metric"] else reference_system_url(cloud_crs),
                 "crs_wkt": wkt, "epsg": None,
@@ -2584,6 +2662,14 @@ class Buildings3DAlgorithm(QgsProcessingAlgorithm):
                 f"({_named(outcome.get('without_outline_identifiers'), without_outline)}). The "
                 "layer 'buildings' shows the footprint given for them, flagged NO_OUTLINE in "
                 "review_why: check them.")
+        blocks = int(outcome.get("simple_blocks") or 0)
+        if blocks:
+            feedback.pushWarning(
+                f"{blocks:,} building(s) are delivered as a simple block instead of the level of "
+                f"detail asked for ({lod_label}): roofer could not model their roof in detail. "
+                "Their level of detail is given as 1.1 in the CityJSON file and in the field "
+                "lod of the layer 'buildings' (lod_requested keeps the one asked for), and they "
+                "are flagged SIMPLE_EXTRUSION.")
         if to_review:
             reasons = ", ".join(f"{code}: {count}" for code, count in
                                 sorted((outcome.get("reasons") or {}).items()))

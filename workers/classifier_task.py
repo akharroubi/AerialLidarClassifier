@@ -27,7 +27,7 @@ from ..core.tiling import (PointCountGrid, compute_tile_grid, refine_dense_plans
                            split_dense_tiles)
 from ..utils.compat import scoped_enum
 from ..utils.class_mapping import output_model_spec, supports_output_codes, validate_model_output_field
-from ..utils.las_units import resolve_units
+from ..utils.las_units import depth_axis_notice, resolve_units
 from ..utils.las_utils import strip_copc_vlrs as _strip_copc_vlrs
 from ..utils.logger import LOG_TAG, log_error, log_info, log_warning, set_thread_sink
 from ..utils.model_manager import ModelManager
@@ -691,6 +691,12 @@ class ClassificationTask(QgsTask):
                 units = resolve_units(reader.header, self.units_override)
             except ValueError:
                 units = None
+            if units is not None and not units.angular and units.z_down:
+                # Heights on a downward axis (a depth CRS): the model is given -Z.
+                notice = depth_axis_notice(fp.name)
+                log_warning(notice)
+                if notice not in self.notices:
+                    self.notices.append(notice)
             if units is not None and not units.angular:
                 # Decided before any inference, so that it is shown even when
                 # the run is cancelled: a legacy file whose labels may need
@@ -811,7 +817,8 @@ class ClassificationTask(QgsTask):
         validate_output_paths([fp], [out_path])
         with laspy.open(str(fp), laz_backend=laspy.LazBackend.LazrsParallel) as reader:
             field = validate_label_field(reader.header.point_format, self.field_name, laspy)
-            las = read_complete(reader)
+            # A file cut short is refused with its name and both counts.
+            las = read_complete(reader, fp.name)
 
         if len(las.x) == 0:
             log_warning(f"Skipping {fp.name}: input has zero points.")

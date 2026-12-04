@@ -238,12 +238,32 @@ def extra_dim_description(text):
     return str(text).encode("utf-8")[:32].decode("utf-8", errors="ignore")
 
 
-def read_complete(reader):
+class TruncatedFileError(ValueError):
+    """A LAS / LAZ file holds fewer point records than its header declares.
+    The message names the file (when known) and gives both counts; it is
+    written for the user, so the callers show it as it is."""
+
+
+_TRUNCATED_ADVICE = ("the file is truncated or damaged (cut during a copy or a download?). "
+                     "Nothing was written; get a complete copy of the file and run again.")
+
+
+def truncated_message(name, declared, read):
+    """The message of a file cut short: its name, both counts, what to do."""
+    what = f"{name}: its" if name else "Its"
+    return (f"{what} header declares {int(declared):,} points but {int(read):,} were read: "
+            f"{_TRUNCATED_ADVICE}")
+
+
+def read_complete(reader, name=None):
+    """Every point of an open laspy reader; TruncatedFileError, naming
+    ``name`` (the file's base name) with both counts, when the file holds
+    fewer points than its header declares."""
     validate_waveform_storage(reader.header)
     declared = int(reader.header.point_count)
     result = reader.read()
     if len(result.points) != declared:
-        raise ValueError(f"Truncated LAS/LAZ: header declares {declared:,} points, read {len(result.points):,}.")
+        raise TruncatedFileError(truncated_message(name, declared, len(result.points)))
     return result
 
 
@@ -566,7 +586,8 @@ def _wkt_from_geotiff(directory, doubles, ascii_params):
         expected = None
 
     def unit(factor):
-        return units.unit_label(factor), float(factor)
+        # a length: the sign of a vertical axis pointing down is not part of the unit
+        return units.unit_label(factor), abs(float(factor))
 
     try:
         text, traits = _wkt_from_geotiff_gdal(
