@@ -41,16 +41,19 @@ from the point cloud and footprints). See [Tools](#tools).
 The Railway and Power lines classifiers are members' models: they are not
 part of the free plugin, and each is unlocked by its own licence key. Without
 a key, their toolbar button opens the panel behind a lock screen: the
-controls are greyed out under a veil, with a padlock, an *About the licence*
-button that opens the page of that licence in the browser (what it includes,
-its terms and its price) and an *I have a licence key* link.
+controls are greyed out under a veil, with a padlock and two steps:
+
+1. *Buy a licence* opens the checkout of that licence in the browser (what it
+   includes, its terms and its price). The key is shown after the payment and
+   stays in your customer page of the store.
+2. *Enter your key* opens the licence window, where the key is entered.
 
 - A licence is one payment for one year, counted from the purchase, and for
   two installations (one installation is normally one user account on one
   computer; see the licence folder below). Nothing renews by itself and
   nothing more is charged.
 - The key is entered once, in *Plugins > LiDAR AI Classifier > Licence of the
-  members' models* (or from the lock screen). The model then downloads by
+  members' models* (or with *Enter your key* on the lock screen). The model then downloads by
   itself at the first run, and its SHA-256 is verified.
 - The internet is needed to activate the key and for the first run of the
   model in each QGIS profile (its download, about 172 MB; a download that
@@ -66,7 +69,10 @@ its terms and its price) and an *I have a licence key* link.
   past its end date on the installations already activated, which can still
   download the model during those days; a new installation cannot be
   activated after the end date.
-- The licence window lists the keys of the computer with what each unlocks.
+- The licence window opens with the *Licence key* button at the top of the
+  Railway or Power lines panel once the model is unlocked, or from the
+  Plugins menu: *LiDAR AI Classifier*, *Licence of the members' models...*.
+  It lists the keys of the computer with what each unlocks.
   *Remove this key from this computer* frees the computer's place for the
   selected key, after a confirmation, so that the key can be activated on
   another computer. Without internet the key still leaves the computer, and
@@ -126,8 +132,10 @@ its terms and its price) and an *I have a licence key* link.
   (for example "QGIS a1b2c3d4"), and the name and version of the model to
   download. When a key is entered, the plugin also sends the other keys
   stored on this computer, each with the proof and the identifier of its
-  activation here (up to 16), so that the service can recognise a key that
-  replaces one of them. The plugin does not send the user name, the computer name, file
+  activation here (16 per request and at most two requests, so up to 32
+  keys), so that the service can recognise a key that replaces one of them.
+  On a computer that holds more than 32 other keys, a replacing key can be
+  refused at first: press *Check now*, then enter the new key again. The plugin does not send the user name, the computer name, file
   names or usage data. As for any request on the internet, the service sees
   the address the request comes from; it does not record it. The payment is
   handled by the store that issues the key, which is the merchant of record;

@@ -70,6 +70,10 @@ already produced stay the holder's.
 Keys are sold through Polar (polar.sh), which acts as the merchant of record:
 payment, invoices, taxes and refunds follow Polar's terms.
 
+A purchase is refunded in full on request within 14 days of the purchase,
+for any reason: write to the address under *Contact* from the e-mail
+address used for the purchase. The key ends when the refund is made.
+
 ## No warranty
 
 The model's results are predictions that should be checked before use. The

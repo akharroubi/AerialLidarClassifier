@@ -389,8 +389,8 @@ class Classifier:
         text = self.access or f"{self.display_name}: no model is distributed with the plugin."
         if not self.access_url:
             return text
-        return (f"{text} The key is entered in the plugin menu, \"Licence of the members' "
-                f"models\". About the licence: {self.access_url}")
+        return (f"{text} 1. Buy a licence: {self.access_url} 2. Enter your key in the "
+                "plugin menu, \"Licence of the members' models\".")
 
 
 AIRBORNE = Classifier(

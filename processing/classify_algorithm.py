@@ -144,8 +144,9 @@ class _ClassifyAlgorithmBase(QgsProcessingAlgorithm):
             if classifier.locked:
                 parts.append(
                     f"<p><i>Locked on this computer.</i> {classifier.access} "
-                    f"About the licence: <a href=\"{classifier.access_url}\">"
-                    f"{classifier.access_url}</a>. "
+                    f"1. Buy a licence: <a href=\"{classifier.access_url}\">"
+                    f"{classifier.access_url}</a>. 2. Enter your key in the plugin menu, "
+                    "\"Licence of the members' models\". "
                     "Without a key, choosing it stops the algorithm with this message.</p>")
             for spec in classifier.engines:
                 if len(classifier.engines) == 1:

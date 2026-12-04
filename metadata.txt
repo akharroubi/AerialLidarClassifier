@@ -59,12 +59,14 @@ changelog=
     1.4.0
         - Railway and Power lines are unlocked by a licence key (one payment
           for one year, two installations, commercial use included; licence of
-          the members' models). The key is entered once in the plugin; the
+          the members' models). The lock screen shows two steps, 1. Buy a
+          licence, 2. Enter your key. The key is entered once; the
           model then downloads by itself. Internet is needed to activate
           the key and once per QGIS profile for the download; after that
           the licence works without contact until its end date, one year
           after the purchase, and 14 days more on the installations
-          already activated. The licence window
+          already activated. The licence window (the Licence key button
+          at the top of an unlocked panel, or the plugin menu)
           lists the keys of the computer, removing one asks for a
           confirmation, and the places of lost computers can be freed from
           it twice a year.

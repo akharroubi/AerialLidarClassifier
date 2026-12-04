@@ -42,9 +42,12 @@ and the project follows [Semantic Versioning](https://semver.org/).
   classifiers are each unlocked by a licence key (one payment for one year,
   two installations, one installation being one licence folder of the
   plugin: normally one user account on one computer, and a sandboxed QGIS
-  such as the Flathub package counts as its own): "I have a licence key" on the lock screen, "Licence of the
-  members' models" in the plugin menu, and the automatic, checksum-verified
-  download of the model at its first run. The weights come with the key
+  such as the Flathub package counts as its own). The lock screen shows two
+  steps: "1. Buy a licence" opens the checkout in the browser, "2. Enter your
+  key" opens the licence window. Once the model is unlocked, the "Licence key"
+  button at the top of its panel opens the same window (also in the plugin
+  menu, "Licence of the members' models"). The model then downloads by
+  itself at its first run, checksum verified. The weights come with the key
   under the licence of the members' models (MEMBERS_MODELS_LICENCE.md): use
   through the plugin, for any purpose, commercial work included, on the
   key's installations for its period (a year and 14 days of grace); the
@@ -53,8 +56,10 @@ and the project follows [Semantic Versioning](https://semver.org/).
   of its activation), a random label for the installation, and the name and
   version of the model to download; when a key is entered, also the other
   keys stored on the computer with the proof and identifier of their
-  activation there (up to 16), so that a key replacing one of them is
-  recognised. The internet is needed to activate a
+  activation there (16 per request and at most two requests, so up to 32
+  keys), so that a key replacing one of them is recognised; with more than
+  32 other keys, "Check now" and then entering the new key again settles a
+  first refusal. The internet is needed to activate a
   key and for the first run of its model in each QGIS profile; after that
   the licence works without contact until its end date (one year after the
   purchase, not after the activation), and offline a key stays usable

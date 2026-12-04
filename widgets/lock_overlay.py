@@ -3,8 +3,9 @@
 When the classifier on screen has an ``access`` text (core/registry.py) the
 panel keeps its controls where they are, greyed out, and this overlay covers
 them with a translucent veil: a padlock, the classifier's name, one line
-saying what unlocks the model, one button that opens the page presenting the
-licence in the browser, and a link to enter a licence key. Nothing opens by
+saying what unlocks the model, then two numbered steps: "1. Buy a licence"
+opens the checkout of that licence in the browser, and "2. Enter your key"
+opens the licence window. Nothing opens by
 itself and the screen cannot be dismissed: it is the run gate of that
 classifier, so the "hide Cohort invitation" setting of the cohort card has
 nothing to do with it.
@@ -49,8 +50,10 @@ def _notice_style(ink: str, paper: str) -> str:
         f" border: 1px solid {ink}; border-radius: 6px; padding: 7px 22px; }}"
         f"QPushButton#lockEnrol:hover {{ background: transparent; color: {ink}; }}"
         f"QPushButton#lockEnrol:pressed {{ background: transparent; color: {ink}; }}"
-        f"QPushButton#lockKey {{ background: transparent; border: none; color: {ink};"
-        " text-decoration: underline; padding: 2px 6px; }"
+        f"QPushButton#lockKey {{ background: transparent; color: {ink};"
+        f" border: 1px solid {ink}; border-radius: 6px; padding: 7px 22px; }}"
+        f"QPushButton#lockKey:hover {{ background: {ink}; color: {paper}; }}"
+        f"QPushButton#lockKey:pressed {{ background: {ink}; color: {paper}; }}"
     )
 
 
@@ -99,7 +102,7 @@ class _Padlock(QWidget):
 
 class LockNotice(QWidget):
     """The card: padlock, name, one line and the button; ``set_classifier``
-    fills it. ``key_requested`` is emitted by "I have a licence key".
+    fills it. ``key_requested`` is emitted by "2. Enter your key".
     ``ink`` and ``paper`` are its two colours (see ``refresh_colours``)."""
 
     key_requested = pyqtSignal()
@@ -139,11 +142,14 @@ class LockNotice(QWidget):
         self.button.clicked.connect(self._open)
         layout.addWidget(self.button, 0, Qt.AlignmentFlag.AlignHCenter)
 
-        # Shown only when this build knows a licence service.
-        self.key_button = QPushButton("I have a licence key")
+        # Step 2, shown only when this build knows a licence service: a button
+        # as plain as step 1, so that a buyer coming back sees where the key goes.
+        self.key_button = QPushButton("")
         self.key_button.setObjectName("lockKey")
-        self.key_button.setFlat(True)
         self.key_button.setAutoDefault(False)
+        self.key_button.setToolTip(
+            "Already bought a licence? Enter its key here to unlock the model on "
+            "this computer.")
         self.key_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.key_button.clicked.connect(self.key_requested)
         layout.addWidget(self.key_button, 0, Qt.AlignmentFlag.AlignHCenter)
@@ -210,22 +216,40 @@ class LockNotice(QWidget):
             return
         from ..core import licence_config
         self.title.setText(classifier.display_name)
-        self.key_button.setVisible(licence_config.available())
+        has_key = licence_config.available()
+        self.key_button.setVisible(has_key)
+        self.key_button.setText(licence_config.KEY_BUTTON)
         if getattr(classifier, "licensed_without_model", False):
             # The key covers it, but this version of the plugin has no model yet.
             self.text.setText("Included in your licence. The model arrives with a coming "
                               "version of the plugin.")
             self.text.setToolTip("")
             self.button.hide()
+            self._same_width()
             return
         self.text.setText(classifier.access_line)
         self.text.setToolTip(classifier.access)
         page = access_url(classifier)
         self.button.setVisible(bool(page))
-        self.button.setText(classifier.access_button + " ↗")
+        # Two steps when both are offered: 1. Buy a licence, 2. Enter your key.
+        steps = bool(page) and has_key
+        self.button.setText(("1. " if steps else "") + classifier.access_button + " ↗")
+        if steps:
+            self.key_button.setText("2. " + licence_config.KEY_BUTTON)
         self.button.setToolTip(
-            "Opens the page of this licence in your browser: what it includes, its terms "
-            f"and its price.\n{page}")
+            "Opens the checkout of this licence in your browser: what it includes, its "
+            f"terms and its price. Your key is shown after the payment.\n{page}")
+        self._same_width()
+
+    def _same_width(self):
+        """The two step buttons as wide as each other, one above the other."""
+        shown = [b for b in (self.button, self.key_button) if not b.isHidden()]
+        for button in (self.button, self.key_button):
+            button.setMinimumWidth(0)
+        if len(shown) == 2:
+            width = max(b.sizeHint().width() for b in shown)
+            for button in shown:
+                button.setMinimumWidth(width)
 
     def _open(self):
         if self._classifier is not None:
