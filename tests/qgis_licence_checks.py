@@ -155,8 +155,15 @@ class LicenceChecks(unittest.TestCase):
             notice = module('widgets.lock_overlay').LockNotice()
             notice.set_classifier(registry.RAILWAY)
             self.assertTrue(notice.key_button.isHidden())
-            # No licence service: one step only, without a number.
+            # No licence service: one step only, without a number, and the texts
+            # of Processing say the same (no key can be entered in this build).
             self.assertEqual(notice.button.text(), 'Buy a licence ↗')
+            self.assertEqual(registry.RAILWAY.access_message(),
+                             f'{registry.RAILWAY.access} Buy a licence: {registry.RAILWAY.access_url}')
+            help_text = module('processing.classify_algorithm').ClassifyLidarAlgorithm._classifiers_help()
+            self.assertNotIn('Enter your key', help_text)
+            self.assertIn('Buy a licence:', help_text)
+            self.assertFalse(module('gui.main_panel')._has_licence_window(registry.RAILWAY))
             self.assertEqual(notice.text.text(), 'A licence key unlocks this model for one year.')
         # Only HTTPS, or this computer itself.
         for url, accepted in (('http://example.org', False), ('ftp://example.org', False),
@@ -487,6 +494,117 @@ class LicenceChecks(unittest.TestCase):
                     self.assertFalse(widget.isEnabled())
             finally:
                 panel.close()
+
+    def test_09b_an_open_panel_locks_itself_when_the_key_ends(self):
+        """The last key of a members' model ends (its end date and days of
+        grace) while its panel is open and nobody clicks: at that moment the
+        panel shows the lock screen and the "Licence key" button goes, with no
+        request to the licence service. Reopening the panel looks again."""
+        from qgis.PyQt.QtCore import QTimer
+        panel_module = module('gui.main_panel')
+        plugin_module = module('plugin')
+        prefix = config.SETTINGS_PREFIX
+        settings = {f'{prefix}/settings_version': 3, f'{prefix}/classifier_id': 'railway'}
+
+        class Settings:
+            def value(self, key, default=None, **kwargs):
+                return settings.get(key, default)
+
+            def setValue(self, key, value):
+                settings[key] = value
+
+        class Iface:
+            def messageBar(self):
+                return None
+
+        licence.activate('GOOD-KEY')
+        # Its end date and 14 days of grace are over 3 s from now.
+        state = json.loads(licence.state_path().read_text(encoding='utf-8'))
+        for entry in state['licences']:
+            entry['expires_at'] = time.time() - licence_config.RENEWAL_GRACE_S + 3.0
+        licence.state_path().write_text(json.dumps(state), encoding='utf-8')
+        deadline = licence.access_deadline('railway')
+        self.assertIsNotNone(deadline)
+        self.assertAlmostEqual(deadline, time.time() + 3.0, delta=1.5)
+        self.assertIsNone(licence.access_deadline('airborne'))       # no key covers it
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(panel_module, 'QgsSettings', Settings))
+            stack.enter_context(patch.object(panel_module, 'get_gpu_info', return_value={'available': False}))
+            stack.enter_context(patch.object(manager_module.ModelManager, 'is_model_available', return_value=True))
+            panel = panel_module.ClassifierDockWidget(None)
+            plugin = plugin_module.AerialLidarClassifierPlugin(Iface())
+            plugin.dock = panel
+            plugin._deadline_timer = QTimer()
+            plugin._deadline_timer.setSingleShot(True)
+            plugin._deadline_timer.timeout.connect(plugin.refresh_locks)
+            try:
+                plugin._schedule_lock_refresh()
+                self.assertTrue(plugin._deadline_timer.isActive())
+                self.assertLessEqual(plugin._deadline_timer.remainingTime(), 6000)
+                self.assertTrue(panel.lock_overlay.isHidden())
+                self.assertFalse(panel.licence_btn.isHidden())
+                asked = len(self.relay.requests)
+                # Nobody clicks; Qt runs until the deadline has passed.
+                self.assertTrue(self._pump_until(lambda: not panel.lock_overlay.isHidden(), 10.0))
+                self.assertTrue(registry.RAILWAY.locked)
+                self.assertTrue(panel.licence_btn.isHidden())
+                self.assertEqual(panel.classifier_label.text(), 'Railway classifier (members only)')
+                self.assertEqual(len(self.relay.requests), asked)      # the service was not asked
+                self.assertFalse(plugin._deadline_timer.isActive())   # nothing unlocked any more
+                # A panel left unlocked by an older state is looked at again when
+                # its classifier is opened again (same classifier: no switch).
+                panel.lock_overlay.hide()
+                panel.licence_btn.show()
+                plugin._show_classifier('railway')
+                self.assertFalse(panel.lock_overlay.isHidden())
+                self.assertTrue(panel.licence_btn.isHidden())
+            finally:
+                plugin._deadline_timer.stop()
+                plugin.dock = None
+                panel.close()
+
+    def test_09c_the_two_steps_fit_a_narrow_panel(self):
+        """A narrow panel (201 px, or the narrowest the buttons allow with the
+        fonts of this run): both step buttons stay whole inside the card, with
+        the service and without it (one button). The card gives up the space
+        kept around it before it would cut a button."""
+        from qgis.PyQt.QtWidgets import QWidget
+        overlay_module = module('widgets.lock_overlay')
+        for service in (True, False):
+            host = QWidget()
+            host.resize(201, 800)
+            overlay = overlay_module.LockOverlay(host)
+            try:
+                with ExitStack() as stack:
+                    if not service:
+                        os.environ.pop('ALC_LICENCE_RELAY')
+                        stack.enter_context(patch.object(licence_config, 'RELAY_URL', ''))
+                    host.show()
+                    overlay.set_classifier(registry.RAILWAY)
+                    app.processEvents()
+                    # Offscreen runs have no real fonts and measure text wider
+                    # than QGIS does; the panel is then as narrow as the rule allows.
+                    tightest = (overlay.notice.buttons_width() + 2 * overlay_module._CARD_MARGIN
+                                + 2 * overlay_module._OVERLAY_MIN_MARGIN)
+                    width = max(201, tightest)
+                    host.resize(width, 800)
+                    app.processEvents()
+                    print(f'RESULT narrow lock card, service {service}: panel {width} px '
+                          f'(buttons need {overlay.notice.buttons_width()} px), card '
+                          f'{overlay.notice.width()} px')
+                    self.assertLess(overlay.notice.x(), overlay_module._OVERLAY_MARGIN + 1)
+                    card = overlay.notice.rect()
+                    shown = [b for b in (overlay.button, overlay.key_button) if not b.isHidden()]
+                    self.assertEqual(len(shown), 2 if service else 1)
+                    for button in shown:
+                        self.assertTrue(card.contains(button.geometry()),
+                                        (service, button.text(), button.geometry(), card))
+                        self.assertGreaterEqual(button.width(), button.sizeHint().width())
+                    self.assertTrue(overlay.rect().contains(overlay.notice.geometry()))
+            finally:
+                os.environ['ALC_LICENCE_RELAY'] = self.base
+                host.close()
+                host.deleteLater()
 
     def test_10_the_dialog_activates_checks_and_removes(self):
         dialog_module = module('dialogs.licence_dialog')

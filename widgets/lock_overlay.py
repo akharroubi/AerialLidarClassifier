@@ -34,6 +34,7 @@ _CARD_MARGIN = 18     # space between the notice and the edge of its card
 _NOTICE_WIDTH = 300
 _CARD_WIDTH = 270     # the card as it is offered to its layout
 _OVERLAY_MARGIN = 24  # space kept between the card and the edges of the panel
+_OVERLAY_MIN_MARGIN = 4  # what is left of it in a panel too narrow for the card
 _THEME_EVENTS = tuple(
     getattr(QEvent.Type, name) for name in
     ("PaletteChange", "ApplicationPaletteChange", "StyleChange", "ThemeChange")
@@ -241,6 +242,11 @@ class LockNotice(QWidget):
             f"terms and its price. Your key is shown after the payment.\n{page}")
         self._same_width()
 
+    def buttons_width(self) -> int:
+        """The width the shown step buttons need, borders included."""
+        shown = [b for b in (self.button, self.key_button) if not b.isHidden()]
+        return max((max(b.minimumWidth(), b.sizeHint().width()) for b in shown), default=0)
+
     def _same_width(self):
         """The two step buttons as wide as each other, one above the other."""
         shown = [b for b in (self.button, self.key_button) if not b.isHidden()]
@@ -307,7 +313,15 @@ class LockOverlay(QWidget):
         self.setGeometry(0, top, self._host.width(), max(0, self._host.height() - top))
         self.notice.ensurePolished()
         size = self.notice.sizeHint()
-        width = min(size.width(), max(0, self.width() - 2 * _OVERLAY_MARGIN))
+        # The card is never narrower than its step buttons and its own margins:
+        # in a narrow panel it takes some of the space kept around it instead,
+        # so that no button is cut (fonts and styles differ between QGIS 3 and 4).
+        need = self.notice.buttons_width() + 2 * _CARD_MARGIN
+        self.notice.setMaximumWidth(max(_NOTICE_WIDTH + 2 * _CARD_MARGIN, need))
+        side = _OVERLAY_MARGIN
+        if self.width() - 2 * side < need:
+            side = max(_OVERLAY_MIN_MARGIN, (self.width() - need) // 2)
+        width = min(max(size.width(), need), max(0, self.width() - 2 * side))
         height = self.notice.layout().totalHeightForWidth(width)
         free = max(0, self.height() - 2 * _OVERLAY_MARGIN - height)
         self.notice.setGeometry((self.width() - width) // 2, _OVERLAY_MARGIN + free * 2 // 5,

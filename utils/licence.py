@@ -1253,6 +1253,28 @@ def entitled(classifier_id: str, now: Optional[float] = None) -> bool:
                for entry in licences())
 
 
+def access_deadline(classifier_id: str, now: Optional[float] = None) -> Optional[float]:
+    """The moment ``entitled(classifier_id)`` turns False by itself, with no
+    answer of the relay and no change of the licence file: the latest end of
+    the keys that unlock it now (end date and days of grace; without an end
+    date, ``OFFLINE_GRACE_S`` after the last answer). None when nothing
+    unlocks it now. An open panel locks itself at that moment."""
+    if not licence_config.available():
+        return None
+    now = time.time() if now is None else now
+    ends = []
+    for entry in licences():
+        if (_kind(entry, now) != "active"
+                or str(classifier_id) not in (entry.get("entitlements") or [])):
+            continue
+        end = _number(entry.get("expires_at"))
+        if end is not None:
+            ends.append(end + _grace_s(entry))
+        else:
+            ends.append((_number(entry.get("validated_at")) or 0.0) + licence_config.OFFLINE_GRACE_S)
+    return max(ends) if ends else None
+
+
 def describe_entry(entry: dict, now: Optional[float] = None) -> Tuple[str, str]:
     """(state, sentence for the user) of one key: "active", "check_needed" or "ended"."""
     now = time.time() if now is None else now
