@@ -6,9 +6,8 @@ plugin's source code is under GPL-3.0-or-later and is not covered by this
 licence; the weights of the free classifiers keep their own licences (see the
 README, section *Model weights*).
 
-The Railway weights are © 2026 Abderrazzaq Kharroubi, GeoScITY Lab,
-University of Liège. The Power lines weights are © 2026 Abderrazzaq
-Kharroubi.
+The Railway and the Power lines weights are © 2026 Abderrazzaq
+Kharroubi, who holds all rights in them.
 
 ## What a licence key allows
 

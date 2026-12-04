@@ -10,6 +10,7 @@ import platform
 import sys
 
 from ..config import PLUGIN_NAME
+from ..widgets.panel_messages import WrappedText
 
 from qgis.PyQt.QtCore import QThread, Qt, pyqtSignal
 from qgis.PyQt.QtWidgets import (
@@ -24,6 +25,95 @@ from qgis.PyQt.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+
+
+INSTALL_LABEL = "Install Dependencies"
+REINSTALL_LABEL = "Reinstall Dependencies"
+COMPLETE_LABEL = "Add missing packages"
+
+
+def setup_state() -> str:
+    """What the Setup panel offers for the environment on disk (files only,
+    nothing is started, safe on the GUI thread):
+
+    - ``"complete"``: a current environment that lacks packages this release
+      adds; the panel offers to add them (``COMPLETE_LABEL``);
+    - ``"older"``: an environment an older version of the plugin set up (no
+      install marker, as 1.0.0 left it, or a marker of an older install
+      schema): it is installed again (``REINSTALL_LABEL``);
+    - ``"incomplete"``: an environment of this version whose main packages
+      are missing (an interrupted setup, files removed): installed again;
+    - ``"install"``: nothing usable is installed yet, or the environment is
+      ready (``INSTALL_LABEL``).
+
+    The same conditions as ``venv_manager.get_venv_status``, so the panel and
+    the messages that send the user to it name the same button.
+    """
+    try:
+        from ..utils import venv_manager as vm
+        if vm.venv_completion_pending():
+            return "complete"
+        if not vm.venv_exists():
+            return "install"
+        marker = vm._read_install_marker()
+        if marker is None or marker.get("install_schema_version") != vm._INSTALL_SCHEMA_VERSION:
+            return "older"
+        present, _why = vm._quick_check_packages()
+        return "install" if present else "incomplete"
+    except Exception:
+        return "install"
+
+
+def setup_button_label(state: str = None) -> str:
+    """The name of the button the Setup panel shows for ``state`` (the
+    environment on disk when None)."""
+    state = setup_state() if state is None else state
+    if state == "complete":
+        return COMPLETE_LABEL
+    if state in ("older", "incomplete"):
+        return REINSTALL_LABEL
+    return INSTALL_LABEL
+
+
+def _first_install_text() -> str:
+    return (
+        f"{PLUGIN_NAME} needs to install its AI "
+        "dependencies before you can run it.\n\n"
+        "This is a one-time setup, with nothing to configure. It will:\n"
+        "  \u2022 Download a Python runtime (~50 MB)\n"
+        "  \u2022 Download a fast package installer (~15 MB)\n"
+        "  \u2022 Install PyTorch + LiDAR packages "
+        "(~1\u20133 GB depending on CUDA)\n"
+        "  \u2022 Download the model weights (about 20 MB, or about "
+        "530 MB with an NVIDIA GPU)\n\n"
+        "QGIS stays usable while it runs (usually 5 to 15 minutes)."
+    )
+
+
+def _install_again_text(state: str) -> str:
+    """The welcome text for an environment that has to be installed again."""
+    if state == "older":
+        why = (
+            f"The AI dependencies on this computer were installed by an older "
+            f"version of {PLUGIN_NAME}. This version cannot use them: they have "
+            "to be installed again, once.")
+    else:
+        why = (
+            "The AI dependencies on this computer are incomplete (a setup was "
+            "interrupted, or some of their files were removed). They have to be "
+            "installed again.")
+    return (
+        f"{why}\n\n"
+        f"Click {REINSTALL_LABEL}: it removes the old environment and installs the "
+        "current one, with nothing to configure. It will:\n"
+        "  \u2022 Install PyTorch + LiDAR packages "
+        "(~1\u20133 GB depending on CUDA)\n"
+        "  \u2022 Download the Python runtime and the package installer if "
+        "they are missing\n"
+        "  \u2022 Download the model weights that are missing\n\n"
+        "Your settings and the model weights already downloaded are kept. "
+        "QGIS stays usable while it runs (usually 5 to 15 minutes)."
+    )
 
 
 class _GpuProbe(QThread):
@@ -69,22 +159,12 @@ class DepsInstallDockWidget(QDockWidget):
         layout.setContentsMargins(12, 12, 12, 12)
         layout.setSpacing(12)
 
-        # Welcome section
-        welcome_group = QGroupBox("Welcome")
+        # Welcome section (its text and the install button follow the
+        # environment on disk: _show_setup_state)
+        self.welcome_group = welcome_group = QGroupBox("Welcome")
         welcome_layout = QVBoxLayout(welcome_group)
 
-        welcome_text = QLabel(
-            f"{PLUGIN_NAME} needs to install its AI "
-            "dependencies before you can run it.\n\n"
-            "This is a one-time setup, with nothing to configure. It will:\n"
-            "  \u2022 Download a Python runtime (~50 MB)\n"
-            "  \u2022 Download a fast package installer (~15 MB)\n"
-            "  \u2022 Install PyTorch + LiDAR packages "
-            "(~1\u20133 GB depending on CUDA)\n"
-            "  \u2022 Download the model weights (about 20 MB, or about "
-            "530 MB with an NVIDIA GPU)\n\n"
-            "QGIS stays usable while it runs (usually 5 to 15 minutes)."
-        )
+        self.welcome_text = welcome_text = QLabel(_first_install_text())
         welcome_text.setWordWrap(True)
         welcome_layout.addWidget(welcome_text)
 
@@ -124,7 +204,7 @@ class DepsInstallDockWidget(QDockWidget):
         # Action buttons
         button_layout = QHBoxLayout()
 
-        self.install_button = QPushButton("Install Dependencies")
+        self.install_button = QPushButton(INSTALL_LABEL)
         self.install_button.setMinimumHeight(36)
         self.install_button.setStyleSheet(
             "QPushButton { font-weight: bold; font-size: 13px; }"
@@ -151,21 +231,20 @@ class DepsInstallDockWidget(QDockWidget):
         self.progress_bar.setTextVisible(True)
         progress_layout.addWidget(self.progress_bar)
 
-        self.progress_label = QLabel("")
-        self.progress_label.setWordWrap(True)
+        # The lines of the installer, with addresses and paths longer than a line.
+        self.progress_label = WrappedText("", plain=True, selectable=False)
         progress_layout.addWidget(self.progress_label)
 
         self.progress_frame.hide()
         layout.addWidget(self.progress_frame)
 
         # Status section
-        self.status_label = QLabel("")
-        self.status_label.setWordWrap(True)
+        self.status_label = WrappedText("", plain=True)
         self.status_label.hide()
         layout.addWidget(self.status_label)
 
         # Reinstall button (shown after errors)
-        self.reinstall_button = QPushButton("Reinstall Dependencies")
+        self.reinstall_button = QPushButton(REINSTALL_LABEL)
         self.reinstall_button.setMinimumHeight(36)
         self.reinstall_button.clicked.connect(self._on_reinstall_clicked)
         self.reinstall_button.hide()
@@ -196,13 +275,32 @@ class DepsInstallDockWidget(QDockWidget):
             "</small>")
         help_label.setWordWrap(True)
         help_label.setOpenExternalLinks(True)
+        # A link colour that can be read on the theme (gui.theme).
+        from ..gui import theme
+        theme.set_links(help_label)
         layout.addWidget(help_label)
 
         layout.addStretch()
         self.setWidget(container)
 
+        self._show_setup_state()
         # Detect GPU on creation
         self._detect_gpu()
+
+    def _show_setup_state(self):
+        """Welcome text and install button for the environment on disk: an
+        environment set up by an older version (or left incomplete) is said
+        to be installed again, with the button the messages name
+        (setup_button_label). A pending completion keeps the text and the
+        button show_completion_ui gives it."""
+        state = setup_state()
+        if state == "complete":
+            return
+        self._setup_state = state
+        again = state in ("older", "incomplete")
+        self.welcome_group.setTitle("Install again" if again else "Welcome")
+        self.welcome_text.setText(_install_again_text(state) if again else _first_install_text())
+        self.install_button.setText(setup_button_label(state))
 
     def _detect_gpu(self):
         """Detect the GPU in a background thread and update the GPU info
@@ -257,10 +355,7 @@ class DepsInstallDockWidget(QDockWidget):
                         "and SegFormer 3D will both be available."
                     )
                 self.gpu_label.setText(f"GPU detected: {name}{memory_str}\n{models}")
-                self.gpu_group.setStyleSheet(
-                    "QGroupBox { border: 1px solid #4CAF50; "
-                    "border-radius: 4px; padding: 8px; margin-top: 8px; }"
-                )
+                self._frame_gpu_group("#4CAF50")
             else:
                 if sys.platform == "darwin":
                     machine = platform.machine().lower()
@@ -280,10 +375,7 @@ class DepsInstallDockWidget(QDockWidget):
                         "runs on the CPU (slower, but works on any computer)."
                     )
                 self.gpu_label.setText(msg)
-                self.gpu_group.setStyleSheet(
-                    "QGroupBox { border: 1px solid #888; "
-                    "border-radius: 4px; padding: 8px; margin-top: 8px; }"
-                )
+                self._frame_gpu_group("#888")
         except Exception:
             if sys.platform == "darwin":
                 self.gpu_label.setText(
@@ -308,6 +400,9 @@ class DepsInstallDockWidget(QDockWidget):
     def show_install_ui(self):
         """Show the install button, hide progress and status."""
         self._completion_mode = False
+        # After a cancelled setup the environment on disk may have changed
+        # (the old one removed): text and button follow it.
+        self._show_setup_state()
         self.install_button.show()
         self.cancel_button.hide()
         self.progress_frame.hide()
@@ -325,7 +420,8 @@ class DepsInstallDockWidget(QDockWidget):
         self.cpu_only.setChecked(False)
         self.cpu_only.hide()
         self.status_label.setText(message)
-        self.status_label.setStyleSheet("")
+        from ..gui import theme
+        theme.clear(self.status_label)
         self.status_label.show()
 
     def show_progress_ui(self):
@@ -359,14 +455,29 @@ class DepsInstallDockWidget(QDockWidget):
         """
         self.status_label.setText(message)
         self.status_label.show()
-        if ok:
-            self.status_label.setStyleSheet(
-                "QLabel { color: #4CAF50; font-weight: bold; }"
-            )
-        else:
-            self.status_label.setStyleSheet(
-                "QLabel { color: #F44336; font-weight: bold; }"
-            )
+        # The green and the red as they can be read on the theme (gui.theme).
+        from ..gui import theme
+        theme.set_tone(self.status_label, "#4CAF50" if ok else "#F44336", " font-weight: bold;")
+
+    def _frame_gpu_group(self, border=None):
+        """A frame around the GPU group, in ``border`` (the last one when
+        None). The text colour of the theme is written with it: a widget
+        under a style sheet keeps the palette it had when the style sheet was
+        applied, so the text would otherwise stay in the colour of the theme
+        QGIS had at that moment."""
+        from ..gui import theme
+        if border is None:
+            border = getattr(self, "_gpu_border", None)
+            if border is None:
+                return
+        if not hasattr(self, "_gpu_border"):
+            theme.on_change(self._frame_gpu_group)
+        self._gpu_border = border
+        ink = theme.surface()[0].name()
+        style = (f"QGroupBox {{ border: 1px solid {border}; border-radius: 4px; padding: 8px; "
+                 f"margin-top: 8px; color: {ink}; }} QGroupBox QLabel {{ color: {ink}; }}")
+        if self.gpu_group.styleSheet() != style:
+            self.gpu_group.setStyleSheet(style)
 
     def show_complete_ui(self, success: bool, message: str):
         """Show the completion status.

@@ -17,8 +17,8 @@ _LOG = logging.getLogger(__name__)
 # coordinates and indices as read back (32 B) plus the engine's own work.
 # LitePT-L (voxelisation, crops, projection), measured in 1.3.3 with
 # tracemalloc on a 1.08 M-point street tile: 131 B per point for Mobile
-# Mapping at 5 cm, where nearly every point is its own voxel, 103 B for
-# Airborne at 10 cm, 55 B on data 8 times denser; 170 B covers the worst
+# Mapping, where nearly every point is its own voxel, 103 B for
+# Airborne, 55 B on data 8 times denser; 170 B covers the worst
 # case with the tile's own arrays.
 BYTES_PER_TILE_POINT = 170
 # SegFormer 3D (block grouping and per-block voxel indices): 192 B per point

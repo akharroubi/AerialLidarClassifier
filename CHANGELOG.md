@@ -79,8 +79,8 @@ and the project follows [Semantic Versioning](https://semver.org/).
   one in the customer page of the store says so, with what to do, and
   leaves the computer when the new key is activated. The days of grace
   follow what the licence service states.
-- **Power lines classifier.** Its model now runs in the plugin (LitePT-L at
-  20 cm, airborne or drone corridors, six classes, editable output codes,
+- **Power lines classifier.** Its model now runs in the plugin (LitePT-L,
+  airborne or drone corridors, six classes, editable output codes,
   NVIDIA CUDA GPU). With "Tile large files" unticked a file is classified in
   one piece, which is the reference result. A tiled or streamed run, for
   files that do not fit in memory, keeps 145 m of context around each tile
@@ -95,6 +95,9 @@ and the project follows [Semantic Versioning](https://semver.org/).
 ### Changed
 - The Railway model has no public download address any more: it comes
   through the licence service only.
+- The weights of every LitePT-L model (Airborne, Mobile mapping, Railway,
+  Power lines) are © 2026 Abderrazzaq Kharroubi, in About, the README, the
+  notices, the model cards and the licence of the members' models.
 - A tile whose own area holds no point (only points of its buffer) is no
   longer sent to the model: it labels nothing, so the result is the same
   and the run is shorter on irregular or sparse files.
@@ -172,6 +175,39 @@ and the project follows [Semantic Versioning](https://semver.org/).
   result of the earlier run; the delivery is all or nothing, and a file in
   use is named. Cancel stops a setup of roofer that waits for another one,
   before any download.
+- The lock screen of the Railway and Power lines classifiers is readable
+  under every QGIS UI theme (default, Night Mapping, Blend of Gray) and on
+  light and dark systems, also right after a theme change. Status lines,
+  warnings and links of the panels keep a readable contrast under the same
+  themes.
+- Messages of the classification panel wrap: a warning shown in the panel
+  (for example when another classifier is opened during a run) is shown in
+  full at any panel width, and a status line that names a long file or
+  folder breaks the name instead of widening the panel or being cut.
+- QGIS closes at once during a request to the licence service: "Yes" to
+  cancelling the active tasks stops the request. A stopped request writes
+  nothing; an activation the service had already accepted finds the same
+  place at the next attempt, and the place of a removed key is freed at the
+  next start.
+- Building footprints: no "Cannot find layer rejected_groups" line in the
+  QGIS log when a result has no rejected group.
+- **Processing calls and saved models of versions 1.0.0 to 1.0.2 run again
+  on the CPU.** Version 1.0 had one model, SegFormer 3D, and its algorithm
+  `aeriallidar:classify_lidar` had no `MODEL` parameter. Since 1.1 such a
+  call asked for the new default, LitePT-L Airborne, and stopped on the CPU
+  ("NVIDIA CUDA GPU required"). Where LitePT-L Airborne cannot run (CPU or
+  Apple chosen, no CUDA GPU, or its dependencies missing), `classify_lidar`
+  with `MODEL=0` or without `MODEL` now uses the Airborne classifier's other
+  engine, SegFormer 3D Airborne, as *Classify LiDAR point cloud* does, with
+  a warning; the labels are those of 1.0. On a CUDA GPU a call without
+  `MODEL` still runs LitePT-L Airborne, with a warning that its labels differ
+  from 1.0's and how to keep the 1.0 model (`MODEL=1`).
+- **Setup panel after an upgrade from 1.0.** When the AI dependencies were
+  installed by an older version, or are incomplete, the Setup panel says so
+  and offers *Reinstall Dependencies*, the button that the Processing message
+  and the log name (it showed the first-installation text with *Install
+  Dependencies*). Every message that sends the user to the Setup panel names
+  the button shown there.
 - Closing or reloading the plugin while a tool reports progress no longer
   raises an error, and a tool whose task could not be started returns to
   its idle state with a message.
@@ -366,7 +402,7 @@ and the project follows [Semantic Versioning](https://semver.org/).
   Railway, less on GPUs under 16 GB), one block for SegFormer 3D (33.6 m).
   SegFormer 3D then gives the untiled labels by construction. For LitePT-L it
   is measured: with the default tiles, identical labels on a street tile, a
-  26 M-point mobile mapping corridor and a DALES airborne tile (real model,
+  26 M-point mobile mapping corridor and an airborne tile (real model,
   14 M points). LitePT-L places its "fill" crops (for the points its regular
   crops miss) one after another, so on very dense data cut into many small
   tiles a few labels near tile edges can still differ; untiled results are
@@ -517,12 +553,12 @@ and the project follows [Semantic Versioning](https://semver.org/).
 ## [1.3.0] - 2026-10-12
 
 ### Added
-- **Railway classifier**, model **LitePT-L Railway (5 cm)**, for railway
+- **Railway classifier**, model **LitePT-L Railway**, for railway
   corridor point clouds. Seven classes: ground (with track bed, ballast,
   sleepers and platforms), rail, pole (catenary masts, portals and their
   supports, utility poles), wire (contact and messenger wires, droppers,
   feeders, power and telecom lines), vegetation, fence (fences, noise
-  barriers, guardrails) and other. Geometry only (XYZ), 5 cm voxels,
+  barriers, guardrails) and other. Geometry only (XYZ),
   240,000-point / 12 m crops, NVIDIA CUDA, the same reduced crop budgets as
   mobile mapping on smaller GPUs. The fp16 weights (172 MB) download
   automatically during Setup or on first use and are SHA-256 verified.
@@ -583,10 +619,10 @@ and the project follows [Semantic Versioning](https://semver.org/).
 ## [1.2.0] - 2026-10-03
 
 ### Added
-- **LitePT-L Mobile Mapping (MLS, 5 cm)**: a separate model for mobile
+- **LitePT-L Mobile Mapping**: a separate model for mobile
   mapping point clouds. Nine classes: ground, low
   vegetation, high vegetation, building, pole-like, vehicle,
-  fence/barrier, wire, unknown. Geometry only (XYZ), 5 cm voxels,
+  fence/barrier, wire, unknown. Geometry only (XYZ),
   240,000-point / 12 m crops, NVIDIA CUDA. The fp16 weights (172 MB)
   download automatically on first use or during Setup and are SHA-256
   verified, like the airborne LitePT-L.
@@ -673,7 +709,7 @@ and the project follows [Semantic Versioning](https://semver.org/).
 ### Added
 - **LitePT-L**, a second model and the new default on NVIDIA GPUs: a
   point transformer (85.8 M parameters, [prs-eth/LitePT](https://github.com/prs-eth/LitePT),
-  MIT) using 10 cm voxels. Eight
+  MIT). Eight
   classes: ground, vegetation, cars, trucks, power lines, fences,
   poles, buildings. Weights are downloaded as float16 (172 MB,
   SHA-256 verified) and run in float32.

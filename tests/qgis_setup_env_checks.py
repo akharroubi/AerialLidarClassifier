@@ -785,5 +785,181 @@ class InterpreterMessageChecks(unittest.TestCase):
         self.assertNotIn("exclusion list and reinstall", lower)
 
 
+def _fake_environment(cache, marker="absent", packages=True):
+    """The classifiers' environment folder as a version of the plugin leaves
+    it, made of empty files: only what the Setup panel and get_venv_status
+    read (nothing is started). ``marker``: "absent" (1.0.0 wrote none) or the
+    dict of the install marker."""
+    venv_dir = Path(cache) / f"venv_{venv.PYTHON_VERSION}"
+    python = Path(venv.get_venv_python_path(str(venv_dir)))
+    python.parent.mkdir(parents=True)
+    python.write_bytes(b"")
+    (venv_dir / "pyvenv.cfg").write_text("home = .\n", encoding="utf-8")
+    if packages:
+        if sys.platform == "win32":
+            site = venv_dir / "Lib" / "site-packages"
+        else:
+            site = venv_dir / "lib" / f"python{sys.version_info[0]}.{sys.version_info[1]}" / "site-packages"
+        for name in ("torch", "torchvision"):
+            (site / name).mkdir(parents=True)
+    if marker != "absent":
+        (venv_dir / ".plugin_install_marker.json").write_text(json.dumps(marker), encoding="utf-8")
+    return str(venv_dir)
+
+
+def _marker(**fields):
+    marker = {"install_schema_version": venv._INSTALL_SCHEMA_VERSION, "plugin_version": "1.4.0",
+              "cuda_mode": "cpu", "packages": ["torch", "torchvision"]}
+    marker.update(fields)
+    return marker
+
+
+class SetupPanelStateChecks(unittest.TestCase):
+    """1.4.0: the Setup panel says why an environment has to be installed again,
+    and every message that sends the user to the panel names the button the
+    panel shows for that environment (a 1.0.x environment showed the first
+    install text with Install Dependencies while the messages said Reinstall
+    Dependencies)."""
+
+    LABELS = ("Install Dependencies", "Reinstall Dependencies", "Add missing packages")
+
+    def setUp(self):
+        self.dialogs = module("dialogs.deps_install_dialog")
+        self.processing = module("processing.classify_algorithm")
+        self.folder = tempfile.TemporaryDirectory()
+        self.cache = self.folder.name
+        self.venv_dir = os.path.join(self.cache, f"venv_{venv.PYTHON_VERSION}")
+        self.patches = [patch.object(venv, "CACHE_DIR", self.cache),
+                        patch.object(venv, "VENV_DIR", self.venv_dir),
+                        patch.object(pm, "standalone_python_exists", return_value=True),
+                        patch.object(venv, "detect_nvidia_gpu", return_value=(False, {}))]
+        for p in self.patches:
+            p.start()
+        self.docks = []
+
+    def tearDown(self):
+        for dock in self.docks:
+            dock._gpu_probe.wait(10000)
+            dock.close()
+            dock.deleteLater()
+        app.processEvents()
+        for p in reversed(self.patches):
+            p.stop()
+        self.folder.cleanup()
+
+    def panel(self):
+        dock = self.dialogs.DepsInstallDockWidget(None)
+        self.docks.append(dock)
+        dock._gpu_probe.wait(10000)
+        app.processEvents()
+        return dock
+
+    def processing_message(self):
+        """The message of the classification algorithm in this environment."""
+        from qgis.core import QgsProcessingContext, QgsProcessingException, QgsProcessingFeedback
+        algorithm = self.processing.ClassifyLidarAlgorithm()
+        algorithm.initAlgorithm()
+        with self.assertRaises(QgsProcessingException) as raised:
+            algorithm.processAlgorithm({"INPUT": "input.las", "MODEL": 1, "DEVICE": 2,
+                                        "OUTPUT_FOLDER": self.cache},
+                                       QgsProcessingContext(), QgsProcessingFeedback())
+        return str(raised.exception)
+
+    def named(self, text):
+        return [label for label in self.LABELS if label in text]
+
+    def assert_install_again(self, older):
+        dock = self.panel()
+        ready, status = venv.get_venv_status()
+        self.assertFalse(ready)
+        # What the user sees first: the button the messages name.
+        self.assertEqual(dock.install_button.text(), "Reinstall Dependencies")
+        print(f"MEASURE status: {status}\nMEASURE panel: [{dock.welcome_group.title()}] "
+              f"{dock.welcome_text.text()}\nMEASURE button: {dock.install_button.text()}", flush=True)
+        self.assertFalse(dock.install_button.isHidden())
+        self.assertEqual(dock.welcome_group.title(), "Install again")
+        text = dock.welcome_text.text()
+        self.assertNotIn("needs to install its AI dependencies before you can run it", text)
+        self.assertIn("installed again" if older else "incomplete", text)
+        if older:
+            self.assertIn("older version", text)
+            self.assertIn("older version of the plugin", status)
+        self.assertIn("Click Reinstall Dependencies", text)
+        # The reason (Processing and the log) and the Processing message name the
+        # button the panel shows, and no other.
+        if older:
+            self.assertEqual(self.named(status), ["Reinstall Dependencies"])
+        message = self.processing_message()
+        print(f"MEASURE processing: {message}", flush=True)
+        self.assertIn("click Reinstall Dependencies", message)
+        self.assertEqual(self.named(message.replace(status, "")), ["Reinstall Dependencies"])
+        return dock, status
+
+    def test_80_environment_of_1_0_0_is_said_to_be_installed_again(self):
+        _fake_environment(self.cache, marker="absent")
+        dock, _status = self.assert_install_again(older=True)
+        self.assertEqual(self.dialogs.setup_state(), "older")
+        # A setup cancelled once the old environment was removed: the panel offers
+        # the first installation again.
+        import shutil
+        shutil.rmtree(self.venv_dir)
+        dock.show_install_ui()
+        self.assertEqual(dock.install_button.text(), "Install Dependencies")
+        self.assertIn("needs to install its AI dependencies", dock.welcome_text.text())
+
+    def test_81_environment_of_1_0_1_and_1_0_2_is_said_to_be_installed_again(self):
+        _fake_environment(self.cache, marker={"install_schema_version": "2", "plugin_version": "1.0.2",
+                                              "cuda_mode": "cuda", "cuda_index": "cu126"})
+        _dock, status = self.assert_install_again(older=True)
+        self.assertIn("(1.0.2)", status)
+        self.assertEqual(self.dialogs.setup_state(), "older")
+
+    def test_82_incomplete_environment_of_this_version_is_installed_again(self):
+        _fake_environment(self.cache, marker=_marker(), packages=False)
+        self.assert_install_again(older=False)
+        self.assertEqual(self.dialogs.setup_state(), "incomplete")
+
+    def test_83_first_installation_keeps_its_text_and_button(self):
+        dock = self.panel()
+        self.assertEqual(dock.install_button.text(), "Install Dependencies")
+        message = self.processing_message()
+        self.assertIn("click Install Dependencies", message)
+        self.assertEqual(self.named(message), ["Install Dependencies"])
+        self.assertEqual(self.dialogs.setup_state(), "install")
+        self.assertEqual(dock.welcome_group.title(), "Welcome")
+        self.assertIn("needs to install its AI dependencies before you can run it",
+                      dock.welcome_text.text())
+
+    def test_84_missing_packages_are_named_with_their_button(self):
+        _fake_environment(self.cache, marker=_marker(cuda_mode="cuda", cuda_index="cu128"))
+        self.assertTrue(venv.venv_completion_pending())
+        dock = self.panel()
+        # What the plugin does for this environment (plugin._ensure_dependencies).
+        _ready, status = venv.get_venv_status()
+        dock.show_completion_ui(status)
+        self.assertEqual(dock.install_button.text(), "Add missing packages")
+        self.assertEqual(self.named(status), ["Add missing packages"])
+        self.assertEqual(self.dialogs.setup_state(), "complete")
+        self.assertEqual(self.named(venv.completion_status_message()), ["Add missing packages"])
+        message = self.processing_message()
+        self.assertEqual(self.named(message.replace(status, "")), ["Add missing packages"])
+        # Cancelled: the panel keeps offering the completion.
+        dock.show_install_ui()
+        self.assertEqual(dock.install_button.text(), "Add missing packages")
+
+    def test_85_failure_messages_name_a_button_the_panel_shows_after_a_failure(self):
+        dock = self.panel()
+        dock.show_progress_ui()
+        for message in (venv._format_corrupted_venv_help(), venv._linux_python_advice()):
+            with self.subTest(message=message[:60]):
+                dock.show_complete_ui(False, message)
+                shown = [b.text() for b in (dock.install_button, dock.reinstall_button)
+                         if not b.isHidden()]
+                self.assertEqual(shown, ["Reinstall Dependencies"])
+                self.assertTrue(self.named(message), message)
+                for label in self.named(message):
+                    self.assertIn(label, shown, message)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

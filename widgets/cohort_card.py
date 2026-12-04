@@ -30,11 +30,17 @@ _HIDE_KEY = f"{SETTINGS_PREFIX}/hide_cohort_card"
 _ACCENT = "34, 139, 34"  # vegetation green of the plugin icon, as RGB for rgba()
 
 
-def soft_card_style(object_name, accent_rgb):
-    """Minimal, soft look shared by the invitation and the access notice:
-    a faint tint, a hairline of the accent, rounded corners, pill buttons.
-    Palette-independent, so it reads the same on light and dark themes."""
+def soft_card_style(object_name, accent_rgb, ink=""):
+    """Minimal, soft look of the invitation: a faint tint, a hairline of the
+    accent, rounded corners, pill buttons. ``ink`` ("#rrggbb"): the text
+    colour of the theme, written here for every text of the card. A widget
+    under a style sheet keeps the palette it had when the style sheet was
+    applied, so without it the text would stay in the colour of the theme
+    QGIS had when the card was made."""
+    text = (f"QFrame#{object_name} QLabel, QFrame#{object_name} QPushButton,"
+            f" QFrame#{object_name} QToolButton {{ color: {ink}; }}") if ink else ""
     return (
+        text +
         f"QFrame#{object_name} {{"
         f" background: rgba({accent_rgb}, 0.07);"
         f" border: 1px solid rgba({accent_rgb}, 0.28);"
@@ -88,7 +94,10 @@ class CohortCard(QFrame):
     def __init__(self, placement="panel", dismissible=True, parent=None):
         super().__init__(parent)
         self.setObjectName("cohortCard")
-        self.setStyleSheet(soft_card_style("cohortCard", _ACCENT))
+        self._restyle()
+        # The text follows the theme when it changes while QGIS runs.
+        from ..gui import theme
+        theme.on_change(self._restyle)
         compact = placement == "panel"
         layout = QHBoxLayout(self) if compact else QVBoxLayout(self)
         layout.setContentsMargins(12, 8, 8, 8)
@@ -116,6 +125,9 @@ class CohortCard(QFrame):
             close = QToolButton()
             close.setText("×")
             close.setAutoRaise(True)
+            heavy = close.font()
+            heavy.setBold(True)                 # a thin cross is hard to see on a tinted card
+            close.setFont(heavy)
             close.setToolTip(
                 "Hide this invitation until the next plugin version. The Cohort "
                 "stays listed in the plugin menu and in About."
@@ -149,6 +161,13 @@ class CohortCard(QFrame):
 
         if dismissible and cohort_hidden():
             self.hide()
+
+    def _restyle(self):
+        """The look of the card, with the text colour the theme has now."""
+        from ..gui import theme
+        style = soft_card_style("cohortCard", _ACCENT, theme.surface()[0].name())
+        if self.styleSheet() != style:
+            self.setStyleSheet(style)
 
     def _dismiss(self):
         QgsSettings().setValue(_HIDE_KEY, PLUGIN_VERSION)

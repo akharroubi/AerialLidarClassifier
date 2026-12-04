@@ -62,7 +62,12 @@ are played with ``cuts`` (send only so many bytes of the next answers,
 then drop the connection), ``failures`` (answer 500 to the next GETs),
 ``ignore_range`` and ``after_get`` (called after each GET, for example to
 end the download addresses). ``delay_s`` makes every POST answer after
-that many seconds (a slow service).
+that many seconds (a slow service). ``hold`` (a threading.Event) keeps
+every POST waiting until it is set: ``held`` lists the requests that wait,
+and each is then either handled (the service received it and did what it
+asks, whether or not anyone still waits for the answer) or, with
+``lose_held``, dropped unhandled (it never reached the service);
+``released`` lists what became of each.
 
     relay = StandInRelay()
     relay.add_key("KEY-1", limit=1, entitlements=["railway"])
@@ -142,6 +147,10 @@ class StandInRelay:
         self.busy = 0               # POSTs to answer "not just now" (503), as the relay does
         self.serve_grace = True     # activated installations are served in the days of grace
         self.delay_s = 0.0          # every POST answers after this long (a slow service)
+        self.hold = None            # an Event: every POST waits for it before anything is done
+        self.lose_held = False      # a POST that waited is dropped: it never reached the service
+        self.held = []              # the path of every POST that waits or waited
+        self.released = []          # (path, "handled" or "lost") of those that waited
         self.after_get = None       # called with this relay after each GET
         self._server = None
         self._thread = None
@@ -349,11 +358,16 @@ class StandInRelay:
 
             def _send(self, status, payload, content_type="application/json"):
                 data = payload if isinstance(payload, bytes) else json.dumps(payload).encode("utf-8")
-                self.send_response(status)
-                self.send_header("Content-Type", content_type)
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
+                try:
+                    self.send_response(status)
+                    self.send_header("Content-Type", content_type)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                except OSError:
+                    # Nobody waits for the answer any more (the request was
+                    # cancelled): what was done for it stays done.
+                    self.close_connection = True
 
             def do_POST(self):  # noqa: N802
                 relay.requests.append(("POST", self.path))
@@ -364,7 +378,17 @@ class StandInRelay:
                     body = {}
                 if relay.delay_s:
                     time.sleep(relay.delay_s)
+                hold = relay.hold
+                if hold is not None:
+                    relay.held.append(urlparse(self.path).path)
+                    hold.wait(120)
+                    if relay.lose_held:
+                        relay.released.append((urlparse(self.path).path, "lost"))
+                        self.close_connection = True
+                        return
                 answer = relay.handle(urlparse(self.path).path, body if isinstance(body, dict) else {})
+                if hold is not None:
+                    relay.released.append((urlparse(self.path).path, "handled"))
                 # The relay's own status codes.
                 status = 200 if answer.get("ok") else {
                     "bad_request": 400, "upstream_unavailable": 503, "unknown_model": 404,

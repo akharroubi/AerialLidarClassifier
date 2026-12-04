@@ -15,13 +15,23 @@ The same panel is also unloaded while its task still runs (a progress
 report that arrives after the panel is gone must touch nothing), and
 started when QGIS does not take the task (the panel goes back to idle and
 says so).
+
+The end of a Building footprints run (its report and the loading of the
+layers of the result) is also run on a small delivery written here, with
+and without the layer of the rejected groups, which the extraction writes
+only when there is something in it: nothing may be written in the log of
+QGIS under the tag OGR, and the layers loaded are the layers of the file.
 """
 import os
 import sys
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-from qgis.core import QgsApplication, QgsProcessingException  # noqa: E402
+from qgis.core import (  # noqa: E402
+    QgsApplication, QgsCoordinateTransformContext, QgsFeature, QgsGeometry, QgsProcessingContext,
+    QgsProcessingException, QgsProcessingFeedback, QgsProcessingUtils, QgsProject, QgsVectorFileWriter,
+    QgsVectorLayer,
+)
 
 app = QgsApplication([], True)
 app.initQgis()
@@ -296,9 +306,102 @@ class UnloadAndRefusedTask(unittest.TestCase):
             dock.deleteLater()
 
 
+class ResultLoadedWithoutLogNoise(unittest.TestCase):
+    """The report and the loading of a delivery ask OGR only for layers the file has."""
+
+    TITLES = {"rejected_groups": "tile: no building here (check)", "review_queue": "tile: review worklist",
+              "roof_outline": "tile: roof outline", "wall_footprint": "tile: wall footprint"}
+
+    def setUp(self):
+        self.folder = Path(tempfile.mkdtemp(prefix="alc_tool_load_"))
+        self.delivery = self.folder / "tile_delivery.gpkg"
+        self.logged = []
+        self.listen = lambda message, tag, *more: self.logged.append((tag, message))
+        # The signal of this QGIS (QGIS 4 has another one than QGIS 3).
+        self.signal = module("utils.logger").message_log_signal()
+        self.signal.connect(self.listen)
+
+    def tearDown(self):
+        self.signal.disconnect(self.listen)
+        QgsProject.instance().clear()
+
+    def write(self, layers):
+        """A delivery with one building in each of ``layers``."""
+        for index, name in enumerate(layers):
+            memory = QgsVectorLayer("Polygon?crs=EPSG:31370&field=id:integer&field=review:integer",
+                                    name, "memory")
+            feature = QgsFeature(memory.fields())
+            feature.setAttributes([1, 0])
+            feature.setGeometry(QgsGeometry.fromWkt("POLYGON((0 0, 10 0, 10 10, 0 10, 0 0))"))
+            memory.dataProvider().addFeatures([feature])
+            options = QgsVectorFileWriter.SaveVectorOptions()
+            options.driverName = "GPKG"
+            options.layerName = name
+            if index:
+                options.actionOnExistingFile = QgsVectorFileWriter.ActionOnExistingFile.CreateOrOverwriteLayer
+            result = QgsVectorFileWriter.writeAsVectorFormatV3(
+                memory, str(self.delivery), QgsCoordinateTransformContext(), options)
+            self.assertEqual(result[0], QgsVectorFileWriter.WriterError.NoError, result)
+
+    def report_and_load(self):
+        """The end of a run, as processAlgorithm and then QGIS do it: the
+        report, then every layer registered for loading is opened and added
+        to the project. Returns the log of the run and the layers loaded."""
+        algorithm = QgsApplication.processingRegistry().createAlgorithmById(ALG)
+        context = QgsProcessingContext()
+        context.setProject(QgsProject.instance())
+        feedback = QgsProcessingFeedback()
+        result = algorithm._report(self.delivery, "tile", {"n_buildings": 1, "ground_supported": True},
+                                   self.folder, {"LOAD_AS_LAYER": True}, context, feedback)
+        self.assertEqual(result[algorithm.GEOPACKAGE], str(self.delivery))
+        loaded = {}
+        for uri, details in context.layersToLoadOnCompletion().items():
+            layer = QgsProcessingUtils.mapLayerFromString(uri, context)
+            self.assertIsNotNone(layer, uri)
+            self.assertTrue(layer.isValid(), uri)
+            loaded[uri.split("|layername=")[1]] = (details.name, layer.featureCount())
+            QgsProject.instance().addMapLayer(context.takeResultLayer(layer.id()))
+        for _ in range(20):
+            app.processEvents()
+        return feedback.textLog(), loaded
+
+    def from_ogr(self):
+        return [entry for entry in self.logged if entry[0] == "OGR"]
+
+    def test_a_delivery_without_rejected_groups_writes_nothing_in_the_log(self):
+        present = ["roof_outline", "wall_footprint", "review_queue"]
+        self.write(present)
+        self.assertEqual(sorted(algorithm_module._layer_names(self.delivery)), sorted(present))
+        log, loaded = self.report_and_load()
+        self.assertEqual(self.from_ogr(), [])
+        self.assertIn("groups of building points without a building: 0 ", log)
+        # What is loaded is what the file has, under the same names as before.
+        self.assertEqual(loaded, {name: (self.TITLES[name], 1) for name in present})
+        self.assertEqual(len(QgsProject.instance().mapLayers()), 3)
+
+    def test_a_delivery_with_rejected_groups_counts_and_loads_them(self):
+        present = ["roof_outline", "wall_footprint", "rejected_groups", "review_queue"]
+        self.write(present)
+        log, loaded = self.report_and_load()
+        self.assertEqual(self.from_ogr(), [])
+        self.assertIn("groups of building points without a building: 1 ", log)
+        self.assertEqual(loaded, {name: (self.TITLES[name], 1) for name in present})
+        self.assertEqual(len(QgsProject.instance().mapLayers()), 4)
+
+    def test_asking_ogr_for_a_layer_that_is_not_there_is_what_wrote_the_message(self):
+        """What the report did before: the message this check looks for is
+        the one QGIS writes, under this tag, in this build."""
+        self.write(["roof_outline", "wall_footprint"])
+        layer = QgsVectorLayer(f"{self.delivery}|layername=rejected_groups", "rejected", "ogr")
+        self.assertFalse(layer.isValid())
+        self.assertEqual(len(self.from_ogr()), 1, self.logged)
+        self.assertIn("Cannot find layer rejected_groups", self.from_ogr()[0][1])
+
+
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(LongRefusal)
     suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(UnloadAndRefusedTask))
+    suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(ResultLoadedWithoutLogNoise))
     outcome = unittest.TextTestRunner(verbosity=2).run(suite)
     code = 0 if outcome.wasSuccessful() else 1
     sys.stdout.flush()

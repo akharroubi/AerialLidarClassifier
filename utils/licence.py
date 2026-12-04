@@ -61,6 +61,13 @@ The rules, for each key (generous on purpose: the internet is needed once):
   is asked. When the file cannot be written, nothing is removed and the
   relay is not asked, so a key is never usable here while its place is
   free, and a place is never lost;
+- a request made by a background task stops when QGIS cancels the task
+  (QGIS is closing): it stops waiting for the relay at once and writes
+  nothing from then on (``stoppable``, ``LicenceCancelled``). The relay may
+  or may not have received it, exactly as when an answer is lost on the
+  way: an activation finds the same place at the next attempt (same
+  label), and a key already moved to ``leaving`` has its place freed at
+  the next start;
 - a key is never written to a log (``mask``).
 
 The relay's answers are JSON objects: ``{"ok": true, ...}`` or
@@ -192,6 +199,48 @@ class LicenceUnreachable(LicenceError):
     """The relay did not answer (no internet, proxy, relay down)."""
 
 
+class LicenceCancelled(Exception):
+    """The request was stopped before the relay answered, because the task
+    that made it was cancelled (QGIS is closing). Not a LicenceError on
+    purpose: nothing that handles a refusal or a relay out of reach, and
+    writes the licence file after it, handles this one."""
+
+    def __init__(self):
+        super().__init__("The request was stopped before the licence service answered.")
+        self.code = "cancelled"
+
+
+# What stops the requests of the current thread (a QgsFeedback), when a
+# task set one with ``stoppable``.
+_REQUEST = threading.local()
+
+
+@contextlib.contextmanager
+def stoppable(feedback):
+    """For the block, the requests this thread makes to the relay stop as
+    soon as ``feedback`` (a QgsFeedback) is cancelled: the one under way
+    stops waiting for its answer, and from then on this thread asks nothing
+    and writes nothing to the licence file (``LicenceCancelled`` is raised
+    instead). Meant for the ``run`` of a background task, with a feedback
+    its ``cancel`` cancels."""
+    before = getattr(_REQUEST, "feedback", None)
+    _REQUEST.feedback = feedback
+    try:
+        yield
+    finally:
+        _REQUEST.feedback = before
+
+
+def _stopped() -> bool:
+    feedback = getattr(_REQUEST, "feedback", None)
+    return feedback is not None and bool(feedback.isCanceled())
+
+
+def _raise_if_stopped() -> None:
+    if _stopped():
+        raise LicenceCancelled()
+
+
 def mask(key: str) -> str:
     key = str(key or "")
     return key if len(key) <= 8 else f"{key[:4]}...{key[-4:]}"
@@ -277,13 +326,14 @@ def _still_there(handle, path: Path) -> bool:
     return (mine.st_dev, mine.st_ino) == (there.st_dev, there.st_ino)
 
 
-def hold_file_lock(path: Path, wait_s: float = 0.0):
+def hold_file_lock(path: Path, wait_s: float = 0.0, stop=None):
     """Take the lock file ``path`` (made when it is not there), waiting up
     to ``wait_s`` seconds while another process holds it. Returns the open
     file, to give to ``release_file_lock``; None when it is still held
-    after the wait. Raises OSError when the lock file cannot be made (a
-    folder that cannot be written) and NoFileLocks when the file system has
-    no locks. The lock holds between processes and between threads."""
+    after the wait, or when ``stop()`` became true during it. Raises OSError
+    when the lock file cannot be made (a folder that cannot be written) and
+    NoFileLocks when the file system has no locks. The lock holds between
+    processes and between threads."""
     deadline = time.monotonic() + max(0.0, float(wait_s))
     while True:
         handle = open(str(path), "a+b")
@@ -298,7 +348,7 @@ def hold_file_lock(path: Path, wait_s: float = 0.0):
             release_file_lock(handle)
             continue
         handle.close()
-        if time.monotonic() >= deadline:
+        if time.monotonic() >= deadline or (stop is not None and stop()):
             return None
         time.sleep(0.02)
 
@@ -319,8 +369,9 @@ def _transaction(path: Optional[Path] = None):
     Raises OSError when the lock file cannot be made (the folder cannot be
     written: the licence file could not be written either) and
     LicenceFileBusy when another QGIS still holds it after
-    ``_FILE_LOCK_WAIT_S``. On a file system without locks the block runs
-    under _LOCK alone, as versions before this one did."""
+    ``_FILE_LOCK_WAIT_S``; LicenceCancelled when the task of this request
+    was cancelled while it waited. On a file system without locks the block
+    runs under _LOCK alone, as versions before this one did."""
     with _LOCK:
         target = _lock_path(state_path() if path is None else path)
         name = str(target)
@@ -337,13 +388,14 @@ def _transaction(path: Optional[Path] = None):
         if folder not in _NO_FILE_LOCKS:
             target.parent.mkdir(parents=True, exist_ok=True)
             try:
-                handle = hold_file_lock(target, _FILE_LOCK_WAIT_S)
+                handle = hold_file_lock(target, _FILE_LOCK_WAIT_S, _stopped)
             except NoFileLocks:
                 _NO_FILE_LOCKS.add(folder)
                 _LOG.warning("The folder %s has no file locks: two QGIS that change the licence "
                              "at the same instant are not kept apart there.", folder)
             else:
                 if handle is None:
+                    _raise_if_stopped()
                     raise LicenceFileBusy(_BUSY_FILE_TEXT.format(
                         seconds=_FILE_LOCK_WAIT_S, path=target))
         _FILE_LOCKS[name] = [1, handle]
@@ -827,7 +879,9 @@ def _save_state(state: dict, keep_label: bool = False) -> None:
     unless ``keep_label`` (an activation is under way: its label must outlive
     a lost answer). For what read the file before: called under
     ``_transaction``. Raises OSError when the file cannot be written or
-    removed: the caller then says that nothing was changed."""
+    removed: the caller then says that nothing was changed. A request whose
+    task was cancelled writes nothing (LicenceCancelled)."""
+    _raise_if_stopped()
     if not state.get("licences") and not state.get("leaving") and not (
             keep_label and state.get("instance_name")):
         _forget_state(str(state.get("instance_name") or ""))
@@ -1109,8 +1163,11 @@ def describe(now: Optional[float] = None) -> Tuple[str, str]:
 
 
 def _post(path: str, payload: dict, timeout_ms: Optional[int] = None) -> dict:
-    """POST ``payload`` as JSON to the relay; returns its JSON answer."""
-    from qgis.core import QgsBlockingNetworkRequest
+    """POST ``payload`` as JSON to the relay; returns its JSON answer.
+    Inside ``stoppable``: nothing is sent once the task was cancelled, and a
+    request under way stops waiting when it is (LicenceCancelled; an answer
+    that arrives at that instant is dropped, as one lost on the way)."""
+    from qgis.core import QgsBlockingNetworkRequest, QgsFeedback
     from qgis.PyQt.QtCore import QByteArray, QUrl
     from qgis.PyQt.QtNetwork import QNetworkRequest
 
@@ -1124,8 +1181,15 @@ def _post(path: str, payload: dict, timeout_ms: Optional[int] = None) -> dict:
         request.setTransferTimeout(int(timeout_ms or licence_config.REQUEST_TIMEOUT_MS))
     except AttributeError:
         _LOG.debug("Ignored non-fatal error", exc_info=True)
+    _raise_if_stopped()
+    feedback = getattr(_REQUEST, "feedback", None)
     blocking = QgsBlockingNetworkRequest()
-    blocking.post(request, QByteArray(json.dumps(payload).encode("utf-8")), True)
+    body = QByteArray(json.dumps(payload).encode("utf-8"))
+    if isinstance(feedback, QgsFeedback):
+        blocking.post(request, body, True, feedback)
+    else:
+        blocking.post(request, body, True)
+    _raise_if_stopped()
     reply = blocking.reply()
     body = bytes(reply.content())
     try:
@@ -1283,8 +1347,14 @@ def activate(key: str) -> dict:
     The file is read (and the label of this installation saved) under the
     lock, the relay is asked without it, and the answer is put on the file
     under it again: a slow relay holds nothing else back. Safe from any
-    thread; meant for a task thread, never for the QGIS window."""
+    thread; meant for a task thread, never for the QGIS window.
+
+    Inside ``stoppable``, when the task is cancelled, LicenceCancelled is
+    raised and nothing is written from then on. The label saved before the
+    request stays: had the relay received the request, the next activation
+    gets the same place."""
     key = str(key or "").strip()
+    _raise_if_stopped()
     if not key:
         raise LicenceError("Enter the licence key.", "bad_request")
     if not licence_config.available():
@@ -1587,10 +1657,17 @@ def refresh(force: bool = False) -> List[dict]:
     that the relay did not free is an error too (LicenceError
     "removal_pending", or the failure of the keys with it said as well): the
     removal stays queued, and the caller never reports a check that did not
-    reach the relay as done."""
+    reach the relay as done.
+
+    Inside ``stoppable``, a check whose task is cancelled raises
+    LicenceCancelled (``refresh_quietly`` keeps it to itself) and writes
+    nothing: the keys are asked about again at the next check, the places
+    again at the next start."""
+    _raise_if_stopped()
     if force:
         deadline = time.monotonic() + 2.0 * licence_config.BACKGROUND_TIMEOUT_MS / 1000.0 + 2.0
         while time.monotonic() < deadline:
+            _raise_if_stopped()
             with _LOCK:
                 if not _ASKING and not _FREEING:
                     break
@@ -1627,7 +1704,8 @@ def refresh(force: bool = False) -> List[dict]:
     finally:
         with _LOCK:
             try:
-                if done and changed:
+                # (A stopped request raised before it was done: nothing is put.)
+                if done and changed and not _stopped():
                     state = _put_answers(base, state)
             finally:
                 _FREEING.difference_update(freeing)
@@ -1763,7 +1841,12 @@ def deactivate(key: Optional[str] = None) -> bool:
     not asked: the key stays usable here and keeps its place. Then the relay
     is asked, without any lock, and the places it freed leave ``leaving``.
     A licence file that cannot be read just now ("not_read") or is damaged
-    ("damaged") raises LicenceError too: nothing is removed."""
+    ("damaged") raises LicenceError too: nothing is removed.
+
+    Inside ``stoppable``, when the task is cancelled: before the first step,
+    LicenceCancelled is raised and nothing is removed; after it, the relay
+    is no longer waited for, nothing more is written, and False is returned
+    (the key is in ``leaving``: its place is freed at the next start)."""
     def chosen(state):
         return [entry for entry in state["licences"] if key is None or entry.get("key") == key]
 
@@ -1799,6 +1882,7 @@ def deactivate(key: Optional[str] = None) -> bool:
             f"was not freed. Check that the file {state_path()} is not read-only and that "
             "its folder can be written, then try again.", "not_saved") from error
     freed = set()
+    stopped = False
     try:
         reachable = True
         for item in asked:
@@ -1809,6 +1893,12 @@ def deactivate(key: Optional[str] = None) -> bool:
                                                   "instance_id": item["instance_id"]})
                 if answer.get("ok"):
                     freed.add(_ident(item))
+            except LicenceCancelled:
+                # The task was cancelled: nothing more is asked or written. What
+                # the relay freed before or meanwhile is asked again at the next
+                # start, which it answers as freed.
+                stopped = True
+                break
             except LicenceUnreachable:
                 reachable = False            # no answer for one: none for the others either
                 _LOG.debug("Ignored non-fatal error", exc_info=True)
@@ -1817,13 +1907,13 @@ def deactivate(key: Optional[str] = None) -> bool:
     finally:
         with _LOCK:
             try:
-                if freed:
+                if freed and not stopped:
                     _drop_freed(freed)
             finally:
                 _FREEING.difference_update(mine)
     for entry in leaving:
         _LOG.info("Licence %s removed from this computer.", mask(entry["key"]))
-    return len(freed) == len(asked)
+    return len(freed) == len(asked) and not stopped
 
 
 def _drop_freed(freed: set) -> None:
@@ -1886,8 +1976,12 @@ def free_places(key: str) -> dict:
     activation starts clean. Raises LicenceError: "free_limit" (said with
     the date from when it is possible again), the refusals of the relay
     ("invalid_key", "disabled", "expired", ...), "not_read"; and
-    LicenceUnreachable when the relay does not answer."""
+    LicenceUnreachable when the relay does not answer. Inside ``stoppable``,
+    LicenceCancelled when the task is cancelled: nothing is written from
+    then on (had the relay freed the places, an entry of this key left here
+    is found unknown at its next check, as when the answer is lost)."""
     key = str(key or "").strip()
+    _raise_if_stopped()
     if not key:
         raise LicenceError("Enter the licence key.", "bad_request")
     if not licence_config.available():

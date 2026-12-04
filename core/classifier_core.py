@@ -200,7 +200,7 @@ def load_segformer(config_file, model_path, device):
     """
     device = resolve_device(device)
     # Load the block geometry and the network hyper-parameters from the
-    # model's JSON (e.g. urbanfiltering_als_esegformer3D_112_30cm...).
+    # model's JSON card.
     try:
         with open(config_file) as json_file:
             configs = json.load(json_file)

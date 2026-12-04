@@ -367,14 +367,14 @@ class GpuReadiness(unittest.TestCase):
                 self.assertEqual(panel.classifier_id, "airborne")
                 self.assertEqual(panel._current_spec(), registry.SEGFORMER3D_URBANFILTERING)
                 self.assertTrue(panel.model_gate_ok)
-                self.assertIn("SegFormer 3D engine (30 cm)", panel.model_label.text())
+                self.assertIn("SegFormer 3D engine", panel.model_label.text())
                 self.assertIn("GPU use is switched off", panel.engine_note)
                 self.assertIn("RTX 3500 Ada", panel.engine_note)
                 self.assertIn("Enable 'Use GPU'", panel.engine_note)
                 tooltip = panel.model_label.toolTip()
                 self.assertTrue(tooltip.startswith(panel.engine_note.replace("&", "&amp;")), tooltip)
                 # The class list follows the engine that runs: SegFormer 3D's seven classes.
-                self.assertIn("On this computer: SegFormer 3D Airborne (30 cm), 7 classes", tooltip)
+                self.assertIn("On this computer: SegFormer 3D Airborne, 7 classes", tooltip)
                 self.assertIn("Transmission tower", tooltip)
                 panel.gpu_check.setChecked(True)
                 self.assertTrue(panel.model_gate_ok)
@@ -467,12 +467,12 @@ class GpuReadiness(unittest.TestCase):
             return panel.log_text.toPlainText()
 
         task.log_message.connect(panel._on_task_log_message)
-        lines = [("log_info", "Model: LitePT-L Airborne (10 cm) on CUDA"),
+        lines = [("log_info", "Model: LitePT-L Airborne on CUDA"),
                  ("log_warning", "CUDA memory: test line 1"),
                  ("log_warning", "LitePT-L: GPU out of memory; retrying"),
                  ("log_warning", "LitePT-L: GPU out of memory; retrying")]
         text = run_lines(lines)
-        self.assertEqual(text.count("Model: LitePT-L Airborne (10 cm) on CUDA"), 1)
+        self.assertEqual(text.count("Model: LitePT-L Airborne on CUDA"), 1)
         self.assertEqual(text.count("CUDA memory: test line 1"), 1)
         # A message the task logs twice is shown twice, not merged.
         self.assertEqual(text.count("LitePT-L: GPU out of memory; retrying"), 2)
@@ -613,4 +613,10 @@ class GpuReadiness(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    outcome = unittest.main(verbosity=2, exit=False).result
+    sys.stdout.flush()
+    sys.stderr.flush()
+    # Not the usual end of Python: QGIS 3 sometimes crashes in it after
+    # every check has passed (about one run in twelve), and a passed run
+    # then ends with the exit code of a failure.
+    os._exit(0 if outcome.wasSuccessful() else 1)

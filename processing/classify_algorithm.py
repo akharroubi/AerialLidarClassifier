@@ -10,10 +10,14 @@ Two algorithms share everything but the model choice:
   Mobile mapping or Railway; Airborne runs the first of its engines that
   works on the computer.
 * ``aeriallidar:classify_lidar`` (1.0 to 1.2): ``MODEL`` picks one model
-  (engine) by its registry index. Kept unchanged for saved models, scripts
-  and ``qgis_process`` calls, flagged deprecated so the Toolbox lists only
-  the classifier algorithm. Its parameter stays visible, so editing a saved
-  Graphical Modeler step keeps the model it names.
+  (engine) by its registry index. Kept for saved models, scripts and
+  ``qgis_process`` calls, flagged deprecated so the Toolbox lists only the
+  classifier algorithm. Its parameter stays visible, so editing a saved
+  Graphical Modeler step keeps the model it names. Version 1.0 had no
+  ``MODEL`` (its one model was SegFormer 3D) and 1.1 made LitePT-L Airborne
+  the default: where LitePT-L Airborne cannot run, the Airborne classifier's
+  other engine runs, as in ``classify_point_cloud``, and a call without
+  ``MODEL`` is told which model it got (see ClassifyLidarAlgorithm).
 
 Output is written to the standard ASPRS ``classification`` dimension by
 default (LAS / LAZ 1.4 / point format 6 when codes require >5 bits).
@@ -388,6 +392,18 @@ class _ClassifyAlgorithmBase(QgsProcessingAlgorithm):
         """(classifier or None, engines in preference order) for this run."""
         raise NotImplementedError
 
+    @staticmethod
+    def _omitted(parameters, name) -> bool:
+        """True when the call leaves parameter ``name`` to its default: the key
+        is missing (a call or a saved model step of a version that did not
+        have the parameter), or its value is None, an empty literal, a null
+        QVariant or an inactive property."""
+        value = parameters.get(name)
+        if isinstance(value, QgsProperty):
+            return not value.isActive()
+        return (value is None or (isinstance(value, str) and not value.strip())
+                or (isinstance(value, QVariant) and value.isNull()))
+
     def _enum_index(self, parameters, name, context, count, meaning):
         """Index chosen for enum parameter ``name``, validated against ``count``.
 
@@ -398,9 +414,9 @@ class _ClassifyAlgorithmBase(QgsProcessingAlgorithm):
         takes the parameter's default; whatever an active expression or
         property returns must itself be a valid index.
         """
+        if self._omitted(parameters, name):
+            return int(self.parameterDefinition(name).defaultValue() or 0)
         value = parameters.get(name)
-        if isinstance(value, QgsProperty) and not value.isActive():
-            value = None
         if isinstance(value, QgsProperty):
             source = value.expressionString() or value.field() or value.asExpression()
             evaluated = value.value(context.expressionContext(), None)
@@ -410,9 +426,6 @@ class _ClassifyAlgorithmBase(QgsProcessingAlgorithm):
                 raise QgsProcessingException(self.tr(
                     f"{name} must be an integer from 0 to {count - 1} ({meaning}); "
                     f"'{source}' returned no value."))
-        elif (value is None or (isinstance(value, str) and not value.strip())
-              or (isinstance(value, QVariant) and value.isNull())):
-            return int(self.parameterDefinition(name).defaultValue() or 0)
         if isinstance(value, (list, tuple)) and len(value) == 1:
             value = value[0]
         index = None
@@ -429,9 +442,12 @@ class _ClassifyAlgorithmBase(QgsProcessingAlgorithm):
                 f"{name} must be an integer from 0 to {count - 1} ({meaning}); got {value!r}."))
         return index
 
-    def _select_engine(self, classifier, device, feedback):
+    def _select_engine(self, classifier, device, feedback, fallback_warning=None):
         """First engine of ``classifier`` that runs on ``device``, with the reason
-        logged when it is not the primary one."""
+        given as a warning when it is not the primary one.
+
+        ``fallback_warning(reasons, spec)`` writes that warning for a caller
+        with its own advice; by default it is the classifier's text."""
         from ..utils.backend_readiness import litept_dependency_status
         reasons = []
         for spec in classifier.engines:
@@ -445,11 +461,22 @@ class _ClassifyAlgorithmBase(QgsProcessingAlgorithm):
                     reasons.append(f"{spec.display_name} cannot run: {why}")
                     continue
             if spec is not classifier.primary:
-                feedback.pushWarning(self.tr(
-                    f"{classifier.display_name}: {'; '.join(reasons)}. Using the "
-                    f"{spec.display_name} engine ({len(spec.class_mapping)} classes)."))
+                if fallback_warning is None:
+                    feedback.pushWarning(self.tr(
+                        f"{classifier.display_name}: {'; '.join(reasons)}. Using the "
+                        f"{spec.display_name} engine ({len(spec.class_mapping)} classes)."))
+                else:
+                    feedback.pushWarning(self.tr(fallback_warning(reasons, spec)))
             return spec
         return classifier.primary
+
+    def _engine_for_device(self, classifier, engines, device, feedback):
+        """The engine of this run once the device is known, or None to keep the
+        requested one: a classifier runs the first of its engines that works
+        on the computer."""
+        if classifier is not None and len(engines) > 1:
+            return self._select_engine(classifier, device, feedback)
+        return None
 
     # ------------------------------------------------------------------
     def _add_advanced(self, param):
@@ -508,17 +535,21 @@ class _ClassifyAlgorithmBase(QgsProcessingAlgorithm):
 
         is_ready, status_msg = get_venv_status()
         if not is_ready:
+            # The button named here is the one the Setup panel shows for the
+            # same environment (an environment of an older version is installed
+            # again with Reinstall Dependencies, not with the first-install button).
+            from ..dialogs.deps_install_dialog import setup_button_label
             raise QgsProcessingException(
                 self.tr(
-                    f"{PLUGIN_NAME} dependencies are not installed yet.\n\n"
+                    f"{PLUGIN_NAME} cannot classify yet: its AI dependencies are "
+                    "not ready.\n\n"
                     f"Reason: {status_msg}\n\n"
-                    "To install them: open "
-                    f"'Plugins -> {PLUGIN_NAME}' from the menu (or click "
-                    "the toolbar icon). The Setup dock will appear with "
-                    "an Install button - it downloads a portable Python, "
-                    "uv and the wheels into an isolated virtual env "
-                    "(no admin rights, no impact on QGIS's own Python).\n\n"
-                    "After the setup completes, this algorithm will work."
+                    f"Open the Setup panel with Plugins > {PLUGIN_NAME} > Repair "
+                    "dependencies (opening a classifier from the toolbar opens it "
+                    f"too) and click {setup_button_label()}. The setup installs "
+                    "everything in the plugin's own folder, without administrator "
+                    "rights and without changing the Python of QGIS.\n\n"
+                    "This algorithm works once the setup has finished."
                 )
             )
         # Make the venv site-packages importable from this Python process.
@@ -581,8 +612,9 @@ class _ClassifyAlgorithmBase(QgsProcessingAlgorithm):
             device = "cuda" if cuda_available else (
                 "mps" if mps_available else "cpu"
             )
-        if classifier is not None and len(engines) > 1:
-            spec = output_model_spec(self._select_engine(classifier, device, feedback), output_codes)
+        engine = self._engine_for_device(classifier, engines, device, feedback)
+        if engine is not None:
+            spec = output_model_spec(engine, output_codes)
         if not spec.supports_device(device):
             raise QgsProcessingException(self.tr(
                 f"{spec.display_name} does not run on '{device}' "
@@ -1047,7 +1079,7 @@ class ClassifyPointCloudAlgorithm(_ClassifyAlgorithmBase):
             "The weights download automatically the first time a model is used "
             "(SHA-256 verified). Scripts and models from versions 1.0 to 1.2 use "
             "the algorithm <code>aeriallidar:classify_lidar</code> and its "
-            "<code>MODEL</code> parameter, which still work unchanged.</li>"
+            "<code>MODEL</code> parameter, which keep working.</li>"
         )
 
     def _add_choice_parameter(self):
@@ -1082,8 +1114,27 @@ class ClassifyLidarAlgorithm(_ClassifyAlgorithmBase):
 
     Deprecated (hidden from the Toolbox) but fully supported, so saved
     Graphical Modeler models, scripts and qgis_process calls keep running
-    and editing the exact model they name.
+    and editing the model they name.
+
+    Version 1.0 had one model, SegFormer 3D, and no MODEL parameter; 1.1
+    added MODEL with LitePT-L Airborne (index 0) as its default. A 1.0 call
+    or a model step saved by 1.0 reaches this algorithm without MODEL (QGIS
+    passes only the parameters a step stores), so it asks for LitePT-L
+    Airborne. Where LitePT-L Airborne cannot run (CPU or Apple chosen, no
+    CUDA GPU, LitePT-L dependencies missing), the run uses the Airborne
+    classifier's other engine, SegFormer 3D, exactly as classify_point_cloud
+    does, which gives the labels of 1.0 for a 1.0 call; a warning says so.
+    Where it runs, a call without MODEL keeps the default of 1.1 and later
+    (LitePT-L Airborne), with a warning that its labels differ from 1.0's
+    and how to keep the 1.0 model. Nothing in a call without MODEL proves
+    that it comes from 1.0: a later script may rely on the default with the
+    same keys. Only the opposite can be seen (UNITS, OUTPUT_CODES_JSON or
+    DEVICE=3, which 1.0 did not have), so the warning is given to every call
+    without MODEL.
     """
+
+    # Set by _requested_engines for the run.
+    _model_omitted = False
 
     def createInstance(self):  # noqa: N802
         return ClassifyLidarAlgorithm()
@@ -1101,10 +1152,17 @@ class ClassifyLidarAlgorithm(_ClassifyAlgorithmBase):
         return (
             "<p>The algorithm of versions 1.0 to 1.2, kept for saved models, scripts "
             "and <code>qgis_process</code> calls: <code>MODEL</code> selects one model "
-            "by its index and runs exactly that model. New work should use "
-            "<i>Classify LiDAR point cloud</i> "
+            "by its index. New work should use <i>Classify LiDAR point cloud</i> "
             "(<code>aeriallidar:classify_point_cloud</code>), which picks the model "
             "for the computer.</p>"
+            "<p>MODEL 0, LitePT-L Airborne, is the default since version 1.1 and needs "
+            "an NVIDIA CUDA GPU. On another device (CPU or Apple chosen, no CUDA GPU) "
+            "the run uses the Airborne classifier's other engine, SegFormer 3D Airborne, "
+            "as <i>Classify LiDAR point cloud</i> does, and a warning says so. "
+            "Version 1.0 had no MODEL parameter: its only model was SegFormer 3D, so "
+            "its calls and saved models give the labels of 1.0 on the CPU, and LitePT-L "
+            "Airborne, with a warning, where a CUDA GPU is used. Set MODEL=1 to keep "
+            "SegFormer 3D Airborne on every device.</p>"
         )
 
     def _models_help(self) -> str:
@@ -1121,8 +1179,9 @@ class ClassifyLidarAlgorithm(_ClassifyAlgorithmBase):
             "The Railway (3) and Power lines (4) models are members' models: each is "
             "unlocked by a licence key entered in the plugin, and without a key "
             "choosing them stops the algorithm with that message. The LitePT-L models need an "
-            "NVIDIA CUDA GPU. The weights download automatically the first time a model "
-            "is used (SHA-256 verified).</li>"
+            "NVIDIA CUDA GPU; where LitePT-L Airborne (0, the default) cannot run, "
+            "SegFormer 3D Airborne runs instead, with a warning. The weights download "
+            "automatically the first time a model is used (SHA-256 verified).</li>"
         )
 
     def _add_choice_parameter(self):
@@ -1141,6 +1200,7 @@ class ClassifyLidarAlgorithm(_ClassifyAlgorithmBase):
             parameters, self.MODEL, context, len(MODELS),
             "0 LitePT-L Airborne, 1 SegFormer 3D, 2 LitePT-L Mobile Mapping, 3 LitePT-L Railway, "
             "4 LitePT-L Power lines")
+        self._model_omitted = self._omitted(parameters, self.MODEL)
         spec = MODELS[index]
         try:
             if classifier_for_model(spec.id).access:
@@ -1153,3 +1213,52 @@ class ClassifyLidarAlgorithm(_ClassifyAlgorithmBase):
             raise QgsProcessingException(self.tr(
                 f"{spec.display_name} is locked on this computer. {classifier.access_message()}"))
         return None, (spec,)
+
+    def _engine_for_device(self, classifier, engines, device, feedback):
+        """MODEL names one engine. When it is the first engine of a classifier
+        that has others (LitePT-L Airborne) and cannot run here, the
+        classifier's next engine runs, chosen as classify_point_cloud chooses
+        it (the same function), with a warning of its own. Every other model
+        runs as named, or stops with its device message."""
+        spec = engines[0]
+        try:
+            owner = classifier_for_model(spec.id)
+        except KeyError:
+            return None
+        if len(owner.engines) < 2 or owner.primary.id != spec.id:
+            return None
+        chosen = self._select_engine(owner, device, feedback,
+                                     fallback_warning=self._fallback_warning)
+        if chosen.id == spec.id and self._model_omitted:
+            feedback.pushWarning(self.tr(self._default_model_warning(spec, owner)))
+        return chosen
+
+    def _fallback_warning(self, reasons, spec):
+        """Warning of a run whose MODEL (given or by default) cannot run here."""
+        asked = classifier_for_model(spec.id).primary
+        if self._model_omitted:
+            lead = (f"This call does not set MODEL, so it asks for the default model, "
+                    f"{asked.display_name}. ")
+        else:
+            lead = f"MODEL=0 asks for {asked.display_name}. "
+        return (
+            f"{lead}{'; '.join(reasons)}. {spec.display_name} ran instead "
+            f"({len(spec.class_mapping)} classes): the Airborne classifier's other engine, "
+            "which 'Classify LiDAR point cloud' uses on this computer, and the model of "
+            f"versions 1.0.x. To choose the model yourself, set MODEL=1 for "
+            f"{spec.display_name} on any device, or MODEL=0 for {asked.display_name} on "
+            "an NVIDIA CUDA GPU.")
+
+    @staticmethod
+    def _default_model_warning(spec, owner):
+        """Warning of a call without MODEL that runs the default model of 1.1+."""
+        other = owner.engines[1]
+        return (
+            f"This call does not set MODEL, so it runs the default model, {spec.display_name}, "
+            "on this NVIDIA CUDA GPU. Versions 1.0.x had one model, "
+            f"{other.display_name}; since version 1.1 a call without MODEL runs "
+            f"{spec.display_name} where a CUDA GPU is present, and its labels differ from "
+            f"those of a 1.0.x run. To keep the model of 1.0.x, set MODEL=1 "
+            f"({other.display_name}), or run 'Classify LiDAR point cloud' "
+            "(aeriallidar:classify_point_cloud) with the Airborne classifier on the CPU "
+            f"(DEVICE=2). Set MODEL=0 to choose {spec.display_name} and stop this warning.")

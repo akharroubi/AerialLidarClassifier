@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Optional
 
 from qgis.PyQt.QtCore import QSize, Qt, QUrl, pyqtSignal
-from qgis.PyQt.QtGui import QDesktopServices, QIcon, QPalette
+from qgis.PyQt.QtGui import QDesktopServices, QIcon
 from qgis.PyQt.QtWidgets import (
     QAbstractItemView,
     QAction,
@@ -55,7 +55,6 @@ from qgis.gui import (
     QgsCollapsibleGroupBox,
     QgsFileWidget,
     QgsMapLayerComboBox,
-    QgsMessageBar,
 )
 
 from ..config import (
@@ -83,6 +82,8 @@ from ..utils.las_utils import find_las_files
 from ..utils.logger import LOG_TAG, log_error, log_info, log_warning, message_log_signal
 from ..utils.model_manager import ModelManager
 from ..widgets.drag_drop_list import DragDropList
+from . import theme
+from ..widgets.panel_messages import PanelMessageBar, WrappedText
 from ..workers.file_loader import FileInfoLoader
 import logging
 
@@ -106,18 +107,15 @@ def _qgis_icon(theme_path: str, fallback) -> QIcon:
     return icon
 
 
-def _secondary_text(widget) -> str:
-    """Muted text colour derived from the theme's own text colour.
-
-    palette(mid) is nearly invisible on dark QGIS themes; the window text
-    colour at 65 % opacity reads as secondary on light and dark alike.
-    """
-    colour = widget.palette().color(QPalette.ColorRole.WindowText)
-    return (f"color: rgba({colour.red()}, {colour.green()}, "
-            f"{colour.blue()}, 0.65);")
+def _secondary_text(widget=None) -> str:
+    """Muted text colour, as a style: the theme's own text colour let
+    through at 65 %, or more where that would not be readable (gui.theme).
+    Widgets that must follow a theme change use ``theme.set_muted``."""
+    return f"color: {theme.muted().name()};"
 
 
-# Status colours readable on light and dark QGIS themes.
+# Status colours. Written as they are on a light theme; gui.theme makes
+# them lighter or darker where a theme needs it (set_tone, readable).
 _OK = "#2e7d32"
 _WARN = "#b26a00"
 _ERROR = "#c62828"
@@ -203,6 +201,9 @@ class ClassifierDockWidget(QDockWidget):
         from .icons import PaletteWatcher
         self._ink_watcher = PaletteWatcher(self)
         self._ink_watcher.ink_changed.connect(self._on_ink_changed)
+        # Any theme change (also one that keeps the ink): the status line and
+        # the lock screen take their colours again.
+        theme.on_change(self._on_theme_changed)
 
         # Listen for plugin log messages
         self._connect_log()
@@ -450,11 +451,9 @@ class ClassifierDockWidget(QDockWidget):
 
         strip = root_layout.itemAt(0).widget()
 
-        # ---- Local message bar --------------------------------------------
-        self.message_bar = QgsMessageBar()
-        self.message_bar.setSizePolicy(
-            QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed
-        )
+        # ---- Local message bar: QGIS's, with messages that wrap (a panel
+        # is too narrow for a sentence on the single line QGIS gives it).
+        self.message_bar = PanelMessageBar()
         root_layout.addWidget(self.message_bar)
 
         # ---- Vertical splitter: parameters on top, the log below. The log
@@ -570,7 +569,7 @@ class ClassifierDockWidget(QDockWidget):
         status_row.addWidget(self.model_label, 1)
         status_row.addWidget(self._vline())
         self.device_label = QLabel("Device: detecting...")
-        self.device_label.setStyleSheet(_secondary_text(self.device_label))
+        theme.set_muted(self.device_label)
         status_row.addWidget(self.device_label)
         outer.addWidget(self.status_row)
 
@@ -714,7 +713,7 @@ class ClassifierDockWidget(QDockWidget):
         tool_row.addWidget(toolbar)
         tool_row.addStretch()
         self.file_stats = QLabel("No files")
-        self.file_stats.setStyleSheet(_secondary_text(self.file_stats))
+        theme.set_muted(self.file_stats)
         tool_row.addWidget(self.file_stats)
         lay.addLayout(tool_row)
 
@@ -818,9 +817,9 @@ class ClassifierDockWidget(QDockWidget):
         self.gpu_check.setEnabled(False)
         lay.addWidget(self.gpu_check)
 
-        self.gpu_detail = QLabel("Detecting hardware...")
-        self.gpu_detail.setWordWrap(True)
-        self.gpu_detail.setStyleSheet(_secondary_text(self.gpu_detail))
+        # May quote the reason of a failed probe, with the path of a library.
+        self.gpu_detail = WrappedText("Detecting hardware...", plain=True, selectable=False)
+        theme.set_muted(self.gpu_detail)
         lay.addWidget(self.gpu_detail)
 
         clear_gpu_btn = QPushButton("Clear GPU memory")
@@ -925,7 +924,7 @@ class ClassifierDockWidget(QDockWidget):
             "With tiling, files larger than the free memory are streamed from "
             "disk automatically.")
         streaming_note.setWordWrap(True)
-        streaming_note.setStyleSheet(_secondary_text(streaming_note))
+        theme.set_muted(streaming_note)
         lay.addWidget(streaming_note)
 
         lay.addWidget(self._hline())
@@ -1023,9 +1022,10 @@ class ClassifierDockWidget(QDockWidget):
 
         # Idle: what is still missing before Run can start. Running: the
         # file being processed.
-        self.current_file_label = QLabel("Ready")
-        self.current_file_label.setWordWrap(True)
-        self.current_file_label.setStyleSheet(_secondary_text(self.current_file_label))
+        # Names the file being classified: a name longer than the line is
+        # broken where the line ends, and the panel keeps its width.
+        self.current_file_label = WrappedText("Ready", plain=True, selectable=False)
+        theme.set_muted(self.current_file_label)
         lay.addWidget(self.current_file_label)
 
         self.progress_bar = QProgressBar()
@@ -1039,7 +1039,7 @@ class ClassifierDockWidget(QDockWidget):
         # may be collapsed).
         self.units_note = QLabel()
         self.units_note.setWordWrap(True)
-        self.units_note.setStyleSheet(f"color: {_WARN};")
+        theme.set_tone(self.units_note, _WARN)
         self.units_note.hide()
         lay.addWidget(self.units_note)
 
@@ -1201,11 +1201,20 @@ class ClassifierDockWidget(QDockWidget):
 
     def _on_ink_changed(self, _ink=None):
         self._show_classifier_header()
+        self.lock_overlay.refresh_colours()
 
     def refresh_header(self):
         """The application's ink changed (plugin._refresh_icons): the header
-        icon is drawn again in it, as the toolbar icons are."""
+        icon is drawn again in it, as the toolbar icons are, and the lock
+        screen takes its colours again."""
         self._show_classifier_header()
+        self.lock_overlay.refresh_colours()
+
+    def _on_theme_changed(self):
+        """The theme changed while QGIS runs (gui.theme): what the panel
+        colours itself is coloured again."""
+        self.lock_overlay.refresh_colours()
+        self._check_model()
 
     def _update_output_codes_button(self, _text=None):
         spec = self._current_spec()
@@ -1341,7 +1350,7 @@ class ClassifierDockWidget(QDockWidget):
             self.import_btn.setToolTip(
                 f"{classifier.display_name}: no weights to import.")
             self.model_label.setText(
-                f"<span style='color:{_WARN};'>●</span> Members only")
+                f"<span style='color:{theme.readable(_WARN)};'>●</span> Members only")
             classes = self._refresh_classifier_tooltips(device)
             self.model_label.setToolTip(
                 f"{html.escape(classifier.access, quote=False)}<hr>{classes}")
@@ -1379,13 +1388,13 @@ class ClassifierDockWidget(QDockWidget):
                     f"{reason} The {classifier.display_name} uses the "
                     f"{spec.display_name} engine meanwhile ({len(spec.class_mapping)} classes)."
                 )
-                status = f"{status} · {spec.short_name} engine ({spec.resolution})"
+                status = f"{status} · {spec.short_name} engine"
                 if self.gpu_info.get("available") and self.gpu_info.get("backend", "cuda") == "cuda":
                     # An NVIDIA GPU is there: the faster engine is one step away.
                     colour = _WARN
 
         self.model_label.setText(
-            f"<span style='color:{colour};'>●</span> {status}")
+            f"<span style='color:{theme.readable(colour)};'>●</span> {status}")
         message = self.model_gate_message or self.engine_note
         classes = self._refresh_classifier_tooltips(device)
         self.model_label.setToolTip(
@@ -1828,8 +1837,8 @@ class ClassifierDockWidget(QDockWidget):
         spec, device = self._run_engine
         where = "CPU" if device == "cpu" else f"GPU ({device.upper()})"
         self.model_label.setText(
-            f"<span style='color:{_OK};'>●</span> Running · "
-            f"{spec.short_name} engine ({spec.resolution}) on {where}")
+            f"<span style='color:{theme.readable(_OK)};'>●</span> Running · "
+            f"{spec.short_name} engine on {where}")
         classes = self._refresh_classifier_tooltips(device)
         note = self.engine_note if spec is not self._current_classifier().primary else ""
         self.model_label.setToolTip(
