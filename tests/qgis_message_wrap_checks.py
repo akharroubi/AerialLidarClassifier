@@ -47,7 +47,7 @@ from qgis.core import Qgis  # noqa: E402
 from qgis.gui import QgsCollapsibleGroupBox, QgsMessageBar  # noqa: E402
 from qgis.PyQt.QtCore import QRect, Qt  # noqa: E402
 from qgis.PyQt.QtGui import QColor, QFont, QFontDatabase, QTextCursor, QTextDocument, QTextOption  # noqa: E402
-from qgis.PyQt.QtWidgets import QLabel, QTextEdit, QWidget  # noqa: E402
+from qgis.PyQt.QtWidgets import QLabel, QScrollArea, QTextEdit, QWidget  # noqa: E402
 
 app = base.app
 # Qt's offscreen platform has no font of its own on Windows: without one no
@@ -90,10 +90,15 @@ def picture(window, name):
 
 
 def measure(image, rect):
-    """(background, ink, contrast) of what is drawn in ``rect``: the most
-    frequent colour, and the one that stands out most from it among those
-    on at least two pixels."""
+    """(background, ink, contrast) of what is drawn in ``rect`` (in the
+    widget's logical pixels): the most frequent colour, and the one that
+    stands out most from it among those on at least two pixels."""
     counts = collections.Counter()
+    # A grab at a scale of 150 % has 1.5 image pixels per logical pixel.
+    ratio = image.devicePixelRatio()
+    if ratio != 1:
+        rect = QRect(math.floor(rect.left() * ratio), math.floor(rect.top() * ratio),
+                     math.ceil(rect.width() * ratio), math.ceil(rect.height() * ratio))
     rect = rect.intersected(image.rect())
     for y in range(rect.top(), rect.bottom() + 1):
         for x in range(rect.left(), rect.right() + 1):
@@ -197,6 +202,51 @@ def cut_labels(surface):
         elif 0 < seen.width() < field.width():
             problems.append(f"{said!r}: cut by its panel ({seen.width()} of {field.width()} px in view)")
     return problems, looked_at
+
+
+def _texts(surface):
+    """The labels and the wrapped message fields in view on ``surface``."""
+    shown = [label for label in surface.findChildren(QLabel)
+             if label.text().strip() and label.isVisibleTo(surface) and not of_qgis(label, surface)
+             and (label.pixmap() is None or label.pixmap().isNull())]
+    shown += [field for field in surface.findChildren(QTextEdit, "wrappedMessage")
+              if field.toPlainText().strip() and field.isVisibleTo(surface)]
+    return shown
+
+
+def _scroll_area_of(widget, surface):
+    """The scroll area (not a text field itself) ``widget`` is shown in, or None."""
+    parent = widget.parentWidget()
+    while parent is not None and parent is not surface:
+        if isinstance(parent, QScrollArea):
+            return parent
+        parent = parent.parentWidget()
+    return None
+
+
+def unreachable_texts(surface):
+    """The texts of ``surface`` that cannot be read whole: outside a scroll
+    area, part of it is outside what the panel draws; in a scroll area,
+    part of it stays out of view once it is scrolled to (or the area cannot
+    scroll that far)."""
+    problems = []
+    for widget in _texts(surface):
+        said = " ".join((widget.toPlainText() if isinstance(widget, QTextEdit)
+                         else QTextDocumentFragmentText(widget.text())).split())[:60]
+        area = _scroll_area_of(widget, surface)
+        if area is not None:
+            area.ensureWidgetVisible(widget, 0, 0)
+            settle(2)
+        seen = widget.visibleRegion().boundingRect()
+        high = widget.height() if area is None else min(widget.height(), area.viewport().height())
+        if seen.width() < widget.width() or seen.height() < high:
+            where = "in its scroll area" if area is not None else "in its panel"
+            problems.append(f"{said!r}: {seen.width()} x {seen.height()} of {widget.width()} x "
+                            f"{widget.height()} px can be seen {where}")
+    for area in surface.findChildren(QScrollArea):
+        area.verticalScrollBar().setValue(0)
+    settle(2)
+    return problems
 
 
 def QTextDocumentFragmentText(text):  # noqa: N802 - reads as the Qt call it wraps
@@ -342,6 +392,35 @@ class Panels(unittest.TestCase):
         self.assertIn("of height", problems[1])
         self.assertIn("cut by its panel (40 of 80 px in view)", problems[2])
         self.assertIn("of height", problems[3])
+
+    def test_0b_the_check_sees_a_text_out_of_reach(self):
+        """What unreachable_texts looks for: a text that runs out of its
+        window, and a text a scroll area cannot bring into view; a text at
+        the bottom of a scroll area that can be scrolled to is not one."""
+        window = QWidget()
+        window.resize(200, 200)
+        self.addCleanup(window.deleteLater)
+        below = QLabel("Half below the window", window)
+        below.setGeometry(0, 190, 150, 20)
+        reachable = QScrollArea(window)
+        reachable.setGeometry(0, 0, 200, 80)
+        content = QWidget()
+        content.resize(180, 400)
+        QLabel("At the bottom, reached by scrolling", content).setGeometry(0, 370, 180, 20)
+        reachable.setWidget(content)
+        stuck = QScrollArea(window)
+        stuck.setGeometry(0, 90, 200, 80)
+        short = QWidget()
+        short.resize(180, 60)
+        QLabel("Below the end of what scrolls", short).setGeometry(0, 50, 180, 30)
+        stuck.setWidget(short)
+        window.show()
+        settle()
+        problems = unreachable_texts(window)
+        self.assertEqual(len(problems), 2, problems)
+        self.assertIn("Below the end of what scrolls", problems[0] + problems[1])
+        self.assertIn("Half below the window", problems[0] + problems[1])
+        self.assertNotIn("At the bottom", " ".join(problems))
 
     # ---- the message bar of the classification panel ----------------------
     def test_1_the_warning_of_a_run_wraps_at_the_narrowest_width(self):
@@ -513,27 +592,120 @@ class Panels(unittest.TestCase):
             tool.hide()
         print(f"MEASURE tool panels at their narrowest width, labels checked: {counted}", flush=True)
 
-    def test_7_lines_of_the_setup_panel(self):
-        setup = base.module("dialogs.deps_install_dialog").DepsInstallDockWidget(self.iface.window)
+    SETUP_FAILED = ("Installation failed: no internet connection, or the package index cannot be reached "
+                    "from this network. Check the connection and the proxy of QGIS, then click Reinstall "
+                    "Dependencies.")
+
+    def setup_panel(self, gpu=None):
+        """The real Setup panel, floating, with the GPU detection answering
+        ``gpu`` (None: no NVIDIA GPU) instead of asking the computer."""
+        dialogs = base.module("dialogs.deps_install_dialog")
+        venv = base.module("utils.venv_manager")
+        answer = (True, gpu) if gpu else (False, {})
+        with patch.object(venv, "detect_nvidia_gpu", return_value=answer):
+            setup = dialogs.DepsInstallDockWidget(self.iface.window)
+            setup._gpu_probe.wait(10000)
+        settle()
         self.iface.window.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, setup)
         setup.setFloating(True)
         setup.show()
         self.addCleanup(setup.deleteLater)
-        narrowest(setup, 800)
+        self.addCleanup(setup.hide)
+        settle()
+        return dialogs, setup
+
+    def assert_setup_readable(self, setup, name, width, height, at_least):
+        """At ``width`` x ``height`` (or the narrowest the panel allows):
+        every text has the height its lines need at the width it is given,
+        none is cut on the side, and the whole of each can be brought into
+        view by scrolling the panel."""
+        # The narrowest width can move by a few pixels once the lines have
+        # wrapped again at the new width: asked until it holds.
+        low = narrowest(setup, height)
+        for _ in range(4):
+            again = narrowest(setup, height)
+            if again == low:
+                break
+            low = again
+        setup.resize(width, height)
+        settle()
+        self.assertEqual(setup.width(), max(width, low), name)
+        self.assertEqual(setup.height(), height, name)
+        looked_at = self.assert_no_label_cut(setup, name, at_least)
+        problems = unreachable_texts(setup)
+        self.assertEqual(problems, [], f"{name} at {setup.width()} x {setup.height()} px")
+        return setup.width(), looked_at
+
+    def test_7_lines_of_the_setup_panel(self):
+        """The Setup panel in every state, at its narrowest width, at 201 and
+        257 px (the widths of the review of 1.4.0, where the Welcome text was
+        given 370 px of the 410 px it needed after a failed setup), and lower
+        than its content."""
+        dialogs, setup = self.setup_panel()
+        widths = (1, 201, 257)
+        sizes = [(width, 800) for width in widths] + [(257, 420)]
         counted = {}
+
+        def check(state, at_least):
+            for width, height in sizes:
+                shown, looked_at = self.assert_setup_readable(
+                    setup, f"setup_{state}_{width}x{height}", width, height, at_least)
+                counted[f"{state} {shown}x{height}"] = looked_at
+
         setup.show_install_ui()
-        counted["install"] = self.assert_no_label_cut(setup, "setup_install", 4)
-        setup.show_complete_ui(False, "Installation failed: no internet connection, or the package index "
-                                      "cannot be reached from this network. Check the connection and the "
-                                      "proxy of QGIS, then click Reinstall Dependencies.")
-        counted["failed"] = self.assert_no_label_cut(setup, "setup_failed", 4)
-        setup.show_complete_ui(True, "Dependencies installed.")
-        counted["done"] = self.assert_no_label_cut(setup, "setup_done", 4)
+        check("install", 4)
         setup.show_progress_ui()
-        setup.progress_label.setText("Downloading https://download.example.org/whl/cu126/torch-2.6.0%2Bcu126-"
-                                     "cp312-cp312-win_amd64.whl.metadata (27 kB)")
-        counted["installing"] = self.assert_no_label_cut(setup, "setup_installing", 3)
-        print(f"MEASURE Setup panel at {setup.width()} px, labels checked: {counted}", flush=True)
+        setup.set_progress(40, "Downloading https://download.example.org/whl/cu126/torch-2.6.0%2Bcu126-"
+                               "cp312-cp312-win_amd64.whl.metadata (27 kB)")
+        check("installing", 4)
+        setup.show_complete_ui(False, self.SETUP_FAILED)
+        self.assertFalse(setup.reinstall_button.isHidden())
+        check("failed", 5)
+        setup.show_complete_ui(True, "Dependencies installed.")
+        check("done", 5)
+        # An environment of an older version: the longer text of a reinstall,
+        # then a failure of that reinstall.
+        with patch.object(dialogs, "setup_state", return_value="older"):
+            setup.show_install_ui()
+        self.assertEqual(setup.welcome_group.title(), "Install again")
+        check("install_again", 4)
+        setup.show_progress_ui()
+        setup.show_complete_ui(False, self.SETUP_FAILED)
+        check("install_again_failed", 5)
+        print(f"MEASURE Setup panel (width x height px), labels checked: {counted}", flush=True)
+
+    def test_7b_lines_of_the_setup_panel_with_a_gpu(self):
+        """With an NVIDIA GPU the panel shows the CPU choice and, after a
+        failed GPU setup, the CPU retry button: the panel grows as wide as
+        they need, and every text stays readable."""
+        _dialogs, setup = self.setup_panel({"name": "NVIDIA GeForce RTX 4090 Laptop GPU with a long name",
+                                            "memory_mb": 16376, "driver_version": "580.88"})
+        self.assertTrue(setup.cpu_only.isVisibleTo(setup))
+        counted = {}
+        for state in ("install", "failed"):
+            if state == "failed":
+                setup.show_progress_ui()
+                setup.show_complete_ui(False, self.SETUP_FAILED)
+                self.assertTrue(setup.cpu_retry_button.isVisibleTo(setup))
+            for width, height in ((1, 800), (201, 800), (257, 800), (257, 420)):
+                shown, looked_at = self.assert_setup_readable(
+                    setup, f"setup_gpu_{state}_{width}x{height}", width, height, 4)
+                counted[f"{state} {shown}x{height}"] = looked_at
+                # The buttons and the CPU choice are not cut on the side either.
+                for widget in (setup.cpu_only, setup.install_button, setup.reinstall_button,
+                               setup.cpu_retry_button):
+                    if widget.isVisibleTo(setup):
+                        area = _scroll_area_of(widget, setup)
+                        if area is not None:
+                            area.ensureWidgetVisible(widget, 0, 0)
+                            settle(2)
+                        self.assertGreaterEqual(widget.width(), widget.minimumSizeHint().width(),
+                                                widget.text())
+                        self.assertEqual(widget.visibleRegion().boundingRect().width(), widget.width(),
+                                         widget.text())
+                for area in setup.findChildren(QScrollArea):
+                    area.verticalScrollBar().setValue(0)
+        print(f"MEASURE Setup panel with a GPU (width x height px), labels checked: {counted}", flush=True)
 
     def test_8_lines_of_the_licence_window(self):
         window = base.module("dialogs.licence_dialog").LicenceDialog(self.iface.window)

@@ -24,7 +24,9 @@ and the project follows [Semantic Versioning](https://semver.org/).
   The plane detection values reach roofer through a configuration file, as
   roofer 1.1 expects. A building in which roofer finds no roof plane gets a
   simple block (LoD 1.1, flagged for review) from a roof elevation the tool
-  reads from the point cloud, so it is modelled in every run.
+  reads from the point cloud, so it is modelled in every run. A building
+  that cannot be modelled at all keeps its footprint, without a model, and
+  a flag that gives the reason.
 
 - **Building footprints: several tiles in one run.** Add the other tiles of a
   survey (loaded layers or files, new parameter `TILES`) and get one delivery
@@ -51,8 +53,9 @@ and the project follows [Semantic Versioning](https://semver.org/).
   of its activation), a random label for the installation, and the name and
   version of the model to download. The internet is needed to activate a
   key and for the first run of its model in each QGIS profile; after that
-  the licence works for a year without contact, and offline a key stays
-  usable until its end date and 14 days more. A download that stops goes on
+  the licence works without contact until its end date (one year after the
+  purchase, not after the activation), and offline a key stays usable
+  until that date and 14 days more. A download that stops goes on
   from where it stopped at the next run.
 - **The licence window** lists the keys of the computer with what each
   unlocks. Removing a key asks for a confirmation that names it; a key
@@ -124,6 +127,19 @@ and the project follows [Semantic Versioning](https://semver.org/).
   the points another label with the LitePT-L models.
 
 ### Fixed
+- **Faster LitePT-L runs on Windows when the GPU memory runs short.** With
+  the standard allocator (the automatic choice on Windows since 1.3.3), the
+  reservation could grow past the card into shared system memory: 25.8 GB
+  reserved for 6.9 GB used on a crop of 307,087 points, 180 to 770 s. The
+  cached memory now goes back to the card after a crop whenever the card's
+  free memory, other programs included, would not hold another crop: 15 to
+  17 s on that crop, 15 to 28 s with 6 or 10 GB held by another program
+  (RTX 3090). Labels identical in all 60 measured runs.
+- Setup: the panel scrolls when it is lower than its text, so the whole
+  welcome text stays readable after a failed installation. A second QGIS
+  that sets up the same environment (QGIS 3 and QGIS 4 on one Python
+  version) waits for the first one and never removes the environment that
+  one is building; Cancel stops the wait.
 - The plugin's GPU memory allocator setting no longer erases the other keys
   of the user's PYTORCH_ALLOC_CONF or PYTORCH_CUDA_ALLOC_CONF (such as
   max_split_size_mb or garbage_collection_threshold): they are applied
@@ -1067,7 +1083,7 @@ and the project follows [Semantic Versioning](https://semver.org/).
 - Semantic segmentation of aerial LiDAR point clouds into 7 ASPRS classes
   using the 3D SegFormer **UrbanFiltering** model from the
   [TreeAIBox](https://github.com/NRCan/TreeAIBox) project
-  (Zhouxin Xi, tested by Charumitha Selvaraj — Natural Resources Canada,
+  (Zhouxin Xi, tested by Charumitha Selvaraj, Natural Resources Canada,
   Crown Copyright, distributed under CC BY-NC 4.0).
 - Native QGIS-style **dock panel** (right-side, collapsible groups,
   `QgsFileWidget`, `QgsCollapsibleGroupBox`, `QgsMessageBar`) replacing

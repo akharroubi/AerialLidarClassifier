@@ -459,6 +459,42 @@ def _configure(torch, log, device_index, supports, mode, platform) -> str:
     return _done("expandable", "auto", signature)
 
 
+def _margin(total: int) -> int:
+    """Free memory kept aside for the rest of the card: 5 % of it, 512 MB at
+    least."""
+    return max(512 << 20, total // 20)
+
+
+def release_cache_if_tight(torch) -> bool:
+    """After a crop, under the standard allocator: give PyTorch's cached
+    memory back to the card when the card's free memory now (other
+    programs included), minus a margin, would not hold another crop of the
+    same peak. True when the cache was emptied.
+
+    The standard allocator keeps freed blocks for reuse and, on Windows,
+    lets the reservation grow past the card into shared system memory:
+    25.8 GB reserved for 6.9 GB used on a 307,087-point crop, 182 to 768 s.
+    Emptying the cache when the card runs short kept every measured run in
+    dedicated memory (15 to 17 s on that crop, 17 to 28 s with 6 or 10 GB
+    held by another program, also when it arrived during the run) at the
+    speed of the standard allocator where nothing spills, with the same
+    labels. The free memory is read at every crop, so a program that grows
+    during the run is taken into account. Never under expandable segments,
+    which keep the reservation close to the use by themselves."""
+    if _active["mode"] != "standard":
+        return False
+    try:
+        peak = torch.cuda.max_memory_allocated()
+        torch.cuda.reset_peak_memory_stats()
+        free, total = torch.cuda.mem_get_info()
+        if torch.cuda.memory_reserved() > torch.cuda.memory_allocated() and free - _margin(total) < peak:
+            torch.cuda.empty_cache()
+            return True
+    except Exception:
+        _LOG.debug("Cache release check failed", exc_info=True)
+    return False
+
+
 def recover_from_allocator_failure(torch, exc: BaseException,
                                    log: Optional[Callable[[str], None]] = None) -> bool:
     """Called when a GPU operation of a run raised ``exc``.

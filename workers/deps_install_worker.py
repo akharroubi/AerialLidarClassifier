@@ -53,96 +53,148 @@ class DepsInstallWorker(QThread):
         would waste bandwidth, time, and (in the models case) the
         user's manual setup. The bug we're recovering from is a stale
         venv, so only the venv needs to go.
+
+        The whole setup holds the setup lock of the environment
+        (``venv_manager.setup_lock``): another QGIS with the same Python
+        version that sets it up at the same time is waited for, and its
+        environment is never removed while it builds it.
         """
         try:
-            import shutil
-            import os
-            import sys
-
-            from ..utils.venv_manager import (
-                CACHE_DIR, VENV_DIR, complete_venv_packages,
-                create_venv_and_install, venv_completion_pending,
-            )
+            from ..utils.venv_manager import SetupCancelled, setup_lock
 
             if self._cancelled:
                 self.completed.emit(False, "Installation cancelled")
                 return
-            if self._cuda_enabled and venv_completion_pending():
-                # The environment is current and only lacks packages this
-                # release adds (spconv's build for RTX 50 series): add them
-                # to the existing environment, nothing is removed.
-                success, message = complete_venv_packages(
-                    progress_callback=lambda p, m: self.progress.emit(p, m),
-                    cancel_check=lambda: self._cancelled,
-                )
-                if success and not self._cancelled:
+            try:
+                with setup_lock(cancel_check=lambda: self._cancelled,
+                                report=lambda m: self.progress.emit(0, m)) as waited:
+                    self._run_locked(waited)
+            except SetupCancelled:
+                self.completed.emit(False, "Installation cancelled")
+        except Exception as e:
+            error_msg = f"{str(e)}\n{traceback.format_exc()}"
+            self.completed.emit(False, error_msg)
+
+    def _run_locked(self, waited: bool):
+        """The setup, with the setup lock held. ``waited``: another QGIS
+        held it first, and may have set the environment up meanwhile."""
+        import shutil
+        import os
+        import sys
+
+        from ..utils.venv_manager import (
+            CACHE_DIR, VENV_DIR, complete_venv_packages,
+            create_venv_and_install, venv_completion_pending,
+        )
+
+        if self._cancelled:
+            self.completed.emit(False, "Installation cancelled")
+            return
+        if waited:
+            message = self._installed_meanwhile()
+            if message:
+                if not self._cancelled:
                     message = self._download_weights(message)
-                self.completed.emit(success, message)
+                self.completed.emit(True, message)
                 return
-            if _plugin_torch_loaded(CACHE_DIR):
-                self.completed.emit(False, (
-                    "The classifier's AI libraries are already loaded in "
-                    "this QGIS session and cannot be replaced while it runs. "
-                    f"Restart QGIS, then choose Plugins > {PLUGIN_NAME} "
-                    "> Repair dependencies before opening the "
-                    "classifier."
-                ))
-                return
-
-            if os.path.exists(VENV_DIR):
-                self.progress.emit(
-                    1,
-                    "Removing previous virtual environment...",
-                )
-                try:
-                    shutil.rmtree(VENV_DIR)
-                except PermissionError as exc:
-                    # Almost always Windows holding torch's c10.dll
-                    # (or similar) open because QGIS imported torch
-                    # from the old venv earlier this session. Layering
-                    # a new install on top of a half-wiped venv
-                    # produces cryptic "Failed to read metadata" errors
-                    # from uv. Fail fast with the right instruction
-                    # instead.
-                    if sys.platform == "win32":
-                        msg = (
-                            "Could not remove the previous virtual "
-                            "environment because QGIS has loaded its "
-                            "DLLs (Windows keeps loaded DLLs locked "
-                            "until the process exits). Please close "
-                            "QGIS completely, reopen it, then click "
-                            "Reinstall Dependencies again. After the "
-                            "restart no DLLs are pinned, so the old "
-                            "venv can be rebuilt cleanly. Underlying "
-                            "error: {}".format(exc)
-                        )
-                        self.completed.emit(False, msg)
-                        return
-                    # Non-Windows: continue and let the install layer
-                    # surface a clear error if anything goes wrong.
-                    self.progress.emit(
-                        1,
-                        f"Partial cleanup ({exc}); continuing...",
-                    )
-                except Exception as exc:
-                    # Other failures: log and let create_venv_and_install
-                    # attempt its own cleanup.
-                    self.progress.emit(
-                        1,
-                        f"Could not fully remove old venv: {exc}",
-                    )
-
-            success, message = create_venv_and_install(
+        if self._cuda_enabled and venv_completion_pending():
+            # The environment is current and only lacks packages this
+            # release adds (spconv's build for RTX 50 series): add them
+            # to the existing environment, nothing is removed.
+            success, message = complete_venv_packages(
                 progress_callback=lambda p, m: self.progress.emit(p, m),
                 cancel_check=lambda: self._cancelled,
-                cuda_enabled=self._cuda_enabled,
             )
             if success and not self._cancelled:
                 message = self._download_weights(message)
             self.completed.emit(success, message)
-        except Exception as e:
-            error_msg = f"{str(e)}\n{traceback.format_exc()}"
-            self.completed.emit(False, error_msg)
+            return
+        if _plugin_torch_loaded(CACHE_DIR):
+            self.completed.emit(False, (
+                "The classifier's AI libraries are already loaded in "
+                "this QGIS session and cannot be replaced while it runs. "
+                f"Restart QGIS, then choose Plugins > {PLUGIN_NAME} "
+                "> Repair dependencies before opening the "
+                "classifier."
+            ))
+            return
+
+        if os.path.exists(VENV_DIR):
+            self.progress.emit(
+                1,
+                "Removing previous virtual environment...",
+            )
+            try:
+                shutil.rmtree(VENV_DIR)
+            except PermissionError as exc:
+                # Almost always Windows holding torch's c10.dll
+                # (or similar) open because QGIS imported torch
+                # from the old venv earlier this session. Layering
+                # a new install on top of a half-wiped venv
+                # produces cryptic "Failed to read metadata" errors
+                # from uv. Fail fast with the right instruction
+                # instead.
+                if sys.platform == "win32":
+                    msg = (
+                        "Could not remove the previous virtual "
+                        "environment because QGIS has loaded its "
+                        "DLLs (Windows keeps loaded DLLs locked "
+                        "until the process exits). Please close "
+                        "QGIS completely, reopen it, then click "
+                        "Reinstall Dependencies again. After the "
+                        "restart no DLLs are pinned, so the old "
+                        "venv can be rebuilt cleanly. Underlying "
+                        "error: {}".format(exc)
+                    )
+                    self.completed.emit(False, msg)
+                    return
+                # Non-Windows: continue and let the install layer
+                # surface a clear error if anything goes wrong.
+                self.progress.emit(
+                    1,
+                    f"Partial cleanup ({exc}); continuing...",
+                )
+            except Exception as exc:
+                # Other failures: log and let create_venv_and_install
+                # attempt its own cleanup.
+                self.progress.emit(
+                    1,
+                    f"Could not fully remove old venv: {exc}",
+                )
+
+        success, message = create_venv_and_install(
+            progress_callback=lambda p, m: self.progress.emit(p, m),
+            cancel_check=lambda: self._cancelled,
+            cuda_enabled=self._cuda_enabled,
+        )
+        if success and not self._cancelled:
+            message = self._download_weights(message)
+        self.completed.emit(success, message)
+
+    def _installed_meanwhile(self) -> str:
+        """After waiting for another QGIS's setup: the message of success
+        when that setup left a ready environment, which this QGIS then uses
+        as it is ("" when it did not: this setup goes on). Never removing
+        it spares an environment the other QGIS may already have loaded."""
+        from ..utils.venv_manager import _read_install_marker, get_venv_status
+
+        self.progress.emit(1, "The other QGIS has finished. Checking the installation it made...")
+        ready, _status = get_venv_status()
+        if not ready:
+            return ""
+        marker = _read_install_marker() or {}
+        theirs_gpu = marker.get("cuda_mode") == "cuda"
+        version = "GPU (CUDA)" if theirs_gpu else "CPU"
+        message = (
+            f"Another QGIS installed the {version} version of the AI dependencies "
+            "while this one waited. This QGIS uses that installation too.")
+        if theirs_gpu != self._cuda_enabled:
+            wanted = "GPU (CUDA)" if self._cuda_enabled else "CPU"
+            message += (
+                f" To install the {wanted} version instead, close the other QGIS, then "
+                f"choose Plugins > {PLUGIN_NAME} > Repair dependencies in this one and "
+                "click Install Dependencies.")
+        return message
 
     def _download_weights(self, message: str) -> str:
         """Fetch the weights of every model that can run here.

@@ -342,5 +342,86 @@ class AllocatorMode(unittest.TestCase):
         self.assertTrue(self.messages[1].startswith("CUDA memory:"))
 
 
+class _CudaMemory:
+    """torch.cuda's memory figures, in GB, and what the release check calls."""
+
+    def __init__(self, peak, reserved, allocated, free, total=24):
+        gb = 1 << 30
+        self.values = dict(peak=peak * gb, reserved=reserved * gb, allocated=allocated * gb,
+                           free=free * gb, total=total * gb)
+        self.emptied = 0
+        self.resets = 0
+
+    def max_memory_allocated(self):
+        return self.values["peak"]
+
+    def reset_peak_memory_stats(self):
+        self.resets += 1
+
+    def mem_get_info(self):
+        return self.values["free"], self.values["total"]
+
+    def memory_reserved(self):
+        return self.values["reserved"]
+
+    def memory_allocated(self):
+        return self.values["allocated"]
+
+    def empty_cache(self):
+        self.emptied += 1
+
+
+class CacheRelease(unittest.TestCase):
+    """The cache goes back to the card after a crop when the card's free
+    memory, minus a margin, would not hold another crop of the same peak."""
+
+    def setUp(self):
+        alloc._active.update(mode="standard", chosen_by="auto", signature=None)
+        self.addCleanup(alloc._active.update, mode=None, chosen_by=None, signature=None)
+
+    def check(self, **figures):
+        torch = mock.Mock()
+        torch.cuda = _CudaMemory(**figures)
+        return alloc.release_cache_if_tight(torch), torch.cuda
+
+    def test_a_card_running_short_gets_the_cache_back(self):
+        # 7 GB peak, 3 GB free: the next crop would spill.
+        released, cuda = self.check(peak=7, reserved=20, allocated=1, free=3)
+        self.assertTrue(released)
+        self.assertEqual(cuda.emptied, 1)
+        self.assertEqual(cuda.resets, 1)
+
+    def test_a_card_with_room_keeps_the_cache(self):
+        # 7 GB peak, 12 GB free: the margin (1.2 GB of 24) still leaves room.
+        released, cuda = self.check(peak=7, reserved=10, allocated=1, free=12)
+        self.assertFalse(released)
+        self.assertEqual(cuda.emptied, 0)
+        self.assertEqual(cuda.resets, 1)
+
+    def test_the_margin_counts(self):
+        # 7 GB peak, 8 GB free: 8 - 1.2 GB margin is below the peak.
+        self.assertTrue(self.check(peak=7, reserved=20, allocated=1, free=8)[0])
+        # Small card: the margin is 512 MB at least.
+        self.assertTrue(self.check(peak=2, reserved=3, allocated=1, free=2.4, total=4)[0])
+        self.assertFalse(self.check(peak=2, reserved=3, allocated=1, free=2.6, total=4)[0])
+
+    def test_nothing_cached_nothing_to_give_back(self):
+        released, cuda = self.check(peak=7, reserved=1, allocated=1, free=1)
+        self.assertFalse(released)
+        self.assertEqual(cuda.emptied, 0)
+
+    def test_never_under_expandable_segments(self):
+        alloc._active.update(mode="expandable")
+        released, cuda = self.check(peak=7, reserved=20, allocated=1, free=1)
+        self.assertFalse(released)
+        self.assertEqual(cuda.emptied, 0)
+        self.assertEqual(cuda.resets, 0)
+
+    def test_a_failing_query_does_not_stop_the_run(self):
+        torch = mock.Mock()
+        torch.cuda.max_memory_allocated.side_effect = RuntimeError("no context")
+        self.assertFalse(alloc.release_cache_if_tight(torch))
+
+
 if __name__ == "__main__":
     unittest.main()

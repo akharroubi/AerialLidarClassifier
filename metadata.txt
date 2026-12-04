@@ -62,7 +62,9 @@ changelog=
           the members' models). The key is entered once in the plugin; the
           model then downloads by itself. Internet is needed to activate
           the key and once per QGIS profile for the download; after that
-          the licence works for a year without contact. The licence window
+          the licence works without contact until its end date, one year
+          after the purchase, and 14 days more on the installations
+          already activated. The licence window
           lists the keys of the computer, removing one asks for a
           confirmation, and the places of lost computers can be freed from
           it twice a year.
@@ -86,7 +88,9 @@ changelog=
           (a building that cannot be completed is flagged for review).
         - New tool 3D buildings (LoD2): a 3D model of each building from a
           classified airborne point cloud and building footprints, written
-          as CityJSON and GeoPackage with a review flag per building. The
+          as CityJSON and GeoPackage with a review flag per building (a
+          building that cannot be modelled keeps its footprint and a flag
+          that gives the reason). The
           reconstruction is done by roofer 1.1.0-beta.2 (3DBAG, 3DGI and TU Delft,
           GPL version 3), downloaded from its official release at the
           first run and run as a separate program.
@@ -115,7 +119,7 @@ changelog=
           class field, a filter on the classes that may change, a buffer
           and reprojection of the polygons.
         - Both tools are Processing algorithms too, and run in their own
-          small Python environment (no PyTorch, no GPU).
+          small Python environment, without PyTorch or a GPU.
         - Existing installations: the classifiers' environment is not
           rebuilt, and the classification algorithms, their parameters
           and saved settings are unchanged.

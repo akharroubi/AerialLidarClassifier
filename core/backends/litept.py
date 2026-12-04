@@ -454,7 +454,8 @@ class LitePTBackend:
 
         oom_error = getattr(torch.cuda, "OutOfMemoryError", RuntimeError)
         from ..cuda_allocator import (
-            looks_like_allocator_failure, recover_from_allocator_failure, restart_advice)
+            looks_like_allocator_failure, recover_from_allocator_failure,
+            release_cache_if_tight, restart_advice)
         recovered = False
 
         def forward_crop(selected: np.ndarray, center: np.ndarray) -> np.ndarray:
@@ -481,6 +482,10 @@ class LitePTBackend:
                     selected = np.sort(selected)
                 try:
                     probabilities = forward_crop(selected, center)
+                    # Standard allocator: cached memory goes back to the card
+                    # when the card runs short, before it spills into shared
+                    # system memory.
+                    release_cache_if_tight(torch)
                     break
                 except oom_error as exc:
                     if not isinstance(exc, oom_error) and "out of memory" not in str(exc).lower():

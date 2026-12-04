@@ -12,7 +12,7 @@ import sys
 from ..config import PLUGIN_NAME
 from ..widgets.panel_messages import WrappedText
 
-from qgis.PyQt.QtCore import QThread, Qt, pyqtSignal
+from qgis.PyQt.QtCore import QEvent, QSize, QThread, Qt, pyqtSignal
 from qgis.PyQt.QtWidgets import (
     QDockWidget,
     QCheckBox,
@@ -22,6 +22,8 @@ from qgis.PyQt.QtWidgets import (
     QLabel,
     QProgressBar,
     QPushButton,
+    QScrollArea,
+    QStyle,
     QVBoxLayout,
     QWidget,
 )
@@ -130,6 +132,41 @@ class _GpuProbe(QThread):
         except Exception:
             has_gpu, gpu_info = False, {}
         self.detected.emit(bool(has_gpu), dict(gpu_info or {}))
+
+
+class _SetupScroll(QScrollArea):
+    """The content of the Setup panel, scrolled when the panel is lower than
+    it. A panel can be much lower than its text needs (a narrow dock in a
+    small QGIS window, after a failed setup that adds a long message): the
+    rest is reached by scrolling instead of being cut. QScrollArea gives the
+    content the height its wrapped lines need at the width it is given.
+
+    It is never narrower than the content needs, with the room of the
+    vertical scroll bar kept, so no line is cut on the side when the bar
+    appears."""
+
+    def __init__(self, content):
+        super().__init__()
+        self.setObjectName("setupScroll")
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setWidgetResizable(True)
+        self.setWidget(content)
+
+    def minimumSizeHint(self):  # noqa: N802 - Qt API
+        hint = super().minimumSizeHint()
+        content = self.widget()
+        if content is None:
+            return hint
+        bar = self.style().pixelMetric(QStyle.PixelMetric.PM_ScrollBarExtent, None, self)
+        width = content.minimumSizeHint().width() + bar + 2 * self.frameWidth()
+        return QSize(max(hint.width(), width), hint.height())
+
+    def eventFilter(self, watched, event):  # noqa: N802 - Qt API
+        # A line shown or hidden (the CPU choice, a button) changes the width
+        # the content needs: the panel asks again.
+        if watched is self.widget() and event.type() == QEvent.Type.LayoutRequest:
+            self.updateGeometry()
+        return super().eventFilter(watched, event)
 
 
 class DepsInstallDockWidget(QDockWidget):
@@ -281,7 +318,8 @@ class DepsInstallDockWidget(QDockWidget):
         layout.addWidget(help_label)
 
         layout.addStretch()
-        self.setWidget(container)
+        self.scroll = _SetupScroll(container)
+        self.setWidget(self.scroll)
 
         self._show_setup_state()
         # Detect GPU on creation
