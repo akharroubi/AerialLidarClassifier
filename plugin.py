@@ -18,7 +18,7 @@ is cheap and does not depend on the AI stack being installed.
 import os
 import webbrowser
 
-from qgis.PyQt.QtCore import QObject, Qt, pyqtSignal
+from qgis.PyQt.QtCore import QObject, Qt, QTimer, pyqtSignal
 from qgis.PyQt.QtGui import QIcon
 from qgis.PyQt.QtWidgets import QAction
 from qgis.core import QgsApplication, QgsFeedback, QgsTask, Qgis
@@ -225,6 +225,11 @@ class AerialLidarClassifierPlugin:
         # (the buttons, menu and panel then follow it): see initGui.
         self._licence_watcher = None
         self._licence_heard = None
+        # Fires when the last key unlocking a members' classifier ends by
+        # itself (its end date and days of grace, or too long without an
+        # answer): the buttons, the menu and an open panel lock at once,
+        # with no click and no answer of the licence service.
+        self._deadline_timer = None
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -306,6 +311,10 @@ class AerialLidarClassifierPlugin:
             self._licence_watcher.read.connect(self.refresh_locks)
             self._licence_heard = self._licence_watcher.heard
             licence.when_read(self._licence_heard)
+            self._deadline_timer = QTimer()
+            self._deadline_timer.setSingleShot(True)
+            self._deadline_timer.timeout.connect(self.refresh_locks)
+            self._schedule_lock_refresh()
 
         about_action = self._add_action(
             QIcon(":/images/themes/default/mActionPropertiesWidget.svg"),
@@ -354,6 +363,13 @@ class AerialLidarClassifierPlugin:
             self._check_task.done = None
             self._check_task = None
         self._drop_licence_dialog()
+        if self._deadline_timer is not None:
+            try:
+                self._deadline_timer.stop()
+                self._deadline_timer.timeout.disconnect(self.refresh_locks)
+            except Exception:
+                _LOG.debug("Ignored non-fatal error", exc_info=True)
+            self._deadline_timer = None
         if self._licence_watcher is not None:
             try:
                 from .utils import licence
@@ -549,6 +565,8 @@ class AerialLidarClassifierPlugin:
             self.refresh_locks()
         self._refresh_access_notice(checked=True)
         self._tell_model_updates(classifier_id)
+        # A key extended by the answer moves the moment the panel locks by itself.
+        self._schedule_lock_refresh()
         if changed:
             self._say_lock_change(classifier_id, locked_before.get(classifier_id))
             self._follow_lock_in_setup()
@@ -669,6 +687,9 @@ class AerialLidarClassifierPlugin:
             # False while a run is in progress: the panel says so itself,
             # and stays on the classifier that is running.
             self.dock.set_classifier(classifier_id)
+        # Reopened on the same classifier: its lock is looked at again (a key
+        # may have ended while the panel was hidden).
+        self.dock.refresh_lock()
         self.dock.show()
         self.dock.raise_()
         self._dock_in_front = True
@@ -703,6 +724,29 @@ class AerialLidarClassifierPlugin:
         # An access notice on screen (a locked classifier clicked before the
         # environment is installed) follows too.
         self._refresh_access_notice()
+        self._schedule_lock_refresh()
+
+    # Longest wait between two looks at the deadlines: a computer that sleeps,
+    # or a clock that is changed, is caught up with at the latest after this.
+    _DEADLINE_LOOK_S = 6 * 3600
+
+    def _schedule_lock_refresh(self):
+        """Arm the timer for the next moment a members' classifier unlocked now
+        locks by itself (utils.licence.access_deadline), one second after it so
+        that the lock is certain; stop it when nothing is unlocked."""
+        timer = self._deadline_timer
+        if timer is None:
+            return
+        timer.stop()
+        import time
+        from .utils import licence
+        now = time.time()
+        deadlines = [d for d in (licence.access_deadline(c.id, now) for c in CLASSIFIERS
+                                 if c.access) if d is not None]
+        if not deadlines:
+            return
+        wait = min(max(min(deadlines) - now + 1.0, 1.0), self._DEADLINE_LOOK_S)
+        timer.start(int(wait * 1000))
 
     def _refresh_icons(self, *_args):
         """The theme changed the ink: every toolbar and menu button of the

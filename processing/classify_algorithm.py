@@ -46,6 +46,7 @@ from qgis.core import (
 from qgis.PyQt.QtCore import QVariant
 
 from ..config import PLUGIN_NAME, TILE_DEFAULT_BUFFER_M
+from ..core import licence_config
 from ..core.memory import bytes_per_tile_point, plan_processing
 from ..core.registry import CLASSIFIERS, MODELS, classifier_for_model, model_locked
 from ..utils.class_mapping import output_codes_json, output_model_spec, supports_output_codes, validate_model_output_field
@@ -142,11 +143,12 @@ class _ClassifyAlgorithmBase(QgsProcessingAlgorithm):
         for index, classifier in enumerate(CLASSIFIERS):
             parts.append(f"<p><b>{index} - {classifier.display_name}</b>: {classifier.description}</p>")
             if classifier.locked:
+                link = f"<a href=\"{classifier.access_url}\">{classifier.access_url}</a>"
+                steps = (f"1. Buy a licence: {link}. 2. Enter your key in the plugin menu, "
+                         "\"Licence of the members' models\". "
+                         if licence_config.available() else f"Buy a licence: {link}. ")
                 parts.append(
-                    f"<p><i>Locked on this computer.</i> {classifier.access} "
-                    f"1. Buy a licence: <a href=\"{classifier.access_url}\">"
-                    f"{classifier.access_url}</a>. 2. Enter your key in the plugin menu, "
-                    "\"Licence of the members' models\". "
+                    f"<p><i>Locked on this computer.</i> {classifier.access} {steps}"
                     "Without a key, choosing it stops the algorithm with this message.</p>")
             for spec in classifier.engines:
                 if len(classifier.engines) == 1:

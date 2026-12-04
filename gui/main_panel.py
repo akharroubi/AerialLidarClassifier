@@ -1787,6 +1787,9 @@ class ClassifierDockWidget(QDockWidget):
         classifier = self._current_classifier()
         if classifier.locked:
             # Before the file and folder advice: nothing runs this classifier.
+            if not _has_licence_window(classifier):
+                # No licence service in this build: the card has one button.
+                return f"{classifier.display_name}: members only. Buy a licence (button above)."
             return (f"{classifier.display_name}: members only. "
                     "1. Buy a licence, 2. Enter your key (buttons above).")
         if not self.files:
