@@ -70,6 +70,16 @@ except AttributeError:
     _NUMBER_DOUBLE = scoped_enum(QgsProcessingParameterNumber, "Type", "Double")
 
 
+def _members_unlock_text() -> str:
+    """How the members' models are unlocked, as this build allows it: a build
+    without a licence service cannot take a key, and says so."""
+    if licence_config.available():
+        return ("each is unlocked by a licence key entered in the plugin, and without a "
+                "key choosing them stops the algorithm with that message.")
+    return ("this edition of the plugin cannot take a licence key, so choosing them "
+            "stops the algorithm with that message.")
+
+
 class _ClassifyAlgorithmBase(QgsProcessingAlgorithm):
     """Classify a LAS / LAZ / COPC point cloud with a deep-learning model.
 
@@ -1083,8 +1093,7 @@ class ClassifyPointCloudAlgorithm(_ClassifyAlgorithmBase):
             "point clouds (LAS / LAZ / COPC). Choose the classifier for the "
             "acquisition type: Airborne or Mobile mapping (nine classes, editable "
             "output codes). The Railway and Power lines classifiers are members' "
-            "models: each is unlocked by a licence key entered in the plugin, and "
-            "without a key choosing them stops the algorithm with that message.</p>"
+            "models: " + _members_unlock_text() + "</p>"
         )
 
     def _models_help(self) -> str:
@@ -1093,9 +1102,8 @@ class ClassifyPointCloudAlgorithm(_ClassifyAlgorithmBase):
     def _choice_help(self) -> str:
         return (
             "<li><b>Classifier</b> - Airborne (0), Mobile mapping (1), Railway (2) "
-            "or Power lines (3). Railway and Power lines are members' models: each "
-            "is unlocked by a licence key entered in the plugin, and without a key "
-            "choosing them stops the algorithm with that message. Mobile mapping, "
+            "or Power lines (3). Railway and Power lines are members' models: "
+            + _members_unlock_text() + " Mobile mapping, "
             "Railway and Power lines need an NVIDIA CUDA GPU. "
             "Airborne uses LitePT-L on NVIDIA CUDA GPUs and the SegFormer 3D engine "
             "elsewhere; the log says which engine ran and why. "
@@ -1199,9 +1207,8 @@ class ClassifyLidarAlgorithm(_ClassifyAlgorithmBase):
         return (
             "<li><b>Model</b> - 0 LitePT-L Airborne, 1 SegFormer 3D Airborne, "
             "2 LitePT-L Mobile Mapping, 3 LitePT-L Railway, 4 LitePT-L Power lines. "
-            "The Railway (3) and Power lines (4) models are members' models: each is "
-            "unlocked by a licence key entered in the plugin, and without a key "
-            "choosing them stops the algorithm with that message. The LitePT-L models need an "
+            "The Railway (3) and Power lines (4) models are members' models: "
+            + _members_unlock_text() + " The LitePT-L models need an "
             "NVIDIA CUDA GPU; where LitePT-L Airborne (0, the default) cannot run, "
             "SegFormer 3D Airborne runs instead, with a warning. The weights download "
             "automatically the first time a model is used (SHA-256 verified).</li>"
