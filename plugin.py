@@ -1136,9 +1136,22 @@ class AerialLidarClassifierPlugin:
             cuda_enabled=has_gpu and not self._deps_dock.cpu_only.isChecked()))
         self._deps_worker.progress.connect(self._on_install_progress)
         self._deps_worker.completed.connect(self._on_install_finished)
+        self._deps_worker.licence_ended.connect(self._on_licence_ended_in_setup)
         if self._deps_dock:
             self._deps_dock.show_progress_ui()
         self._deps_worker.start()
+
+    def _on_licence_ended_in_setup(self, message: str) -> None:
+        """A key ended while Setup fetched its model (a refund, for instance):
+        said in the QGIS message bar, where it stays until closed, because the
+        Setup panel closes when Setup succeeds. The buttons, the menu and the
+        panel lock by themselves (utils.licence tells the plugin)."""
+        log_warning(message)
+        try:
+            self.iface.messageBar().pushMessage(
+                PLUGIN_NAME, message, level=Qgis.MessageLevel.Warning, duration=0)
+        except Exception:
+            _LOG.debug("Ignored non-fatal error", exc_info=True)
 
     def _on_install_progress(self, percent: int, message: str) -> None:
         if self._deps_dock:
