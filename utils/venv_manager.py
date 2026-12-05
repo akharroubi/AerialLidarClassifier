@@ -3409,7 +3409,7 @@ def install_dependencies(
                 _log(
                     f"No spconv wheel for {selected_cuda_index}: installing "
                     f"spconv-{spconv_build}, whose kernels the NVIDIA driver "
-                    "compiles for this GPU the first time an NVIDIA GPU model runs.",
+                    "compiles for this GPU the first time a model that needs spconv runs.",
                     Qgis.MessageLevel.Info,
                 )
             if progress_callback:
@@ -3426,14 +3426,14 @@ def install_dependencies(
             if not ok:
                 _log(
                     f"spconv-{spconv_build} could not be installed ({detail}); the "
-                    "NVIDIA GPU models will be unavailable on this GPU (the Airborne "
-                    "classifier runs its standard engine).",
+                    "models that need spconv will be unavailable on this GPU (the "
+                    "Airborne classifier runs its standard engine).",
                     Qgis.MessageLevel.Warning,
                 )
         elif selected_cuda_index is not None:
             _log(
-                f"No spconv wheel for {selected_cuda_index}; the NVIDIA GPU "
-                "models will be unavailable on this GPU (the Airborne standard "
+                f"No spconv wheel for {selected_cuda_index}; the models that "
+                "need spconv will be unavailable on this GPU (the Airborne standard "
                 "engine still works).",
                 Qgis.MessageLevel.Warning,
             )

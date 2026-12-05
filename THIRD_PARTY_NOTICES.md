@@ -60,7 +60,7 @@ repository distributes under CC BY-NC 4.0 (source code under Crown Copyright,
 Government of Canada). The model was tested by Charumitha Selvaraj.
 
 On 25 September 2026, the plugin maintainer confirmed that the authors had
-permitted its use in this plugin, which was already publicly available
+permitted the use of the UrbanFiltering 3D SegFormer in this plugin, which was already publicly available
 on the QGIS repository. This records the maintainer's confirmation; it does
 not reproduce a permission document, assert a broader grant, or change the
 upstream model licence. The maintainer is the custodian of the permission

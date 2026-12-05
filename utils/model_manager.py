@@ -42,6 +42,17 @@ _LOG = logging.getLogger(__name__)
 _CHUNK = 1024 * 256
 
 
+def _source_label(url: str) -> str:
+    """Where a download comes from, for the log: the host of ``url`` and, for
+    a GitHub release, its tag. The file name and the rest of the address are
+    left out (an address may also carry a download token)."""
+    from urllib.parse import urlsplit
+    parts = urlsplit(str(url))
+    host = parts.hostname or "the download address"
+    match = re.search(r"/releases/download/([^/]+)/", parts.path or "")
+    return f"{host} (release {match.group(1)})" if match else host
+
+
 def _sha256_of(path: Path) -> str:
     h = hashlib.sha256()
     with open(str(path), "rb") as fh:
@@ -170,7 +181,7 @@ class ModelManager:
                 except OSError:
                     _LOG.debug("Ignored non-fatal error", exc_info=True)
                 return False, (
-                    f"SHA-256 mismatch for {origin} (expected "
+                    f"SHA-256 mismatch for the file from {origin} (expected "
                     f"{expected[:12]}..., got {got[:12]}...). The file is "
                     "not the released model; it was discarded."
                 )
@@ -216,7 +227,7 @@ class ModelManager:
             return False, (
                 f"The {self.spec.short_name} weights are missing or failed "
                 "their SHA-256 check, and no download URL is configured. "
-                f"Import {self.spec.weights_filename} with the folder icon "
+                "Import its weights file (.pth) with the folder icon "
                 "next to the model selector."
             )
         log_info(
@@ -252,9 +263,10 @@ class ModelManager:
                 if getattr(self.spec, "licensed", False) and not self.spec.weights_urls:
                     elsewhere = (
                         "If the model already runs in another QGIS profile or QGIS version "
-                        f"on this computer, import its {self.spec.weights_filename} file (in "
-                        f"the AerialLidarClassifier/models/{self.spec.id} folder of that "
-                        "profile) with the folder icon next to the model selector."
+                        "on this computer, import its weights file with the folder icon next "
+                        "to the model selector: the .pth file of this model in the "
+                        "AerialLidarClassifier/models folder of that profile (another "
+                        "file is refused)."
                     )
                 else:
                     elsewhere = ("On an offline machine, import the weights file with the "
@@ -277,9 +289,10 @@ class ModelManager:
                     "itself from the part already received. The model needs the "
                     "internet once per QGIS profile, at its first run there. If it "
                     "already runs in another QGIS profile or QGIS version on this "
-                    f"computer, import its {self.spec.weights_filename} file (in the "
-                    f"AerialLidarClassifier/models/{self.spec.id} folder of that "
-                    "profile) with the folder icon next to the model selector."
+                    "computer, import its weights file with the folder icon next to the "
+                    "model selector: the .pth file of this model in the "
+                    "AerialLidarClassifier/models folder of that profile (another file "
+                    "is refused)."
                 )
             else:
                 advice = (
@@ -334,16 +347,16 @@ class ModelManager:
                     return False, "Download cancelled."
                 # The address may carry a download token: it is not logged.
                 log_info(
-                    f"Downloading {self.spec.short_name} weights, candidate "
-                    f"{idx}/{len(urls)}: {current_url.split('?')[0]}"
+                    f"Downloading the {self.spec.short_name} weights, source "
+                    f"{idx} of {len(urls)}: {_source_label(current_url)}"
                 )
                 ok, msg = self._download_one(
                     current_url, tmp_path, progress_callback, cancel_callback)
                 if not ok:
                     last_error = msg
-                    log_warning(f"Candidate {idx} failed: {msg}")
+                    log_warning(f"Source {idx} failed: {msg}")
                     continue
-                ok, msg = self._verify_and_promote(tmp_path, current_url.split("?")[0])
+                ok, msg = self._verify_and_promote(tmp_path, _source_label(current_url))
                 if ok:
                     return True, ""
                 last_error = msg
@@ -919,7 +932,7 @@ class ModelManager:
         except OSError as exc:
             tmp_path.unlink(missing_ok=True)
             return False, f"Could not copy the file: {exc}"
-        return self._verify_and_promote(tmp_path, source.name)
+        return self._verify_and_promote(tmp_path, "the imported file")
 
     def delete_model(self) -> None:
         path = self._cache_path()

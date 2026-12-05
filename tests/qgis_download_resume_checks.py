@@ -289,8 +289,11 @@ class DownloadResumeChecks(unittest.TestCase):
         self.assertIn('goes on by itself from the part already received', message)
         self.assertIn('once per QGIS profile', message)
         self.assertIn('another QGIS profile or QGIS version', message)
-        self.assertIn(RAIL.weights_filename, message)
-        self.assertIn(f'AerialLidarClassifier/models/{RAIL.id}', message)
+        self.assertIn('the .pth file of this model in the AerialLidarClassifier/models folder '
+                      'of that profile (another file is refused)', message)
+        # The file and the folder are not named: their names say more than the user needs.
+        self.assertNotIn(RAIL.weights_filename, message)
+        self.assertNotIn(RAIL.id, message)
         self.assertIn('folder icon', message)
         self.assertNotIn('—', message)
 

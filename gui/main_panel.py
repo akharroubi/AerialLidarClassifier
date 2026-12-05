@@ -942,7 +942,7 @@ class ClassifierDockWidget(QDockWidget):
             "Context around each tile; predictions in the buffer are "
             "discarded.\n\n"
             "Automatic (recommended) uses the context the model needs: "
-            "91.5 m for Airborne on an NVIDIA GPU, 35 m for Mobile "
+            "91.5 m for the Airborne NVIDIA GPU engine, 35 m for Mobile "
             "mapping and Railway (less on small GPUs), 145 m for Power "
             "lines, 34 m for the Airborne standard engine. A larger value is used as given; a smaller one is raised "
             "to the model's need."

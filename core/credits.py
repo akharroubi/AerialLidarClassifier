@@ -24,7 +24,7 @@ CREDITS = (
         "TreeAIBox, UrbanFiltering 3D SegFormer",
         "Zhouxin Xi, tested by Charumitha Selvaraj, Natural Resources Canada. Crown "
         "Copyright, Government of Canada, CC BY-NC 4.0. Code adapted and weights "
-        "distributed unchanged, with the authors' permission.",
+        "distributed unchanged; use in this plugin permitted by the authors.",
         TREEAIBOX_URL,
     ),
 )

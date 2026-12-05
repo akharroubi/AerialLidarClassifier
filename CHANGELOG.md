@@ -19,9 +19,13 @@ and the project follows [Semantic Versioning](https://semver.org/).
   `mobile-mapping`, `railway`, `power-lines`) instead of the internal id.
   The weights hash in the same record still identifies the model exactly.
   The description of a custom Extra Bytes field reads "AI classification
-  (airborne-gpu)" or "AI classification (airborne-std)".
-- The works the plugin builds on are credited in one place: About, the
-  README credits and THIRD_PARTY_NOTICES.md, with a paper reference added.
+  (airborne-gpu)" or "AI classification (airborne-std)"; a field that is
+  already in the file keeps the description it has.
+- The works the plugin builds on are credited in dedicated places: About,
+  the Processing help, the README credits and THIRD_PARTY_NOTICES.md, with a
+  paper reference added.
+- The log of a download names its source by host and release, without the
+  address of the file.
 
 ### Unchanged for existing installations
 - Same models, same results, same settings and saved class codes.

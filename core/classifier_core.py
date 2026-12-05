@@ -1,3 +1,11 @@
+"""Block-wise voxel inference of the Airborne standard engine.
+
+Adapted (modified) from the UrbanFiltering code of NRCan's TreeAIBox.
+Zhouxin Xi / Natural Resources Canada; Crown Copyright, Government of Canada.
+Upstream licence (CC BY-NC 4.0), maintainer-confirmed author permission and
+model terms: THIRD_PARTY_NOTICES.md.
+"""
+
 import numpy as np
 import numpy_indexed as npi
 import json

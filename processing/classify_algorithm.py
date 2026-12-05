@@ -260,7 +260,7 @@ class _ClassifyAlgorithmBase(QgsProcessingAlgorithm):
             "<li><b>Tile buffer in metres</b> - context halo around "
             "each tile; predictions inside the buffer are discarded. "
             "<code>0</code> (default) uses the context the model needs "
-            "(Airborne on an NVIDIA GPU 91.5 m, Mobile mapping and Railway 35 m, "
+            "(Airborne NVIDIA GPU engine 91.5 m, Mobile mapping and Railway 35 m, "
             "Power lines 145 m, Airborne standard engine 34 m; less on GPUs with little "
             "memory); a smaller value is raised to it.</li>"
             "<li><b>Files larger than RAM</b> are streamed automatically: "

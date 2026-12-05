@@ -71,9 +71,9 @@ changelog=
           same record still identifies the model exactly. The description
           of a custom Extra Bytes field reads "AI classification
           (airborne-gpu)" or "AI classification (airborne-std)".
-        - The works the plugin builds on are credited in one place: About,
-          the README credits and THIRD_PARTY_NOTICES, with a paper
-          reference added.
+        - The works the plugin builds on are credited in dedicated places:
+          About, the Processing help, the README credits and
+          THIRD_PARTY_NOTICES, with a paper reference added.
         - Nothing else changes: same models, same results, same settings
           and saved class codes.
     1.4.0
