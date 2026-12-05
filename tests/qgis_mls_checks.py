@@ -148,7 +148,9 @@ class MlsChecks(unittest.TestCase):
         records = [v for v in cloud.vlrs if v.user_id == 'AerialLiDAR' and v.record_id == 1]
         self.assertEqual(len(records), 1)
         data = json.loads(records[0].record_data_bytes().decode('utf8'))
-        self.assertEqual(data['model'], MLS.id)
+        self.assertEqual(data['model'], MLS.public_id)
+        self.assertEqual(data['model'], 'mobile-mapping')
+        self.assertEqual(data['weights_sha256'], MLS.weights_sha256)
         self.assertEqual(data['field'], field)
         self.assertEqual(data['encoding'], 'ASPRS' if field == 'classification' else 'raw_model_ids')
         self.assertEqual(data['classes']['5']['asprs'], codes[5])
@@ -158,7 +160,7 @@ class MlsChecks(unittest.TestCase):
         self.assertEqual([s.id for s in registry.MODELS[:3]],
                          ['litept_l_dales_10cm', 'segformer3d_urbanfiltering', MLS.id])
         self.assertIn('Airborne', registry.MODELS[0].display_name)
-        self.assertIn('Mobile Mapping', MLS.display_name)
+        self.assertEqual(MLS.display_name, 'Mobile mapping model')
         self.assertEqual(list(MLS.class_mapping), list(range(1, 10)))
         algorithm = processing.ClassifyLidarAlgorithm()
         algorithm.initAlgorithm()
@@ -170,6 +172,8 @@ class MlsChecks(unittest.TestCase):
     def test_extra_dimension_descriptions_fit_utf8_byte_limit(self):
         safety = module('utils.output_safety')
         for text in ('AI classification (' + MLS.display_name + ')',
+                     'AI classification (' + registry.MODELS[0].public_id + ')',
+                     'AI classification (' + registry.MODELS[1].public_id + ')',
                      'a' * 31 + '\u2014 tail', '\u00e9' * 20, '\U0001f30d' * 9):
             description = safety.extra_dim_description(text)
             self.assertLessEqual(len(description.encode('utf8')), 32)
@@ -334,14 +338,14 @@ class MlsChecks(unittest.TestCase):
             factory = self.processing_patches(stack, StubBackend(), cuda=False)
             parameters = self.processing_params(algorithm, source, folder)
             parameters[algorithm.DEVICE] = 0
-            with self.assertRaisesRegex(QgsProcessingException, 'Mobile Mapping'):
+            with self.assertRaisesRegex(QgsProcessingException, 'The Mobile mapping model does not run'):
                 algorithm.processAlgorithm(parameters, QgsProcessingContext(), QgsProcessingFeedback())
             factory.assert_not_called()
             task = tasks.ClassificationTask([source], folder, '_cpu', MLS.id, 'cpu', 'classification')
             with patch.object(tasks, '_get_torch'), patch.object(tasks, 'create_backend') as task_factory:
                 self.assertFalse(task.run())
                 task_factory.assert_not_called()
-                self.assertIn('Mobile Mapping', task.error_message)
+                self.assertIn('The Mobile mapping model does not run', task.error_message)
             self.assertFalse((Path(folder) / 'input_cpu.las').exists())
 
     def test_processing_rejects_bad_code_before_inference(self):

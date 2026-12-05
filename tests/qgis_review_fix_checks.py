@@ -383,7 +383,8 @@ class ReviewFixChecks(unittest.TestCase):
                 panel._push_run_notices()
                 self.assertEqual(pushed, [])
                 notices = ['nocrs.las: no CRS in the LAS header; metres assumed. If ...',
-                           'LitePT-L: GPU has 6.0 GB, using 35 000-point / 20 m crops (less context per crop).']
+                           'Airborne NVIDIA GPU engine: GPU has 6.0 GB, using 35 000-point / 20 m crops '
+                           '(less context per crop).']
                 # A cancelled run that wrote nothing: a note, not "check the result".
                 panel.task = types.SimpleNamespace(notices=notices, output_files=[])
                 panel._push_run_notices()

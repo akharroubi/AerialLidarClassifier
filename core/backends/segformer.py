@@ -78,7 +78,7 @@ class SegFormerBackend:
         from ..classifier_core import predict_blocks
 
         if self.model is None:
-            raise RuntimeError("SegFormerBackend.load() must be called before predict()")
+            raise RuntimeError("The backend must be loaded before predict()")
 
         def progress(p):
             if cancel_callback is not None and cancel_callback():

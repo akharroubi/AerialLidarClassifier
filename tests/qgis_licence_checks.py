@@ -422,7 +422,7 @@ class LicenceChecks(unittest.TestCase):
                 self.assertTrue(message.startswith('This licence key has ended'), message)
                 self.assertTrue(message.endswith(
                     'The Power lines classifier is locked again on this computer.'), message)
-                for word in ('internet', 'proxy', 'import', 'folder icon', 'LitePT', power.id):
+                for word in ('internet', 'proxy', 'import', 'folder icon', 'LitePT', 'litept', power.id):
                     self.assertNotIn(word, message)
                 self.assertFalse(manager.get_model_path().exists())
                 # Ended on this computer, without waiting for a check.

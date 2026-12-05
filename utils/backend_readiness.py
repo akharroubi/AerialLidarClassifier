@@ -13,7 +13,7 @@ def _check_imports():
             importlib.import_module(name)
         except Exception as exc:
             return False, (
-                f"LitePT cannot import {name} in the plugin environment. "
+                f"The NVIDIA GPU models cannot import {name} in the plugin environment. "
                 f"Use Plugins > {PLUGIN_NAME} > Repair dependencies "
                 "and restart QGIS. This import failure alone does not show that "
                 f"the GPU is unsupported. Details: {type(exc).__name__}: {exc}"
@@ -110,7 +110,8 @@ def litept_dependency_status():
     if not prepared:
         _check_imports.cache_clear()
         return False, (
-            "LitePT's plugin environment is unavailable. Use Plugins > "
+            "The NVIDIA GPU models cannot run: the plugin environment is unavailable. "
+            "Use Plugins > "
             f"{PLUGIN_NAME} > Repair dependencies and restart QGIS."
             + detail
         )

@@ -558,7 +558,7 @@ class Panels(unittest.TestCase):
         counted["running"] = self.assert_no_label_cut(dock, "panel_running", 8)
         # The status names the engine and the device, and nothing else of the model.
         running = QTextDocumentFragmentText(dock.model_label.text())
-        self.assertIn("LitePT-L Airborne engine on GPU (CUDA)", running)
+        self.assertIn("Running · NVIDIA GPU engine on GPU (CUDA)", running)
         self.assertNotRegex(running, r"[0-9] ?cm|engine \(")
         # The name of the file is longer than the line: the panel is no wider for it.
         self.assertGreater(dock.fontMetrics().horizontalAdvance(LONG_NAME), dock.current_file_label.width())

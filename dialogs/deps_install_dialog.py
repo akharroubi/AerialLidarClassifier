@@ -231,8 +231,8 @@ class DepsInstallDockWidget(QDockWidget):
 
         layout.addWidget(self.gpu_group)
         self.cpu_only = QCheckBox(
-            "Install the CPU version only (SegFormer 3D; LitePT-L needs "
-            "an NVIDIA GPU)")
+            "Install the CPU version only (Airborne standard engine; the "
+            "other models need an NVIDIA GPU)")
         self.cpu_only.setToolTip(
             "Leave unticked on a machine with an NVIDIA GPU. Tick it to "
             "keep the GPU free, or if the GPU installation failed.")
@@ -288,13 +288,14 @@ class DepsInstallDockWidget(QDockWidget):
         layout.addWidget(self.reinstall_button)
 
         # After a failed GPU install: one click to the CPU version, which
-        # runs everywhere (SegFormer 3D). Never chosen silently.
+        # runs everywhere (Airborne standard engine). Never chosen silently.
         self.cpu_retry_button = QPushButton(
-            "Install the CPU version instead (SegFormer 3D)")
+            "Install the CPU version instead (Airborne standard engine)")
         self.cpu_retry_button.setMinimumHeight(32)
         self.cpu_retry_button.setToolTip(
-            "Installs PyTorch for the CPU. LitePT-L will not be available; "
-            "SegFormer 3D runs on the CPU. You can retry the GPU version "
+            "Installs PyTorch for the CPU. The NVIDIA GPU models will not be "
+            "available; the Airborne classifier runs its standard engine on "
+            "the CPU. You can retry the GPU version "
             f"later with Plugins > {PLUGIN_NAME} > Repair "
             "dependencies.")
         self.cpu_retry_button.clicked.connect(self._on_cpu_retry_clicked)
@@ -373,9 +374,9 @@ class DepsInstallDockWidget(QDockWidget):
                     # RTX 50 series (CUDA 12.8 torch): spconv's CUDA 12.6
                     # build, compiled for the GPU by the driver on first use.
                     models = (
-                        "The GPU (CUDA) version will be installed: LitePT-L "
-                        "and SegFormer 3D will both be available. On this GPU "
-                        "generation LitePT-L uses spconv's CUDA 12.6 build; "
+                        "The GPU (CUDA) version will be installed: every model "
+                        "of the plugin can run on this GPU. On this GPU "
+                        "generation the NVIDIA GPU models use spconv's CUDA 12.6 build; "
                         "the NVIDIA driver compiles it for the GPU the first "
                         "time a model runs (10 to 30 s)."
                     )
@@ -384,13 +385,13 @@ class DepsInstallDockWidget(QDockWidget):
                     models = (
                         "The GPU (CUDA) version will be installed. On this "
                         "GPU generation the Airborne classifier runs with "
-                        "SegFormer 3D on the GPU. LitePT-L (Mobile mapping, "
-                        "Railway) needs spconv, which has no build for it yet."
+                        "its standard engine on the GPU. The other models "
+                        "need spconv, which has no build for it yet."
                     )
                 else:
                     models = (
-                        "The GPU (CUDA) version will be installed: LitePT-L "
-                        "and SegFormer 3D will both be available."
+                        "The GPU (CUDA) version will be installed: every model "
+                        "of the plugin can run on this GPU."
                     )
                 self.gpu_label.setText(f"GPU detected: {name}{memory_str}\n{models}")
                 self._frame_gpu_group("#4CAF50")
@@ -409,8 +410,9 @@ class DepsInstallDockWidget(QDockWidget):
                 else:
                     msg = (
                         "No NVIDIA GPU detected.\n"
-                        "The CPU version will be installed: SegFormer 3D "
-                        "runs on the CPU (slower, but works on any computer)."
+                        "The CPU version will be installed: the Airborne classifier "
+                        "runs its standard engine on the CPU (slower, but works on "
+                        "any computer)."
                     )
                 self.gpu_label.setText(msg)
                 self._frame_gpu_group("#888")

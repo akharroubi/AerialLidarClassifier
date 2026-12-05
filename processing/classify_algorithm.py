@@ -14,8 +14,8 @@ Two algorithms share everything but the model choice:
   ``qgis_process`` calls, flagged deprecated so the Toolbox lists only the
   classifier algorithm. Its parameter stays visible, so editing a saved
   Graphical Modeler step keeps the model it names. Version 1.0 had no
-  ``MODEL`` (its one model was SegFormer 3D) and 1.1 made LitePT-L Airborne
-  the default: where LitePT-L Airborne cannot run, the Airborne classifier's
+  ``MODEL`` (its one model is today's standard engine) and 1.1 made the NVIDIA
+  GPU engine the default: where it cannot run, the Airborne classifier's
   other engine runs, as in ``classify_point_cloud``, and a call without
   ``MODEL`` is told which model it got (see ClassifyLidarAlgorithm).
 
@@ -47,6 +47,7 @@ from qgis.PyQt.QtCore import QVariant
 
 from ..config import PLUGIN_NAME, TILE_DEFAULT_BUFFER_M
 from ..core import licence_config
+from ..core.credits import credits_html
 from ..core.memory import bytes_per_tile_point, plan_processing
 from ..core.registry import CLASSIFIERS, MODELS, classifier_for_model, model_locked
 from ..utils.class_mapping import output_codes_json, output_model_spec, supports_output_codes, validate_model_output_field
@@ -68,6 +69,11 @@ try:
     _NUMBER_DOUBLE = _Qgis.ProcessingNumberParameterType.Double
 except AttributeError:
     _NUMBER_DOUBLE = scoped_enum(QgsProcessingParameterNumber, "Type", "Double")
+
+
+def _model_index_list() -> str:
+    """The MODEL indexes of classify_lidar with their names: "0 ..., 1 ..."."""
+    return ", ".join(f"{index} {spec.display_name}" for index, spec in enumerate(MODELS))
 
 
 def _members_unlock_text() -> str:
@@ -166,7 +172,8 @@ class _ClassifyAlgorithmBase(QgsProcessingAlgorithm):
                 elif spec is classifier.primary:
                     role = "Engine on NVIDIA CUDA GPUs"
                 else:
-                    role = "Engine where LitePT-L cannot run (CPU, Apple Silicon, other GPUs)"
+                    role = ("Engine where the NVIDIA GPU engine cannot run "
+                            "(CPU, Apple Silicon, other GPUs)")
                 parts.append(
                     f"<p>{role}: <i>{spec.display_name}</i> ({spec.device_requirement_text()}). "
                     f"{spec.description} Licence: {spec.licence}.</p>"
@@ -245,7 +252,7 @@ class _ClassifyAlgorithmBase(QgsProcessingAlgorithm):
             "an N x N tile grid with a buffer halo, runs inference per "
             "tile and merges core predictions back. For files that do not "
             "fit in memory: a run in one piece is the reference result, and "
-            "with the LitePT-L models tiles can give a small share of the "
+            "with the NVIDIA GPU models tiles can give a small share of the "
             "points another label (more with small tiles).</li>"
             "<li><b>Tile size in metres</b> - <code>0</code> means "
             "auto-size to ~10 M points per tile; positive value forces "
@@ -253,8 +260,8 @@ class _ClassifyAlgorithmBase(QgsProcessingAlgorithm):
             "<li><b>Tile buffer in metres</b> - context halo around "
             "each tile; predictions inside the buffer are discarded. "
             "<code>0</code> (default) uses the context the model needs "
-            "(Airborne LitePT-L 91.5 m, Mobile mapping and Railway 35 m, "
-            "Power lines 145 m, SegFormer 3D 34 m; less on GPUs with little "
+            "(Airborne on an NVIDIA GPU 91.5 m, Mobile mapping and Railway 35 m, "
+            "Power lines 145 m, Airborne standard engine 34 m; less on GPUs with little "
             "memory); a smaller value is raised to it.</li>"
             "<li><b>Files larger than RAM</b> are streamed automatically: "
             "when a file would not fit in memory, it is read in chunks, the "
@@ -276,8 +283,10 @@ class _ClassifyAlgorithmBase(QgsProcessingAlgorithm):
             "<li>Airborne model mappings retain their established defaults. "
             "Mobile Mapping, Railway and Power lines output codes can be customized with the "
             "JSON parameter. "
-            "The actual mapping and model identity are recorded in the output metadata.</li>"
-            "</ul>")
+            "The actual mapping and the model that ran are recorded in the output metadata.</li>"
+            "</ul>"
+            "<h4>Credits</h4>"
+            "<p>" + credits_html() + "</p>")
 
     def initAlgorithm(self, config=None):  # noqa: N802
         self.addParameter(
@@ -476,8 +485,8 @@ class _ClassifyAlgorithmBase(QgsProcessingAlgorithm):
             if spec is not classifier.primary:
                 if fallback_warning is None:
                     feedback.pushWarning(self.tr(
-                        f"{classifier.display_name}: {'; '.join(reasons)}. Using the "
-                        f"{spec.display_name} engine ({len(spec.class_mapping)} classes)."))
+                        f"{classifier.display_name}: {'; '.join(reasons)}. Using its "
+                        f"{spec.engine_name} ({len(spec.class_mapping)} classes)."))
                 else:
                     feedback.pushWarning(self.tr(fallback_warning(reasons, spec)))
             return spec
@@ -630,7 +639,7 @@ class _ClassifyAlgorithmBase(QgsProcessingAlgorithm):
             spec = output_model_spec(engine, output_codes)
         if not spec.supports_device(device):
             raise QgsProcessingException(self.tr(
-                f"{spec.display_name} does not run on '{device}' "
+                f"The {spec.short_name} does not run on '{device}' "
                 f"({spec.device_requirement_text()}). Choose another classifier "
                 "or compute device."
             ))
@@ -640,7 +649,7 @@ class _ClassifyAlgorithmBase(QgsProcessingAlgorithm):
         # verified), so Processing and qgis_process need no manual step.
         if not manager.is_model_available():
             feedback.pushInfo(self.tr(
-                f"Downloading the {spec.display_name} weights (first use, "
+                f"Downloading the {spec.short_name} weights (first use, "
                 f"about {spec.weights_size_mb:.0f} MB)..."
             ))
 
@@ -748,7 +757,8 @@ class _ClassifyAlgorithmBase(QgsProcessingAlgorithm):
         # of interactive dock settings. Both writers record it in the VLR.
         class_mapping = spec.class_mapping
         if supports_output_codes(spec):
-            feedback.pushInfo(self.tr(f"{spec.short_name} output codes: {output_codes_json(spec)}"))
+            feedback.pushInfo(self.tr(
+                f"Output codes of the {spec.short_name}: {output_codes_json(spec)}"))
 
         if classifier is not None:
             feedback.pushInfo(self.tr(f"Classifier: {classifier.display_name}"))
@@ -783,7 +793,7 @@ class _ClassifyAlgorithmBase(QgsProcessingAlgorithm):
 
         def ground_progress(fraction):
             if fraction >= 1.0:
-                feedback.setProgressText(self.tr(f"Running {spec.display_name}"))
+                feedback.setProgressText(self.tr(f"Running the {spec.short_name}"))
             else:
                 feedback.setProgressText(self.tr(
                     "Computing the ground for the height above ground "
@@ -820,7 +830,7 @@ class _ClassifyAlgorithmBase(QgsProcessingAlgorithm):
                     predict_fn=predict_fn,
                     device=device,
                     class_mapping=class_mapping,
-                    field_description=f"AI classification ({spec.display_name})",
+                    field_description=f"AI classification ({spec.public_id})",
                     model_spec=spec,
                     laspy_module=laspy,
                     progress_callback=stream_progress,
@@ -893,7 +903,7 @@ class _ClassifyAlgorithmBase(QgsProcessingAlgorithm):
             feedback.setProgress(min(100, max(0, int(p))))
 
         feedback.pushInfo(self.tr(
-            f"Running {spec.display_name} on {device.upper()}..."
+            f"Running the {spec.short_name} on {device.upper()}..."
         ))
         try:
             if mode == "tiled":
@@ -952,7 +962,7 @@ class _ClassifyAlgorithmBase(QgsProcessingAlgorithm):
             else:
                 add_extra_dim_preserving_raw(las, laspy.ExtraBytesParams(
                     name=field_name, type="int32",
-                    description=extra_dim_description(f"AI classification ({spec.display_name})"),
+                    description=extra_dim_description(f"AI classification ({spec.public_id})"),
                 ))
                 assign_labels(las, field_name, asprs)
             feedback.pushInfo(
@@ -1105,7 +1115,7 @@ class ClassifyPointCloudAlgorithm(_ClassifyAlgorithmBase):
             "or Power lines (3). Railway and Power lines are members' models: "
             + _members_unlock_text() + " Mobile mapping, "
             "Railway and Power lines need an NVIDIA CUDA GPU. "
-            "Airborne uses LitePT-L on NVIDIA CUDA GPUs and the SegFormer 3D engine "
+            "Airborne uses its NVIDIA GPU engine on NVIDIA CUDA GPUs and its standard engine "
             "elsewhere; the log says which engine ran and why. "
             "The weights download automatically the first time a model is used "
             "(SHA-256 verified). Scripts and models from versions 1.0 to 1.2 use "
@@ -1147,16 +1157,16 @@ class ClassifyLidarAlgorithm(_ClassifyAlgorithmBase):
     Graphical Modeler models, scripts and qgis_process calls keep running
     and editing the model they name.
 
-    Version 1.0 had one model, SegFormer 3D, and no MODEL parameter; 1.1
-    added MODEL with LitePT-L Airborne (index 0) as its default. A 1.0 call
+    Version 1.0 had one model, today's standard engine, and no MODEL parameter; 1.1
+    added MODEL with the NVIDIA GPU engine (index 0) as its default. A 1.0 call
     or a model step saved by 1.0 reaches this algorithm without MODEL (QGIS
-    passes only the parameters a step stores), so it asks for LitePT-L
-    Airborne. Where LitePT-L Airborne cannot run (CPU or Apple chosen, no
-    CUDA GPU, LitePT-L dependencies missing), the run uses the Airborne
-    classifier's other engine, SegFormer 3D, exactly as classify_point_cloud
+    passes only the parameters a step stores), so it asks for the NVIDIA GPU
+    engine. Where that engine cannot run (CPU or Apple chosen, no
+    CUDA GPU, GPU dependencies missing), the run uses the Airborne
+    classifier's other engine, the standard one, exactly as classify_point_cloud
     does, which gives the labels of 1.0 for a 1.0 call; a warning says so.
     Where it runs, a call without MODEL keeps the default of 1.1 and later
-    (LitePT-L Airborne), with a warning that its labels differ from 1.0's
+    (the NVIDIA GPU engine), with a warning that its labels differ from 1.0's
     and how to keep the 1.0 model. Nothing in a call without MODEL proves
     that it comes from 1.0: a later script may rely on the default with the
     same keys. Only the opposite can be seen (UNITS, OUTPUT_CODES_JSON or
@@ -1186,14 +1196,14 @@ class ClassifyLidarAlgorithm(_ClassifyAlgorithmBase):
             "by its index. New work should use <i>Classify LiDAR point cloud</i> "
             "(<code>aeriallidar:classify_point_cloud</code>), which picks the model "
             "for the computer.</p>"
-            "<p>MODEL 0, LitePT-L Airborne, is the default since version 1.1 and needs "
-            "an NVIDIA CUDA GPU. On another device (CPU or Apple chosen, no CUDA GPU) "
-            "the run uses the Airborne classifier's other engine, SegFormer 3D Airborne, "
-            "as <i>Classify LiDAR point cloud</i> does, and a warning says so. "
-            "Version 1.0 had no MODEL parameter: its only model was SegFormer 3D, so "
-            "its calls and saved models give the labels of 1.0 on the CPU, and LitePT-L "
-            "Airborne, with a warning, where a CUDA GPU is used. Set MODEL=1 to keep "
-            "SegFormer 3D Airborne on every device.</p>"
+            "<p>MODEL 0, Airborne (NVIDIA GPU engine), is the default since version 1.1 and "
+            "needs an NVIDIA CUDA GPU. On another device (CPU or Apple chosen, no CUDA GPU) "
+            "the run uses the Airborne classifier's other engine, MODEL 1, Airborne (standard "
+            "engine), as <i>Classify LiDAR point cloud</i> does, and a warning says so. "
+            "Version 1.0 had no MODEL parameter: its only model was today's MODEL 1, so "
+            "its calls and saved models give the labels of 1.0 on the CPU, and those of "
+            "MODEL 0, with a warning, where a CUDA GPU is used. Set MODEL=1 to keep "
+            "the labels of 1.0 on every device.</p>"
         )
 
     def _models_help(self) -> str:
@@ -1205,12 +1215,11 @@ class ClassifyLidarAlgorithm(_ClassifyAlgorithmBase):
 
     def _choice_help(self) -> str:
         return (
-            "<li><b>Model</b> - 0 LitePT-L Airborne, 1 SegFormer 3D Airborne, "
-            "2 LitePT-L Mobile Mapping, 3 LitePT-L Railway, 4 LitePT-L Power lines. "
+            "<li><b>Model</b> - " + _model_index_list() + ". "
             "The Railway (3) and Power lines (4) models are members' models: "
-            + _members_unlock_text() + " The LitePT-L models need an "
-            "NVIDIA CUDA GPU; where LitePT-L Airborne (0, the default) cannot run, "
-            "SegFormer 3D Airborne runs instead, with a warning. The weights download "
+            + _members_unlock_text() + " Models 0, 2, 3 and 4 need an "
+            "NVIDIA CUDA GPU; where model 0 (the default) cannot run, "
+            "model 1 runs instead, with a warning. The weights download "
             "automatically the first time a model is used (SHA-256 verified).</li>"
         )
 
@@ -1228,8 +1237,7 @@ class ClassifyLidarAlgorithm(_ClassifyAlgorithmBase):
     def _requested_engines(self, parameters, context, feedback):
         index = self._enum_index(
             parameters, self.MODEL, context, len(MODELS),
-            "0 LitePT-L Airborne, 1 SegFormer 3D, 2 LitePT-L Mobile Mapping, 3 LitePT-L Railway, "
-            "4 LitePT-L Power lines")
+            _model_index_list())
         self._model_omitted = self._omitted(parameters, self.MODEL)
         spec = MODELS[index]
         try:
@@ -1241,12 +1249,13 @@ class ClassifyLidarAlgorithm(_ClassifyAlgorithmBase):
         if model_locked(spec.id):
             classifier = classifier_for_model(spec.id)
             raise QgsProcessingException(self.tr(
-                f"{spec.display_name} is locked on this computer. {classifier.access_message()}"))
+                f"The {spec.short_name} is locked on this computer. "
+                f"{classifier.access_message()}"))
         return None, (spec,)
 
     def _engine_for_device(self, classifier, engines, device, feedback):
         """MODEL names one engine. When it is the first engine of a classifier
-        that has others (LitePT-L Airborne) and cannot run here, the
+        that has others (Airborne, NVIDIA GPU engine) and cannot run here, the
         classifier's next engine runs, chosen as classify_point_cloud chooses
         it (the same function), with a warning of its own. Every other model
         runs as named, or stops with its device message."""

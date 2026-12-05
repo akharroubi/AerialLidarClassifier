@@ -196,9 +196,14 @@ class LitePTBackend:
         self.ground = None
         self._ground_origin = None
 
+    def _the_name(self) -> str:
+        """The model's name as the subject of a sentence."""
+        name = self.card.get("display_name")
+        return f"The {name}" if name else "This model"
+
     def _ground_failure(self, exc) -> RuntimeError:
         return RuntimeError(
-            f"{self.card.get('display_name', 'LitePT-L')}: the height above ground could not "
+            f"{self.card.get('display_name', 'The model')}: the height above ground could not "
             f"be computed ({exc}). The model needs ground returns, and a cloud whose extent "
             "fits one 1 m raster (cut a very large area into several files)."
         )
@@ -210,11 +215,11 @@ class LitePTBackend:
     def load(self, device: str = "cuda") -> None:
         import torch
 
-        name = self.card.get("display_name", "LitePT-L")
+        name = self._the_name()
         if device != "cuda":
             raise RuntimeError(
-                f"{name} runs on NVIDIA CUDA GPUs only (its sparse "
-                "convolutions come from spconv, which has no CPU or Apple "
+                f"{name} runs on NVIDIA CUDA GPUs only (its GPU library, "
+                "spconv, has no CPU or Apple "
                 "build)." + self._fallback_hint()
             )
         if not torch.cuda.is_available():
@@ -260,7 +265,7 @@ class LitePTBackend:
         }
         if not backbone_state or not head_state:
             raise RuntimeError(
-                f"{self.weights_path.name} does not look like LitePT-L weights "
+                f"{self.weights_path.name} does not look like the weights of this model "
                 "(missing backbone.* or seg_head.* tensors)."
             )
         # Released weights use float16 storage; inference uses float32
@@ -335,7 +340,7 @@ class LitePTBackend:
                     break
         elif 0 < total_gb < 7.5 and self.points_per_crop > 35_000:
             self._notice(
-                f"LitePT-L: GPU has {total_gb:.1f} GB, using 35 000-point / "
+                f"{self.card.get('display_name', 'The model')}: GPU has {total_gb:.1f} GB, using 35 000-point / "
                 "20 m crops instead of 70 000 / 30 m (less context per crop)."
             )
             self._set_crop_budget(35_000, 20.0)
@@ -365,8 +370,9 @@ class LitePTBackend:
         others = [spec for spec in classifier.engines if spec.id != self.card.get("id")]
         if not others:
             return ""
-        return (f" The {classifier.display_name} can run its {others[0].short_name} "
-                "engine instead: untick Use GPU in the dock; in Processing, run "
+        engine = others[0].engine_name or "other engine"
+        return (f" The {classifier.display_name} can run its {engine} "
+                "instead: untick Use GPU in the dock; in Processing, run "
                 "'Classify LiDAR point cloud' (aeriallidar:classify_point_cloud) on the "
                 "CPU device, or with the 1.0-1.2 algorithm (aeriallidar:classify_lidar) "
                 "choose MODEL=1.")
@@ -396,7 +402,7 @@ class LitePTBackend:
         from scipy.spatial import cKDTree
 
         if self.model is None:
-            raise RuntimeError("LitePTBackend.load() must be called before predict()")
+            raise RuntimeError("The backend must be loaded before predict()")
         xyz = np.asarray(xyz_m, dtype=np.float64)
         if xyz.ndim != 2 or xyz.shape[1] != 3 or not len(xyz):
             raise ValueError("Expected a nonempty (N, 3) array of metres")
@@ -495,14 +501,14 @@ class LitePTBackend:
                     torch.cuda.empty_cache()
                     if k <= 5_000:
                         raise RuntimeError(
-                            f"{self.card.get('display_name', 'LitePT-L')} ran out of GPU "
+                            f"{self._the_name()} ran out of GPU "
                             f"memory even with {k:,}-point crops. Close other GPU "
                             "applications and run again." + self._fallback_hint()
                         ) from exc
                     k = max(5_000, k // 2)
                     self.points_per_crop = k
                     self._notice(
-                        "LitePT-L: GPU out of memory; retrying with "
+                        f"{self.card.get('display_name', 'The model')}: GPU out of memory; retrying with "
                         f"{k:,}-point crops (less context per crop) for the rest of the run."
                     )
                 except RuntimeError as exc:
@@ -538,7 +544,7 @@ class LitePTBackend:
                     if done % 10 == 0:
                         report(done, planned)
         if np.any(visits == 0):
-            raise RuntimeError("LitePT coverage is incomplete; refusing to write a result")
+            raise RuntimeError("Model coverage is incomplete; refusing to write a result")
 
         sums /= visits[:, None]
         cloud_class = (sums.argmax(axis=1) + 1).astype(np.int32)
@@ -582,7 +588,7 @@ class LitePTBackend:
         Returns the seconds it took."""
         import time
 
-        name = self.card.get("display_name", "LitePT-L")
+        name = self.card.get("display_name", "The model")
         cuda = _cuda_label(build)
         self.log(
             f"{name}: spconv's CUDA {cuda} kernels have no native build for this "
@@ -605,7 +611,7 @@ class LitePTBackend:
         except Exception as exc:
             detail = str(exc).strip().splitlines()[0] if str(exc).strip() else ""
             raise RuntimeError(
-                f"{name} could not run spconv's CUDA {cuda} kernels on this GPU "
+                f"{self._the_name()} could not run spconv's CUDA {cuda} kernels on this GPU "
                 f"({type(exc).__name__}: {detail}). Update the NVIDIA driver, then "
                 "run again; if it persists, report it on the issue tracker with "
                 "the plugin log." + self._fallback_hint()
@@ -770,7 +776,7 @@ def _prepare_crop(coord: np.ndarray, grid_size: float, heights: Optional[np.ndar
     grid = np.floor(coord.astype(np.float64) / float(grid_size)).astype(np.int64)
     grid -= grid.min(axis=0)
     if grid.max() >= 65535:
-        raise ValueError("Crop exceeds LitePT's 16-bit serialization depth")
+        raise ValueError("A crop exceeds the model's 16-bit serialization depth")
     radix = int(grid.max()) + 1
     keys = (grid[:, 0] * radix + grid[:, 1]) * radix + grid[:, 2]
     _, first, inverse = np.unique(keys, return_index=True, return_inverse=True)

@@ -758,7 +758,7 @@ def upgrade_header_preserving_fields(header, laspy_module, preserve_legacy_angle
 def add_label_metadata(header, spec, field):
     import json
     import laspy
-    data = {"model": spec.id, "weights_sha256": spec.weights_sha256,
+    data = {"model": spec.public_id or spec.id, "weights_sha256": spec.weights_sha256,
             "field": field, "encoding": "ASPRS" if field == "classification" else "raw_model_ids",
             "classes": {str(k): {"name": v.name, "asprs": v.asprs_code}
                         for k, v in spec.class_mapping.items()}}

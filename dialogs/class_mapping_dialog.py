@@ -1,5 +1,5 @@
 """Edit the LAS classification output codes of a model with editable codes
-(LitePT-L Mobile Mapping, LitePT-L Railway)."""
+(Mobile mapping, Railway, Power lines)."""
 
 from qgis.PyQt.QtCore import Qt
 from qgis.PyQt.QtWidgets import (
@@ -13,7 +13,7 @@ from ..utils.class_mapping import asprs_code_name, output_model_spec
 class ClassMappingDialog(QDialog):
     def __init__(self, spec, output_codes=None, parent=None):
         super().__init__(parent)
-        self.setWindowTitle(f"{spec.short_name} output class codes")
+        self.setWindowTitle(f"{spec.display_name}: output class codes")
         self.resize(760, 560)
         self._defaults = spec
         selected = output_model_spec(spec, output_codes)
@@ -24,7 +24,7 @@ class ClassMappingDialog(QDialog):
             "The values are saved for this model. Repeated codes merge classes.\n"
             "Codes above 31 automatically upgrade legacy LAS files to LAS 1.4. "
             "Use codes 64–255 for your own class definitions.\n\n"
-            f"{spec.short_name} writes these codes to the existing LAS classification field. "
+            f"The {spec.short_name} writes these codes to the existing LAS classification field. "
             f"Model IDs 1–{len(spec.class_mapping)} identify the classes in this table; "
             "no extra label field is added."
         )

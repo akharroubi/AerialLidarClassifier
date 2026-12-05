@@ -9,22 +9,28 @@ Architecture and vendored implementation: Photogrammetry and Remote Sensing
 Lab, ETH Zurich, https://github.com/prs-eth/LitePT. The upstream MIT notice is
 retained in `core/litept/LICENSE.upstream`.
 
-The LitePT-L Airborne weights are © 2026 Abderrazzaq Kharroubi. The release retains the maintainer's
+Reference: Yue, Y., Robert, D., Wang, J., Hong, S., Wegner, J. D., Rupprecht, C. and Schindler, K., "LitePT: Lighter Yet Stronger Point Transformer", IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR), 2026.
+
+## Model weights
+
+### Airborne (NVIDIA GPU engine)
+
+The Airborne (NVIDIA GPU engine) weights are © 2026 Abderrazzaq Kharroubi. The release retains the maintainer's
 existing CC BY-NC 4.0 designation for these weights (research and other
 non-commercial use).
 
 SHA-256: starts with `849ba5089e62` (full value in `core/registry.py`).
 
-## LitePT-L Mobile Mapping
+### Mobile mapping
 
-The LitePT-L Mobile Mapping weights are © 2026 Abderrazzaq Kharroubi. They are released under CC BY-NC 4.0
+The Mobile mapping weights are © 2026 Abderrazzaq Kharroubi. They are released under CC BY-NC 4.0
 (research and other non-commercial use).
 
 SHA-256: starts with `d2fd555c9147` (full value in `core/registry.py`).
 
-## LitePT-L Railway
+### Railway
 
-The LitePT-L Railway weights are © 2026 Abderrazzaq Kharroubi. Since plugin version 1.4.0 they are
+The Railway weights are © 2026 Abderrazzaq Kharroubi. Since plugin version 1.4.0 they are
 delivered to the holders of a licence key under the licence of the members'
 models (MEMBERS_MODELS_LICENCE.md): use through the plugin, for any purpose,
 commercial work included, no redistribution. The file once published with plugin version 1.3 was released
@@ -32,24 +38,29 @@ under CC BY-NC-SA 4.0, and that grant stays valid for that file.
 
 SHA-256: starts with `bd3356898bcf` (full value in `core/registry.py`).
 
-## LitePT-L Power lines
+### Power lines
 
-The LitePT-L Power lines weights are © 2026 Abderrazzaq Kharroubi. They are
+The Power lines weights are © 2026 Abderrazzaq Kharroubi. They are
 delivered to the holders of a licence key under the licence of the members'
 models (MEMBERS_MODELS_LICENCE.md): use through the plugin, for any purpose,
 commercial work included, no redistribution.
 
 SHA-256: starts with `e63bf9c8af8e` (full value in `core/registry.py`).
 
-## SegFormer 3D / UrbanFiltering
+## TreeAIBox, UrbanFiltering 3D SegFormer
 
 Model and reference implementation: Zhouxin Xi, Natural Resources Canada,
 TreeAIBox, https://github.com/NRCan/TreeAIBox. Crown Copyright, Government of
 Canada. Existing upstream attribution is retained. Downloaded weights remain
 unchanged and are designated CC BY-NC 4.0 in the model registry.
 
+`core/segformer3d.py` and the voxel pipeline in `core/classifier_core.py` are
+adapted (modified) from the UrbanFiltering code of TreeAIBox, which its
+repository distributes under CC BY-NC 4.0 (source code under Crown Copyright,
+Government of Canada). The model was tested by Charumitha Selvaraj.
+
 On 25 September 2026, the plugin maintainer confirmed that the authors had
-permitted SegFormer's use in this plugin, which was already publicly available
+permitted its use in this plugin, which was already publicly available
 on the QGIS repository. This records the maintainer's confirmation; it does
 not reproduce a permission document, assert a broader grant, or change the
 upstream model licence. The maintainer is the custodian of the permission

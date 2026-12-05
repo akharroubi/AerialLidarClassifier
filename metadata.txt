@@ -2,18 +2,17 @@
 name=LiDAR AI Classifier
 qgisMinimumVersion=3.34
 qgisMaximumVersion=4.99
-description=Classify airborne and mobile mapping LiDAR point clouds with deep learning (LitePT-L), extract building footprints and set classes from polygons; railway and power line models with a licence key.
-version=1.4.0
+description=Classify airborne and mobile mapping LiDAR point clouds with deep learning, extract building footprints and set classes from polygons; railway and power line models with a licence key.
+version=1.4.1
 author=Abderrazzaq Kharroubi (GeoScITY Lab, University of Liege)
 email=akharroubi2@gmail.com
 license=GPL-3.0-or-later
 
 about=Classifies airborne and mobile mapping LiDAR point clouds
     (LAS / LAZ / COPC) with deep-learning models. Two free classifiers:
-    Airborne (LitePT-L on NVIDIA GPUs, the UrbanFiltering 3D
-    SegFormer from NRCan's TreeAIBox on other computers; standard ASPRS
-    codes) and Mobile mapping (LitePT-L: ground, low and high
-    vegetation, buildings, pole-like objects, vehicles, fences and
+    Airborne (an NVIDIA GPU engine, and a standard engine on other
+    computers; standard ASPRS codes) and Mobile mapping (ground, low and
+    high vegetation, buildings, pole-like objects, vehicles, fences and
     barriers, wires; editable class codes; NVIDIA CUDA GPU required).
     The Railway classifier (rails, masts, wires, ground, vegetation,
     fences) and the Power lines classifier (power line corridors, airborne
@@ -35,7 +34,9 @@ about=Classifies airborne and mobile mapping LiDAR point clouds
     feet are converted from their CRS; tiling and streaming handle files
     larger than RAM. The weights of the free classifiers are CC BY-NC 4.0;
     a licence key of a members' model includes commercial use of that
-    model (licence of the members' models). Documentation:
+    model (licence of the members' models). Builds on LitePT (ETH Zurich)
+    and TreeAIBox (Natural Resources Canada); see About and the README
+    credits. Documentation:
     https://github.com/akharroubi/AerialLidarClassifier
     Like the plugin? Help it grow: the author's live Cohort, LiDAR Point
     Clouds Processing in QGIS, funds the next models and releases:
@@ -45,7 +46,7 @@ tracker=https://github.com/akharroubi/AerialLidarClassifier/issues
 repository=https://github.com/akharroubi/AerialLidarClassifier
 homepage=https://github.com/akharroubi/AerialLidarClassifier
 
-tags=lidar,point cloud,classification,semantic segmentation,deep learning,litept,point transformer,segformer,machine learning,pytorch,asprs,las,laz,copc,aerial,treeaibox,mobile mapping,mls,mms,railway,rail,catenary,power lines,powerline,transmission line,building footprints,vectorization,water,polygons,clip,classify by polygon
+tags=lidar,point cloud,classification,semantic segmentation,deep learning,machine learning,pytorch,asprs,las,laz,copc,aerial,mobile mapping,mls,mms,railway,rail,catenary,power lines,powerline,transmission line,building footprints,vectorization,water,polygons,clip,classify by polygon
 
 category=Analysis
 icon=icon.png
@@ -56,6 +57,25 @@ hasProcessingProvider=yes
 server=False
 
 changelog=
+    1.4.1
+        - The models are named by what they classify: Airborne (NVIDIA GPU
+          engine), Airborne (standard engine), Mobile mapping model,
+          Railway model, Power lines model. The panel, Setup, the
+          Processing help, the messages and the log use these names.
+        - Processing: the MODEL indexes of aeriallidar:classify_lidar are
+          unchanged (0 to 4); only their labels changed. Saved models and
+          scripts keep working.
+        - Output files: the provenance record names the model by a neutral
+          value (airborne-gpu, airborne-std, mobile-mapping, railway,
+          power-lines) instead of the internal id; the weights hash in the
+          same record still identifies the model exactly. The description
+          of a custom Extra Bytes field reads "AI classification
+          (airborne-gpu)" or "AI classification (airborne-std)".
+        - The works the plugin builds on are credited in one place: About,
+          the README credits and THIRD_PARTY_NOTICES, with a paper
+          reference added.
+        - Nothing else changes: same models, same results, same settings
+          and saved class codes.
     1.4.0
         - Railway and Power lines are unlocked by a licence key (one payment
           for one year, two installations, commercial use included; licence of
@@ -70,8 +90,8 @@ changelog=
           lists the keys of the computer, removing one asks for a
           confirmation, and the places of lost computers can be freed from
           it twice a year.
-        - Power lines classifier: its model now runs in the plugin (LitePT-L,
-          airborne or drone corridors, six classes, editable
+        - Power lines classifier: its model now runs in the plugin
+          (airborne or drone corridors, six classes, editable
           output codes, NVIDIA CUDA GPU). With Tile large files unticked a
           file is classified in one piece, the reference result; tiled
           runs, for files that do not fit in memory, can give a small share
@@ -158,17 +178,20 @@ changelog=
           neighbours. Points are now counted while the file is read and every
           tile over the memory budget is split before inference (on a finer
           grid when needed). Streaming tiles need about 20 percent less memory
-          per point, SegFormer 3D about 60 percent less, and the memory plan uses each
+          per point, the Airborne standard engine about 60 percent less,
+          and the memory plan uses each
           engine's own figure. Streaming keeps its temporary tile files in the
           output folder (not on C:) and checks the free space of that drive
           before it starts.
-        - LitePT-L is faster: the neighbour search of each crop is bounded
-          by the crop radius (same points, 16 percent faster on dense street data,
+        - The NVIDIA GPU models are faster: the neighbour search of each
+          crop is bounded by the crop radius (same points, 16 percent
+          faster on dense street data,
           much faster in sparse areas).
         - Tiles give the labels of an untiled run: every tile uses the
           file's origin for the model's crops or blocks, and the buffer is
-          automatically the context the model needs (91.5 m Airborne, 35 m
-          Mobile mapping and Railway, 33.6 m SegFormer 3D). Identical labels
+          automatically the context the model needs (91.5 m Airborne NVIDIA
+          GPU engine, 35 m Mobile mapping and Railway, 33.6 m Airborne
+          standard engine). Identical labels
           with the default tiles on street, corridor and airborne data; on
           very dense data cut into many small tiles a few labels near tile
           edges can differ. Untiled results are unchanged.
@@ -201,7 +224,7 @@ changelog=
         - Mobile mapping and Railway classifiers on RTX 50 series GPUs:
           spconv has no CUDA 12.8 build, so Setup installs its CUDA 12.6
           build next to the CUDA 12.8 PyTorch; the NVIDIA driver compiles
-          the kernels for the GPU when a LitePT-L model first loads (10 to
+          the kernels for the GPU when an NVIDIA GPU model first loads (10 to
           30 s, reported in the log). Environments set up by earlier
           releases on these GPUs are completed in place ("Add missing
           packages"), nothing is re-downloaded.
@@ -216,10 +239,10 @@ changelog=
           read from the driver library (NVML). nvidia-smi gets 20 s to wake
           a laptop GPU instead of 5 s.
         - Setup on RTX 50 series GPUs says that the Airborne classifier runs
-          with SegFormer 3D on the GPU there (spconv, needed by LitePT-L, has
-          no CUDA 12.8 build yet).
+          its standard engine on the GPU there (spconv, needed by the
+          NVIDIA GPU models, has no CUDA 12.8 build yet).
     1.3.0
-        - New Railway classifier: LitePT-L Railway (XYZ only) with
+        - New Railway classifier (XYZ only) with
           seven classes: ground and track bed, rail, pole (catenary masts,
           portals, supports), wire, vegetation, fence, other. Default codes
           follow ASPRS where a class exists (Rail 10, Wire conductor 14,
@@ -228,29 +251,29 @@ changelog=
           mapping. NVIDIA CUDA GPU. The weights download automatically
           and are SHA-256 verified.
         - The dock and Processing offer three classifiers: Airborne, Mobile
-          mapping and Railway. SegFormer 3D is no longer a separate choice:
-          the Airborne classifier runs it where LitePT-L cannot (no NVIDIA
-          GPU, Apple Silicon, GPUs without spconv) and the status and log
-          say so.
+          mapping and Railway. The standard engine is no longer a separate
+          choice: the Airborne classifier runs it where its NVIDIA GPU
+          engine cannot (no NVIDIA GPU, Apple Silicon, GPUs without spconv)
+          and the status and log say so.
         - Processing: new algorithm "Classify LiDAR point cloud"
           (aeriallidar:classify_point_cloud, CLASSIFIER 0 Airborne,
           1 Mobile mapping, 2 Railway). The algorithm of 1.0 to 1.2
           (aeriallidar:classify_lidar, MODEL) still runs exactly the model
-          it names (3 is LitePT-L Railway) and is hidden from the Toolbox,
+          it names (3 is the Railway model) and is hidden from the Toolbox,
           so saved models and scripts keep their results.
         - The output-code editor shows the ASPRS meaning of every code.
         - Setup states the real download size of the model weights.
     1.2.1
-        - Fix: on QGIS builds that ship NumPy 1.x, the LitePT-L models
+        - Fix: on QGIS builds that ship NumPy 1.x, the NVIDIA GPU models
           could not load ("module 'numpy' has no attribute 'long'"):
           Setup installed a SciPy that needs NumPy 2. Setup now installs
           packages that match QGIS's own NumPy on those builds; builds
           with NumPy 2 install exactly as before. Existing installs on
           such builds: restart QGIS, then run Plugins > LiDAR AI
           Classifier > Repair dependencies.
-        - The LitePT status names this mismatch and the steps to fix it.
+        - The model status names this mismatch and the steps to fix it.
     1.2.0
-        - New model for mobile mapping LiDAR: LitePT-L Mobile Mapping
+        - New model for mobile mapping LiDAR
           (MLS), nine classes, NVIDIA CUDA. Weights download
           automatically on first use and are SHA-256 verified.
         - Fix a Processing shutdown crash after a first-use model
@@ -268,7 +291,7 @@ changelog=
         - Outputs with existing extra attributes get a COPC viewing copy
           when they are loaded, for QGIS builds whose PDAL reader rejects
           them. The classified LAS/LAZ is not modified.
-        - LitePT dependency checks are retried after a repair and report
+        - GPU dependency checks are retried after a repair and report
           the failing package; "Use GPU" switched off and CPU-only PyTorch
           are reported as such.
         - RTX 5000 Ada is no longer mistaken for an RTX 50 (Blackwell) card
@@ -283,9 +306,8 @@ changelog=
         - Cancel during the dependency setup stops the running step at
           once on Windows.
     1.1.0
-        - New default model on NVIDIA GPUs: LitePT-L Airborne, a point
-          transformer with 8 classes. The 3D
-          SegFormer stays available and is the model on CPU and Apple
+        - New default model on NVIDIA GPUs, with 8 classes. The first
+          model stays available and is the model on CPU and Apple
           Silicon. Model selector in the dock, MODEL parameter in
           Processing.
         - Model weights download automatically, during setup or on the
@@ -403,7 +425,7 @@ changelog=
           the box.
     1.0.0
         - Initial public release on the QGIS plugin repository
-        - 3D SegFormer (UrbanFiltering, TreeAIBox / NRCan) integration
+        - First model for airborne LiDAR (credits in About and the README)
         - QGIS Processing algorithm + provider (Toolbox, Modeler, qgis_process CLI)
         - Isolated per-user venv dependency installer (PyTorch CPU /
           CUDA 12.1 / 12.4 / 12.6 / 12.8), compute-capability- and
