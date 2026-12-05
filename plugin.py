@@ -558,18 +558,38 @@ class AerialLidarClassifierPlugin:
         self._check_task = None
         locked_before = dict(zip((item.id for item in CLASSIFIERS), before))
         changed = [item.locked for item in CLASSIFIERS] != before
-        if changed:
+        if changed or self._locks_on_screen_differ():
             # Buttons, menu and the classification panel (which redraws the
             # classifier it shows: lock screen, header, status, Run button).
-            # Nothing is raised or brought in front.
+            # Also when nothing changed since ``before`` but the screen no
+            # longer says what the licence says: the end of a key may have
+            # locked them while the check was under way, and an answer that
+            # extends the key unlocks them again. Nothing is raised or brought
+            # in front.
             self.refresh_locks()
+        else:
+            # A key extended by the answer moves the moment the panel locks by itself.
+            self._schedule_lock_refresh()
         self._refresh_access_notice(checked=True)
         self._tell_model_updates(classifier_id)
-        # A key extended by the answer moves the moment the panel locks by itself.
-        self._schedule_lock_refresh()
         if changed:
             self._say_lock_change(classifier_id, locked_before.get(classifier_id))
             self._follow_lock_in_setup()
+
+    def _locks_on_screen_differ(self) -> bool:
+        """Do the toolbar buttons, or the classifier the panel shows, say a
+        lock other than the one the licence gives now?"""
+        for classifier in CLASSIFIERS:
+            action = self.classifier_actions.get(classifier.id)
+            if action is not None and action.text() != tr(classifier.list_label):
+                return True
+        shown = getattr(self.dock, "_shown_lock", None) if self.dock is not None else None
+        if shown is None:
+            return False
+        try:
+            return get_classifier(shown[0]).locked != shown[1]
+        except KeyError:
+            return False
 
     def _refresh_access_notice(self, checked=False):
         """The access notice on screen follows the licence: it goes by itself

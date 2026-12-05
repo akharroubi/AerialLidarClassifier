@@ -218,9 +218,14 @@ class DepsInstallWorker(QThread):
             and (spec.family != "litept" or marker.get("spconv_version"))
         ]
         failed = []
+        ended = []
         for spec in wanted:
             if self._cancelled:
                 break
+            if model_locked(spec.id):
+                # Locked meanwhile: a key that ended at the download of an
+                # earlier model of this list (said once, with that model).
+                continue
             manager = ModelManager(spec)
             if manager.is_model_available():
                 continue
@@ -234,18 +239,30 @@ class DepsInstallWorker(QThread):
                              f"{total / 1e6:.0f} MB")
 
             try:
-                ok, _msg = manager.ensure_available(
+                ok, msg = manager.ensure_available(
                     progress, lambda: self._cancelled)
             except InterruptedError:
                 break
-            if not ok:
+            if ok:
+                continue
+            if getattr(spec, "licensed", False) and model_locked(spec.id):
+                # The licence service said the key ended (a refund, for
+                # instance): it ended here and the classifier is locked, so
+                # its weights will not come later. Its own message says why.
+                if msg not in ended:
+                    ended.append(msg)
+            else:
                 failed.append(spec.short_name)
         if failed:
-            return (
+            message = (
                 f"{message}. The {', '.join(failed)} weights could not be "
                 "downloaded now; they will be downloaded when you first run "
-                "the classifier."
+                "the classifier"
             )
+        if ended:
+            message = f"{message}. " + " ".join(ended)
+        elif failed:
+            message += "."
         return message
 
 
