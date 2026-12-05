@@ -170,7 +170,7 @@ for mode in ("memory", "streaming"):
         raise SystemExit("the input file was modified")
     records = [json.loads(bytes(v.record_data)) for v in result.header.vlrs
                if v.user_id == "AerialLiDAR"]
-    if not records or records[-1]["model"] != RAIL.id or records[-1]["classes"]["6"]["asprs"] != 200:
+    if not records or records[-1]["model"] != RAIL.public_id or records[-1]["classes"]["6"]["asprs"] != 200:
         raise SystemExit(f"{mode}: mapping VLR missing or wrong: {records}")
     if result.point_format.id != 7 or str(result.header.version) != "1.4":
         raise SystemExit(f"{mode}: expected a LAS 1.4 point format 7 upgrade")

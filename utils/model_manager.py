@@ -214,13 +214,13 @@ class ModelManager:
             return True, ""
         if not self.get_candidate_urls() and not self._licensed_source():
             return False, (
-                f"The {self.spec.display_name} weights are missing or failed "
+                f"The {self.spec.short_name} weights are missing or failed "
                 "their SHA-256 check, and no download URL is configured. "
                 f"Import {self.spec.weights_filename} with the folder icon "
                 "next to the model selector."
             )
         log_info(
-            f"{self.spec.display_name}: weights not found locally; "
+            f"{self.spec.short_name}: weights not found locally; "
             f"downloading them now (about {self.spec.weights_size_mb:.0f} MB, "
             "once)."
         )
@@ -289,7 +289,7 @@ class ModelManager:
                     "next to the model selector."
                 )
             return False, (
-                f"Could not get the {self.spec.display_name} weights: "
+                f"Could not get the {self.spec.short_name} weights: "
                 f"{msg.rstrip('.')}. {advice}"
             )
         return True, ""

@@ -1,7 +1,8 @@
 """SegFormer architecture adapted from NRCan's TreeAIBox UrbanFiltering.
 
 Zhouxin Xi / Natural Resources Canada; Crown Copyright, Government of Canada.
-Maintainer-confirmed author permission and model terms: THIRD_PARTY_NOTICES.md.
+Modified from the original. Upstream licence (CC BY-NC 4.0), maintainer-confirmed
+author permission and model terms: THIRD_PARTY_NOTICES.md.
 """
 
 import torch

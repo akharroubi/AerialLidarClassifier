@@ -521,7 +521,7 @@ class ClassificationTask(QgsTask):
             manager = ModelManager(self.spec)
             if not self.spec.supports_device(self.device):
                 self.error_message = (
-                    f"{self.spec.display_name} does not run on '{self.device}' "
+                    f"The {self.spec.short_name} does not run on '{self.device}' "
                     f"({self.spec.device_requirement_text()}). Choose another "
                     "model or compute device."
                 )
@@ -784,7 +784,7 @@ class ClassificationTask(QgsTask):
                 predict_fn=predict_fn,
                 device=self.device,
                 class_mapping=self.class_mapping,
-                field_description=f"AI classification ({self.spec.display_name})",
+                field_description=f"AI classification ({self.spec.public_id})",
                 model_spec=self.spec,
                 laspy_module=laspy,
                 progress_callback=stream_progress,
@@ -876,7 +876,7 @@ class ClassificationTask(QgsTask):
         else:
             add_extra_dim_preserving_raw(las, laspy.ExtraBytesParams(
                 name=field, type="int32",
-                description=extra_dim_description(f"AI classification ({self.spec.display_name})"),
+                description=extra_dim_description(f"AI classification ({self.spec.public_id})"),
             ))
             assign_labels(las, field, asprs_p)
 

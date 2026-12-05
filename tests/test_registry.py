@@ -72,7 +72,7 @@ def test_mobile_mapping_card_and_enum_compatibility():
         "litept_l_dales_10cm", "segformer3d_urbanfiltering"]
     spec = registry.LITEPT_L_MLS
     assert registry.MODELS[2] is spec
-    assert "Mobile Mapping" in spec.display_name
+    assert spec.display_name == "Mobile mapping model"
     assert "Airborne" in registry.LITEPT_L_DALES.display_name
     card = json.loads(spec.config_path.read_text(encoding="utf-8"))
     assert card["num_classes"] == len(spec.class_mapping) == 9
@@ -200,6 +200,30 @@ def test_locked_classifiers_point_to_the_course_and_keep_their_models():
     assert licence_config.RELAY_URL.startswith("https://")
     # No resolution is shown for any model.
     assert all(" cm" not in spec.display_name + spec.description for spec in registry.MODELS)
+    # No name of an architecture or of an upstream work in what a user reads of a
+    # model or a classifier (they are credited in core/credits.py).
+    words = ("litept", "segformer", "treeaibox", "urbanfiltering", "transformer", "voxel")
+    for spec in registry.MODELS:
+        shown = " ".join((spec.display_name, spec.short_name, spec.description, spec.licence,
+                          spec.attribution, spec.public_id, spec.engine_name,
+                          spec.class_summary)).lower()
+        assert not [word for word in words if word in shown], shown
+        assert spec.public_id and len(spec.public_id) <= 14
+        card = spec.config_path.read_text(encoding="utf-8")
+        if spec.family == "litept":
+            import json as _json
+            assert _json.loads(card)["display_name"] == spec.short_name
+    for classifier in registry.CLASSIFIERS:
+        shown = " ".join((classifier.display_name, classifier.description,
+                          classifier.access, classifier.access_line)).lower()
+        assert not [word for word in words if word in shown], shown
+    assert len({spec.public_id for spec in registry.MODELS}) == len(registry.MODELS)
+    # The two Airborne engines are named; a classifier with one model has no engine name.
+    assert [spec.engine_name for spec in registry.MODELS] == [
+        "NVIDIA GPU engine", "standard engine", "", "", ""]
+    # An Extra Bytes description holds 32 bytes: the Airborne names fit whole.
+    for spec in registry.AIRBORNE.engines:
+        assert len(f"AI classification ({spec.public_id})".encode("utf-8")) <= 32
     assert all(" cm" not in classifier.description for classifier in registry.CLASSIFIERS)
     assert registry.model_locked(registry.LITEPT_L_RAIL.id)
     assert registry.model_locked(registry.LITEPT_L_POWER.id)

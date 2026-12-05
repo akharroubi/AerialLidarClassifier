@@ -7,23 +7,20 @@ power line LiDAR (LAS / LAZ / COPC) inside QGIS 3.34+ and QGIS 4. Two classifier
 free; the railway and power line models are members' models, each unlocked by
 a licence key (see *Members' models* below):
 
-- **Airborne classifier**: LitePT-L Airborne, a point transformer from
-  [prs-eth/LitePT](https://github.com/prs-eth/LitePT), with eight classes,
-  on NVIDIA GPUs. On computers where LitePT-L cannot run (no
+- **Airborne classifier**: eight classes on NVIDIA GPUs, with its NVIDIA
+  GPU engine. On computers where that engine cannot run (no
   NVIDIA GPU, Apple Silicon) it uses its second engine,
-  SegFormer 3D (UrbanFiltering, [TreeAIBox](https://github.com/NRCan/TreeAIBox),
-  Natural Resources Canada), a voxel transformer that also runs on the
+  the standard engine, which also runs on the
   CPU. The dock and the log say which engine runs.
-- **Mobile mapping classifier**: LitePT-L Mobile Mapping, the same
-  architecture. Nine classes (ground, low vegetation,
+- **Mobile mapping classifier**: nine classes (ground, low vegetation,
   high vegetation, building, pole-like, vehicle, fence/barrier, wire, unknown),
   XYZ only, with editable output codes. NVIDIA GPU required.
 - **Railway classifier** (since 1.3, a members' model since 1.3.4):
-  LitePT-L Railway. Seven classes (ground and track bed, rail,
+  seven classes (ground and track bed, rail,
   pole, wire, vegetation, fence, other), XYZ only, editable output codes,
   NVIDIA GPU required. Unlocked by a licence key.
 - **Power lines classifier** (a members' model, run by the plugin since 1.4):
-  LitePT-L Power lines, for airborne or drone LiDAR of power
+  for airborne or drone LiDAR of power
   line corridors. Six classes (ground, vegetation, building, wire, pole,
   other), XYZ only, editable output codes, NVIDIA GPU required. Not meant for
   city centres: the upper parts of towers higher than about 60 m can be
@@ -200,7 +197,7 @@ viewing copy when loading the result.
 - **One toolbar button per classifier.** Click Airborne or Mobile mapping in
   the plugin toolbar (or use the `CLASSIFIER` parameter in Processing): the
   panel opens on that classifier. If it cannot run on the computer, the panel
-  says why; the Airborne classifier then runs its SegFormer 3D engine and says
+  says why; the Airborne classifier then runs its standard engine and says
   so. The Railway and Power lines buttons carry a padlock until a licence
   key unlocks them (see *Members' models*).
 - **Building footprints.** Wall footprint, roof outline and an ordered review
@@ -225,10 +222,10 @@ viewing copy when loading the result.
 - **Right PyTorch build for the GPU.** The NVIDIA driver and compute
   capability are read with `nvidia-smi` and the matching CUDA build of PyTorch
   is installed (`cu118` to `cu128`, `cu126` preferred), plus `spconv` for
-  LitePT-L (on RTX 50 series its CUDA 12.6 build, which the NVIDIA driver
+  the NVIDIA GPU models (on RTX 50 series its CUDA 12.6 build, which the NVIDIA driver
   compiles for the GPU on first use). Without an NVIDIA GPU the CPU build is
   installed. Apple Silicon
-  uses MPS (the Airborne classifier's SegFormer 3D engine).
+  uses MPS (the Airborne classifier's standard engine).
 - **Units handled.** Files in feet are converted from their CRS before
   inference; see [Coordinate units](#coordinate-units).
 - **Large files.** Spatial tiling with a context buffer, and a streaming mode
@@ -279,8 +276,9 @@ downloads:
   [`uv`](https://github.com/astral-sh/uv), a fast package installer,
 - PyTorch and the LiDAR packages (~1 to 3 GB depending on CUDA), plus `spconv`
   (~100 MB) on NVIDIA GPUs,
-- the model weights: LitePT-L Airborne and Mobile Mapping (~172 MB each) on
-  NVIDIA GPUs, SegFormer 3D (~18 MB) everywhere. The railway weights are no
+- the model weights: Airborne (NVIDIA GPU engine) and Mobile mapping
+  (~172 MB each) on NVIDIA GPUs, Airborne (standard engine) (~18 MB)
+  everywhere. The railway weights are no
   longer downloaded by Setup.
 
 It usually takes 5 to 15 minutes, and QGIS stays usable meanwhile. Everything
@@ -289,7 +287,7 @@ QGIS profile) and can be removed at any time. The licence file of the
 members' models is not in that folder (see *Members' models*).
 
 If the GPU installation fails, the Setup panel offers **Install the CPU version
-instead** (the Airborne classifier with SegFormer 3D on the CPU). The plugin
+instead** (the Airborne classifier with its standard engine on the CPU). The plugin
 never switches from GPU to CPU by itself.
 
 ---
@@ -321,8 +319,9 @@ time and an *Open folder* button.
 - **Classifier strip** (top): the name of the classifier chosen with the
   toolbar button (click another button to change it; the buttons are inactive
   for that while a classification runs), its status (ready,
-  weights download on first run, needs an NVIDIA GPU, LitePT dependencies
-  missing, or the engine in use when the Airborne classifier runs SegFormer 3D),
+  weights download on first run, needs an NVIDIA GPU, GPU dependencies
+  missing, or the engine in use when the Airborne classifier runs its
+  standard engine),
   the compute device, and a folder icon to import a weights file on offline
   machines.
 - **Input files**: drop list, *Add files*, *Add folder*, and the loaded-layer
@@ -385,18 +384,21 @@ qgis_process run aeriallidar:classify_point_cloud -- \
 ```
 
 With the Airborne classifier the log names the engine that ran, and why when
-it is SegFormer 3D. The weights download automatically on the first run of a
+it is the standard engine. The weights download automatically on the first run of a
 model. The dependencies themselves are installed once from the dock's Setup
 panel.
 
 **Scripts and models from versions 1.0 to 1.2** keep working: they use the
 algorithm `aeriallidar:classify_lidar`, whose `MODEL` parameter selects one
-model by index (`0` LitePT-L Airborne, `1` SegFormer 3D Airborne, `2` LitePT-L
-Mobile Mapping, `3` LitePT-L Railway, `4` LitePT-L Power lines); `3` and `4`
+model by index (`0` Airborne (NVIDIA GPU engine), `1` Airborne (standard
+engine), `2` Mobile mapping model, `3` Railway model, `4` Power lines model);
+`3` and `4`
 need a licence key and stop without one. `0` needs an NVIDIA CUDA GPU:
-elsewhere the run uses SegFormer 3D Airborne, as the Airborne classifier does,
+elsewhere the run uses the Airborne standard engine, as the Airborne
+classifier does,
 with a warning. A call without `MODEL`, as written for 1.0, gives the labels of
-1.0 on the CPU; on a CUDA GPU it runs LitePT-L Airborne (the default since
+1.0 on the CPU; on a CUDA GPU it runs the Airborne NVIDIA GPU engine (the
+default since
 1.1) and says which model ran and how to keep the 1.0 one (`MODEL=1`). It is
 hidden from the Toolbox but still runs from saved models, Python and
 `qgis_process`, and a saved model step keeps its model when edited.
@@ -718,25 +720,26 @@ into QGIS itself.
 
 | Environment | Status for 1.4.0 |
 |-------------|------------------|
-| Windows 10, QGIS 3.44.10 LTR (Qt 5.15), Python 3.12, RTX 3090 | Tested: the four classifiers and all four LitePT-L models on CUDA, the Airborne classifier's SegFormer 3D engine on the CPU, the three tools (3D buildings with roofer's Windows build), dock, Processing, Graphical Modeler, `qgis_process`, data-integrity suite, upgrade from earlier versions |
+| Windows 10, QGIS 3.44.10 LTR (Qt 5.15), Python 3.12, RTX 3090 | Tested: the four classifiers and all four NVIDIA GPU models on CUDA, the Airborne classifier's standard engine on the CPU, the three tools (3D buildings with roofer's Windows build), dock, Processing, Graphical Modeler, `qgis_process`, data-integrity suite, upgrade from earlier versions |
 | Windows 10, QGIS 4.2.2 (Qt 6.11, PyQt 6.11), Python 3.12, RTX 3090 | Tested: the same as QGIS 3.44 |
 | Linux x86_64 | Not tested for 1.4.0 (for 1.3.0, the installer and runtime were tested outside the QGIS GUI under WSL, Python 3.10) |
 | macOS, Apple Silicon (MPS) | Code path present, not tested; reports welcome |
 | GPUs under 8 GB, other GPU generations | Not tested on real hardware; a smaller-crop path and out-of-memory retries exist |
 
-**LitePT-L needs an NVIDIA GPU and compatible PyTorch and `spconv` packages.**
+**The NVIDIA GPU models need an NVIDIA GPU and compatible PyTorch and `spconv`
+packages.**
 The installer selects the `spconv` build matching its `cu118`, `cu121`, `cu124`
 and `cu126` setup paths. RTX 50 series GPUs (Blackwell) need the `cu128`
 PyTorch, for which `spconv` publishes no build; the installer adds the `cu126`
 build there, and the NVIDIA driver compiles its kernels for the GPU the first
-time a LitePT-L model runs (10 to 30 s, reported in the log, then cached by the
+time an NVIDIA GPU model runs (10 to 30 s, reported in the log, then cached by the
 driver). An environment set up by 1.3.1 or earlier on such a GPU is completed
 in place at the next start (nothing is re-downloaded). The dock checks the
 installed packages and reports why a selected classifier is unavailable. The
-Airborne classifier then runs its SegFormer 3D engine; the Mobile mapping and
-Railway classifiers need LitePT-L.
+Airborne classifier then runs its standard engine; the Mobile mapping and
+Railway classifiers run only as NVIDIA GPU models.
 
-**GPU memory allocator.** For the LitePT-L models the plugin selects PyTorch's
+**GPU memory allocator.** For the NVIDIA GPU models the plugin selects PyTorch's
 allocator. In the automatic mode (default) it uses the standard allocator on
 Windows, where some GPU drivers refuse expandable segments intermittently, and
 on drivers without CUDA virtual memory management (shared vGPU profiles such as
@@ -760,17 +763,16 @@ fixes the choice; scripts and `qgis_process` can set
 `AERIAL_LIDAR_CLASSIFIER_CUDA_ALLOCATOR` to `auto`, `expandable` or `standard`.
 A `PYTORCH_CUDA_ALLOC_CONF` of your own is respected in automatic mode.
 
-LitePT-L Airborne processes crops of up to 70,000 points within 30 m; cards
-under 8 GB use 35,000-point / 20 m crops. LitePT-L Mobile Mapping and
-LitePT-L Railway process crops of up to 240,000 points within 12 m; cards
-under 16 GB use 120,000 points / 9 m and cards with 8 GB or less 50,000
-points / 6 m. A crop that runs
-out of memory is retried with half as many points, down to 5,000. Smaller crops give
+The NVIDIA GPU models work on overlapping crops. On GPUs with little memory
+the crops are smaller, with less context: under 8 GB for the Airborne NVIDIA
+GPU engine, under 16 GB and again with 8 GB or less for the Mobile mapping
+and Railway models. A crop that runs
+out of memory is retried with half as many points. Smaller crops give
 the model less context and can change a few labels; the log says when a
 reduced budget is used. Memory use and processing speed depend on the input
 and hardware.
 
-**SegFormer 3D** (the Airborne classifier's second engine) runs on the CPU,
+**The standard engine** (the Airborne classifier's second engine) runs on the CPU,
 on NVIDIA GPUs and (untested) on Apple MPS. On the CPU it is much slower than
 on a GPU but works on any computer.
 
@@ -782,7 +784,7 @@ You never need to install CUDA yourself: the PyTorch wheels carry it.
 
 With the default `classification` field, points get the codes below.
 
-**Railway classifier**, LitePT-L Railway (editable codes):
+**Railway classifier** (editable codes):
 
 | Model class | Name       | Default code | Meaning |
 |------------:|------------|-------------:|---------|
@@ -799,7 +801,7 @@ conductors as a *Transmission Tower* (15) does, so these codes are used by
 default. There is no ASPRS code for fences: they get 64, the first
 user-definable code.
 
-**Mobile mapping classifier**, LitePT-L Mobile Mapping (editable codes):
+**Mobile mapping classifier** (editable codes):
 
 | Model class | Name            | Default code | Meaning                         |
 |------------:|-----------------|-------------:|---------------------------------|
@@ -828,7 +830,7 @@ The mobile mapping, railway and power lines classifiers always write to the
 `classification` field. Codes above 31 need LAS 1.4; legacy files are upgraded
 automatically (see below).
 
-**Airborne classifier**, LitePT-L Airborne engine:
+**Airborne classifier**, NVIDIA GPU engine:
 
 | Model class | Name        | ASPRS code | Meaning              |
 |------------:|-------------|-----------:|----------------------|
@@ -841,7 +843,7 @@ automatically (see below).
 | 7           | Poles       | 15         | Transmission Tower   |
 | 8           | Buildings   | 6          | Building             |
 
-**Airborne classifier**, SegFormer 3D engine (UrbanFiltering classes):
+**Airborne classifier**, standard engine:
 
 | Model class | Name        | ASPRS code | Meaning              |
 |------------:|-------------|-----------:|----------------------|
@@ -935,14 +937,18 @@ warning in Processing), and the choice returns to auto-detect when QGIS starts.
   10 M points per tile at the file's average density) or set in metres. The
   file is read into RAM once and the model works on one tile at a time.
 - **A run in one piece is the reference; tiles come close to it.** Every
-  tile places the model's crops (LitePT-L) or blocks (SegFormer 3D) on the
+  tile places the model's crops (NVIDIA GPU models) or blocks (Airborne
+  standard engine) on the
   same grid as a run of the whole file, and the buffer is, by default, the
-  context the model needs: 91.5 m for Airborne LitePT-L, 35 m for Mobile
+  context the model needs: 91.5 m for the Airborne NVIDIA GPU engine, 35 m
+  for Mobile
   mapping and Railway, 145 m for Power lines (less on GPUs with less memory,
-  where the crops are smaller), 34 m for SegFormer 3D. For SegFormer 3D this
-  gives the labels of a run in one piece by construction. For LitePT-L it
-  reduces the differences without removing them: LitePT-L adds "fill" crops
-  one after another for the points its regular crops miss, and which points
+  where the crops are smaller), 34 m for the Airborne standard engine. For
+  the standard engine this
+  gives the labels of a run in one piece by construction. For the NVIDIA GPU
+  models it
+  reduces the differences without removing them: they add "fill" crops
+  one after another for the points their regular crops miss, and which points
   are left depends on the tile, so some labels can differ, mostly near tile
   edges. With the default tiles the labels were identical on a street tile,
   a 26 M-point mobile mapping corridor and an airborne tile; on a dense power
@@ -985,37 +991,33 @@ at a time: a second run waits for the first and the log says so. Untick *Load
 classified files in QGIS* for long batches.
 
 To keep the GPU free for other work, choose the Airborne classifier and untick
-*Use GPU*: its SegFormer 3D engine then runs on the CPU. *Clear GPU memory* releases unused cached memory
+*Use GPU*: its standard engine then runs on the CPU. *Clear GPU memory* releases unused cached memory
 between runs.
 
 ---
 
 ## How it works
 
-**LitePT-L Airborne** works on points. Per tile the plugin removes an integer origin,
+**Airborne classifier, NVIDIA GPU engine.** Per tile the plugin
 keeps one representative per occupied cell of the model's grid (with an exact
-map back to every raw point), and covers the representatives with crops of at most 70,000
-points within 30 m. Each crop is centred, floor-referenced and voxelised;
-the network's class probabilities are averaged over every
-visit of a point, and the best class is projected back to the raw points. The
-upstream code (MIT) is vendored in `core/litept/` with pure-PyTorch replacements
-for FlashAttention, `torch_scatter` and the RoPE kernel, so only `spconv` is a
-compiled dependency.
+map back to every raw point), and covers the representatives with overlapping
+crops. The model's class probabilities are averaged over every
+visit of a point, and the best class is projected back to the raw points.
 
-**SegFormer 3D** is the UrbanFiltering 3D SegFormer
-([Xi et al., TreeAIBox](https://github.com/NRCan/TreeAIBox)). Points are
-voxelised (occupancy only), the grid is cut into overlapping blocks, the
-network labels every occupied voxel (7 classes), and each point takes the
-label of its voxel.
+**Airborne classifier, standard engine.** The points are placed on a regular
+3D grid, the grid is cut into overlapping blocks, the
+model labels every occupied cell (7 classes), and each point takes the
+label of its cell.
 
-**LitePT-L Mobile Mapping** and **LitePT-L Railway** use the same
-architecture and the same steps, with crops of at most 240,000
-points within 12 m (centres 11 m apart), one pass. Their features are
-geometric only (height above the crop), so intensity, colour and returns are
+**Mobile mapping and Railway classifiers.** They work on overlapping crops
+as well, in one pass, with votes averaged in the same way. They use
+geometry only, so intensity, colour and returns are
 not needed.
 
-The **Airborne classifier** runs LitePT-L Airborne when the computer can (NVIDIA
-CUDA GPU, *Use GPU* ticked, `spconv` loaded) and SegFormer 3D otherwise. The
+The **Airborne classifier** runs its NVIDIA GPU engine when the computer can
+(NVIDIA
+CUDA GPU, *Use GPU* ticked, `spconv` loaded) and its standard engine
+otherwise. The
 VLR of each output records which model wrote it.
 
 All models run inside a QGIS background task, so QGIS stays responsive.
@@ -1061,25 +1063,27 @@ Update the NVIDIA driver from
 driver, not a partial driver from Windows Update) and click *Reinstall
 Dependencies*, or click *Install the CPU version instead*.
 
-### "Needs an NVIDIA GPU", "GPU use is switched off", "LitePT dependencies missing" or "SegFormer 3D engine"
+### "Needs an NVIDIA GPU", "GPU use is switched off", "GPU dependencies missing" or "standard engine"
 
-The LitePT-L models run only on NVIDIA GPUs, with the `spconv` library of the
+The NVIDIA GPU models run only on NVIDIA GPUs, with the `spconv` library of the
 plugin's environment. Where they cannot run, the Mobile mapping
-classifier is unavailable and the Airborne classifier uses SegFormer 3D; the
+classifier is unavailable and the Airborne classifier uses its standard
+engine; the
 status tooltip and the log say why.
 
 - *GPU use is switched off*: tick *Use GPU* in *Advanced parameters*.
 - *PyTorch is CPU-only*: run *Plugins > LiDAR AI Classifier > Repair
   dependencies*, leave the CPU option unticked, and restart QGIS.
-- *LitePT dependencies missing*: the status tooltip and the dock log name the
+- *GPU dependencies missing*: the status tooltip and the dock log name the
   library that failed to load and the PyTorch/CUDA build in use. Restart QGIS,
   run *Repair dependencies*, restart again. If it persists, open an issue with
   that log text.
 - RTX 50 cards (Blackwell): the plugin installs `spconv`'s `cu126` build next
   to the `cu128` PyTorch. If the environment was set up by 1.3.1 or earlier,
   the Setup dock opens with *Add missing packages*: it adds `spconv` to the
-  existing environment. The first LitePT-L run then compiles the kernels for
-  the GPU (10 to 30 s, said in the log). If the LitePT status reports that the
+  existing environment. The first run of an NVIDIA GPU model then compiles
+  the kernels for
+  the GPU (10 to 30 s, said in the log). If the model status reports that the
   build could not be installed, run *Repair dependencies* and, if it fails
   again, open an issue with the Setup log.
 
@@ -1145,14 +1149,14 @@ the plugin copies it into
 `<QGIS profile>/AerialLidarClassifier/models/<model id>/` and checks its
 SHA-256.
 
-### LitePT says "module 'numpy' has no attribute 'long'"
+### An NVIDIA GPU model says "module 'numpy' has no attribute 'long'"
 
 Your QGIS ships NumPy 1.x, and the plugin's dependencies were installed
 before version 1.2.1, with a SciPy that needs NumPy 2. Update the plugin,
 restart QGIS, then run *Plugins > LiDAR AI Classifier > Repair
 dependencies* before opening the classifier. The repair installs packages
 that match the NumPy of your QGIS. The Airborne classifier keeps working
-meanwhile with SegFormer 3D.
+meanwhile with its standard engine.
 
 ### Almost everything is classified as wires or towers, or the run is very slow
 
@@ -1177,7 +1181,7 @@ PDAL (the official Windows and macOS installers do).
 
 The weights download automatically. The URLs below are for offline machines.
 
-**LitePT-L Railway**: Railway classifier
+**Railway model**: Railway classifier
 
 | Field         | Value |
 |---------------|-------|
@@ -1188,7 +1192,7 @@ The weights download automatically. The URLs below are for offline machines.
 | License       | [Licence of the members' models](MEMBERS_MODELS_LICENCE.md): use through the plugin, for any purpose, commercial work included, on the key's installations for its period; no redistribution. The file once published with plugin 1.3 also stays under [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/) |
 | Copyright     | © 2026 Abderrazzaq Kharroubi |
 
-**LitePT-L Power lines**: Power lines classifier
+**Power lines model**: Power lines classifier
 
 | Field         | Value |
 |---------------|-------|
@@ -1199,7 +1203,7 @@ The weights download automatically. The URLs below are for offline machines.
 | License       | [Licence of the members' models](MEMBERS_MODELS_LICENCE.md): use through the plugin, for any purpose, commercial work included, on the key's installations for its period; no redistribution |
 | Copyright     | © 2026 Abderrazzaq Kharroubi |
 
-**LitePT-L Mobile Mapping**: Mobile mapping classifier
+**Mobile mapping model**: Mobile mapping classifier
 
 | Field         | Value |
 |---------------|-------|
@@ -1210,7 +1214,7 @@ The weights download automatically. The URLs below are for offline machines.
 | License       | [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/) |
 | Copyright     | © 2026 Abderrazzaq Kharroubi |
 
-**LitePT-L Airborne**: Airborne classifier on NVIDIA GPUs
+**Airborne (NVIDIA GPU engine)**: Airborne classifier on NVIDIA GPUs
 
 | Field         | Value |
 |---------------|-------|
@@ -1221,7 +1225,8 @@ The weights download automatically. The URLs below are for offline machines.
 | License       | [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/) |
 | Copyright     | © 2026 Abderrazzaq Kharroubi |
 
-**SegFormer 3D Airborne (UrbanFiltering)**: Airborne classifier elsewhere
+**Airborne (standard engine)**: Airborne classifier elsewhere (third-party
+weights, see [Credits](#credits))
 
 | Field         | Value |
 |---------------|-------|
@@ -1232,7 +1237,8 @@ The weights download automatically. The URLs below are for offline machines.
 | Mirror URL    | [release v1.0.0 of this repository](https://github.com/akharroubi/AerialLidarClassifier/releases/tag/v1.0.0) |
 | License       | [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/) |
 
-**The weights of the free classifiers (Airborne, Mobile mapping, SegFormer 3D)
+**The weights of the free classifiers (Airborne with both engines, Mobile
+mapping)
 are for non-commercial use (CC BY-NC 4.0); commercial use of them requires a
 separate licence from the model authors.** The Railway and Power lines weights
 come with a licence key that includes commercial use
@@ -1243,11 +1249,16 @@ source code is GPL-3.0-or-later.
 
 ## Citation
 
-If you use this plugin in academic work, please cite the model you used (the
-log and the output VLR name it). For LitePT-L, cite the LitePT architecture (see the
-[LitePT repository](https://github.com/prs-eth/LitePT) for the paper).
+If you use this plugin in academic work, please cite the works it builds on:
 
-For SegFormer 3D:
+```bibtex
+@inproceedings{yuelitept2026,
+    title={{LitePT: Lighter Yet Stronger Point Transformer}},
+    author={Yue, Yuanwen and Robert, Damien and Wang, Jianyuan and Hong, Sunghwan and Wegner, Jan Dirk and Rupprecht, Christian and Schindler, Konrad},
+    booktitle={IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR)},
+    year={2026}
+}
+```
 
 ```bibtex
 @misc{xi_treeaibox,
@@ -1269,7 +1280,7 @@ And, optionally, the plugin itself:
                   railway and power line LiDAR point clouds},
   year         = {2026},
   url          = {https://github.com/akharroubi/AerialLidarClassifier},
-  version      = {1.4.0},
+  version      = {1.4.1},
   note         = {GPL-3.0-or-later}
 }
 ```
@@ -1280,19 +1291,23 @@ And, optionally, the plugin itself:
 
 - **Plugin source code**: [GPL-3.0-or-later](LICENSE). The vendored LitePT
   model code (`core/litept/`) is MIT, (c) Photogrammetry and Remote Sensing Lab,
-  ETH Zurich (see `core/litept/LICENSE.upstream`).
+  ETH Zurich (see `core/litept/LICENSE.upstream`). `core/segformer3d.py` is
+  adapted (modified) from the UrbanFiltering code of TreeAIBox (Zhouxin Xi,
+  Natural Resources Canada; Crown Copyright, Government of Canada), which its
+  repository distributes under CC BY-NC 4.0, used with the authors'
+  permission (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
 - **Model weights of the free classifiers** (Airborne, Mobile mapping):
-  [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/). The LitePT-L
-  weights (Airborne, Mobile Mapping, Railway, Power lines) are © 2026
-  Abderrazzaq Kharroubi.
+  [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/). The
+  Airborne (NVIDIA GPU engine), Mobile mapping, Railway and Power lines
+  weights are © 2026 Abderrazzaq Kharroubi.
 - **Model weights of the members' models** (Railway, Power lines): the
   [licence of the members' models](MEMBERS_MODELS_LICENCE.md), granted with a
   licence key: use through the plugin, for any purpose, commercial work
   included, on the key's installations for its period; no redistribution. The Railway file once published with plugin
   1.3 also stays under [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/)
   for that file.
-- The SegFormer 3D
-  weights are distributed unchanged from TreeAIBox, whose authors permitted
+- The Airborne standard engine uses the UrbanFiltering weights of TreeAIBox,
+  distributed unchanged, whose authors permitted
   their use in this plugin. See
   [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for attribution and scope.
 
@@ -1300,17 +1315,23 @@ And, optionally, the plugin itself:
 
 ## Credits
 
-**LitePT-L.** Architecture and reference implementation by the Photogrammetry
-and Remote Sensing Lab, ETH Zurich ([prs-eth/LitePT](https://github.com/prs-eth/LitePT)).
-Plugin integration by Abderrazzaq Kharroubi, GeoScITY Lab, University of Liège.
-The LitePT-L Airborne, Mobile Mapping, Railway and Power lines model
-weights are © 2026 Abderrazzaq Kharroubi.
+**LitePT.** *LitePT: Lighter Yet Stronger Point Transformer*, by Yuanwen Yue,
+Damien Robert, Jianyuan Wang, Sunghwan Hong, Jan Dirk Wegner, Christian
+Rupprecht and Konrad Schindler (CVPR 2026). Architecture and reference
+implementation by the Photogrammetry
+and Remote Sensing Lab, ETH Zurich, under the MIT licence
+([prs-eth/LitePT](https://github.com/prs-eth/LitePT)).
 
-**SegFormer 3D.** The UrbanFiltering 3D SegFormer was developed by
+**TreeAIBox, UrbanFiltering 3D SegFormer.** The UrbanFiltering 3D SegFormer
+was developed by
 **Zhouxin Xi** (tested by **Charumitha Selvaraj**) at the Canadian Forest
 Service, Natural Resources Canada, as part of the
 [TreeAIBox](https://github.com/NRCan/TreeAIBox) project. Crown Copyright,
-Government of Canada.
+Government of Canada, distributed under CC BY-NC 4.0. The plugin contains
+code adapted from it and distributes its weights unchanged.
+
+**Models.** The Airborne (NVIDIA GPU engine), Mobile mapping, Railway and
+Power lines weights are © 2026 Abderrazzaq Kharroubi.
 
 **Tools.** The Building footprints tool relies on
 [Shapely](https://shapely.readthedocs.io), [GeoPandas](https://geopandas.org),

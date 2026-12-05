@@ -2479,7 +2479,7 @@ def model_updates() -> List[dict]:
             version = ".".join(str(part) for part in theirs)
             updates.append({
                 "classifier": classifier.id, "model": engine.id, "plugin": version,
-                "text": (f"A newer {engine.short_name} model is available. Update the plugin to "
+                "text": (f"A newer {engine.short_name} is available. Update the plugin to "
                          f"version {version} or later (Plugins > Manage and Install Plugins): "
                          "the new model then downloads by itself."),
             })

@@ -1,6 +1,6 @@
 {
   "id": "litept_l_dales_10cm",
-  "display_name": "LitePT-L Airborne",
+  "display_name": "Airborne NVIDIA GPU engine",
   "copyright": "© 2026 Abderrazzaq Kharroubi",
   "family": "litept",
   "weights_file": "litept_l_dales_10cm_ema_fp16.pth",

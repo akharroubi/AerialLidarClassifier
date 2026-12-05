@@ -270,7 +270,7 @@ class ReadinessMessage(unittest.TestCase):
             self.assertIn("QGIS provides NumPy 1.26.4", self.check("1.26.4", "2.5.2"))
 
     def test_status_puts_the_hint_first_and_keeps_details(self):
-        failure = (False, "LitePT cannot import scipy.spatial in the plugin environment. "
+        failure = (False, "The NVIDIA GPU models cannot import scipy.spatial in the plugin environment. "
                           "Details: AttributeError: module 'numpy' has no attribute 'long'")
         with patch.object(readiness, "_prepare_environment", return_value=True), \
              patch.object(readiness, "_check_imports", return_value=failure), \

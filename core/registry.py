@@ -31,7 +31,7 @@ class ModelSpec:
     id: str
     display_name: str
     family: str                       # "litept" or "segformer3d": picks the backend
-    short_name: str
+    short_name: str                   # reads well after "the" in a sentence
     description: str
     resolution: str                   # human-readable voxel / grid size
     weights_filename: str
@@ -46,7 +46,13 @@ class ModelSpec:
     extra_packages: Tuple[str, ...] = ()   # logical names resolved by the installer
     licence: str = ""
     attribution: str = ""
-    homepage: str = ""
+    # The name written in output files (provenance record, description of
+    # an Extra Bytes field: 12 characters at most fit there). The id stays
+    # internal: settings, folders and the licence service use it.
+    public_id: str = ""
+    # Set for the engines of a classifier that has more than one: how the
+    # panel and the messages name the engine ("standard engine").
+    engine_name: str = ""
     # The user can choose each class's LAS code (dock dialog, Processing
     # OUTPUT_CODES_JSON). Such models write the standard classification
     # field only.
@@ -69,7 +75,7 @@ class ModelSpec:
 
 
 # ---------------------------------------------------------------------------
-# LitePT-L Airborne (default where a CUDA GPU is present)
+# Airborne, NVIDIA GPU engine (default where a CUDA GPU is present)
 # ---------------------------------------------------------------------------
 
 _LITEPT_MAPPING: Dict[int, ClassInfo] = {
@@ -85,11 +91,11 @@ _LITEPT_MAPPING: Dict[int, ClassInfo] = {
 
 LITEPT_L_DALES = ModelSpec(
     id="litept_l_dales_10cm",
-    display_name="LitePT-L Airborne",
+    display_name="Airborne (NVIDIA GPU engine)",
     family="litept",
-    short_name="LitePT-L Airborne",
+    short_name="Airborne NVIDIA GPU engine",
     description=(
-        "Point transformer for airborne LiDAR. Eight classes: "
+        "Deep-learning model for airborne LiDAR. Eight classes: "
         "ground, vegetation, cars, trucks, power lines, fences, poles and buildings."
     ),
     resolution="",
@@ -108,14 +114,15 @@ LITEPT_L_DALES = ModelSpec(
     ),
     supported_devices=("cuda",),
     extra_packages=("spconv", "scipy"),
-    licence="Code MIT (prs-eth/LitePT); weights CC BY-NC 4.0 (maintainer model)",
-    attribution="LitePT architecture: Photogrammetry and Remote Sensing Lab, ETH Zurich. Model weights © 2026 Abderrazzaq Kharroubi.",
-    homepage="https://github.com/prs-eth/LitePT",
+    licence="Weights CC BY-NC 4.0",
+    attribution="Model weights © 2026 Abderrazzaq Kharroubi.",
+    public_id="airborne-gpu",
+    engine_name="NVIDIA GPU engine",
 )
 
 
 # ---------------------------------------------------------------------------
-# 3D SegFormer, UrbanFiltering (TreeAIBox); runs everywhere
+# Airborne, standard engine (third-party weights, see THIRD_PARTY_NOTICES.md); runs everywhere
 # ---------------------------------------------------------------------------
 
 # The v1.0 mapping lives in config.py (DEFAULT_CLASS_MAPPING) and is reused
@@ -124,12 +131,12 @@ _SEGFORMER_MAPPING: Dict[int, ClassInfo] = DEFAULT_CLASS_MAPPING
 
 SEGFORMER3D_URBANFILTERING = ModelSpec(
     id="segformer3d_urbanfiltering",
-    display_name="SegFormer 3D Airborne",
+    display_name="Airborne (standard engine)",
     family="segformer3d",
-    short_name="SegFormer 3D",
+    short_name="Airborne standard engine",
     description=(
-        "Voxel-based 3D SegFormer (eSegFormer3D, UrbanFiltering module of "
-        "NRCan's TreeAIBox). Seven classes: ground, vegetation, "
+        "Airborne engine for computers without a compatible NVIDIA GPU. "
+        "Seven classes: ground, vegetation, "
         "vehicles, wiring, fence, pole, building. Runs on CUDA, Apple MPS "
         "or CPU."
     ),
@@ -149,9 +156,10 @@ SEGFORMER3D_URBANFILTERING = ModelSpec(
         "vehicles and fences to 1 (Unclassified)"
     ),
     supported_devices=("cuda", "mps", "cpu"),
-    licence="Model CC BY-NC 4.0 (NRCan, Crown Copyright, Government of Canada)",
-    attribution="Zhouxin Xi (NRCan), TreeAIBox project.",
-    homepage="https://github.com/NRCan/TreeAIBox",
+    licence="Third-party weights, CC BY-NC 4.0 (see the credits)",
+    attribution="Third-party weights, distributed unchanged.",
+    public_id="airborne-std",
+    engine_name="standard engine",
 )
 
 
@@ -171,11 +179,11 @@ _MLS_MAPPING: Dict[int, ClassInfo] = {
 
 LITEPT_L_MLS = ModelSpec(
     id="litept_l_mls_5cm",
-    display_name="LitePT-L Mobile Mapping",
+    display_name="Mobile mapping model",
     family="litept",
-    short_name="LitePT-L Mobile Mapping",
+    short_name="Mobile mapping model",
     description=(
-        "Point transformer for mobile mapping LiDAR, using XYZ only. "
+        "Deep-learning model for mobile mapping LiDAR, using XYZ only. "
         "Nine classes: ground, "
         "low vegetation, high vegetation, building, pole-like objects, "
         "vehicles, fences/barriers, wires and unknown. Output codes are editable."
@@ -196,9 +204,9 @@ LITEPT_L_MLS = ModelSpec(
     ),
     supported_devices=("cuda",),
     extra_packages=("spconv", "scipy"),
-    licence="Code MIT (prs-eth/LitePT); weights CC BY-NC 4.0 (maintainer model)",
-    attribution="LitePT architecture: Photogrammetry and Remote Sensing Lab, ETH Zurich. Model weights © 2026 Abderrazzaq Kharroubi.",
-    homepage="https://github.com/prs-eth/LitePT",
+    licence="Weights CC BY-NC 4.0",
+    attribution="Model weights © 2026 Abderrazzaq Kharroubi.",
+    public_id="mobile-mapping",
     editable_codes=True,
 )
 
@@ -221,11 +229,11 @@ _RAIL_MAPPING: Dict[int, ClassInfo] = {
 
 LITEPT_L_RAIL = ModelSpec(
     id="litept_l_rail_5cm",
-    display_name="LitePT-L Railway",
+    display_name="Railway model",
     family="litept",
-    short_name="LitePT-L Railway",
+    short_name="Railway model",
     description=(
-        "Point transformer for railway corridor LiDAR, using XYZ only. "
+        "Deep-learning model for railway corridor LiDAR, using XYZ only. "
         "Seven classes: ground (with track bed and platforms), rails, poles "
         "(catenary masts, portals and their supports), overhead wires, "
         "vegetation, fences and barriers, and other objects. Output codes are editable."
@@ -244,10 +252,10 @@ LITEPT_L_RAIL = ModelSpec(
     ),
     supported_devices=("cuda",),
     extra_packages=("spconv", "scipy"),
-    licence="Code MIT (prs-eth/LitePT); weights under the licence of the members' models "
+    licence="Weights under the licence of the members' models "
             "(licence key, commercial use included; the file of plugin 1.3 also CC BY-NC-SA 4.0)",
-    attribution="LitePT architecture: Photogrammetry and Remote Sensing Lab, ETH Zurich. Model weights © 2026 Abderrazzaq Kharroubi.",
-    homepage="https://github.com/prs-eth/LitePT",
+    attribution="Model weights © 2026 Abderrazzaq Kharroubi.",
+    public_id="railway",
     editable_codes=True,
     licensed=True,
 )
@@ -269,11 +277,11 @@ _POWER_MAPPING: Dict[int, ClassInfo] = {
 
 LITEPT_L_POWER = ModelSpec(
     id="litept_l_power_20cm",
-    display_name="LitePT-L Power lines",
+    display_name="Power lines model",
     family="litept",
-    short_name="LitePT-L Power lines",
+    short_name="Power lines model",
     description=(
-        "Point transformer for airborne and drone LiDAR of power line corridors, "
+        "Deep-learning model for airborne and drone LiDAR of power line corridors, "
         "using XYZ only (the height above ground is computed by the plugin). "
         "Six classes: ground, vegetation, buildings, wires (conductors and guy "
         "wires), poles (utility poles, towers and masts) and other objects. Not "
@@ -294,10 +302,10 @@ LITEPT_L_POWER = ModelSpec(
     ),
     supported_devices=("cuda",),
     extra_packages=("spconv", "scipy"),
-    licence="Code MIT (prs-eth/LitePT); weights under the licence of the members' models "
+    licence="Weights under the licence of the members' models "
             "(licence key, commercial use included)",
-    attribution="LitePT architecture: Photogrammetry and Remote Sensing Lab, ETH Zurich. Model weights © 2026 Abderrazzaq Kharroubi.",
-    homepage="https://github.com/prs-eth/LitePT",
+    attribution="Model weights © 2026 Abderrazzaq Kharroubi.",
+    public_id="power-lines",
     editable_codes=True,
     licensed=True,
 )
@@ -319,7 +327,8 @@ def get_model(model_id: Optional[str]) -> ModelSpec:
 
 
 def default_model_for_device(device: str) -> ModelSpec:
-    """The model the plugin proposes: LitePT-L on CUDA, SegFormer 3D elsewhere."""
+    """The model the plugin proposes: the NVIDIA GPU engine on CUDA, the
+    standard engine elsewhere."""
     for spec in MODELS:
         if spec.supports_device(device):
             return spec
@@ -346,7 +355,7 @@ class Classifier:
     display_name: str
     description: str
     # Preference order: the first engine that can run on the computer is
-    # used. Airborne falls back to SegFormer 3D where LitePT-L cannot run
+    # used. Airborne falls back to its standard engine where the NVIDIA GPU engine cannot run
     # (no NVIDIA CUDA GPU, macOS, or no spconv build for the GPU). Empty
     # for a classifier whose model is not distributed with the plugin.
     engines: Tuple[ModelSpec, ...] = ()
@@ -400,21 +409,21 @@ AIRBORNE = Classifier(
     id="airborne",
     display_name="Airborne classifier",
     description=(
-        "Airborne LiDAR (ALS). LitePT-L on NVIDIA CUDA GPUs; on other "
-        "computers the SegFormer 3D engine (GPU or CPU)."
+        "Airborne LiDAR (ALS). NVIDIA GPU engine on NVIDIA CUDA GPUs; on other "
+        "computers the standard engine (GPU or CPU)."
     ),
     engines=(LITEPT_L_DALES, SEGFORMER3D_URBANFILTERING),
 )
 MOBILE_MAPPING = Classifier(
     id="mobile_mapping",
     display_name="Mobile mapping classifier",
-    description="Street mobile mapping LiDAR (MLS). LitePT-L, NVIDIA CUDA GPU.",
+    description="Street mobile mapping LiDAR (MLS). NVIDIA CUDA GPU.",
     engines=(LITEPT_L_MLS,),
 )
 RAILWAY = Classifier(
     id="railway",
     display_name="Railway classifier",
-    description="Railway corridor LiDAR. LitePT-L, NVIDIA CUDA GPU.",
+    description="Railway corridor LiDAR. NVIDIA CUDA GPU.",
     engines=(LITEPT_L_RAIL,),
     # A members' model since 1.3.4: a licence key unlocks it. Its ModelSpec
     # keeps the legacy Processing MODEL index 3 and the saved output codes.
@@ -424,7 +433,7 @@ RAILWAY = Classifier(
 POWER_LINES = Classifier(
     id="power_lines",
     display_name="Power lines classifier",
-    description="Power line corridor LiDAR, airborne or drone. LitePT-L, NVIDIA CUDA GPU.",
+    description="Power line corridor LiDAR, airborne or drone. NVIDIA CUDA GPU.",
     engines=(LITEPT_L_POWER,),
     access="The Power lines model is unlocked by a licence key, valid for one year.",
     access_url=licence_config.PURCHASE_URLS["power_lines"],

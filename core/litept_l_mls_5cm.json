@@ -1,6 +1,6 @@
 {
   "id": "litept_l_mls_5cm",
-  "display_name": "LitePT-L Mobile Mapping",
+  "display_name": "Mobile mapping model",
   "copyright": "© 2026 Abderrazzaq Kharroubi",
   "family": "litept",
   "weights_file": "litept_l_mls_5cm_fp16.pth",

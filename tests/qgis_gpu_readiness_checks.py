@@ -129,10 +129,14 @@ class GpuReadiness(unittest.TestCase):
                 texts[name] = dock.gpu_label.text()
                 dock.deleteLater()
         self.assertIn("RTX 5080 Laptop GPU (16303 MB)", texts["rtx50"])
-        self.assertIn("will both be available", texts["rtx50"])
+        self.assertIn("every model of the plugin can run on this GPU", texts["rtx50"])
+        self.assertIn("the NVIDIA GPU models use spconv's CUDA 12.6 build", texts["rtx50"])
         self.assertIn("CUDA 12.6 build", texts["rtx50"])
         self.assertIn("compiles it for the GPU", texts["rtx50"])
-        self.assertIn("will both be available", texts["ada"])
+        self.assertIn("every model of the plugin can run on this GPU", texts["ada"])
+        for text in texts.values():
+            self.assertNotIn("LitePT", text)
+            self.assertNotIn("SegFormer", text)
         self.assertNotIn("CUDA 12.6 build", texts["ada"])
 
     CU128_MARKER_131 = {"install_schema_version": venv._INSTALL_SCHEMA_VERSION,
@@ -203,7 +207,8 @@ class GpuReadiness(unittest.TestCase):
         ok, message, marker, _ = self._completion((False, "No solution found"))
         self.assertFalse(ok)
         self.assertIn("No solution found", message)
-        self.assertIn("SegFormer 3D", message)
+        self.assertIn("runs its standard engine meanwhile", message)
+        self.assertNotIn("SegFormer", message)
         self.assertNotIn("spconv-cu126", marker["packages"])
         self.assertEqual(marker["spconv_error"], "No solution found")
         self.assertEqual(marker["spconv_build"], "cu126")
@@ -367,14 +372,14 @@ class GpuReadiness(unittest.TestCase):
                 self.assertEqual(panel.classifier_id, "airborne")
                 self.assertEqual(panel._current_spec(), registry.SEGFORMER3D_URBANFILTERING)
                 self.assertTrue(panel.model_gate_ok)
-                self.assertIn("SegFormer 3D engine", panel.model_label.text())
+                self.assertIn("· standard engine", panel.model_label.text())
                 self.assertIn("GPU use is switched off", panel.engine_note)
                 self.assertIn("RTX 3500 Ada", panel.engine_note)
                 self.assertIn("Enable 'Use GPU'", panel.engine_note)
                 tooltip = panel.model_label.toolTip()
                 self.assertTrue(tooltip.startswith(panel.engine_note.replace("&", "&amp;")), tooltip)
                 # The class list follows the engine that runs: SegFormer 3D's seven classes.
-                self.assertIn("On this computer: SegFormer 3D Airborne, 7 classes", tooltip)
+                self.assertIn("On this computer: Airborne (standard engine), 7 classes", tooltip)
                 self.assertIn("Transmission tower", tooltip)
                 panel.gpu_check.setChecked(True)
                 self.assertTrue(panel.model_gate_ok)
@@ -401,7 +406,7 @@ class GpuReadiness(unittest.TestCase):
                 self.assertEqual(panel._current_spec(), registry.SEGFORMER3D_URBANFILTERING)
                 self.assertIn("PyTorch is CPU-only", panel.engine_note)
                 self.assertIn("GPU installation", panel.engine_note)
-                self.assertIn("SegFormer 3D engine", panel.model_label.text())
+                self.assertIn("· standard engine", panel.model_label.text())
                 self.assertEqual(panel.classifier_id, "airborne")
                 self.assertTrue(panel.run_btn.isEnabled() or "Add LAS" in panel.run_btn.toolTip())
             finally:
@@ -467,15 +472,15 @@ class GpuReadiness(unittest.TestCase):
             return panel.log_text.toPlainText()
 
         task.log_message.connect(panel._on_task_log_message)
-        lines = [("log_info", "Model: LitePT-L Airborne on CUDA"),
+        lines = [("log_info", "Model: Airborne (NVIDIA GPU engine) on CUDA"),
                  ("log_warning", "CUDA memory: test line 1"),
-                 ("log_warning", "LitePT-L: GPU out of memory; retrying"),
-                 ("log_warning", "LitePT-L: GPU out of memory; retrying")]
+                 ("log_warning", "Airborne NVIDIA GPU engine: GPU out of memory; retrying"),
+                 ("log_warning", "Airborne NVIDIA GPU engine: GPU out of memory; retrying")]
         text = run_lines(lines)
-        self.assertEqual(text.count("Model: LitePT-L Airborne on CUDA"), 1)
+        self.assertEqual(text.count("Model: Airborne (NVIDIA GPU engine) on CUDA"), 1)
         self.assertEqual(text.count("CUDA memory: test line 1"), 1)
         # A message the task logs twice is shown twice, not merged.
-        self.assertEqual(text.count("LitePT-L: GPU out of memory; retrying"), 2)
+        self.assertEqual(text.count("Airborne NVIDIA GPU engine: GPU out of memory; retrying"), 2)
 
         # QgsMessageLog's copy never arrives (the dock is not connected to it).
         logger.message_log_signal().disconnect(panel._on_log_message)

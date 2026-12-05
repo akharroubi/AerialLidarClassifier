@@ -4,6 +4,28 @@ All notable changes to **LiDAR AI Classifier** will be documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project follows [Semantic Versioning](https://semver.org/).
 
+## [1.4.1] - 2026-12-05
+
+### Changed
+- **The models are named by what they classify**: Airborne (NVIDIA GPU
+  engine), Airborne (standard engine), Mobile mapping model, Railway model
+  and Power lines model. The panel, Setup, the Processing help, the messages
+  and the log use these names.
+- Processing: the `MODEL` indexes of `aeriallidar:classify_lidar` are
+  unchanged (0 to 4); only their labels changed. Saved models and scripts
+  keep working.
+- Output files: the provenance record (VLR `AerialLiDAR`, record 1) names
+  the model by a neutral value (`airborne-gpu`, `airborne-std`,
+  `mobile-mapping`, `railway`, `power-lines`) instead of the internal id.
+  The weights hash in the same record still identifies the model exactly.
+  The description of a custom Extra Bytes field reads "AI classification
+  (airborne-gpu)" or "AI classification (airborne-std)".
+- The works the plugin builds on are credited in one place: About, the
+  README credits and THIRD_PARTY_NOTICES.md, with a paper reference added.
+
+### Unchanged for existing installations
+- Same models, same results, same settings and saved class codes.
+
 ## [1.4.0] - 2026-12-02
 
 ### Added
@@ -101,8 +123,8 @@ and the project follows [Semantic Versioning](https://semver.org/).
   one in the customer page of the store says so, with what to do, and
   leaves the computer when the new key is activated. The days of grace
   follow what the licence service states.
-- **Power lines classifier.** Its model now runs in the plugin (LitePT-L,
-  airborne or drone corridors, six classes, editable output codes,
+- **Power lines classifier.** Its model now runs in the plugin
+  (airborne or drone corridors, six classes, editable output codes,
   NVIDIA CUDA GPU). With "Tile large files" unticked a file is classified in
   one piece, which is the reference result. A tiled or streamed run, for
   files that do not fit in memory, keeps 145 m of context around each tile
@@ -117,10 +139,10 @@ and the project follows [Semantic Versioning](https://semver.org/).
 ### Changed
 - The Railway model has no public download address any more: it comes
   through the licence service only.
-- The weights of every LitePT-L model (Airborne, Mobile mapping, Railway,
-  Power lines) are © 2026 Abderrazzaq Kharroubi, in About, the README, the
+- The Airborne (NVIDIA GPU engine), Mobile mapping, Railway and Power lines
+  weights are © 2026 Abderrazzaq Kharroubi, in About, the README, the
   notices, the model cards and the licence of the members' models.
-- The LitePT-L models give the same labels in every QGIS session. spconv
+- The NVIDIA GPU models give the same labels in every QGIS session. spconv
   chose the kernel of each convolution by timing the candidates at the first
   run of a session, and two sessions could choose differently: up to 4 labels
   in 80,031 points changed between sessions in tests. It now uses one fixed
@@ -133,7 +155,7 @@ and the project follows [Semantic Versioning](https://semver.org/).
   and the run is shorter on irregular or sparse files.
 - The README, the Processing help and the plugin page say that a run in one
   piece is the reference result and that tiles can give a small share of
-  the points another label with the LitePT-L models.
+  the points another label with the NVIDIA GPU models.
 
 ### Fixed
 - **Heights on a downward vertical axis.** When the vertical CRS of a file
@@ -155,7 +177,8 @@ and the project follows [Semantic Versioning](https://semver.org/).
 - A file that holds fewer points than its header declares is refused with
   its name and both point counts by every tool and classifier, and nothing
   is written.
-- **Faster LitePT-L runs on Windows when the GPU memory runs short.** With
+- **Faster runs of the NVIDIA GPU models on Windows when the GPU memory runs
+  short.** With
   the standard allocator (the automatic choice on Windows since 1.3.3), the
   reservation could grow past the card into shared system memory: 25.8 GB
   reserved for 6.9 GB used on a crop of 307,087 points, 180 to 770 s. The
@@ -198,7 +221,7 @@ and the project follows [Semantic Versioning](https://semver.org/).
   gradient error.
 - Repair dependencies retries spconv when an earlier setup installed it but
   could not load it (RTX 50 series). Before, Repair offered nothing in that
-  case and the LitePT models stayed unavailable.
+  case and the NVIDIA GPU models stayed unavailable.
 - Linux: when the plugin's own Python cannot be downloaded, a system Python
   is used only if it has the same version (major.minor) as the Python of
   QGIS; otherwise the message gives the versions found and what to install.
@@ -264,15 +287,18 @@ and the project follows [Semantic Versioning](https://semver.org/).
 - Building footprints: no "Cannot find layer rejected_groups" line in the
   QGIS log when a result has no rejected group.
 - **Processing calls and saved models of versions 1.0.0 to 1.0.2 run again
-  on the CPU.** Version 1.0 had one model, SegFormer 3D, and its algorithm
+  on the CPU.** Version 1.0 had one model, today's Airborne standard engine,
+  and its algorithm
   `aeriallidar:classify_lidar` had no `MODEL` parameter. Since 1.1 such a
-  call asked for the new default, LitePT-L Airborne, and stopped on the CPU
-  ("NVIDIA CUDA GPU required"). Where LitePT-L Airborne cannot run (CPU or
+  call asked for the new default, the Airborne NVIDIA GPU engine, and stopped
+  on the CPU
+  ("NVIDIA CUDA GPU required"). Where that engine cannot run (CPU or
   Apple chosen, no CUDA GPU, or its dependencies missing), `classify_lidar`
   with `MODEL=0` or without `MODEL` now uses the Airborne classifier's other
-  engine, SegFormer 3D Airborne, as *Classify LiDAR point cloud* does, with
+  engine, the standard engine, as *Classify LiDAR point cloud* does, with
   a warning; the labels are those of 1.0. On a CUDA GPU a call without
-  `MODEL` still runs LitePT-L Airborne, with a warning that its labels differ
+  `MODEL` still runs the Airborne NVIDIA GPU engine, with a warning that its
+  labels differ
   from 1.0's and how to keep the 1.0 model (`MODEL=1`).
 - **Setup panel after an upgrade from 1.0.** When the AI dependencies were
   installed by an older version, or are incomplete, the Setup panel says so
@@ -433,7 +459,7 @@ and the project follows [Semantic Versioning](https://semver.org/).
   this driver the failure appears later and not reproducibly (anywhere from a
   4 MB to a 32 MB allocation, varying between runs). No test allocation can
   detect that reliably, so the automatic mode now uses PyTorch's standard
-  allocator on Windows. Measured on the LitePT-L models with emulated 6, 8 and
+  allocator on Windows. Measured on the NVIDIA GPU models with emulated 6, 8 and
   12 GB cards: identical labels, no out-of-memory retry, about twice the
   reserved GPU memory. Other platforms keep expandable segments where the
   driver supports them; if the driver refuses them during a run, the run
@@ -459,23 +485,29 @@ and the project follows [Semantic Versioning](https://semver.org/).
   recursively and across the densest direction, before inference. The pieces
   partition the tile exactly, so every point is still labelled once.
 - **Less memory per point.** Streaming reads a tile straight into its final
-  arrays (32 bytes per point instead of about 90), and LitePT-L's voxelisation
+  arrays (32 bytes per point instead of about 90), and the grid step of the
+  NVIDIA GPU models
   builds its keys chunk by chunk and replaces `np.unique` by a stable sort
   (identical representatives and projection, about half the peak memory on
   tiles of more than 4 M points). Measured on a 17 M-point dense tile: 146 to
   115 bytes per point for the whole tile.
 - **Tiles give the labels of an untiled run.** Each tile placed the model's
-  crops (LitePT-L) or blocks (SegFormer 3D) on a grid anchored at its own
+  crops (NVIDIA GPU models) or blocks (Airborne standard engine) on a grid
+  anchored at its own
   corner, so tiled labels differed from an untiled run of the same file (0.35
   to 0.55 % on a street tile cut into 100 m tiles), and splitting a dense tile
   would have changed them again. Every tile now uses the file's origin, and
   the buffer is by default the context the model needs: twice the crop radius
-  plus one crop spacing for LitePT-L (91.5 m Airborne, 35 m Mobile mapping and
-  Railway, less on GPUs under 16 GB), one block for SegFormer 3D (33.6 m).
-  SegFormer 3D then gives the untiled labels by construction. For LitePT-L it
+  plus one crop spacing for the NVIDIA GPU models (91.5 m Airborne, 35 m
+  Mobile mapping and
+  Railway, less on GPUs under 16 GB), one block for the Airborne standard
+  engine (33.6 m).
+  The standard engine then gives the untiled labels by construction. For the
+  NVIDIA GPU models it
   is measured: with the default tiles, identical labels on a street tile, a
   26 M-point mobile mapping corridor and an airborne tile (real model,
-  14 M points). LitePT-L places its "fill" crops (for the points its regular
+  14 M points). The NVIDIA GPU models place their "fill" crops (for the points
+  their regular
   crops miss) one after another, so on very dense data cut into many small
   tiles a few labels near tile edges can still differ; untiled results are
   those of the earlier versions. The Buffer setting is now *Automatic* (0) by
@@ -490,7 +522,7 @@ and the project follows [Semantic Versioning](https://semver.org/).
   memory it needs and the advice to tick *Tile large files* (until then it
   failed with an out-of-memory error). In Processing, `TILE_STREAMING` keeps
   working and now means "always stream from disk".
-- **Faster LitePT-L inference.** The neighbour search that builds each crop is
+- **Faster inference of the NVIDIA GPU models.** The neighbour search that builds each crop is
   bounded by the crop radius: the same points are selected (identical for 600
   crops of real street data), 16 % faster on dense street data, and the search
   is about 10 times faster in sparse areas.
@@ -501,7 +533,8 @@ and the project follows [Semantic Versioning](https://semver.org/).
   hold the files.
 
 ### Also in 1.3.3 (package rebuilt on 2026-10-29 after an independent review)
-- **Memory planning per engine.** SegFormer 3D's block grouping is computed
+- **Memory planning per engine.** The block grouping of the Airborne standard
+  engine is computed
   per chunk of points (512 to 192 bytes per point, labels unchanged), and the
   plan uses each engine's own figure. It also counts the second copy of the
   point records when the output needs a LAS 1.4 format upgrade or a new
@@ -565,24 +598,26 @@ and the project follows [Semantic Versioning](https://semver.org/).
   profiles do not provide it and some Windows drivers refuse the mapping
   calls. The plugin now asks the driver
   (`CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED`), confirms with a
-  1 MB probe allocation when LitePT-L loads, and keeps PyTorch's standard
+  1 MB probe allocation when an NVIDIA GPU model loads, and keeps PyTorch's
+  standard
   allocator where expandable segments cannot work; the log says which
   allocator serves the run. Where they work, nothing changes. A PyTorch build
   without expandable segments on the platform (torch 2.11 on Windows) is
   reported as the standard allocator instead of a mode it silently ignores.
 - **Mobile mapping and Railway classifiers on RTX 50 series GPUs** (GitHub
-  issue 9: "LitePT cannot import spconv.pytorch", RTX 5060). These GPUs need
+  issue 9: the NVIDIA GPU models could not import spconv, RTX 5060). These
+  GPUs need
   the CUDA 12.8 PyTorch, and `spconv` publishes no CUDA 12.8 build, so Setup
-  skipped it and the LitePT status wrongly advised Repair dependencies. Setup
+  skipped it and the model status wrongly advised Repair dependencies. Setup
   now installs `spconv`'s CUDA 12.6 build next to the CUDA 12.8 PyTorch (it
   links the CUDA 12 runtime PyTorch ships); the NVIDIA driver compiles its
-  kernels for the GPU the first time a LitePT-L model runs, which the plugin
+  kernels for the GPU the first time an NVIDIA GPU model runs, which the plugin
   does when the model loads, with a log message (10 to 30 s, cached by the
   driver afterwards). An environment set up by an earlier release on such a
   GPU is completed in place: the Setup dock offers *Add missing packages* and
   keeps PyTorch and the other packages. If that build cannot be installed or
-  imported, Setup still completes, the LitePT status says why, and the
-  Airborne classifier runs SegFormer 3D.
+  imported, Setup still completes, the model status says why, and the
+  Airborne classifier runs its standard engine.
 - The spconv import failure message names the actual cause on RTX 50 series
   instead of a generic Repair advice.
 
@@ -616,22 +651,23 @@ and the project follows [Semantic Versioning](https://semver.org/).
   NVIDIA Flatpak driver, CUDA device node) instead of "update the driver".
 
 ### Changed
-- On RTX 50 series GPUs, Setup says that the Airborne classifier runs with
-  SegFormer 3D on the GPU and that LitePT-L (Mobile mapping, Railway) needs
+- On RTX 50 series GPUs, Setup says that the Airborne classifier runs its
+  standard engine on the GPU and that the NVIDIA GPU models (Mobile mapping,
+  Railway) need
   spconv, which has no CUDA 12.8 build yet.
-- The LitePT status no longer asks for a Repair when the environment's NumPy 2
+- The model status no longer asks for a Repair when the environment's NumPy 2
   was chosen on purpose for QGIS's NumPy 1.x.
 
 ## [1.3.0] - 2026-10-12
 
 ### Added
-- **Railway classifier**, model **LitePT-L Railway**, for railway
+- **Railway classifier**, with the **Railway model**, for railway
   corridor point clouds. Seven classes: ground (with track bed, ballast,
   sleepers and platforms), rail, pole (catenary masts, portals and their
   supports, utility poles), wire (contact and messenger wires, droppers,
   feeders, power and telecom lines), vegetation, fence (fences, noise
   barriers, guardrails) and other. Geometry only (XYZ),
-  240,000-point / 12 m crops, NVIDIA CUDA, the same reduced crop budgets as
+  NVIDIA CUDA, the same reduced crop budgets as
   mobile mapping on smaller GPUs. The fp16 weights (172 MB) download
   automatically during Setup or on first use and are SHA-256 verified.
   They are licensed CC BY-NC-SA 4.0 and provided as is.
@@ -642,28 +678,29 @@ and the project follows [Semantic Versioning](https://semver.org/).
   mobile mapping; Processing takes `OUTPUT_CODES_JSON` keyed 1 to 7.
 - The output-code editor shows the ASPRS meaning of each code as it is
   typed (standard class, reserved, or user-definable).
-- Copyright notice for the LitePT-L Airborne, Mobile Mapping and Railway
+- Copyright notice for the Airborne (NVIDIA GPU engine), Mobile mapping and
+  Railway
   weights (© 2026 Abderrazzaq Kharroubi, GeoScITY Lab, University of Liège) in About, the README, the notices and the model cards.
 
 ### Changed
 - The dock and Processing offer three **classifiers** instead of models:
-  *Airborne*, *Mobile mapping* and *Railway*. SegFormer 3D is no longer a
-  separate choice: the Airborne classifier runs LitePT-L Airborne where it
-  can (NVIDIA CUDA GPU, *Use GPU* ticked, `spconv` loaded) and SegFormer 3D
-  otherwise (CPU, Apple Silicon, GPUs without `spconv`). The status line,
+  *Airborne*, *Mobile mapping* and *Railway*. The standard engine is no longer
+  a separate choice: the Airborne classifier runs its NVIDIA GPU engine where
+  it can (NVIDIA CUDA GPU, *Use GPU* ticked, `spconv` loaded) and its standard
+  engine otherwise (CPU, Apple Silicon, GPUs without `spconv`). The status line,
   its tooltip and the log say which engine runs and why. Mobile mapping and
   Railway are never replaced by an airborne model.
 - Processing: new algorithm *Classify LiDAR point cloud*
   (`aeriallidar:classify_point_cloud`) with a `CLASSIFIER` parameter
   (0 Airborne, 1 Mobile mapping, 2 Railway). The algorithm of 1.0 to 1.2,
   `aeriallidar:classify_lidar`, keeps its `MODEL` parameter and runs exactly
-  the model it names (0 LitePT-L Airborne, 1 SegFormer 3D, 2 LitePT-L Mobile
-  Mapping, now 3 LitePT-L Railway); it is hidden from the Toolbox, and saved
+  the model it names (0 Airborne (NVIDIA GPU engine), 1 Airborne (standard
+  engine), 2 Mobile mapping model, now 3 Railway model); it is hidden from the Toolbox, and saved
   models, scripts and `qgis_process` calls keep their results, also after a
   model step is edited. Out-of-range values, also computed by expressions,
   stop the run instead of selecting another model.
-- Error messages of the LitePT-L models suggest the SegFormer 3D engine only
-  for airborne data.
+- Error messages of the NVIDIA GPU models suggest the Airborne standard engine
+  only for airborne data.
 - The dock's saved choice moves from the model to the classifier; the model
   saved by 1.1 or 1.2 selects its classifier once.
 - The one-click "Use <other model>" button is gone: the Airborne classifier
@@ -675,29 +712,29 @@ and the project follows [Semantic Versioning](https://semver.org/).
 ## [1.2.1] - 2026-10-10
 
 ### Fixed
-- QGIS builds that ship NumPy 1.x: the LitePT-L models (airborne and
-  mobile mapping) could not load, with "LitePT cannot import
-  scipy.spatial ... AttributeError: module 'numpy' has no attribute
-  'long'". The plugin's packages run inside QGIS's Python, where QGIS's
+- QGIS builds that ship NumPy 1.x: the NVIDIA GPU models (airborne and
+  mobile mapping) could not load, with a message that scipy.spatial
+  cannot be imported ("AttributeError: module 'numpy' has no attribute
+  'long'"). The plugin's packages run inside QGIS's Python, where QGIS's
   own NumPy is loaded first, and Setup had installed the newest SciPy,
   which needs NumPy 2. On those builds Setup now pins the plugin
   environment to QGIS's exact NumPy version, so SciPy and the other
   compiled packages are chosen to match it. QGIS builds with NumPy 2
   (QGIS 3.44, QGIS 4) install exactly as before.
-- For installs made before this fix on such builds, the LitePT status
+- For installs made before this fix on such builds, the model status
   now says so and gives the steps: restart QGIS, then *Plugins > LiDAR AI
   Classifier > Repair dependencies* before opening the classifier.
 
 ## [1.2.0] - 2026-10-03
 
 ### Added
-- **LitePT-L Mobile Mapping**: a separate model for mobile
+- **Mobile mapping model**: a separate model for mobile
   mapping point clouds. Nine classes: ground, low
   vegetation, high vegetation, building, pole-like, vehicle,
   fence/barrier, wire, unknown. Geometry only (XYZ),
-  240,000-point / 12 m crops, NVIDIA CUDA. The fp16 weights (172 MB)
+  NVIDIA CUDA. The fp16 weights (172 MB)
   download automatically on first use or during Setup and are SHA-256
-  verified, like the airborne LitePT-L.
+  verified, like those of the Airborne NVIDIA GPU engine.
 - Editable output codes for the mobile mapping classes (*MMS classes:
   Edit output codes...*), saved per model, with *Reset to model
   defaults*. Defaults: ground 2, low vegetation 3, high vegetation 5,
@@ -706,7 +743,7 @@ and the project follows [Semantic Versioning](https://semver.org/).
   classes. Processing: optional `OUTPUT_CODES_JSON`, e.g.
   `{"5": 20, "6": 21}`; invalid values stop the run before inference.
 - Smaller GPUs get a reduced crop budget for the mobile mapping model
-  (under 16 GB: 120,000 points / 9 m; 8 GB or less: 50,000 points / 6 m),
+  (smaller crops under 16 GB, smaller again with 8 GB or less),
   logged when used.
 - Outputs that keep extra attributes of the input get a COPC viewing copy
   (`<name>.<id>.qgis-view.copc.laz`, built with QGIS's Untwine) when
@@ -719,8 +756,8 @@ and the project follows [Semantic Versioning](https://semver.org/).
   folder (`Aerial_LiDAR_Classifier`), saved settings, model cache and the
   Processing algorithm ID (`aeriallidar:classify_lidar`) are unchanged.
 - The existing models are labelled *Airborne*. Processing `MODEL` indexes
-  are unchanged: 0 LitePT-L Airborne, 1 SegFormer 3D Airborne, 2 LitePT-L
-  Mobile Mapping (new).
+  are unchanged: 0 Airborne (NVIDIA GPU engine), 1 Airborne (standard engine),
+  2 Mobile mapping model (new).
 - Mobile mapping writes only to the standard `classification` field; the
   effective mapping is recorded in the `AerialLiDAR` VLR. Codes above 31
   upgrade legacy point formats to LAS 1.4 without adding an extra
@@ -730,7 +767,7 @@ and the project follows [Semantic Versioning](https://semver.org/).
   actually written, including user-defined and merged codes.
 - A saved model choice is kept when it cannot run on the computer; the dock
   explains what is missing instead of switching models silently.
-- LitePT dependency checks are retried after *Repair dependencies*
+- GPU dependency checks are retried after *Repair dependencies*
   instead of being cached for the whole session, and name the package that
   failed to import. A detected GPU with *Use GPU* switched off, and a
   CPU-only PyTorch, now have their own messages.
@@ -779,9 +816,8 @@ and the project follows [Semantic Versioning](https://semver.org/).
 ## [1.1.0] - 2026-09-25
 
 ### Added
-- **LitePT-L**, a second model and the new default on NVIDIA GPUs: a
-  point transformer (85.8 M parameters, [prs-eth/LitePT](https://github.com/prs-eth/LitePT),
-  MIT). Eight
+- **Airborne (NVIDIA GPU engine)**, a second model and the new default on
+  NVIDIA GPUs. Eight
   classes: ground, vegetation, cars, trucks, power lines, fences,
   poles, buildings. Weights are downloaded as float16 (172 MB,
   SHA-256 verified) and run in float32.
@@ -798,12 +834,14 @@ and the project follows [Semantic Versioning](https://semver.org/).
   place; backends (`core/backends/`) share one load/predict contract,
   so the network is loaded once per run instead of once per tile.
 - Installer: `scipy` always, `spconv-<cuXXX>` on CUDA installs (the
-  sparse convolutions LitePT-L needs; no CPU or macOS build exists, so
-  LitePT-L is CUDA-only and SegFormer 3D stays the model elsewhere).
+  library the NVIDIA GPU engine needs; no CPU or macOS build exists, so
+  that engine is CUDA-only and the standard engine stays the model elsewhere).
   Missing required spconv now fails setup. The model panel also checks
-  native imports before enabling LitePT. cu126 is now preferred over cu128
+  native imports before enabling the NVIDIA GPU engine. cu126 is now preferred
+  over cu128
   on non-Blackwell GPUs. The cu128 installer path does not install spconv;
-  LitePT availability is reported by the model panel's dependency checks.
+  the availability of the NVIDIA GPU engine is reported by the model panel's
+  dependency checks.
 - QGIS 4 support (`qgisMaximumVersion=4.99`), tested on QGIS 4.2.2
   (Qt 6.11, PyQt 6.11, Python 3.12) and 3.44.10 LTR (Qt 5.15).
 - New icon: a 7 x 7 grid of points coloured by class (brown ground, a
@@ -816,10 +854,10 @@ and the project follows [Semantic Versioning](https://semver.org/).
 ### Dock and setup
 - Model strip on two rows so model names are no longer clipped: the
   model and the import icon, then a coloured status (ready, weights
-  download on first run, needs an NVIDIA GPU, LitePT dependencies
-  missing) with a one-click "Use SegFormer 3D" when the selected model
+  download on first run, needs an NVIDIA GPU, GPU dependencies
+  missing) with a one-click "Use <other model>" when the selected model
   cannot run. On a GPU without spconv support (RTX 50) the dock opens
-  on SegFormer 3D.
+  on the standard engine.
 - A hint under the progress bar says what is still missing before Run
   (files, output folder, a model that runs here), or what Run will do.
 - Run cannot be started twice while a run is in progress.
@@ -853,7 +891,7 @@ and the project follows [Semantic Versioning](https://semver.org/).
 - Wheel-only dependency installation, permanent TLS verification, explicit CPU mode and no silent CUDA fallback.
 - Validate Python runtimes before promotion; safely accept internal archive links on older Python.
 - Verify cached, migrated and loaded weights; failed promotions retain previous weights.
-- Reach LitePT's 5,000-point OOM retry floor. A zero tile buffer remains zero.
+- Reach the floor of the out-of-memory crop retry. A zero tile buffer remains zero.
 - Cooperatively cancel installers.
 - Add Repair dependencies, accurate model dependency gating and reproducible ZIP packaging.
 - Document third-party licences and model-weight permissions.
@@ -880,12 +918,13 @@ and the project follows [Semantic Versioning](https://semver.org/).
   form throughout.
 
 ### Compatibility
-- LitePT-L peak GPU memory is about 4.5 GB with the validated
-  70 000-point / 30 m crops; cards under 8 GB automatically use
-  35 000-point / 20 m crops, and an out-of-memory crop halves the crop
+- The peak GPU memory of the Airborne NVIDIA GPU engine is about 4.5 GB with
+  the validated
+  crops; cards under 8 GB automatically use
+  smaller crops, and an out-of-memory crop halves the crop
   size and retries instead of aborting the run.
-- Throughput on an RTX 3090: about 60 000 points/s (LitePT-L) and
-  110 000 points/s (SegFormer 3D).
+- Throughput on an RTX 3090: about 60 000 points/s (Airborne NVIDIA GPU
+  engine) and 110 000 points/s (Airborne standard engine).
 
 ## [1.0.3] - 2026-09-25
 

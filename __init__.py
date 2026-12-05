@@ -1,8 +1,8 @@
 """LiDAR AI Classifier - QGIS Plugin.
 
-Deep-learning semantic segmentation of airborne, mobile mapping and railway
-LiDAR with separate LitePT-L models (prs-eth/LitePT) or the 3D SegFormer from the
-TreeAIBox project (NRCan, Crown Copyright, Government of Canada). The weights
+Deep-learning semantic segmentation of airborne, mobile mapping, railway and
+power line LiDAR. The works the plugin builds on are credited in
+THIRD_PARTY_NOTICES.md and core/credits.py. The weights
 of the free classifiers are CC BY-NC 4.0; the Railway and Power lines weights
 come with a licence key under MEMBERS_MODELS_LICENCE.md; see core/registry.py.
 """

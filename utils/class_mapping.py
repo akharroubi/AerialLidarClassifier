@@ -65,7 +65,7 @@ def validate_model_output_field(spec, field_name):
         return "classification"
     if supports_output_codes(spec):
         raise ValueError(
-            f"{spec.short_name} writes to the existing LAS 'classification' field only. "
+            f"The {spec.short_name} writes to the existing LAS 'classification' field only. "
             "Set Classification field to 'classification' and customize its output codes."
         )
     return field

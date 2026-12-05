@@ -8,11 +8,11 @@ from qgis.PyQt.QtWidgets import (
 )
 
 from ..config import PLUGIN_NAME, PLUGIN_VERSION
+from ..core.credits import CREDITS
 from ..gui import theme
 
 
 REPO_URL = "https://github.com/akharroubi/AerialLidarClassifier"
-TREEAIBOX_URL = "https://github.com/NRCan/TreeAIBox"
 LICENSE_URL = "https://creativecommons.org/licenses/by-nc/4.0/"
 LICENSE_SA_URL = "https://creativecommons.org/licenses/by-nc-sa/4.0/"
 # The terms of the members' models are those of the version in use: the
@@ -108,9 +108,9 @@ class AboutDialog(QDialog):
             "Semantic segmentation of airborne, mobile mapping, railway and "
             "power line LiDAR (LAS / LAZ / COPC) with deep-learning models, written to "
             "the LAS classification field.\n\n"
-            "Free classifiers: Airborne and Mobile mapping, each a LitePT-L "
-            "model for NVIDIA GPUs. Without a compatible NVIDIA GPU the "
-            "Airborne classifier runs the SegFormer 3D engine (GPU or CPU). "
+            "Free classifiers: Airborne and Mobile mapping, for NVIDIA GPUs. "
+            "Without a compatible NVIDIA GPU the "
+            "Airborne classifier runs its standard engine (GPU or CPU). "
             "Mobile mapping (nine classes) has editable codes.\n\n"
             "The Railway and Power lines classifiers are members' models: "
             "each is unlocked by a licence key (Plugins > LiDAR AI Classifier "
@@ -125,15 +125,14 @@ class AboutDialog(QDialog):
 
         layout.addSpacing(12)
 
-        # Model credit blocks, from the registry so they never go stale.
+        # Model blocks, from the registry so they never go stale.
         from ..core.registry import MODELS
         for spec in MODELS:
             model_block = QLabel(
                 "<div style='text-align:center;'>"
                 f"<b>{spec.display_name}</b><br>"
                 f"{spec.attribution}<br>"
-                f"<small>{spec.licence}</small><br>"
-                f'<a href="{spec.homepage}">{spec.homepage}</a>'
+                f"<small>{spec.licence}</small>"
                 "</div>"
             )
             model_block.setWordWrap(True)
@@ -150,8 +149,8 @@ class AboutDialog(QDialog):
             "<small>The weights of the free classifiers (Airborne, Mobile mapping) "
             f'are licensed under <a href="{LICENSE_URL}">'
             "Creative Commons Attribution-NonCommercial 4.0 International "
-            "(CC BY-NC 4.0)</a>; the 3D SegFormer weights are the unchanged "
-            f'<a href="{TREEAIBOX_URL}">TreeAIBox</a> release. The Railway and '
+            "(CC BY-NC 4.0)</a>; the Airborne standard engine uses third-party "
+            "weights, distributed unchanged (see the credits below). The Railway and "
             "Power lines weights come with a licence key, under the "
             f'<a href="{MEMBERS_LICENCE_URL}">licence of the members\' models</a> '
             f"of version {PLUGIN_VERSION} "
@@ -177,6 +176,32 @@ class AboutDialog(QDialog):
         terms_row.addWidget(self.terms_button)
         terms_row.addStretch(1)
         layout.addLayout(terms_row)
+
+        layout.addSpacing(8)
+
+        # The works the plugin builds on: named here, with their authors,
+        # and not in the model blocks above.
+        credits_title = QLabel("<div style='text-align:center;'><b>Built on the work of</b></div>")
+        credits_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(credits_title)
+        self.credit_blocks = []
+        for title, credit, url in CREDITS:
+            credit_block = QLabel(
+                "<div style='text-align:center;'>"
+                f"<b>{title}</b><br>"
+                f"<small>{credit}</small><br>"
+                f'<a href="{url}">{url}</a>'
+                "</div>"
+            )
+            credit_block.setWordWrap(True)
+            credit_block.setOpenExternalLinks(True)
+            theme.set_links(credit_block)
+            credit_block.setTextInteractionFlags(
+                Qt.TextInteractionFlag.TextBrowserInteraction
+            )
+            layout.addWidget(credit_block)
+            layout.addSpacing(6)
+            self.credit_blocks.append(credit_block)
 
         layout.addSpacing(8)
 

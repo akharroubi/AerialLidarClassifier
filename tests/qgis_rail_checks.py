@@ -85,7 +85,8 @@ class RailChecks(unittest.TestCase):
         records = [v for v in cloud.vlrs if v.user_id == 'AerialLiDAR' and v.record_id == 1]
         self.assertEqual(len(records), 1)
         data = json.loads(records[0].record_data_bytes().decode('utf8'))
-        self.assertEqual(data['model'], RAIL.id)
+        self.assertEqual(data['model'], 'railway')
+        self.assertEqual(data['model'], RAIL.public_id)
         self.assertEqual(data['weights_sha256'], RAIL.weights_sha256)
         self.assertEqual(data['field'], field)
         self.assertEqual(data['encoding'], 'ASPRS')
@@ -131,7 +132,7 @@ class RailChecks(unittest.TestCase):
         self.assertIn(registry.POWER_LINES.access_url, algorithm.shortHelpString())
         self.assertNotIn('Cohort', algorithm.shortHelpString())
         self.assertIn('Rail 10', algorithm.shortHelpString())
-        self.assertIn('SegFormer 3D engine', algorithm.shortHelpString())
+        self.assertIn('its standard engine', algorithm.shortHelpString())
         self.assertIn('aeriallidar:classify_lidar', algorithm.shortHelpString())
         # The 1.0-1.2 algorithm keeps its id and its visible MODEL parameter,
         # flagged deprecated so the Toolbox lists only the classifier one.
@@ -144,7 +145,10 @@ class RailChecks(unittest.TestCase):
         self.assertEqual(legacy.options(), [s.display_name for s in registry.MODELS])
         self.assertEqual(legacy.defaultValue(), 0)
         self.assertFalse(legacy.flags() & processing._FLAG_ADVANCED)
-        self.assertIn('3 LitePT-L Railway', legacy_alg.shortHelpString())
+        self.assertIn('3 Railway model', legacy_alg.shortHelpString())
+        self.assertEqual(legacy.options(), ['Airborne (NVIDIA GPU engine)', 'Airborne (standard engine)',
+                                            'Mobile mapping model', 'Railway model',
+                                            'Power lines model'])
         self.assertIn('aeriallidar:classify_point_cloud', legacy_alg.shortHelpString())
         # Both share every other parameter, in the same order.
         names = [d.name() for d in algorithm.parameterDefinitions()]
@@ -220,7 +224,7 @@ class RailChecks(unittest.TestCase):
             base.make_source(source)
             original_bytes = source.read_bytes()
             for stream in (False, True):
-                with self.assertRaisesRegex(ValueError, 'LitePT-L Railway.*classification'):
+                with self.assertRaisesRegex(ValueError, 'The Railway model writes.*classification'):
                     tasks.ClassificationTask([source], folder, '_raw', RAIL.id, 'cuda', 'rail_ids',
                         tile_enabled=stream, tile_auto=False, tile_size_m=10, tile_buffer_m=0,
                         tile_streaming=stream, units_override='metre')
@@ -295,7 +299,7 @@ class RailChecks(unittest.TestCase):
                 expected = {i + 1: c for i, c in enumerate(DEFAULT_CODES)}
                 expected.update(overrides or {})
                 self.assert_metadata(written, 'classification', expected)
-                self.assertTrue(any(m.startswith('LitePT-L Railway output codes:')
+                self.assertTrue(any(m.startswith('Output codes of the Railway model:')
                                     for m in feedback.messages), feedback.messages)
 
     def test_processing_rejects_bad_codes_field_and_cpu_before_inference(self):
@@ -362,11 +366,12 @@ class RailChecks(unittest.TestCase):
             # CUDA and LitePT ready: LitePT-L Airborne, nothing to explain.
             engine, warnings, _ = self.run_processing(airborne)
             self.assertEqual(engine, 'litept_l_dales_10cm')
-            self.assertFalse([w for w in warnings if 'engine' in w], warnings)
+            self.assertFalse([w for w in warnings if 'ran instead' in w or 'Using its' in w], warnings)
             # Dependencies missing on a CUDA machine: SegFormer 3D, with the reason.
             engine, warnings, _ = self.run_processing(airborne, litept_ready=False)
             self.assertEqual(engine, 'segformer3d_urbanfiltering')
-            self.assertTrue(any('spconv missing' in w and 'SegFormer 3D' in w for w in warnings), warnings)
+            self.assertTrue(any('spconv missing' in w and 'Using its standard engine' in w
+                                for w in warnings), warnings)
             # Explicit CPU device: SegFormer 3D on the CPU.
             engine, warnings, _ = self.run_processing(dict(airborne, **{algorithm.DEVICE: 2}))
             self.assertEqual(engine, 'segformer3d_urbanfiltering')
@@ -418,7 +423,7 @@ class RailChecks(unittest.TestCase):
                     params = dict(legacy, MODEL=index) if index is not None else dict(legacy)
                     engine, warnings, _ = self.run_processing(params, legacy=True)
                     self.assertEqual(engine, expected)
-                    self.assertFalse([w for w in warnings if 'engine' in w], warnings)
+                    self.assertFalse([w for w in warnings if 'ran instead' in w or 'Using its' in w], warnings)
                     # 1.4.0: a call without MODEL is told it runs the default of 1.1+.
                     self.assertEqual(len([w for w in warnings if 'does not set MODEL' in w]),
                                      1 if index is None else 0, warnings)
@@ -627,7 +632,7 @@ class RailChecks(unittest.TestCase):
                     self.assertIs(panel._current_spec(), registry.AIRBORNE.primary)
                     self.assertTrue(panel.model_gate_ok)
                     self.assertEqual(panel.engine_note, '')
-                    self.assertNotIn('SegFormer', panel.model_label.text())
+                    self.assertNotIn('standard engine', panel.model_label.text())
                     panel.set_classifier(locked_first)
                     panel.set_classifier('mobile_mapping')
                     self.assertIs(panel._current_spec(), MLS)
@@ -690,7 +695,7 @@ class RailChecks(unittest.TestCase):
                 self.assertEqual(panel.classifier_id, 'airborne')
                 self.assertEqual(panel._current_spec(), registry.SEGFORMER3D_URBANFILTERING)
                 self.assertTrue(panel.model_gate_ok)
-                self.assertIn('SegFormer 3D engine', panel.model_label.text())
+                self.assertIn('· standard engine', panel.model_label.text())
                 self.assertTrue(panel.lock_overlay.isHidden())
                 self.assertFalse(panel.status_row.isHidden())
                 # Airborne -> Mobile mapping keeps the user's raw-ID field name
@@ -766,7 +771,7 @@ class RailChecks(unittest.TestCase):
                 self.assertIsNone(app.activeModalWidget())
                 # The railway code editor itself still works (holders of a licence).
                 dialog = dialog_module.ClassMappingDialog(RAIL, panel._output_codes_by_model.get(RAIL.id), panel)
-                self.assertEqual(dialog.windowTitle(), 'LitePT-L Railway output class codes')
+                self.assertEqual(dialog.windowTitle(), 'Railway model: output class codes')
                 self.assertEqual(len(dialog._spins), 7)
                 self.assertEqual(dialog.table.item(1, 1).text(), 'Rail')
                 self.assertEqual(dialog.table.item(1, 4).text(), 'Rail')
@@ -781,12 +786,12 @@ class RailChecks(unittest.TestCase):
                 # Class lists: every selector item, the selector and the status line.
                 from qgis.PyQt.QtCore import Qt
                 tips = list(panel.classifier_tooltips().values())
-                self.assertIn('On this computer: SegFormer 3D Airborne, 7 classes', tips[0])
+                self.assertIn('On this computer: Airborne (standard engine), 7 classes', tips[0])
                 self.assertIn('Building</td><td align=\'right\'>&nbsp;&nbsp;6<', tips[0])
                 self.assertIn('Pole like</td><td align=\'right\'>&nbsp;&nbsp;99<', tips[1])
                 self.assertNotIn('<i>', tips[0])
                 self.assertNotIn('<i>', tips[1])
-                self.assertIn('LitePT-L Railway, 7 classes', tips[2])
+                self.assertIn('On this computer: Railway model, 7 classes', tips[2])
                 self.assertIn("Rail</td><td align='right'>&nbsp;&nbsp;10</td><td>&nbsp;&nbsp;Rail<", tips[2])
                 # The saved custom fence code (65) shows at once, with its meaning.
                 self.assertIn("Fence</td><td align='right'>&nbsp;&nbsp;65</td><td>&nbsp;&nbsp;User definable", tips[2])
@@ -795,7 +800,10 @@ class RailChecks(unittest.TestCase):
                 self.assertIn('<b>Power lines classifier</b>', tips[3])
                 self.assertIn('<i>The Power lines model is unlocked by a licence key', tips[3])
                 # Power lines has a model now: its six classes are listed like the others.
-                self.assertIn('LitePT-L Power lines, 6 classes', tips[3])
+                self.assertIn('On this computer: Power lines model, 6 classes', tips[3])
+                for tip in tips:
+                    for word in ('LitePT', 'SegFormer', 'TreeAIBox', 'ransformer'):
+                        self.assertNotIn(word, tip)
                 self.assertIn("Wire</td><td align='right'>&nbsp;&nbsp;14<", tips[3])
                 self.assertIn("Pole</td><td align='right'>&nbsp;&nbsp;15<", tips[3])
                 self.assertEqual(panel.classifier_label.toolTip(), tips[3])
@@ -938,7 +946,7 @@ class LegacyCallChecks(unittest.TestCase):
             np.testing.assert_array_equal(labels, c_labels)
             self.assertEqual(c_warnings, [
                 f"Airborne classifier: {LITEPT_AIR.display_name} does not run on 'cpu' "
-                f"(NVIDIA CUDA GPU required). Using the {SEGFORMER.display_name} engine "
+                f"(NVIDIA CUDA GPU required). Using its {SEGFORMER.engine_name} "
                 f"({len(SEGFORMER.class_mapping)} classes)."])
 
     def test_model_0_where_litept_cannot_run_uses_the_engine_classify_point_cloud_uses(self):

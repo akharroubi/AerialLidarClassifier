@@ -2596,7 +2596,7 @@ def _install_spconv(
         return False, str(exc)[:300]
     if result.returncode != 0:
         return False, (result.stderr or result.stdout or "")[:300]
-    _log(f"Installed spconv-{cuda_index} for the LitePT-L model", Qgis.MessageLevel.Success)
+    _log(f"Installed spconv-{cuda_index} for the NVIDIA GPU models", Qgis.MessageLevel.Success)
     return True, ""
 
 
@@ -3409,11 +3409,11 @@ def install_dependencies(
                 _log(
                     f"No spconv wheel for {selected_cuda_index}: installing "
                     f"spconv-{spconv_build}, whose kernels the NVIDIA driver "
-                    "compiles for this GPU the first time a LitePT-L model runs.",
+                    "compiles for this GPU the first time an NVIDIA GPU model runs.",
                     Qgis.MessageLevel.Info,
                 )
             if progress_callback:
-                progress_callback(99, "Installing spconv (LitePT-L model)...")
+                progress_callback(99, "Installing spconv (NVIDIA GPU models)...")
             ok, detail = _install_spconv(
                 uv_path if use_uv else None, python_path, venv_dir,
                 spconv_build, env, subprocess_kwargs,
@@ -3422,19 +3422,19 @@ def install_dependencies(
             _last_spconv_result.update(
                 build=spconv_build, fallback=fallback, error=None if ok else detail)
             if not ok and not fallback:
-                return False, (f"The GPU library LitePT-L needs (spconv) could not be installed: {detail}. Click Reinstall Dependencies to retry, or install the CPU version (button below).")
+                return False, (f"The GPU library of the NVIDIA GPU models (spconv) could not be installed: {detail}. Click Reinstall Dependencies to retry, or install the CPU version (button below).")
             if not ok:
                 _log(
                     f"spconv-{spconv_build} could not be installed ({detail}); the "
-                    "LitePT-L models will be unavailable on this GPU (the Airborne "
-                    "classifier runs SegFormer 3D).",
+                    "NVIDIA GPU models will be unavailable on this GPU (the Airborne "
+                    "classifier runs its standard engine).",
                     Qgis.MessageLevel.Warning,
                 )
         elif selected_cuda_index is not None:
             _log(
-                f"No spconv wheel for {selected_cuda_index}; the LitePT-L "
-                "model will be unavailable on this GPU (SegFormer 3D still "
-                "works).",
+                f"No spconv wheel for {selected_cuda_index}; the NVIDIA GPU "
+                "models will be unavailable on this GPU (the Airborne standard "
+                "engine still works).",
                 Qgis.MessageLevel.Warning,
             )
 
@@ -4398,7 +4398,7 @@ def _complete_venv_packages(
         _log(f"spconv-{build} could not be added: {error}", Qgis.MessageLevel.Warning)
         return False, (
             f"spconv-{build} could not be added to the environment: {error[:200]}. "
-            "The Airborne classifier runs SegFormer 3D meanwhile. Use Repair "
+            "The Airborne classifier runs its standard engine meanwhile. Use Repair "
             "dependencies to try again (only spconv is downloaded), or report the "
             "Setup log on the issue tracker."
         )
@@ -4602,7 +4602,7 @@ def _create_venv_and_install(
             # spconv (LitePT-L on CUDA) needs uv: its attempt is recorded as
             # failed, and Repair dependencies adds it later.
             _log(
-                "uv download failed (will use pip instead; spconv for LitePT-L "
+                "uv download failed (will use pip instead; spconv for the NVIDIA GPU models "
                 "needs uv and is added by Repair dependencies): {}".format(uv_msg),
                 Qgis.MessageLevel.Warning,
             )

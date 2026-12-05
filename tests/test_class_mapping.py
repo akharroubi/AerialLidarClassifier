@@ -48,7 +48,7 @@ class MobileMappingOutputCodes(unittest.TestCase):
         for spec in (registry.LITEPT_L_DALES, registry.SEGFORMER3D_URBANFILTERING):
             self.assertFalse(mapping.supports_output_codes(spec))
             self.assertEqual(mapping.output_model_spec(spec), spec)
-            with self.assertRaisesRegex(ValueError, "only.*Mobile Mapping"):
+            with self.assertRaisesRegex(ValueError, "only.*Mobile mapping model"):
                 mapping.output_model_spec(spec, {1: 255})
 
     def test_mobile_mapping_uses_existing_classification_field_only(self):
@@ -86,14 +86,15 @@ class RailwayOutputCodes(unittest.TestCase):
 
     def test_classification_field_only(self):
         self.assertEqual(mapping.validate_model_output_field(self.spec, ""), "classification")
-        with self.assertRaisesRegex(ValueError, "LitePT-L Railway writes to the existing"):
+        with self.assertRaisesRegex(ValueError, "The Railway model writes to the existing"):
             mapping.validate_model_output_field(self.spec, "rail_ids")
 
     def test_error_names_both_editable_models(self):
         with self.assertRaises(ValueError) as caught:
             mapping.output_model_spec(registry.LITEPT_L_DALES, {1: 3})
-        self.assertIn("LitePT-L Mobile Mapping", str(caught.exception))
-        self.assertIn("LitePT-L Railway", str(caught.exception))
+        self.assertIn("Mobile mapping model", str(caught.exception))
+        self.assertIn("Railway model", str(caught.exception))
+        self.assertNotIn("LitePT", str(caught.exception))
 
 
 class AsprsCodeNames(unittest.TestCase):

@@ -403,7 +403,8 @@ class ClassifierDockWidget(QDockWidget):
             try:
                 selected = output_model_spec(spec, saved)
             except ValueError as exc:
-                log_warning(f"Saved {spec.display_name} output codes were invalid; using defaults. {exc}")
+                log_warning(f"The saved output codes of the {spec.short_name} were invalid; "
+                            f"using defaults. {exc}")
                 selected = output_model_spec(spec)
             self._output_codes_by_model[spec.id] = {
                 key: info.asprs_code for key, info in selected.class_mapping.items()
@@ -865,7 +866,7 @@ class ClassifierDockWidget(QDockWidget):
         saved_allocator = self.allocator_combo.findData(self._saved_allocator)
         self.allocator_combo.setCurrentIndex(saved_allocator if saved_allocator >= 0 else 0)
         self.allocator_combo.setToolTip(
-            "How PyTorch reserves GPU memory for the LitePT-L models.\n\n"
+            "How PyTorch reserves GPU memory for the NVIDIA GPU models.\n\n"
             "Automatic: PyTorch's standard allocator on Windows (some GPU "
             "drivers refuse expandable segments there) and on shared vGPU "
             "profiles; expandable segments elsewhere, with a switch to the "
@@ -899,7 +900,7 @@ class ClassifierDockWidget(QDockWidget):
             "Unticked, each file is classified in one piece; a file too large "
             "for the free memory is refused with a message asking to tick "
             "this option.\n\n"
-            "A run in one piece is the reference result. With the LitePT-L "
+            "A run in one piece is the reference result. With the NVIDIA GPU "
             "models, tiles can give a small share of the points another "
             "label (more with small tiles): tick this only for files that "
             "do not fit in memory."
@@ -941,9 +942,9 @@ class ClassifierDockWidget(QDockWidget):
             "Context around each tile; predictions in the buffer are "
             "discarded.\n\n"
             "Automatic (recommended) uses the context the model needs: "
-            "91.5 m for Airborne LitePT-L, 35 m for Mobile "
-            "mapping and Railway (less on small GPUs), 34 m for SegFormer "
-            "3D. A larger value is used as given; a smaller one is raised "
+            "91.5 m for Airborne on an NVIDIA GPU, 35 m for Mobile "
+            "mapping and Railway (less on small GPUs), 145 m for Power "
+            "lines, 34 m for the Airborne standard engine. A larger value is used as given; a smaller one is raised "
             "to the model's need."
         )
         perf_form.addRow("Buffer:", self.tile_buffer_spin)
@@ -1263,7 +1264,7 @@ class ClassifierDockWidget(QDockWidget):
                 self._airborne_field_name = self.field_edit.text().strip() or "classification"
             self.field_edit.setText("classification")
             self.field_edit.setToolTip(
-                f"{spec.short_name} writes only to the existing LAS classification field. "
+                f"The {spec.short_name} writes only to the existing LAS classification field. "
                 "Use Edit output codes to choose the code of each class."
             )
         else:
@@ -1395,7 +1396,7 @@ class ClassifierDockWidget(QDockWidget):
             return
         manager = ModelManager(spec)
         self.import_btn.setToolTip(
-            f"Import a weights file for {spec.display_name} (offline computers); "
+            f"Import a weights file for the {spec.short_name} (offline computers); "
             "its SHA-256 is verified. Weights also download automatically on first use."
         )
 
@@ -1417,15 +1418,15 @@ class ClassifierDockWidget(QDockWidget):
         else:
             self.model_gate_message = ""
             if spec is not classifier.primary:
-                # Airborne on a computer where LitePT-L cannot run: say which
+                # Airborne on a computer where its first engine cannot run: say which
                 # engine runs instead, and why.
                 _ok, _colour, why, reason = self._gate(classifier.primary, device)
                 self.engine_note = (
-                    f"{classifier.primary.display_name} cannot run here ({why}). "
-                    f"{reason} The {classifier.display_name} uses the "
-                    f"{spec.display_name} engine meanwhile ({len(spec.class_mapping)} classes)."
+                    f"The {classifier.primary.engine_name} cannot run here ({why}). "
+                    f"{reason} The {classifier.display_name} uses its "
+                    f"{spec.engine_name} meanwhile ({len(spec.class_mapping)} classes)."
                 )
-                status = f"{status} · {spec.short_name} engine"
+                status = f"{status} · {spec.engine_name}"
                 if self.gpu_info.get("available") and self.gpu_info.get("backend", "cuda") == "cuda":
                     # An NVIDIA GPU is there: the faster engine is one step away.
                     colour = _WARN
@@ -1501,29 +1502,29 @@ class ClassifierDockWidget(QDockWidget):
         if ok:
             return True, _OK, "", ""
         if dependency_message:
-            return False, _ERROR, "LitePT dependencies missing", dependency_message
+            return False, _ERROR, "GPU dependencies missing", dependency_message
         if (self.gpu_info.get("available")
                 and self.gpu_info.get("backend", "cuda") == "cuda"
                 and not self.gpu_check.isChecked()):
             return False, _WARN, "GPU use is switched off", (
                 f"{self.gpu_info.get('name', 'An NVIDIA CUDA GPU')} is detected. "
-                f"Enable 'Use GPU' in Advanced parameters to run {spec.display_name}."
+                f"Enable 'Use GPU' in Advanced parameters to run the {spec.short_name}."
             )
         if sys.platform == "darwin" or self.gpu_info.get("backend") == "mps":
             return False, _ERROR, "Needs an NVIDIA GPU", (
-                f"{spec.display_name} runs on NVIDIA CUDA GPUs only, which macOS "
+                f"The {spec.short_name} runs on NVIDIA CUDA GPUs only, which macOS "
                 "does not support."
             )
         if self.gpu_info.get("reason") == "no_cuda":
             return False, _ERROR, "PyTorch is CPU-only", (
-                f"{spec.display_name} runs on NVIDIA CUDA GPUs only, and the "
+                f"The {spec.short_name} runs on NVIDIA CUDA GPUs only, and the "
                 "installed PyTorch build has no CUDA support. On a computer with "
                 f"an NVIDIA GPU, use Plugins > {PLUGIN_NAME} > Repair dependencies "
                 "(GPU installation), then restart QGIS."
             )
         if self.gpu_info.get("reason") == "no_gpu":
             return False, _ERROR, "No GPU visible", (
-                f"{spec.display_name} runs on NVIDIA CUDA GPUs only. PyTorch has "
+                f"The {spec.short_name} runs on NVIDIA CUDA GPUs only. PyTorch has "
                 "CUDA support but sees no GPU: update the NVIDIA driver, then "
                 "restart QGIS."
             )
@@ -1533,7 +1534,7 @@ class ClassifierDockWidget(QDockWidget):
                 f"Plugins > {PLUGIN_NAME} > Repair dependencies, then restart QGIS."
             )
         return False, _ERROR, "Needs an NVIDIA GPU", (
-            f"{spec.display_name} runs on NVIDIA CUDA GPUs only."
+            f"The {spec.short_name} runs on NVIDIA CUDA GPUs only."
         )
 
     @staticmethod
@@ -1554,7 +1555,7 @@ class ClassifierDockWidget(QDockWidget):
                 classifier.access_message(), Qgis.MessageLevel.Info, duration=8)
             return
         path, _ = QFileDialog.getOpenFileName(
-            self, f"Import {spec.display_name} weights", "",
+            self, f"Import the weights of the {spec.short_name}", "",
             "PyTorch weights (*.pth *.pt);;All files (*)",
         )
         if not path:
@@ -1826,7 +1827,7 @@ class ClassifierDockWidget(QDockWidget):
         spec = self._current_spec()
         device = self._current_device()
         where = "CPU" if device == "cpu" else f"GPU ({device.upper()})"
-        engine = "" if spec is classifier.primary else f", {spec.short_name} engine"
+        engine = "" if spec is classifier.primary else f", {spec.engine_name}"
         text = (f"Ready: {len(self.files)} file(s), {classifier.display_name}{engine} "
                 f"on {where}.")
         if not self.model_ready:
@@ -1878,7 +1879,7 @@ class ClassifierDockWidget(QDockWidget):
         where = "CPU" if device == "cpu" else f"GPU ({device.upper()})"
         self.model_label.setText(
             f"<span style='color:{theme.readable(_OK)};'>●</span> Running · "
-            f"{spec.short_name} engine on {where}")
+            f"{spec.engine_name or spec.short_name} on {where}")
         classes = self._refresh_classifier_tooltips(device)
         note = self.engine_note if spec is not self._current_classifier().primary else ""
         self.model_label.setToolTip(
@@ -1921,8 +1922,9 @@ class ClassifierDockWidget(QDockWidget):
             return
         field = self.field_edit.text().strip() or "classification"
         is_asprs = field.lower() == "classification"
+        engine = f" ({spec.engine_name})" if spec.engine_name else ""
         self._log(
-            f"Starting the {classifier.display_name} ({spec.display_name}) on "
+            f"Starting the {classifier.display_name}{engine} on "
             f"{device.upper()} with {len(self.files)} file(s)"
         )
         if spec is not classifier.primary and self.engine_note:
@@ -1935,7 +1937,7 @@ class ClassifierDockWidget(QDockWidget):
         )
         if supports_output_codes(spec):
             selected = output_model_spec(spec, self._output_codes_by_model.get(spec.id))
-            self._log(f"{spec.short_name} output codes: {output_codes_json(selected)}")
+            self._log(f"Output codes of the {spec.short_name}: {output_codes_json(selected)}")
 
         from ..workers.classifier_task import ClassificationTask
         # The allocator choice as it is now (the environment override first,
