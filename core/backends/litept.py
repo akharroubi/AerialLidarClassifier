@@ -266,7 +266,7 @@ class LitePTBackend:
         if not backbone_state or not head_state:
             raise RuntimeError(
                 f"{self.weights_path.name} does not look like the weights of this model "
-                "(missing backbone.* or seg_head.* tensors)."
+                "(expected tensors are missing)."
             )
         # Released weights use float16 storage; inference uses float32
         # parameters (attention casts to half internally).

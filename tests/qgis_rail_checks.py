@@ -133,6 +133,26 @@ class RailChecks(unittest.TestCase):
         self.assertNotIn('Cohort', algorithm.shortHelpString())
         self.assertIn('Rail 10', algorithm.shortHelpString())
         self.assertIn('its standard engine', algorithm.shortHelpString())
+        # The works the plugin builds on are credited at the end of both helps, and
+        # named nowhere before.
+        credits = module('core.credits')
+        for help_text in (algorithm.shortHelpString(), processing.ClassifyLidarAlgorithm().shortHelpString()):
+            before, heading, after = help_text.partition('<h4>Credits</h4>')
+            self.assertTrue(heading)
+            self.assertIn(credits.credits_html(), after)
+            for word in ('LitePT', 'SegFormer', 'TreeAIBox', 'ransformer'):
+                self.assertNotIn(word, before)
+        about = module('dialogs.about_dialog').AboutDialog(None)
+        try:
+            shown = [block.text() for block in about.credit_blocks]
+            self.assertEqual(len(shown), len(credits.CREDITS))
+            for (title, credit, url), text in zip(credits.CREDITS, shown):
+                self.assertIn(title, text)
+                self.assertIn(credit, text)
+                self.assertIn(url, text)
+        finally:
+            about.close()
+            about.deleteLater()
         self.assertIn('aeriallidar:classify_lidar', algorithm.shortHelpString())
         # The 1.0-1.2 algorithm keeps its id and its visible MODEL parameter,
         # flagged deprecated so the Toolbox lists only the classifier one.

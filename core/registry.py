@@ -46,9 +46,11 @@ class ModelSpec:
     extra_packages: Tuple[str, ...] = ()   # logical names resolved by the installer
     licence: str = ""
     attribution: str = ""
-    # The name written in output files (provenance record, description of
-    # an Extra Bytes field: 12 characters at most fit there). The id stays
-    # internal: settings, folders and the licence service use it.
+    # The name written in output files: the provenance record and, for a
+    # model that can write a field of its own (the Airborne engines), the
+    # description of that Extra Bytes field, where 12 characters at most
+    # fit. The id stays internal: settings, folders and the licence service
+    # use it. A file format since 1.4.1: never change a value.
     public_id: str = ""
     # Set for the engines of a classifier that has more than one: how the
     # panel and the messages name the engine ("standard engine").

@@ -56,10 +56,10 @@ NAME = "Aerial_LiDAR_Classifier"
 _MLS_CODES = {1: 2, 2: 3, 3: 5, 4: 6, 5: 64, 6: 65, 7: 66, 8: 14, 9: 1}
 _RAIL_CODES = {1: 2, 2: 10, 3: 15, 4: 14, 5: 5, 6: 64, 7: 1}
 TARGETS = {
-    "mls": {"id": "litept_l_mls_5cm", "registry": "LITEPT_L_MLS",
+    "mls": {"id": "litept_l_mls_5cm", "public_id": "mobile-mapping", "registry": "LITEPT_L_MLS",
             "weights": "litept_l_mls_5cm_fp16.pth", "model_index": 2, "classifier_index": 1,
             "default": _MLS_CODES, "custom": {**_MLS_CODES, 5: 200, 6: 201, 7: 255}},
-    "rail": {"id": "litept_l_rail_5cm", "registry": "LITEPT_L_RAIL",
+    "rail": {"id": "litept_l_rail_5cm", "public_id": "railway", "registry": "LITEPT_L_RAIL",
              "weights": "litept_l_rail_5cm_fp16.pth", "model_index": 3, "classifier_index": 2,
              "default": _RAIL_CODES, "custom": {**_RAIL_CODES, 2: 200, 6: 17, 7: 255},
              # The plugin refuses the railway model without a licence key and names
@@ -318,7 +318,7 @@ def check(source_path, out_path, codes, pdal=None):
     records = [json.loads(bytes(record.record_data_bytes())) for record in output.header.vlrs
                if record.user_id == "AerialLiDAR" and record.record_id == 1]
     mappings = [record for record in records if record.get("field") == "classification"]
-    if len(mappings) != 1 or mappings[0].get("model") != TARGET["id"]:
+    if len(mappings) != 1 or mappings[0].get("model") != TARGET["public_id"]:
         problems.append("classification provenance VLR missing or ambiguous")
     else:
         written = {int(k): value["asprs"] for k, value in mappings[0]["classes"].items()}

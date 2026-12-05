@@ -736,8 +736,8 @@ time an NVIDIA GPU model runs (10 to 30 s, reported in the log, then cached by t
 driver). An environment set up by 1.3.1 or earlier on such a GPU is completed
 in place at the next start (nothing is re-downloaded). The dock checks the
 installed packages and reports why a selected classifier is unavailable. The
-Airborne classifier then runs its standard engine; the Mobile mapping and
-Railway classifiers run only as NVIDIA GPU models.
+Airborne classifier then runs its standard engine; the Mobile mapping,
+Railway and Power lines classifiers have no other engine.
 
 **GPU memory allocator.** For the NVIDIA GPU models the plugin selects PyTorch's
 allocator. In the automatic mode (default) it uses the standard allocator on
@@ -766,7 +766,8 @@ A `PYTORCH_CUDA_ALLOC_CONF` of your own is respected in automatic mode.
 The NVIDIA GPU models work on overlapping crops. On GPUs with little memory
 the crops are smaller, with less context: under 8 GB for the Airborne NVIDIA
 GPU engine, under 16 GB and again with 8 GB or less for the Mobile mapping
-and Railway models. A crop that runs
+and Railway models, under 12.5 GB and again under 7.5 GB for the Power lines
+model. A crop that runs
 out of memory is retried with half as many points. Smaller crops give
 the model less context and can change a few labels; the log says when a
 reduced budget is used. Memory use and processing speed depend on the input
@@ -1291,11 +1292,12 @@ And, optionally, the plugin itself:
 
 - **Plugin source code**: [GPL-3.0-or-later](LICENSE). The vendored LitePT
   model code (`core/litept/`) is MIT, (c) Photogrammetry and Remote Sensing Lab,
-  ETH Zurich (see `core/litept/LICENSE.upstream`). `core/segformer3d.py` is
+  ETH Zurich (see `core/litept/LICENSE.upstream`). `core/segformer3d.py` and
+  the voxel pipeline in `core/classifier_core.py` are
   adapted (modified) from the UrbanFiltering code of TreeAIBox (Zhouxin Xi,
   Natural Resources Canada; Crown Copyright, Government of Canada), which its
-  repository distributes under CC BY-NC 4.0, used with the authors'
-  permission (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
+  repository distributes under CC BY-NC 4.0; the authors permitted its use in
+  this plugin (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
 - **Model weights of the free classifiers** (Airborne, Mobile mapping):
   [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/). The
   Airborne (NVIDIA GPU engine), Mobile mapping, Railway and Power lines

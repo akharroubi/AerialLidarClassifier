@@ -208,7 +208,6 @@ def test_locked_classifiers_point_to_the_course_and_keep_their_models():
                           spec.attribution, spec.public_id, spec.engine_name,
                           spec.class_summary)).lower()
         assert not [word for word in words if word in shown], shown
-        assert spec.public_id and len(spec.public_id) <= 14
         card = spec.config_path.read_text(encoding="utf-8")
         if spec.family == "litept":
             import json as _json
@@ -217,13 +216,17 @@ def test_locked_classifiers_point_to_the_course_and_keep_their_models():
         shown = " ".join((classifier.display_name, classifier.description,
                           classifier.access, classifier.access_line)).lower()
         assert not [word for word in words if word in shown], shown
-    assert len({spec.public_id for spec in registry.MODELS}) == len(registry.MODELS)
+    # Written in output files since 1.4.1: a file format, pinned here.
+    assert [spec.public_id for spec in registry.MODELS] == [
+        "airborne-gpu", "airborne-std", "mobile-mapping", "railway", "power-lines"]
     # The two Airborne engines are named; a classifier with one model has no engine name.
     assert [spec.engine_name for spec in registry.MODELS] == [
         "NVIDIA GPU engine", "standard engine", "", "", ""]
     # An Extra Bytes description holds 32 bytes: the Airborne names fit whole.
-    for spec in registry.AIRBORNE.engines:
-        assert len(f"AI classification ({spec.public_id})".encode("utf-8")) <= 32
+    # Only they can write one: a model with editable codes writes the classification field.
+    for spec in registry.MODELS:
+        assert spec.editable_codes or len(
+            f"AI classification ({spec.public_id})".encode("utf-8")) <= 32, spec.public_id
     assert all(" cm" not in classifier.description for classifier in registry.CLASSIFIERS)
     assert registry.model_locked(registry.LITEPT_L_RAIL.id)
     assert registry.model_locked(registry.LITEPT_L_POWER.id)

@@ -33,16 +33,15 @@ FORBIDDEN = re.compile(r"litept|segformer|treeaibox|urbanfiltering|transformer|p
 # Identifiers, file names and addresses: kept as they are (see the module text).
 IDENTIFIERS = re.compile(
     r"\[NRCan/TreeAIBox release v[\d.]+\]"
-    r"|https://github\.com/NRCan/TreeAIBox[\w./-]*"
-    r"|https://github\.com/prs-eth/LitePT[\w./-]*"
-    r"|urbanfiltering_als_esegformer3D_[A-Za-z0-9_]+(?:\.pth|\.json)?"
-    r"|segformer3d_urbanfiltering"
-    r"|litept_l_[a-z0-9_]+(?:\.pth|\.json)?"
+    r"|https://github\.com/NRCan/TreeAIBox(?:/releases/(?:download|tag)/v[\d.]+/?)?(?![\w-])"
+    r"|https://github\.com/prs-eth/LitePT(?![\w/-])"
+    r"|urbanfiltering_als_esegformer3D_112_30cm_GPU3GB(?:\.pth)?"
+    r"|\bsegformer3d_urbanfiltering\b"
+    r"|\blitept_l_(?:dales_10cm(?:_ema)?|mls_5cm|rail_5cm|power_20cm)(?:_fp16)?(?:\.pth|\.json)?(?![\w])"
     r"|\blitept_dependency_status\b"
-    r"|core[/.]backends[/.](?:litept|segformer)(?:\.py)?"
-    r"|core[/.]litept(?:[/.][\w./]+)?/?"
-    r"|core[/.]segformer3d(?:\.py)?"
-    r"|LICENSE\.upstream"
+    r"|core[/.]backends[/.](?:litept|segformer)(?:\.py)?(?![\w])"
+    r"|core/litept/(?:LICENSE\.upstream)?(?![\w])"
+    r"|core/segformer3d\.py"
 )
 
 # Whole strings that are values of the code, not text: the family of a model
@@ -110,18 +109,75 @@ def test_the_check_itself_sees_a_name():
     assert FORBIDDEN.search(_strip("LitePT-L Railway runs on litept_l_rail_5cm_fp16.pth"))
     assert FORBIDDEN.search(_strip("the SegFormer 3D engine"))
     assert FORBIDDEN.search(_strip("a point transformer"))
-    assert not FORBIDDEN.search(_strip(
-        "import its litept_l_power_20cm_fp16.pth file (in the models/litept_l_power_20cm folder)"))
+    assert not FORBIDDEN.search(_strip("output_codes/litept_l_power_20cm"))
     assert not FORBIDDEN.search(_strip(
         "https://github.com/NRCan/TreeAIBox/releases/download/v1.0/"
         "urbanfiltering_als_esegformer3D_112_30cm_GPU3GB.pth"))
 
 
-def test_model_cards_show_neutral_names():
-    for card_path in sorted((PLUGIN_ROOT / "core").glob("litept_l_*.json")):
-        card = json.loads(card_path.read_text(encoding="utf-8"))
-        for key in ("display_name", "copyright"):
-            assert not FORBIDDEN.search(str(card.get(key, ""))), (card_path.name, key)
+def test_the_identifier_filter_hides_only_known_identifiers():
+    for text in ("The litept_l_airborne model is a litept_l_transformer",
+                 "https://github.com/prs-eth/LitePT-L-point-transformer",
+                 "core/litept/the_LitePT_transformer_model",
+                 "https://github.com/NRCan/TreeAIBox-SegFormer",
+                 "litept_l_rail_5cm_transformer"):
+        assert FORBIDDEN.search(_strip(text)), text
+    for text in ("models/litept_l_rail_5cm", "litept_l_dales_10cm_ema_fp16.pth",
+                 "core/litept/LICENSE.upstream", "core/segformer3d.py", "core/backends/litept.py",
+                 "https://github.com/prs-eth/LitePT", "https://github.com/NRCan/TreeAIBox",
+                 "[NRCan/TreeAIBox release v1.0](https://github.com/NRCan/TreeAIBox/releases/tag/v1.0)"):
+        assert not FORBIDDEN.search(_strip(text)), text
+
+
+# Values of the shipped JSON files that the code reads and no window shows.
+JSON_CODE_KEYS = {"id", "family", "weights_file", "type"}
+
+
+def _json_strings(value, key=""):
+    if isinstance(value, dict):
+        for name, item in value.items():
+            if name == "architecture":
+                continue        # hyperparameters of the network: read by the backend only
+            yield from _json_strings(item, name)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _json_strings(item, key)
+    elif isinstance(value, str) and key not in JSON_CODE_KEYS:
+        yield key, value
+
+
+def _shipped_files():
+    """The files of the upload ZIP, as build_zip.py collects them."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("alc_build_zip", PLUGIN_ROOT / "build_zip.py")
+    build_zip = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(build_zip)
+    return [path for path in build_zip.collect()]
+
+
+def test_shipped_files_that_are_not_code_name_no_architecture():
+    """Model cards, icons and the other text files of the ZIP (the four documents
+    with credit places have their own tests below)."""
+    documents = {"README.md", "CHANGELOG.md", "metadata.txt", "THIRD_PARTY_NOTICES.md"}
+    checked, problems = 0, []
+    for path in _shipped_files():
+        relative = path.relative_to(PLUGIN_ROOT).as_posix()
+        if (path.suffix in (".py", ".png") or relative in documents
+                or relative.startswith(VENDORED)):
+            continue
+        checked += 1
+        text = path.read_text(encoding="utf-8")
+        if path.suffix == ".json":
+            card = json.loads(text)
+            for key, value in _json_strings(card):
+                if FORBIDDEN.search(_strip(value)):
+                    problems.append(f"{relative}: {key}: {value[:80]!r}")
+            if relative.startswith("core/litept_l_"):
+                assert card["display_name"] and "LitePT" not in card["display_name"], relative
+        else:
+            problems += [f"{relative}: {line}" for line in _named_lines(text)]
+    assert checked >= 16, checked       # five JSON files, nine icons, the two licences, i18n notes
+    assert not problems, "\n".join(problems)
 
 
 def test_credits_name_the_works_and_their_authors():
@@ -192,12 +248,9 @@ def test_changelog_names_the_works_only_in_credit_lines():
     for heading, text in sections.items():
         lines = _named_lines(text)
         if heading.startswith("[1.0.0]"):
-            # The credit of the first release, which had one model.
-            lines = [line for line in lines if "TreeAIBox" not in line and "SegFormer" not in line]
-        if heading.startswith("[1.4.1]"):
-            # 1.4.1 says where the works are credited.
-            lines = [line for line in lines if "credit" not in line.lower()
-                     and "paper" not in line.lower()]
+            # The credit of the first release, which had one model: its Credits part only.
+            credit = _sections(text, "### ").get("Credits", "")
+            lines = [line for line in lines if line not in _named_lines(credit)]
         problems += [f"## {heading}: {line}" for line in lines]
     assert not problems, "\n".join(problems)
 
@@ -208,15 +261,84 @@ def test_store_text_names_the_works_in_one_credit_sentence():
     general = parser["general"]
     for key in ("name", "description", "tags", "changelog"):
         lines = _named_lines(general.get(key, ""))
-        if key == "changelog":
-            lines = [line for line in lines if "credit" not in line.lower()
-                     and "paper" not in line.lower()]
         assert not lines, (key, lines)
     about = " ".join(general.get("about", "").split())
     credit = ("Builds on LitePT (ETH Zurich) and TreeAIBox (Natural Resources Canada); "
               "see About and the README credits.")
     assert about.count(credit) == 1, about
     assert not FORBIDDEN.search(_strip(about.replace(credit, " "))), about
+
+
+def test_notices_name_the_works_in_their_own_sections_only():
+    notices = (PLUGIN_ROOT / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
+    sections = _sections(notices, "## ")
+    credit_sections = {"LitePT", "TreeAIBox, UrbanFiltering 3D SegFormer"}
+    assert credit_sections <= set(sections), sorted(sections)
+    problems = []
+    for heading, text in sections.items():
+        if heading not in credit_sections:
+            problems += [f"## {heading}: {line}" for line in _named_lines(text)]
+    assert not problems, "\n".join(problems)
+    # The weights notices name the models by what they classify.
+    weights = sections["Model weights"]
+    for heading in ("### Airborne (NVIDIA GPU engine)", "### Mobile mapping", "### Railway",
+                    "### Power lines"):
+        assert heading in weights, heading
+    assert weights.count("© 2026 Abderrazzaq Kharroubi") == 4
+    # The adapted code has its notice, and the permission says what it covers.
+    treeaibox = sections["TreeAIBox, UrbanFiltering 3D SegFormer"]
+    for part in ("core/segformer3d.py", "core/classifier_core.py", "adapted (modified)",
+                 "CC BY-NC 4.0", "Crown Copyright", "Zhouxin Xi", "Charumitha Selvaraj",
+                 "permitted the use of the UrbanFiltering 3D SegFormer in this plugin"):
+        assert part in treeaibox, part
+
+
+def test_members_licence_names_no_work():
+    text = (PLUGIN_ROOT / "MEMBERS_MODELS_LICENCE.md").read_text(encoding="utf-8")
+    assert not _named_lines(text), _named_lines(text)
+
+
+def test_adapted_code_carries_its_notice():
+    for name in ("core/segformer3d.py", "core/classifier_core.py"):
+        head = (PLUGIN_ROOT / name).read_text(encoding="utf-8")[:700]
+        for part in ("TreeAIBox", "Zhouxin Xi", "Crown Copyright", "CC BY-NC 4.0",
+                     "THIRD_PARTY_NOTICES.md"):
+            assert part in head, (name, part)
+    assert (PLUGIN_ROOT / "core/litept/LICENSE.upstream").is_file()
+
+
+def test_download_log_names_the_source_without_the_file():
+    """The log of a download says where the file comes from by host and release:
+    the address of a weights file (its name included) is not logged."""
+    source = (PLUGIN_ROOT / "utils" / "model_manager.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    function = next(node for node in ast.walk(tree)
+                    if isinstance(node, ast.FunctionDef) and node.name == "_source_label")
+    namespace = {"re": re}
+    exec(compile(ast.Module([function], []), "model_manager._source_label", "exec"),  # nosec B102
+         namespace)
+    label = namespace["_source_label"]
+    release = "https://github.com/akharroubi/AerialLidarClassifier/releases/download"
+    assert label(f"{release}/v1.2/litept_l_mls_5cm_fp16.pth") == "github.com (release v1.2)"
+    assert label("https://github.com/NRCan/TreeAIBox/releases/download/v1.0/"
+                 "urbanfiltering_als_esegformer3D_112_30cm_GPU3GB.pth") == "github.com (release v1.0)"
+    assert label("https://relay.example/v1/models/m?token=abc.def") == "relay.example"
+    assert label("not an address") == "the download address"
+    for url in (f"{release}/v1.1/litept_l_dales_10cm_ema_fp16.pth",
+                "https://github.com/NRCan/TreeAIBox/releases/download/v1.0/x_esegformer3D.pth",
+                "https://relay.example/v1/models/litept_l_rail_5cm?token=abc"):
+        shown = label(url)
+        assert not FORBIDDEN.search(shown) and "token" not in shown and ".pth" not in shown, shown
+    # The three places that say where a file came from use the label, or fixed words.
+    assert source.count("_source_label(current_url)") == 2
+    assert "current_url.split(" not in source
+    assert '_verify_and_promote(tmp_path, "the imported file")' in source
+    assert '_verify_and_promote(tmp_path, "the licence service")' in source
+    # No message names a weights file or a model folder by its id.
+    for line, text in _shown_strings(PLUGIN_ROOT / "utils" / "model_manager.py"):
+        assert "models/{" not in text, (line, text)
+    assert "{self.spec.weights_filename}" not in source
+    assert "{self.spec.id} folder" not in source
 
 
 @pytest.mark.parametrize("name", ["README.md", "CHANGELOG.md", "metadata.txt",
