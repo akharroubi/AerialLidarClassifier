@@ -23,8 +23,8 @@ Mapping 9, Railway 7 and Power lines 6. These are always the zero-based network 
 indices plus one, including Mobile Mapping's ground and unknown classes. Zero
 remains reserved for no prediction; coverage is complete or an error is raised.
 
-CUDA only: the sparse convolutions come from spconv, which ships no CPU or
-macOS build. On GPU generations newer than spconv's compiled kernels (RTX 50
+CUDA only: the plugin runs the sparse convolutions of spconv on NVIDIA CUDA
+GPUs. On GPU generations newer than spconv's compiled kernels (RTX 50
 series with the CUDA 12.6 build), the NVIDIA driver compiles spconv's PTX
 code on first use; ``load()`` does that work up front and says so.
 """
@@ -201,6 +201,11 @@ class LitePTBackend:
         name = self.card.get("display_name")
         return f"The {name}" if name else "This model"
 
+    def _name_in_sentence(self) -> str:
+        """The model's name inside a sentence."""
+        name = self.card.get("display_name")
+        return f"the {name}" if name else "this model"
+
     def _ground_failure(self, exc) -> RuntimeError:
         return RuntimeError(
             f"{self.card.get('display_name', 'The model')}: the height above ground could not "
@@ -218,9 +223,7 @@ class LitePTBackend:
         name = self._the_name()
         if device != "cuda":
             raise RuntimeError(
-                f"{name} runs on NVIDIA CUDA GPUs only (its GPU library, "
-                "spconv, has no CPU or Apple "
-                "build)." + self._fallback_hint()
+                f"{name} runs on NVIDIA CUDA GPUs only." + self._fallback_hint()
             )
         if not torch.cuda.is_available():
             raise RuntimeError(
@@ -254,7 +257,8 @@ class LitePTBackend:
         with verified_weights(self.weights_path, self.card["id"]) as weights:
             state = torch.load(weights, map_location="cpu", weights_only=True)
         if not isinstance(state, dict):
-            raise RuntimeError(f"{self.weights_path.name} does not contain a state dictionary.")
+            raise RuntimeError(f"The weights file of {self._name_in_sentence()} does not contain a state "
+                               "dictionary.")
         backbone_state = {
             key[len("backbone."):]: value for key, value in state.items()
             if key.startswith("backbone.")
@@ -265,8 +269,8 @@ class LitePTBackend:
         }
         if not backbone_state or not head_state:
             raise RuntimeError(
-                f"{self.weights_path.name} does not look like the weights of this model "
-                "(expected tensors are missing)."
+                f"The weights file of {self._name_in_sentence()} does not look like the weights of "
+                "this model (expected tensors are missing)."
             )
         # Released weights use float16 storage; inference uses float32
         # parameters (attention casts to half internally).

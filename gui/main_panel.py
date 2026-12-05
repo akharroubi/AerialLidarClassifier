@@ -2124,12 +2124,16 @@ class ClassifierDockWidget(QDockWidget):
         self._push_run_notices()
 
         if self.task and self.task.error_message:
+            # An error of the system or of a library may quote a weights file
+            # or its folder: the model is named instead (utils.neutral).
+            from ..utils.neutral import neutral_text
+            failure = neutral_text(self.task.error_message)
             self.current_file_label.setText("Error: see the Log.")
-            self._log(f"ERROR: {self.task.error_message}")
+            self._log(f"ERROR: {failure}")
             self.log_btn.setChecked(True)      # a failed run opens its log
             self.iface.messageBar().pushMessage(
                 PLUGIN_NAME,
-                f"Classification failed: {self.task.error_message[:200]}",
+                f"Classification failed: {failure[:200]}",
                 level=Qgis.MessageLevel.Critical, duration=0,
             )
         elif self.task and self.task.output_files:

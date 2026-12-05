@@ -46,6 +46,18 @@ class ModelSpec:
     extra_packages: Tuple[str, ...] = ()   # logical names resolved by the installer
     licence: str = ""
     attribution: str = ""
+    # Kept empty since 1.4.1, in the place it had, for a script that reads
+    # it or builds a ModelSpec by position: the works a model builds on, and
+    # their links, are in core/credits.py.
+    homepage: str = ""
+    # The user can choose each class's LAS code (dock dialog, Processing
+    # OUTPUT_CODES_JSON). Such models write the standard classification
+    # field only.
+    editable_codes: bool = False
+    # A members' model: with a licence on this computer its weights are
+    # downloaded through the licence service (utils/model_manager.py).
+    licensed: bool = False
+    # New fields go after those of 1.4.0, whose order is kept.
     # The name written in output files: the provenance record and, for a
     # model that can write a field of its own (the Airborne engines), the
     # description of that Extra Bytes field, where 12 characters at most
@@ -55,13 +67,6 @@ class ModelSpec:
     # Set for the engines of a classifier that has more than one: how the
     # panel and the messages name the engine ("standard engine").
     engine_name: str = ""
-    # The user can choose each class's LAS code (dock dialog, Processing
-    # OUTPUT_CODES_JSON). Such models write the standard classification
-    # field only.
-    editable_codes: bool = False
-    # A members' model: with a licence on this computer its weights are
-    # downloaded through the licence service (utils/model_manager.py).
-    licensed: bool = False
 
     @property
     def config_path(self) -> Path:

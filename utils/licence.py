@@ -199,6 +199,9 @@ _NOT_READ_TEXT = ("The licence file of this computer could not be read just now 
 _DAMAGED_TEXT = ("The licence file of this computer is damaged ({path}: {reason}). Nothing was "
                  "changed and the file was left as it is. Open the licence window (Plugins > "
                  "LiDAR AI Classifier > Licence of the members' models) for the ways to recover.")
+# Said with a refusal of the licence service that could not be written to the
+# licence file (utils.model_manager then gives no advice about the network).
+NOT_RECORDED_TEXT = "This could not be recorded in the licence file of this computer"
 _BUSY_FILE_TEXT = ("the licence file is in use by another QGIS window, which did not release "
                    "it within {seconds:.0f} seconds ({path})")
 _ENTRY_FIELDS = ("key", "instance_id", "status", "expires_at", "entitlements", "holder",
@@ -832,6 +835,30 @@ def _tell_listeners() -> None:
             callback()
         except Exception:
             _LOG.debug("Ignored non-fatal error", exc_info=True)
+
+
+def file_stamp():
+    """What tells one writing of the licence file from the next, without
+    reading it: its date, its size and its number on the disk (the file is
+    replaced in one step at each writing). None when there is no file, or
+    when it cannot be looked at just now. Reads nothing, asks nothing of
+    the licence service and never waits: the QGIS window may call it often."""
+    try:
+        # The file where it is written: the move of a file left by an earlier
+        # version (``state_path``) is not started from here, so that one look
+        # is one query of the file system, whatever the state of the folders.
+        override = os.environ.get("ALC_LICENCE_STATE")
+        found = os.stat(override if override else str(config_dir() / _STATE_FILE))
+    except (OSError, ValueError):
+        return None
+    return (found.st_mtime_ns, found.st_size, getattr(found, "st_ino", 0))
+
+
+def tell_file_changed() -> None:
+    """The licence file was written by another QGIS window or by a run in
+    another process (``file_stamp`` moved): what is on screen follows, as
+    after a file read again (the ``when_read`` callbacks)."""
+    _tell_listeners()
 
 
 def _ident(item: dict) -> tuple:
@@ -1841,12 +1868,16 @@ def _free_places(state: dict, now: float, quiet: bool = True, skip=(),
     return len(kept) != len(leaving)
 
 
-def _put_answers(base: dict, state: dict) -> dict:
+def _put_answers(base: dict, state: dict, report: Optional[dict] = None) -> dict:
     """Under _LOCK: what a check learnt (``base`` -> ``state``) put on the
     file as it is now. Another QGIS window, or this one, may have added,
     removed or activated again a key meanwhile: only what was asked is
     changed, and a change made meanwhile to the same key wins. Returns the
-    state to use now."""
+    state to use now. ``report`` (a dict), when given, receives ``saved``
+    (was the file written?) and, when it was not, ``reason`` (why, in a few
+    words, without the path of the file)."""
+    if report is not None:
+        report.update(saved=False, reason="")
     try:
         with _transaction():
             latest = _load()
@@ -1857,14 +1888,24 @@ def _put_answers(base: dict, state: dict) -> dict:
                 # next check.
                 _LOG.info("The licence file could not be read again; the answers of this "
                           "check are not saved.")
+                if report is not None:
+                    report["reason"] = "the file could not be read again"
                 return state
             merged = _merged(base, state, latest, prefer_mine=False)
             _save_state(merged)
             _LAST_READ[str(state_path())] = copy.deepcopy(merged)
+            if report is not None:
+                report["saved"] = True
             return merged
-    except OSError:
+    except OSError as error:
         # Not written (the file or its lock): used now, asked again next time.
         _LOG.debug("Ignored non-fatal error", exc_info=True)
+        if report is not None:
+            if isinstance(error, LicenceFileBusy):
+                report.update(busy=True, reason="it is in use by another QGIS window")
+            else:
+                report["reason"] = str(getattr(error, "strerror", None)
+                                       or type(error).__name__).rstrip(".")
         return state
 
 
@@ -1906,29 +1947,76 @@ def _take_refusal(entry: dict, answer: dict, now: float) -> bool:
     return True
 
 
-def _record_refusal(seat: tuple, answer: dict) -> bool:
+def _same_answer(entry: dict, other: dict) -> bool:
+    """Do two readings of a key hold the same answer of the relay? The time
+    of the last request alone ("asked_at") also moves when a check got no
+    answer, and is left out."""
+    def held(item):
+        return {name: value for name, value in item.items() if name != "asked_at"}
+    return held(entry) == held(other)
+
+
+def _record_refusal(seat: tuple, answer: dict, asked: Optional[dict] = None,
+                    report: Optional[dict] = None, sent: Optional[float] = None) -> bool:
     """A refusal the relay gave outside a check (a model download) about the
     key of ``seat`` (``_ident``) put on the file, as a check would: a key
     that ended (a refund, for instance) locks its classifiers at once
     instead of waiting for the next monthly check. True when the key ended
     here. Never raises: a file that cannot be read or written changes
-    nothing, and the next check says the same."""
+    nothing, and the next check says the same.
+
+    ``asked``: the key as it was on this computer when the request left. The
+    refusal answers that state. When the key has another answer by now (a
+    renewed subscription checked while the request was under way, a key
+    activated again), that newer answer stays and the refusal is dropped:
+    an old refusal never undoes a newer answer. ``sent``: when the request
+    left; given, the refusal is dropped only when the answer the key holds
+    now came after it (``asked`` may be an older reading of the file, taken
+    while another program held it: the key then differs without any newer
+    answer, and the refusal applies). What is on screen follows what the
+    file holds after the merge, not what this request held.
+
+    ``report`` (a dict), when given, receives ``taken`` (did the refusal
+    apply to the key as it is now?), ``saved`` (was it written?) and
+    ``reason`` (why it was not written)."""
+    if report is not None:
+        report.update(taken=False, saved=False, reason="")
     try:
         with _LOCK:
             base = _load()
             if base is None:
+                if report is not None:
+                    report.update(taken=True, reason="the file could not be read")
                 return False
             state = copy.deepcopy(base)
             for entry in state["licences"]:
                 if _ident(entry) != seat:
                     continue
+                if asked is not None and not _same_answer(entry, asked):
+                    newest = max(_number(entry.get("validated_at")) or 0.0,
+                                 _number(entry.get("activated_at")) or 0.0)
+                    if sent is None or newest >= sent:
+                        _LOG.info("Licence %s: a refusal that answers an older state of the "
+                                  "key was dropped; the newer answer stays.", mask(entry["key"]))
+                        return False
                 before = entry.get("status")
                 now = time.time()
                 entry["asked_at"] = now
                 if not _take_refusal(entry, answer, now):
                     return False
-                _put_answers(base, state)
-                ended = before == "active" and entry.get("status") != "active"
+                if report is not None:
+                    report["taken"] = True
+                written = {}
+                merged = _put_answers(base, state, written)
+                if report is not None:
+                    report.update(saved=bool(written.get("saved")),
+                                  reason=str(written.get("reason") or ""),
+                                  busy=bool(written.get("busy")))
+                # What the file holds now: another window may have changed
+                # this key between the two readings, and its change stays.
+                kept = next((item for item in merged["licences"] if _ident(item) == seat), None)
+                ended = (bool(written.get("saved")) and before == "active"
+                         and kept is not None and kept.get("status") != "active")
                 break
             else:
                 return False
@@ -2412,15 +2500,29 @@ def model_download(model_id: str, sha256: str = "") -> dict:
         payload = dict(_seat(entry), model=str(model_id))
         if sha256:
             payload["sha256"] = str(sha256).lower()
+        sent = time.time()
         answer = _post("/v1/download", payload)
         if answer.get("ok") and answer.get("url"):
             return answer
+        said = _refusal(answer)
         # A key the relay says has ended (refunded, withdrawn, replaced) ends
         # here too, at once: its classifiers lock, as after "Check now".
+        # ``entry`` is the key as it was when the request left: a refusal
+        # that answers an older state of the key changes nothing.
         if not answer.get("ok") and answer.get("code") in _ENDING_CODES:
-            _record_refusal(_ident(entry), answer)
+            report = {}
+            _record_refusal(_ident(entry), answer, asked=entry, report=report, sent=sent)
+            if report.get("taken") and not report.get("saved"):
+                # The key ended at the service and this computer could not
+                # record it: said as it is, a problem of the licence file
+                # and not of the network.
+                why = f" ({report['reason']})" if report.get("reason") else ""
+                advice = ("Run again in a moment." if report.get("busy") else
+                          f"Check that the folder {state_path().parent} can be written.")
+                said = LicenceError(
+                    f"{str(said).rstrip('.')}. {NOT_RECORDED_TEXT}{why}. {advice}", said.code)
         if refusal is None or refusal.code == "not_entitled":
-            refusal = _refusal(answer)
+            refusal = said
     raise refusal
 
 

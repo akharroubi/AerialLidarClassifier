@@ -230,6 +230,9 @@ class AerialLidarClassifierPlugin:
         # answer): the buttons, the menu and an open panel lock at once,
         # with no click and no answer of the licence service.
         self._deadline_timer = None
+        # Looks at the date of the licence file (another QGIS window may write it).
+        self._licence_look_timer = None
+        self._licence_stamp = None
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -304,17 +307,7 @@ class AerialLidarClassifierPlugin:
                 self.open_licence_dialog,
             )
             self.iface.addPluginToMenu(MENU_LABEL, licence_action)
-            # The QGIS window never waits for a licence file held by another
-            # program: it is read again in a thread, and the locks follow then.
-            from .utils import licence
-            self._licence_watcher = _LicenceFileWatcher()
-            self._licence_watcher.read.connect(self.refresh_locks)
-            self._licence_heard = self._licence_watcher.heard
-            licence.when_read(self._licence_heard)
-            self._deadline_timer = QTimer()
-            self._deadline_timer.setSingleShot(True)
-            self._deadline_timer.timeout.connect(self.refresh_locks)
-            self._schedule_lock_refresh()
+            self._watch_licence()
 
         about_action = self._add_action(
             QIcon(":/images/themes/default/mActionPropertiesWidget.svg"),
@@ -370,6 +363,13 @@ class AerialLidarClassifierPlugin:
             except Exception:
                 _LOG.debug("Ignored non-fatal error", exc_info=True)
             self._deadline_timer = None
+        if self._licence_look_timer is not None:
+            try:
+                self._licence_look_timer.stop()
+                self._licence_look_timer.timeout.disconnect(self._look_at_licence_file)
+            except Exception:
+                _LOG.debug("Ignored non-fatal error", exc_info=True)
+            self._licence_look_timer = None
         if self._licence_watcher is not None:
             try:
                 from .utils import licence
@@ -731,6 +731,14 @@ class AerialLidarClassifierPlugin:
     def refresh_locks(self):
         """The licence on this computer changed: buttons, menu and panel follow."""
         from .gui.icons import classifier_icon
+        if self._licence_look_timer is not None:
+            # Taken before the file is read: a writing that lands in between
+            # is seen at the next look (_look_at_licence_file).
+            try:
+                from .utils import licence
+                self._licence_stamp = licence.file_stamp()
+            except Exception:
+                _LOG.debug("Ignored non-fatal error", exc_info=True)
         for classifier in CLASSIFIERS:
             action = self.classifier_actions.get(classifier.id)
             if action is None:
@@ -745,6 +753,56 @@ class AerialLidarClassifierPlugin:
         # environment is installed) follows too.
         self._refresh_access_notice()
         self._schedule_lock_refresh()
+
+    def _watch_licence(self):
+        """Keep the buttons, the menu and the panel in step with the licence
+        file for as long as the plugin is loaded (``unload`` stops it)."""
+        # The QGIS window never waits for a licence file held by another
+        # program: it is read again in a thread, and the locks follow then.
+        from .utils import licence
+        self._licence_watcher = _LicenceFileWatcher()
+        self._licence_watcher.read.connect(self.refresh_locks)
+        self._licence_heard = self._licence_watcher.heard
+        licence.when_read(self._licence_heard)
+        self._deadline_timer = QTimer()
+        self._deadline_timer.setSingleShot(True)
+        self._deadline_timer.timeout.connect(self.refresh_locks)
+        self._schedule_lock_refresh()
+        # Another QGIS window, or a Processing run in another process, may
+        # write the licence file (a key added, removed, or ended by a
+        # refund): this window looks at the date of the file and follows.
+        self._licence_stamp = licence.file_stamp()
+        self._licence_look_timer = QTimer()
+        self._licence_look_timer.setInterval(self._LICENCE_LOOK_MS)
+        self._licence_look_timer.timeout.connect(self._look_at_licence_file)
+        self._licence_look_timer.start()
+
+    # How often this window looks at the date of the licence file. Two seconds:
+    # a key that ended in another QGIS window locks here within a few seconds,
+    # and one look costs a single query of the file system.
+    _LICENCE_LOOK_MS = 2000
+
+    def _look_at_licence_file(self):
+        """The licence file was written since the last look (by another QGIS
+        window, by a run in another process, or by this window): the buttons,
+        the menu, the panel and an open licence window follow what it holds
+        now. Only the date and the size of the file are looked at here; the
+        licence service is not asked, and a run in progress keeps going (the
+        panel locks when it ends, as for a key that ends in this window)."""
+        try:
+            from .utils import licence
+            stamp = licence.file_stamp()
+            if stamp == self._licence_stamp:
+                return
+            self._licence_stamp = stamp
+            if self._licence_watcher is None:
+                self.refresh_locks()
+            else:
+                # Also heard by an open licence window (utils.licence.when_read);
+                # the watcher brings it to refresh_locks.
+                licence.tell_file_changed()
+        except Exception:
+            _LOG.debug("Ignored non-fatal error", exc_info=True)
 
     # Longest wait between two looks at the deadlines: a computer that sleeps,
     # or a clock that is changed, is caught up with at the latest after this.

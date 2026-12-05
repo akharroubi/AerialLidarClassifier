@@ -76,11 +76,34 @@ def is_verified(path, expected):
         return False
 
 
+class WeightsUnreadable(OSError):
+    """The weights file of a model cannot be opened. Its text names the
+    model and the reason of the system, not the file (the name of the file
+    is internal)."""
+
+
 @contextmanager
 def verified_weights(path, model_id):
     from ..core.registry import get_model
-    expected = get_model(model_id).weights_sha256
-    with open(path, "rb") as stream:
+    spec = get_model(model_id)
+    expected = spec.weights_sha256
+    try:
+        stream = open(path, "rb")
+    except FileNotFoundError:
+        forget(path)
+        raise WeightsUnreadable(
+            f"The weights file of the {spec.short_name} is no longer in the models folder "
+            "of the plugin (it was there when the run was prepared). Run again: the "
+            "plugin downloads it again.") from None
+    except OSError as error:
+        forget(path)
+        from .neutral import os_reason
+        raise WeightsUnreadable(
+            f"The weights file of the {spec.short_name} could not be opened "
+            f"({os_reason(error)}). Check that no other program holds it and that the "
+            "models folder of the plugin (AerialLidarClassifier/models in the QGIS "
+            "profile folder) can be read, then run again.") from None
+    with stream:
         if not expected or digest_stream(stream) != expected.lower():
             forget(path)
             raise ValueError("Model SHA-256 mismatch. Download or import the released weights again.")

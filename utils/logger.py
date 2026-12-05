@@ -10,6 +10,7 @@ import threading
 
 from qgis.core import QgsMessageLog, Qgis
 from ..config import PLUGIN_NAME
+from .neutral import neutral_text
 
 LOG_TAG = PLUGIN_NAME
 _LOG = logging.getLogger(__name__)
@@ -50,21 +51,29 @@ def _forward(message: str) -> None:
             _LOG.debug("Log sink failed", exc_info=True)
 
 
+# Every line of the log names a model by its name: an error of the system or
+# of the network that quotes a weights file, its folder or its address is
+# worded again on its way (utils.neutral). A traceback keeps its module paths.
+
 def log_info(message: str) -> None:
-    QgsMessageLog.logMessage(str(message), LOG_TAG, Qgis.MessageLevel.Info)
-    _forward(str(message))
+    message = neutral_text(message)
+    QgsMessageLog.logMessage(message, LOG_TAG, Qgis.MessageLevel.Info)
+    _forward(message)
 
 
 def log_warning(message: str) -> None:
-    QgsMessageLog.logMessage(str(message), LOG_TAG, Qgis.MessageLevel.Warning)
-    _forward(str(message))
+    message = neutral_text(message)
+    QgsMessageLog.logMessage(message, LOG_TAG, Qgis.MessageLevel.Warning)
+    _forward(message)
 
 
 def log_error(message: str) -> None:
-    QgsMessageLog.logMessage(str(message), LOG_TAG, Qgis.MessageLevel.Critical)
-    _forward(str(message))
+    message = neutral_text(message)
+    QgsMessageLog.logMessage(message, LOG_TAG, Qgis.MessageLevel.Critical)
+    _forward(message)
 
 
 def log_success(message: str) -> None:
-    QgsMessageLog.logMessage(str(message), LOG_TAG, Qgis.MessageLevel.Success)
-    _forward(str(message))
+    message = neutral_text(message)
+    QgsMessageLog.logMessage(message, LOG_TAG, Qgis.MessageLevel.Success)
+    _forward(message)
