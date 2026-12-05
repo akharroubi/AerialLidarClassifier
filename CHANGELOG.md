@@ -26,9 +26,39 @@ and the project follows [Semantic Versioning](https://semver.org/).
   paper reference added.
 - The log of a download names its source by host and release, without the
   address of the file.
+- Errors and log lines name a model by its name also when the system or the
+  network quotes a file or an address: a weights file that is missing or
+  cannot be opened, a full disk, a failed download, weights kept by an
+  earlier version and moved to their folder.
+- Setup: the welcome text gives the size of the weights downloaded on this
+  computer. The weights of a members' model are downloaded by Setup when a
+  licence key unlocks it here.
+
+### Fixed
+- Licence: an answer of the licence service that arrives late no longer
+  undoes a newer one. A subscription renewed and checked while a model
+  download was under way stays active (before, the refusal of the download,
+  which answered the key as it was earlier, locked the classifier again).
+- Licence: two QGIS windows open on one computer stay in step. A key that
+  ends, is added or is removed in one window is followed by the other within
+  a few seconds (buttons, panel, licence window), without a request to the
+  licence service. Before, the other window kept its display for up to six
+  hours; it never ran a classifier whose key had ended.
+- Licence: when the service says a key has ended and the licence file of the
+  computer cannot be written, the message says so and names the folder to
+  check, instead of advice about the network.
+- Weights download: an address that cannot be read (a saved address with a
+  typing error) no longer stops the other addresses from being tried.
 
 ### Unchanged for existing installations
-- Same models, same results, same settings and saved class codes.
+- Same models, same results, same settings and saved class codes. The
+  downloaded weights, the licence keys and the numeric `MODEL` choices of
+  Processing stay as they are.
+- Updating from 1.4.0: finish or cancel a classification before updating.
+  The update stops a run in progress (the files it finished are kept).
+- Coming from 1.3.5: Railway and Power lines use a members' licence key since
+  1.4.0. The licence already granted for the Railway weights published with
+  1.3 stays valid.
 
 ## [1.4.0] - 2026-12-02
 
@@ -838,8 +868,8 @@ and the project follows [Semantic Versioning](https://semver.org/).
   place; backends (`core/backends/`) share one load/predict contract,
   so the network is loaded once per run instead of once per tile.
 - Installer: `scipy` always, `spconv-<cuXXX>` on CUDA installs (the
-  library the NVIDIA GPU engine needs; no CPU or macOS build exists, so
-  that engine is CUDA-only and the standard engine stays the model elsewhere).
+  library the NVIDIA GPU engine needs; the plugin runs that engine with
+  CUDA only, and the standard engine stays the model elsewhere).
   Missing required spconv now fails setup. The model panel also checks
   native imports before enabling the NVIDIA GPU engine. cu126 is now preferred
   over cu128

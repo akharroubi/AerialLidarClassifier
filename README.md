@@ -98,7 +98,9 @@ controls are greyed out under a veil, with a padlock and two steps:
 - QGIS 3 and QGIS 4, or two QGIS windows, can be open together. They share
   the licence file, and each change is written under a lock
   (`licence.json.lock` next to the file), so a key added in one is never lost
-  by a change made in the other at the same moment. The folder also holds
+  by a change made in the other at the same moment. A key that ends, is
+  added or is removed in one window is followed by the other within a few
+  seconds, without a request to the licence service. The folder also holds
   `licence.moved`, the mark that an older licence file was moved there.
 - A damaged licence file is never treated as "no licence" and never
   overwritten. The members' classifiers stay locked, QGIS says so at start,
@@ -278,8 +280,9 @@ downloads:
   (~100 MB) on NVIDIA GPUs,
 - the model weights: Airborne (NVIDIA GPU engine) and Mobile mapping
   (~172 MB each) on NVIDIA GPUs, Airborne (standard engine) (~18 MB)
-  everywhere. The railway weights are no
-  longer downloaded by Setup.
+  everywhere. The Railway and Power lines weights (~172 MB each) are
+  downloaded by Setup only when a licence key unlocks them on this computer;
+  without a key they are left out.
 
 It usually takes 5 to 15 minutes, and QGIS stays usable meanwhile. Everything
 is stored under `~/.qgis_aerial_lidar_classifier/` (the weights under the
@@ -1231,11 +1234,9 @@ weights, see [Credits](#credits))
 
 | Field         | Value |
 |---------------|-------|
-| File          | `urbanfiltering_als_esegformer3D_112_30cm_GPU3GB.pth` |
 | Size          | ~18 MB |
 | SHA-256       | starts with `cddb791041d4`; the full value is in `core/registry.py` and the plugin checks it automatically |
-| Primary URL   | [NRCan/TreeAIBox release v1.0](https://github.com/NRCan/TreeAIBox/releases/tag/v1.0) |
-| Mirror URL    | [release v1.0.0 of this repository](https://github.com/akharroubi/AerialLidarClassifier/releases/tag/v1.0.0) |
+| URL           | [release v1.0.0 of this repository](https://github.com/akharroubi/AerialLidarClassifier/releases/tag/v1.0.0), the same file as the release of its authors linked in [Credits](#credits) |
 | License       | [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/) |
 
 **The weights of the free classifiers (Airborne with both engines, Mobile
@@ -1330,7 +1331,8 @@ was developed by
 Service, Natural Resources Canada, as part of the
 [TreeAIBox](https://github.com/NRCan/TreeAIBox) project. Crown Copyright,
 Government of Canada, distributed under CC BY-NC 4.0. The plugin contains
-code adapted from it and distributes its weights unchanged.
+code adapted from it and distributes its weights unchanged, as published in
+[NRCan/TreeAIBox release v1.0](https://github.com/NRCan/TreeAIBox/releases/tag/v1.0).
 
 **Models.** The Airborne (NVIDIA GPU engine), Mobile mapping, Railway and
 Power lines weights are © 2026 Abderrazzaq Kharroubi.

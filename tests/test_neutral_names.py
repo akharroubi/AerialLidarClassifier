@@ -9,13 +9,23 @@ cannot bring one back unnoticed.
 
 What is checked:
 - every string of the plugin's Python code (messages, labels, tooltips, help,
-  log lines), docstrings and comments excepted: they are not shown;
+  log lines), docstrings and comments excepted: they are not shown. A name
+  put together from constant pieces ("a" + "b", an f-string, str.format) is
+  put together here too;
 - the model cards and the registry fields;
-- README.md, CHANGELOG.md and metadata.txt outside their credit places.
+- README.md, CHANGELOG.md and metadata.txt outside their credit places. In
+  the README nothing is taken out before the check: what a reader sees
+  outside the credit sections names no work, in a file name or a link either.
 
 Identifiers that upgrades, downloads and the licence service depend on
 (model ids, weight file names, release addresses, module paths) are not
-names in a sentence: they are taken out before the check.
+names in a sentence: they are taken out before the check, but only where
+they stand as a value (a string without a space, such as a file name, a
+path or an address). An identifier inside a sentence is text, and refused.
+
+What this test cannot see: a text made while the plugin runs (an error of
+the system that quotes a file). utils/neutral.py words those, and
+test_neutral_text.py and the QGIS checks cover it.
 """
 import ast
 import configparser
@@ -27,7 +37,7 @@ import pytest
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 
-FORBIDDEN = re.compile(r"litept|segformer|treeaibox|urbanfiltering|transformer|pointcept",
+FORBIDDEN = re.compile(r"litept|segformer|treeaibox|urbanfiltering|transformer|pointcept|ptv3",
                        re.IGNORECASE)
 
 # Identifiers, file names and addresses: kept as they are (see the module text).
@@ -45,20 +55,34 @@ IDENTIFIERS = re.compile(
 )
 
 # Whole strings that are values of the code, not text: the family of a model
-# picks its backend, and the import names of the readiness check.
+# picks its backend, and the import names of the readiness check. Only in the
+# modules that use them so: anywhere else such a string is refused.
 CODE_VALUES = {"litept", "segformer3d", "spconv.pytorch"}
+CODE_VALUE_MODULES = {
+    "core/backends/__init__.py", "core/backends/litept.py", "core/backends/segformer.py",
+    "core/memory.py", "core/registry.py", "gui/main_panel.py",
+    "processing/classify_algorithm.py", "utils/backend_readiness.py",
+    "workers/deps_install_worker.py",
+}
 
 # The one module that holds the credits.
 CREDIT_MODULES = {"core/credits.py"}
 
 # Not text of the plugin: the vendored upstream code (its own names, under its
 # own licence), the tests, and build or validation helpers that are not shipped.
-SKIPPED_DIRS = {"tests", "validation", "reviews", "dist", "__pycache__", "i18n", "assets"}
+SKIPPED_DIRS = {"tests", "validation", "reviews", "dist", "__pycache__"}
 VENDORED = ("core/litept/",)
 
 
 def _strip(text):
     return IDENTIFIERS.sub(" ", text)
+
+
+def _strip_values(text):
+    """``text`` of the code without its identifiers, when it is a value: a
+    string without a space (a file name, a path, an address, a settings
+    key). A string with a space is a sentence and is checked whole."""
+    return text if re.search(r"\s", text.strip()) else _strip(text)
 
 
 def _docstring_nodes(tree):
@@ -83,25 +107,112 @@ def _python_files():
         yield relative, path
 
 
+def _folded(node):
+    """The text ``node`` makes when it is put together from constants only:
+    "a" + "b", an f-string, "{}{}".format("a", "b"), "".join([...]). None
+    when a part is not a constant (the constants are then checked one by one)."""
+    if isinstance(node, ast.Constant):
+        return node.value if isinstance(node.value, str) else None
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left, right = _folded(node.left), _folded(node.right)
+        return None if left is None or right is None else left + right
+    if isinstance(node, ast.JoinedStr):
+        parts = [_folded(value) for value in node.values]
+        return None if any(part is None for part in parts) else "".join(parts)
+    if isinstance(node, ast.FormattedValue):
+        return _folded(node.value) if node.format_spec is None and node.conversion == -1 else None
+    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+            and not node.keywords):
+        target = _folded(node.func.value)
+        if target is None:
+            return None
+        if node.func.attr == "format":
+            values = [_folded(arg) for arg in node.args]
+            if any(value is None for value in values):
+                return None
+            try:
+                return target.format(*values)
+            except (IndexError, KeyError, ValueError):
+                return None
+        if (node.func.attr == "join" and len(node.args) == 1
+                and isinstance(node.args[0], (ast.List, ast.Tuple))):
+            values = [_folded(item) for item in node.args[0].elts]
+            return None if any(value is None for value in values) else target.join(values)
+    return None
+
+
 def _shown_strings(path):
-    """(line, text) of every string constant of ``path`` that is not a docstring."""
+    """(line, text) of every string constant of ``path`` that is not a
+    docstring, and of every text put together from constants (``_folded``)."""
     tree = ast.parse(path.read_text(encoding="utf-8"))
     docstrings = _docstring_nodes(tree)
     for node in ast.walk(tree):
         if (isinstance(node, ast.Constant) and isinstance(node.value, str)
                 and id(node) not in docstrings):
             yield node.lineno, node.value
+        elif isinstance(node, (ast.BinOp, ast.JoinedStr, ast.Call)):
+            text = _folded(node)
+            if text is not None:
+                yield node.lineno, text
+
+
+def _names_in_code(relative, path):
+    for line, text in _shown_strings(path):
+        if text in CODE_VALUES and relative in CODE_VALUE_MODULES:
+            continue
+        if FORBIDDEN.search(_strip_values(text)):
+            yield f"{relative}:{line}: {text[:100]!r}"
 
 
 def test_no_string_of_the_code_names_an_architecture():
     problems = []
     for relative, path in _python_files():
-        for line, text in _shown_strings(path):
-            if text in CODE_VALUES:
-                continue
-            if FORBIDDEN.search(_strip(text)):
-                problems.append(f"{relative}:{line}: {text[:100]!r}")
+        problems += list(_names_in_code(relative, path))
     assert not problems, "architecture names in strings of the code:\n" + "\n".join(problems)
+
+
+def test_every_python_file_of_the_zip_is_checked():
+    """No folder of the upload ZIP is left out of the check of the code."""
+    checked = {relative for relative, _path in _python_files()}
+    for path in _shipped_files():
+        relative = path.relative_to(PLUGIN_ROOT).as_posix()
+        if path.suffix != ".py" or relative.startswith(VENDORED) or relative in CREDIT_MODULES:
+            continue
+        assert relative in checked, relative
+
+
+@pytest.mark.parametrize("source", [
+    'message = "LitePT is here"',
+    'message = f"LitePT {1}"',
+    'message = "Lite" "PT"',
+    'message = "Lite" + "PT"',
+    "message = f\"Lite{'PT'}\"",
+    'message = "{}{}".format("Lite", "PT")',
+    'message = "".join(["Lite", "PT"])',
+    'message = "Running litept_l_rail_5cm weights"',
+    'message = "Moved litept_l_mls_5cm_fp16.pth into its folder"',
+    'message = "litept"',
+    'message = "The PTv3 model"',
+])
+def test_the_check_of_the_code_sees_these(source, tmp_path):
+    """Names a reviewer slipped in and the first gate let through: put
+    together from pieces, an identifier inside a sentence, a code value in a
+    module that has no use for it."""
+    path = tmp_path / "probe.py"
+    path.write_text(source + "\n", encoding="utf-8")
+    assert list(_names_in_code("utils/probe.py", path)), source
+
+
+@pytest.mark.parametrize("source", [
+    'folder = "models/litept_l_rail_5cm"',
+    'name = "litept_l_dales_10cm_ema_fp16.pth"',
+    'key = "output_codes/litept_l_power_20cm"',
+    'message = "Running the Railway model"',
+])
+def test_the_check_of_the_code_leaves_values_alone(source, tmp_path):
+    path = tmp_path / "probe.py"
+    path.write_text(source + "\n", encoding="utf-8")
+    assert not list(_names_in_code("utils/probe.py", path)), source
 
 
 def test_the_check_itself_sees_a_name():
@@ -129,20 +240,26 @@ def test_the_identifier_filter_hides_only_known_identifiers():
         assert not FORBIDDEN.search(_strip(text)), text
 
 
-# Values of the shipped JSON files that the code reads and no window shows.
+# Values of the model cards that the code reads and no window shows. Only in
+# the cards (the JSON files next to the registry): in any other JSON file
+# every value is checked.
 JSON_CODE_KEYS = {"id", "family", "weights_file", "type"}
 
 
-def _json_strings(value, key=""):
+def _is_model_card(relative):
+    return relative.startswith("core/") and relative.count("/") == 1 and relative.endswith(".json")
+
+
+def _json_strings(value, key="", card=True):
     if isinstance(value, dict):
         for name, item in value.items():
-            if name == "architecture":
+            if card and name == "architecture":
                 continue        # hyperparameters of the network: read by the backend only
-            yield from _json_strings(item, name)
+            yield from _json_strings(item, name, card)
     elif isinstance(value, list):
         for item in value:
-            yield from _json_strings(item, key)
-    elif isinstance(value, str) and key not in JSON_CODE_KEYS:
+            yield from _json_strings(item, key, card)
+    elif isinstance(value, str) and not (card and key in JSON_CODE_KEYS):
         yield key, value
 
 
@@ -169,8 +286,8 @@ def test_shipped_files_that_are_not_code_name_no_architecture():
         text = path.read_text(encoding="utf-8")
         if path.suffix == ".json":
             card = json.loads(text)
-            for key, value in _json_strings(card):
-                if FORBIDDEN.search(_strip(value)):
+            for key, value in _json_strings(card, card=_is_model_card(relative)):
+                if FORBIDDEN.search(_strip_values(value)):
                     problems.append(f"{relative}: {key}: {value[:80]!r}")
             if relative.startswith("core/litept_l_"):
                 assert card["display_name"] and "LitePT" not in card["display_name"], relative
@@ -222,6 +339,12 @@ def _named_lines(text):
     return [line.strip()[:110] for line in text.splitlines() if FORBIDDEN.search(_strip(line))]
 
 
+def _raw_named_lines(text):
+    """The lines that name a work, with nothing taken out first: a file name,
+    the label of a link and its address count as much as a sentence."""
+    return [line.strip()[:110] for line in text.splitlines() if FORBIDDEN.search(line)]
+
+
 def test_readme_names_the_works_only_in_its_credit_sections():
     readme = (PLUGIN_ROOT / "README.md").read_text(encoding="utf-8")
     sections = _sections(readme, "## ")
@@ -231,7 +354,9 @@ def test_readme_names_the_works_only_in_its_credit_sections():
     for heading, text in sections.items():
         if heading in credit_sections:
             continue
-        problems += [f"## {heading}: {line}" for line in _named_lines(text)]
+        # The heading itself is read too, and nothing is taken out: the
+        # README is what a visitor of the repository sees first.
+        problems += [f"## {heading}: {line}" for line in _raw_named_lines(heading + "\n" + text)]
     assert not problems, "\n".join(problems)
     # The credits are there, complete.
     assert "yuelitept2026" in sections["Citation"]
@@ -239,6 +364,18 @@ def test_readme_names_the_works_only_in_its_credit_sections():
     for part in ("ETH Zurich", "Zhouxin Xi", "Charumitha Selvaraj", "Abderrazzaq Kharroubi"):
         assert part in sections["Credits"], part
     assert "core/litept/" in sections["License"] and "core/segformer3d.py" in sections["License"]
+    # The release of the standard engine's weights is linked from the credits.
+    assert "https://github.com/NRCan/TreeAIBox/releases/tag/v1.0" in sections["Credits"]
+
+
+def test_the_check_of_the_readme_sees_a_file_name_a_link_and_a_heading():
+    for text in ("| File | `urbanfiltering_als_esegformer3D_112_30cm_GPU3GB.pth` |",
+                 "[NRCan/TreeAIBox release v1.0](https://example.org/release)",
+                 "[the release](https://github.com/NRCan/TreeAIBox/releases/tag/v1.0)",
+                 "The PTv3 heading"):
+        assert _raw_named_lines(text), text
+    sections = _sections("intro\n## LitePT notes\ntext\n## Credits\nLitePT\n", "## ")
+    assert _raw_named_lines("LitePT notes" + "\n" + sections["LitePT notes"])
 
 
 def test_changelog_names_the_works_only_in_credit_lines():
@@ -311,19 +448,18 @@ def test_download_log_names_the_source_without_the_file():
     """The log of a download says where the file comes from by host and release:
     the address of a weights file (its name included) is not logged."""
     source = (PLUGIN_ROOT / "utils" / "model_manager.py").read_text(encoding="utf-8")
-    tree = ast.parse(source)
-    function = next(node for node in ast.walk(tree)
-                    if isinstance(node, ast.FunctionDef) and node.name == "_source_label")
-    namespace = {"re": re}
-    exec(compile(ast.Module([function], []), "model_manager._source_label", "exec"),  # nosec B102
-         namespace)
-    label = namespace["_source_label"]
+    label = _neutral_module()["source_label"]
     release = "https://github.com/akharroubi/AerialLidarClassifier/releases/download"
     assert label(f"{release}/v1.2/litept_l_mls_5cm_fp16.pth") == "github.com (release v1.2)"
     assert label("https://github.com/NRCan/TreeAIBox/releases/download/v1.0/"
                  "urbanfiltering_als_esegformer3D_112_30cm_GPU3GB.pth") == "github.com (release v1.0)"
     assert label("https://relay.example/v1/models/m?token=abc.def") == "relay.example"
     assert label("not an address") == "the download address"
+    # An address that cannot be read as one only changes the wording: the
+    # download is still tried (1.4.1 before its review raised here, and the
+    # other addresses were never tried).
+    for url in ("http://[bad", "http://[::1", "", None, "https://"):
+        assert label(url) == "the download address", url
     for url in (f"{release}/v1.1/litept_l_dales_10cm_ema_fp16.pth",
                 "https://github.com/NRCan/TreeAIBox/releases/download/v1.0/x_esegformer3D.pth",
                 "https://relay.example/v1/models/litept_l_rail_5cm?token=abc"):
@@ -339,6 +475,11 @@ def test_download_log_names_the_source_without_the_file():
         assert "models/{" not in text, (line, text)
     assert "{self.spec.weights_filename}" not in source
     assert "{self.spec.id} folder" not in source
+    # Nor a path of the model's folder, nor the text of a system error (it
+    # quotes the path): the reason of the system is said, without the file.
+    for part in ("{self.model_dir()}", "{final_path.parent}", "{legacy.name}", "{exc}",
+                 "str(url).split("):
+        assert part not in source, part
 
 
 @pytest.mark.parametrize("name", ["README.md", "CHANGELOG.md", "metadata.txt",
@@ -346,3 +487,117 @@ def test_download_log_names_the_source_without_the_file():
 def test_documents_show_no_parameter_count(name):
     text = (PLUGIN_ROOT / name).read_text(encoding="utf-8")
     assert not re.search(r"\b\d+(?:\.\d+)?\s*M parameters", text), name
+
+
+# ---------------------------------------------------------------------------
+# Texts made while the plugin runs (utils/neutral.py)
+# ---------------------------------------------------------------------------
+
+def _neutral_module():
+    """utils/neutral.py run on its own (it needs neither QGIS nor the plugin
+    package), with the models of the real registry."""
+    from _load import load_plugin_module
+    registry = load_plugin_module("core.registry")
+    namespace = {"__name__": "alc_neutral"}
+    source = (PLUGIN_ROOT / "utils" / "neutral.py").read_text(encoding="utf-8")
+    exec(compile(source, "utils/neutral.py", "exec"), namespace)  # nosec B102
+    rows = []
+    for spec in registry.MODELS:
+        folders = tuple(str(url).rsplit("/", 1)[0].lower() for url in spec.weights_urls or ())
+        rows.append((str(spec.weights_filename), str(spec.id), str(spec.short_name), folders))
+    rows.sort(key=lambda row: -len(row[0]))
+    namespace["_known"] = lambda: rows
+    namespace["MODELS"] = registry.MODELS
+    return namespace
+
+
+def test_an_error_of_the_system_or_the_network_names_the_model_not_its_file():
+    neutral = _neutral_module()
+    word = neutral["neutral_text"]
+    models = neutral["MODELS"]
+    release = "https://github.com/akharroubi/AerialLidarClassifier/releases/download"
+    folder = "C:\\Users\\A User\\AppData\\Roaming\\QGIS\\QGIS3\\profiles\\default\\AerialLidarClassifier\\models"
+    for spec in models:
+        path = f"{folder}\\{spec.id}\\{spec.weights_filename}"
+        texts = [
+            f"[Errno 13] Permission denied: {path!r}",
+            f"[Errno 2] No such file or directory: '{path}'",
+            f"[WinError 32] The process cannot access the file: \"{path}\"",
+            f"Cannot open /home/user/.local/share/QGIS/QGIS3/models/{spec.id}/{spec.weights_filename}",
+            f"Moved {spec.weights_filename} into models/{spec.id}/",
+            f"[Errno 28] No space left on device: '{folder}\\{spec.id}\\weights-abc.part'",
+            f"Error transferring http://127.0.0.1:5123/{spec.weights_filename} - server replied: Not Found",
+            f"Unexpected error downloading {release}/v1.2/{spec.weights_filename}: timeout",
+            f"https://relay.example/v1/models/{spec.id}?token=abc.def refused",
+            f"model {spec.id} failed",
+        ] + [f"Error transferring {url} - server replied: Not Found" for url in spec.weights_urls]
+        for text in texts:
+            shown = word(text)
+            assert not FORBIDDEN.search(shown), (text, shown)
+            assert spec.id not in shown and spec.weights_filename not in shown, (text, shown)
+            assert "token" not in shown, shown
+            assert spec.short_name in shown or "127.0.0.1" in shown or "github.com" in shown \
+                or "relay.example" in shown, (text, shown)
+        # A path that is not quoted, with a space in a folder: the whole path goes.
+        assert word(f"Cannot open {folder}\\{spec.id}\\{spec.weights_filename}") == \
+            f"Cannot open the weights file of the {spec.short_name}"
+        # Two paths in one line: the one that names no model stays whole.
+        assert word(f"Failed on C:\\data\\a b.las: cannot open {folder}\\{spec.id}\\{spec.weights_filename}") \
+            == f"Failed on C:\\data\\a b.las: cannot open the weights file of the {spec.short_name}"
+        # The configuration file named after the id is not taken for a folder.
+        shown = word(f"No such file or directory: 'C:\\plugins\\core\\{spec.id}.json'")
+        assert "folder of" not in shown and spec.id not in shown, shown
+        assert not FORBIDDEN.search(shown), shown
+    # The reason of the system stays, and so does everything that names no model.
+    assert "Permission denied" in word(f"[Errno 13] Permission denied: '{folder}\\x\\{models[0].weights_filename}'")
+    for text in ("Failed on survey 12.laz: out of memory",
+                 "See https://github.com/akharroubi/AerialLidarClassifier/issues",
+                 'File "C:\\plugins\\Aerial_LiDAR_Classifier\\core\\backends\\litept.py", line 254, in load',
+                 "Classification finished: 3 files in C:\\data\\out", ""):
+        assert word(text) == text, text
+    # Never raises, whatever it is given.
+    assert word(None) == "None"
+    assert word(b"bytes") == "b'bytes'"
+
+
+def test_the_reason_of_a_system_error_is_said_without_its_file():
+    neutral = _neutral_module()
+    reason = neutral["os_reason"]
+    spec = neutral["MODELS"][0]
+    path = f"C:\\models\\{spec.id}\\{spec.weights_filename}"
+    assert reason(PermissionError(13, "Permission denied", path)) == "Permission denied"
+    assert reason(OSError(28, "No space left on device")) == "No space left on device"
+    said = reason(OSError(f"cannot write {path}"))
+    assert spec.id not in said and spec.weights_filename not in said and said
+    assert reason(OSError()) == "OSError"
+
+
+def test_every_message_of_the_plugin_log_is_worded_on_its_way():
+    """The four log functions pass their text through neutral_text, and so do
+    the panel (a failed run) and Processing (its error)."""
+    logger = (PLUGIN_ROOT / "utils" / "logger.py").read_text(encoding="utf-8")
+    tree = ast.parse(logger)
+    for name in ("log_info", "log_warning", "log_error", "log_success"):
+        function = next(node for node in ast.walk(tree)
+                        if isinstance(node, ast.FunctionDef) and node.name == name)
+        first = ast.unparse(function.body[0])
+        assert first == "message = neutral_text(message)", (name, first)
+        assert "str(message)" not in ast.unparse(function), name
+    panel = (PLUGIN_ROOT / "gui" / "main_panel.py").read_text(encoding="utf-8")
+    assert "failure = neutral_text(self.task.error_message)" in panel
+    assert "{self.task.error_message" not in panel
+    processing = (PLUGIN_ROOT / "processing" / "classify_algorithm.py").read_text(encoding="utf-8")
+    assert "worded = neutral_text(said)" in processing
+
+
+def test_the_weights_guard_names_the_model_when_its_file_cannot_be_opened():
+    """A weights file that went away, or that the system refuses to open,
+    after the run was prepared: the error names the model and the reason."""
+    source = (PLUGIN_ROOT / "utils" / "weights.py").read_text(encoding="utf-8")
+    assert "class WeightsUnreadable(OSError)" in source
+    assert source.count("raise WeightsUnreadable(") == 2
+    assert source.count(") from None") >= 2
+    assert 'with open(path, "rb") as stream' not in source
+    backend = (PLUGIN_ROOT / "core" / "backends" / "litept.py").read_text(encoding="utf-8")
+    assert "weights_path.name" not in backend
+    assert "has no CPU" not in backend and "no CPU or" not in backend

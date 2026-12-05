@@ -33,6 +33,7 @@ from ..config import SETTINGS_PREFIX
 from ..core.registry import ModelSpec, classifier_for_model, get_model, model_locked
 from .compat import scoped_enum
 from .logger import log_error, log_info, log_warning
+from .neutral import neutral_text, os_reason, source_label
 from .weights import is_verified
 import logging
 
@@ -43,14 +44,15 @@ _CHUNK = 1024 * 256
 
 
 def _source_label(url: str) -> str:
-    """Where a download comes from, for the log: the host of ``url`` and, for
-    a GitHub release, its tag. The file name and the rest of the address are
-    left out (an address may also carry a download token)."""
-    from urllib.parse import urlsplit
-    parts = urlsplit(str(url))
-    host = parts.hostname or "the download address"
-    match = re.search(r"/releases/download/([^/]+)/", parts.path or "")
-    return f"{host} (release {match.group(1)})" if match else host
+    """Where a download comes from, for the log (``neutral.source_label``):
+    its host and, for a GitHub release, its tag. It only words a message: an
+    address it cannot read is still tried by the download."""
+    return source_label(url)
+
+
+# How a message names the folder of the weights: the folder of one model is
+# named after its internal id, the folder that holds them all is not.
+_MODELS_FOLDER = "the models folder of the plugin"
 
 
 def _sha256_of(path: Path) -> str:
@@ -100,9 +102,12 @@ class ModelManager:
             if legacy.exists() and is_verified(legacy, self.spec.weights_sha256):
                 try:
                     legacy.replace(path)
-                    log_info(f"Moved {legacy.name} into models/{self.spec.id}/")
+                    log_info(f"{self.spec.short_name}: the weights kept by an earlier version "
+                             "were moved to the folder of this model.")
                 except OSError as exc:
-                    log_warning(f"Could not move legacy model file: {exc}")
+                    log_warning(f"{self.spec.short_name}: the weights kept by an earlier "
+                                "version could not be moved to the folder of this model "
+                                f"({os_reason(exc)}); they are used where they are.")
                     return legacy
         return path
 
@@ -200,7 +205,8 @@ class ModelManager:
                 # file in place meanwhile: the model is there, nothing failed.
                 log_info(f"{self.spec.short_name}: weights already in place and verified.")
                 return True, ""
-            return False, f"Cannot replace the model file; the previous weights were retained: {exc}"
+            return False, ("Cannot replace the model file; the previous weights were retained: "
+                           f"{os_reason(exc)}")
         size_mb = final_path.stat().st_size / 1e6
         log_info(f"{self.spec.short_name}: weights ready ({size_mb:.1f} MB) from {origin}")
         # A download of the same weights stopped earlier is no longer needed.
@@ -241,6 +247,12 @@ class ModelManager:
         )
         if cancel_callback is not None and cancel_callback():
             raise InterruptedError("Weights download cancelled.")
+        if not ok and getattr(self.spec, "licensed", False) and self._not_recorded(msg):
+            # The licence service said the key ended, and this computer could
+            # not write it to its licence file: the message says so and names
+            # the folder. Advice about the network or about importing the
+            # model would point the wrong way.
+            return False, f"Could not get the {self.spec.short_name} weights: {msg}"
         if not ok and getattr(self.spec, "licensed", False) and model_locked(self.spec.id):
             # The licence service said the key ended (a refund, a withdrawn
             # licence, a key replaced in the store): the key ended here too and
@@ -253,7 +265,8 @@ class ModelManager:
                 # The file could not be written or put in place: a folder or
                 # disk problem, not a network one.
                 advice = (
-                    f"Check that {self.model_dir()} is writable, that the disk has about "
+                    f"Check that {_MODELS_FOLDER} can be written ({self.models_root()}), "
+                    "that the disk has about "
                     f"{2 * self.spec.weights_size_mb:.0f} MB free and, on "
                     "Windows, that its full path stays under 260 characters."
                 )
@@ -307,6 +320,16 @@ class ModelManager:
             )
         return True, ""
 
+    @staticmethod
+    def _not_recorded(message: str) -> bool:
+        """Does ``message`` say that a refusal of the licence service could
+        not be written to the licence file of this computer?"""
+        try:
+            from .licence import NOT_RECORDED_TEXT
+        except Exception:
+            return False
+        return NOT_RECORDED_TEXT in str(message)
+
     def download_model(
         self,
         url: Optional[str] = None,
@@ -335,9 +358,13 @@ class ModelManager:
             return False, relay_error or "No model URL configured."
 
         final_path = self._cache_path()
-        fd, name = tempfile.mkstemp(prefix="weights-", suffix=".part", dir=str(final_path.parent))
         import os
-        os.close(fd)
+        try:
+            fd, name = tempfile.mkstemp(prefix="weights-", suffix=".part",
+                                        dir=str(final_path.parent))
+            os.close(fd)
+        except OSError as exc:
+            return False, f"Cannot write the model file in {_MODELS_FOLDER} ({os_reason(exc)})"
         tmp_path = Path(name)
 
         last_error = ""
@@ -520,7 +547,8 @@ class ModelManager:
                                             dir=str(final_path.parent))
                 os.close(fd)
             except OSError as exc:
-                return False, f"Cannot write the model file in {final_path.parent} ({exc})"
+                return False, (f"Cannot write the model file in {_MODELS_FOLDER} "
+                               f"({os_reason(exc)})")
             tmp_path = Path(name)
             if not locks_work:
                 # A folder without file locks: the stopped download is taken by
@@ -545,7 +573,8 @@ class ModelManager:
                                                        resume_from=resume_from, fetched=fetched)
                 except OSError as exc:
                     # A full disk, a folder that cannot be written: said plainly.
-                    return False, f"Cannot write the model file in {final_path.parent} ({exc})"
+                    return False, (f"Cannot write the model file in {_MODELS_FOLDER} "
+                                   f"({os_reason(exc)})")
                 if not ok:
                     return False, message
                 # A SHA-256 mismatch removes tmp_path.
@@ -608,8 +637,10 @@ class ModelManager:
 
     @staticmethod
     def _without_token(text) -> str:
-        """An error text without the download token an address may carry."""
-        return re.sub(r"token=[^&\s\"'<>)]+", "token=...", str(text))
+        """An error text without the download token an address may carry,
+        and without the address of a model or its file name (QGIS quotes the
+        whole address in its network errors): see ``neutral_text``."""
+        return neutral_text(re.sub(r"token=[^&\s\"'<>)]+", "token=...", str(text)))
 
     def _fetch_in_parts(self, tmp_path: Path, progress_callback=None, cancel_callback=None,
                         resume_from: int = 0, fetched: Optional[dict] = None):
@@ -814,7 +845,8 @@ class ModelManager:
             except (TypeError, ValueError):
                 status = 0
             failed = err != scoped_enum(QgsBlockingNetworkRequest, "ErrorCode", "NoError")
-            problem = (request.errorMessage() or f"HTTP {status}") if failed else ""
+            problem = (ModelManager._without_token(request.errorMessage() or f"HTTP {status}")
+                       if failed else "")
             if status == 206:
                 header = bytes(reply.rawHeader(b"Content-Range")).decode("ascii", "replace")
                 match = re.match(r"\s*bytes\s+(\d+)-(\d+)/(\d+)", header)
@@ -840,8 +872,9 @@ class ModelManager:
                     return "expired", b"", None, ""
             return "failed", b"", None, problem or f"HTTP {status}"
         except Exception as exc:  # pragma: no cover - surfaced to user
-            log_error(f"Unexpected error downloading a model part: {exc}")
-            return "failed", b"", None, f"Error: {exc}"
+            detail = ModelManager._without_token(exc)
+            log_error(f"Unexpected error downloading a model part: {detail}")
+            return "failed", b"", None, f"Error: {detail}"
         finally:
             active = False
             if request is not None and handler is not None:
@@ -902,8 +935,9 @@ class ModelManager:
             return True, ""
 
         except Exception as exc:  # pragma: no cover - surfaced to user
-            # The address may carry a download token: neither it nor the token is logged.
-            log_error(f"Unexpected error downloading {str(url).split('?')[0]}: "
+            # The address may carry a download token and names the file:
+            # the log says where the download came from, not its address.
+            log_error(f"Unexpected error downloading from {source_label(url)}: "
                       f"{ModelManager._without_token(exc)}")
             return False, f"Error: {ModelManager._without_token(exc)}"
         finally:
@@ -923,15 +957,19 @@ class ModelManager:
         if not source.is_file():
             return False, f"File not found: {source}"
         final_path = self._cache_path()
-        fd, name = tempfile.mkstemp(prefix="weights-", suffix=".part", dir=str(final_path.parent))
         import os
-        os.close(fd)
+        try:
+            fd, name = tempfile.mkstemp(prefix="weights-", suffix=".part",
+                                        dir=str(final_path.parent))
+            os.close(fd)
+        except OSError as exc:
+            return False, f"Cannot write the model file in {_MODELS_FOLDER} ({os_reason(exc)})"
         tmp_path = Path(name)
         try:
             shutil.copyfile(str(source), str(tmp_path))
         except OSError as exc:
             tmp_path.unlink(missing_ok=True)
-            return False, f"Could not copy the file: {exc}"
+            return False, f"Could not copy the file: {os_reason(exc)}"
         return self._verify_and_promote(tmp_path, "the imported file")
 
     def delete_model(self) -> None:

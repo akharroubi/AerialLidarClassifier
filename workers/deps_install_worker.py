@@ -224,12 +224,17 @@ class DepsInstallWorker(QThread):
         ]
         failed = []
         ended = []
+        unrecorded = False
         for spec in wanted:
             if self._cancelled:
                 break
             if model_locked(spec.id):
                 # Locked meanwhile: a key that ended at the download of an
                 # earlier model of this list (said once, with that model).
+                continue
+            if unrecorded and getattr(spec, "licensed", False):
+                # The licence service said a key ended and the licence file
+                # could not be written: said once, and not asked again here.
                 continue
             manager = ModelManager(spec)
             if manager.is_model_available():
@@ -257,6 +262,13 @@ class DepsInstallWorker(QThread):
                 if msg not in ended:
                     ended.append(msg)
                     self.licence_ended.emit(msg)
+            elif getattr(spec, "licensed", False) and ModelManager._not_recorded(msg):
+                # The key ended at the service, and the licence file of this
+                # computer could not be written: the message says so, with
+                # what to check. Its weights will not come "at the first run".
+                unrecorded = True
+                ended.append(msg)
+                self.licence_ended.emit(msg)
             else:
                 failed.append(spec.short_name)
         if failed:

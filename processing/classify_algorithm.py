@@ -533,6 +533,15 @@ class _ClassifyAlgorithmBase(QgsProcessingAlgorithm):
                 return self._process_algorithm(parameters, context, feedback)
         except InterruptedError:
             raise QgsProcessingException(self.tr("Cancelled."))
+        except QgsProcessingException as error:
+            # An error of the system or of a library may quote a weights file
+            # or its folder: the model is named instead (utils.neutral).
+            from ..utils.neutral import neutral_text
+            said = str(error)
+            worded = neutral_text(said)
+            if worded == said:
+                raise
+            raise QgsProcessingException(worded) from error
 
     def _process_algorithm(self, parameters, context, feedback):
         import numpy as np

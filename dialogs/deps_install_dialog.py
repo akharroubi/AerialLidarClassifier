@@ -77,6 +77,24 @@ def setup_button_label(state: str = None) -> str:
     return INSTALL_LABEL
 
 
+def _weights_download_text() -> str:
+    """The size of the weights Setup downloads on this computer: the models
+    that are unlocked here, on the CPU and with an NVIDIA GPU. A members'
+    model counts only when a licence key unlocks it."""
+    try:
+        from ..core.registry import MODELS, model_locked
+        wanted = [spec for spec in MODELS if not model_locked(spec.id)]
+
+        def size(device):
+            total = sum(spec.weights_size_mb for spec in wanted if spec.supports_device(device))
+            return f"about {max(10, int(round(total / 10.0) * 10))} MB"
+        members = any(getattr(spec, "licensed", False) for spec in wanted)
+        text = f"{size('cpu')}, or {size('cuda')} with an NVIDIA GPU"
+        return text + (", with the members' models unlocked on this computer" if members else "")
+    except Exception:
+        return "about 20 MB, or more with an NVIDIA GPU"
+
+
 def _first_install_text() -> str:
     return (
         f"{PLUGIN_NAME} needs to install its AI "
@@ -86,8 +104,7 @@ def _first_install_text() -> str:
         "  \u2022 Download a fast package installer (~15 MB)\n"
         "  \u2022 Install PyTorch + LiDAR packages "
         "(~1\u20133 GB depending on CUDA)\n"
-        "  \u2022 Download the model weights (about 20 MB, or about "
-        "530 MB with an NVIDIA GPU)\n\n"
+        f"  \u2022 Download the model weights ({_weights_download_text()})\n\n"
         "QGIS stays usable while it runs (usually 5 to 15 minutes)."
     )
 

@@ -443,6 +443,203 @@ class LicenceChecks(unittest.TestCase):
             finally:
                 panel.close()
 
+    def test_07d_a_refusal_that_answers_an_older_state_never_undoes_a_renewal(self):
+        """A model download is asked for a key the service holds as ended.
+        While the request is under way, the subscription is renewed and a
+        check brings the new end date. The refusal, which answers the key as
+        it was before, then arrives: it changes nothing. The key stays
+        active with its new end date, the classifier stays unlocked, the
+        file is the one the check wrote, and nobody is told that a key ended."""
+        power = registry.LITEPT_L_POWER
+        content = b'power lines weights for the test ' * 4096
+        self.relay.add_model(power.id, content, entitlement='power_lines')
+        spec = replace(power, weights_sha256=hashlib.sha256(content).hexdigest(), weights_urls=(),
+                       weights_size_mb=len(content) / 1e6)
+        models = self.folder / 'models'
+        self.relay.add_key('RENEWED', limit=1, expires_at=time.time() + 3600.0)
+        licence.activate('RENEWED')
+        self.assertFalse(registry.POWER_LINES.locked)
+        record = self.relay.keys['RENEWED']
+        # At the service the key is past its end date and its days of grace.
+        record['expires_at'] = time.time() - 30 * 86400.0
+        renewed_to = time.time() + 365 * 86400.0
+        real_post = licence._post
+        after_check = {}
+        heard = []
+
+        def counted():
+            heard.append(1)
+
+        def post(path, payload, timeout_ms=None):
+            answer = real_post(path, payload, timeout_ms)
+            if path == '/v1/download' and not after_check:
+                self.assertEqual(answer.get('code'), 'expired')
+                # Renewed while the refusal travels, and checked at once.
+                record['expires_at'] = renewed_to
+                with patch.object(licence, '_post', real_post):
+                    licence.refresh(force=True)
+                after_check['digest'] = hashlib.sha256(licence.state_path().read_bytes()).hexdigest()
+                after_check['entry'] = dict(licence.licences()[0])
+            return answer
+
+        licence.when_read(counted)
+        try:
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(manager_module.ModelManager, 'models_root',
+                                                 staticmethod(lambda: models)))
+                stack.enter_context(patch.object(manager_module.QgsSettings, 'value',
+                                                 lambda self, key, default=None, **kw: default))
+                stack.enter_context(patch.object(manager_module.ModelManager, 'PART_WAITS_S', (0.0,)))
+                manager = manager_module.ModelManager(spec)
+                with patch.object(licence, '_post', post):
+                    ok, message = manager.ensure_available()
+                self.assertTrue(after_check)
+                self.assertFalse(ok)
+                self.assertNotIn('locked again', message)
+                entry = licence.licences()[0]
+                self.assertEqual(entry['status'], 'active')
+                self.assertAlmostEqual(entry['expires_at'], renewed_to, delta=1.0)
+                self.assertEqual(entry, after_check['entry'])
+                self.assertEqual(licence.describe_entry(entry)[0], 'active')
+                self.assertFalse(registry.POWER_LINES.locked)
+                self.assertEqual(hashlib.sha256(licence.state_path().read_bytes()).hexdigest(),
+                                 after_check['digest'])
+                self.assertEqual(heard, [])
+                # The next run, asked with the renewed key, gets the model.
+                ok, message = manager.ensure_available()
+                self.assertTrue(ok, message)
+                # The same refusal for a key that did not change meanwhile ends it
+                # (the refund of test 07b), also with the state at the request given.
+                record.update(status='disabled', reason='refund')
+                manager.delete_model()
+                ok, message = manager.ensure_available()
+                self.assertFalse(ok)
+                self.assertTrue(message.endswith(
+                    'The Power lines classifier is locked again on this computer.'), message)
+                self.assertTrue(registry.POWER_LINES.locked)
+                self.assertEqual(heard, [1])
+            # The request left with an older reading of the key (the file was
+            # held by another program, so what was last read stood), and the
+            # key has had no newer answer since: the refund applies.
+            self.relay.add_key('LATE-READ', limit=1)
+            licence.deactivate()
+            licence.activate('LATE-READ')
+            entry = dict(licence.licences()[0])
+            older = dict(entry, holder='read before the other window wrote')
+            refund = {'ok': False, 'code': 'disabled', 'reason': 'refund',
+                      'message': 'This licence key has ended: its order was refunded.'}
+            report = {}
+            self.assertTrue(licence._record_refusal(licence._ident(entry), refund, asked=older,
+                                                    report=report, sent=time.time()))
+            self.assertEqual((report['taken'], report['saved']), (True, True))
+            self.assertEqual(licence.licences()[0]['status'], 'disabled')
+            # ... and without the time the request left, a key that differs is left alone.
+            licence.deactivate()
+            licence.activate('LATE-READ')
+            entry = dict(licence.licences()[0])
+            self.assertFalse(licence._record_refusal(licence._ident(entry), refund,
+                                                     asked=dict(entry, holder='other')))
+            self.assertEqual(licence.licences()[0]['status'], 'active')
+        finally:
+            licence.stop_hearing(counted)
+
+    def test_07e_a_refusal_that_cannot_be_written_says_so(self):
+        """The service says the key ended, and the licence file of this
+        computer cannot be written (a folder without the right to write).
+        Nothing changes on this computer, and the message says that: the
+        reason of the service, that it could not be recorded, and the folder
+        to check. No advice about the network or about importing the model,
+        and nobody is told that a key ended."""
+        power = registry.LITEPT_L_POWER
+        content = b'power lines weights for the test ' * 4096
+        self.relay.add_model(power.id, content, entitlement='power_lines')
+        spec = replace(power, weights_sha256=hashlib.sha256(content).hexdigest(), weights_urls=(),
+                       weights_size_mb=len(content) / 1e6)
+        models = self.folder / 'models'
+        licence.activate('GOOD-KEY')
+        path = licence.state_path()
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        self.relay.keys['GOOD-KEY'].update(status='disabled', reason='refund')
+        heard = []
+
+        def counted():
+            heard.append(1)
+
+        def refused(target, _content):
+            raise PermissionError(13, 'Permission denied', str(target))
+
+        licence.when_read(counted)
+        try:
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(manager_module.ModelManager, 'models_root',
+                                                 staticmethod(lambda: models)))
+                stack.enter_context(patch.object(manager_module.QgsSettings, 'value',
+                                                 lambda self, key, default=None, **kw: default))
+                stack.enter_context(patch.object(licence, '_write_file', refused))
+                manager = manager_module.ModelManager(spec)
+                ok, message = manager.ensure_available()
+            self.assertFalse(ok)
+            self.assertIn('This licence key has ended', message)
+            self.assertIn(licence.NOT_RECORDED_TEXT, message)
+            self.assertIn('Permission denied', message)
+            self.assertIn(str(path.parent), message)
+            for word in ('internet', 'proxy', 'import', 'folder icon', 'locked again',
+                         path.name, power.id, power.weights_filename):
+                self.assertNotIn(word, message)
+            self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), digest)
+            self.assertEqual(licence.licences()[0]['status'], 'active')
+            self.assertFalse(registry.POWER_LINES.locked)
+            self.assertEqual(heard, [])
+            # The lock of the file held by another QGIS window for too long: said
+            # as that, with "run again", and without advice about the folder.
+            def busy():
+                raise licence.LicenceFileBusy('held')
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(manager_module.ModelManager, 'models_root',
+                                                 staticmethod(lambda: models)))
+                stack.enter_context(patch.object(manager_module.QgsSettings, 'value',
+                                                 lambda self, key, default=None, **kw: default))
+                stack.enter_context(patch.object(licence, '_transaction', busy))
+                ok, message = manager_module.ModelManager(spec).ensure_available()
+            self.assertFalse(ok)
+            self.assertIn(licence.NOT_RECORDED_TEXT + ' (it is in use by another QGIS window). '
+                          'Run again in a moment.', message)
+            for word in ('can be written', 'internet', 'proxy', 'held', path.name):
+                self.assertNotIn(word, message)
+            self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), digest)
+            # Setup: the same message once, in the message bar, and no promise
+            # that these weights come at the first run. The other members'
+            # model of the same key is not asked for.
+            worker_module = module('workers.deps_install_worker')
+            rail = replace(registry.LITEPT_L_RAIL, weights_urls=())
+            said, asked_for = [], []
+            real_ensure = manager_module.ModelManager.ensure_available
+
+            def ensure(manager, *args, **kwargs):
+                asked_for.append(manager.spec.id)
+                return real_ensure(manager, *args, **kwargs)
+
+            worker = worker_module.DepsInstallWorker(cuda_enabled=True)
+            worker.licence_ended.connect(said.append)
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(manager_module.ModelManager, 'models_root',
+                                                 staticmethod(lambda: models)))
+                stack.enter_context(patch.object(manager_module.QgsSettings, 'value',
+                                                 lambda self, key, default=None, **kw: default))
+                stack.enter_context(patch.object(licence, '_write_file', refused))
+                stack.enter_context(patch.object(registry, 'MODELS', (spec, rail)))
+                stack.enter_context(patch.object(manager_module.ModelManager, 'ensure_available', ensure))
+                stack.enter_context(patch.object(module('utils.venv_manager'), '_read_install_marker',
+                                                 return_value={'spconv_version': '2.3.8'}))
+                text = worker._download_weights('Setup complete')
+            self.assertEqual(asked_for, [spec.id])
+            self.assertEqual(len(said), 1, said)
+            self.assertIn(licence.NOT_RECORDED_TEXT, said[0])
+            self.assertIn(licence.NOT_RECORDED_TEXT, text)
+            self.assertNotIn('when you first run', text)
+        finally:
+            licence.stop_hearing(counted)
+
     def test_07c_setup_says_a_refunded_key_ended_and_tells_the_plugin(self):
         """Setup fetches the weights of the unlocked models; the key of both
         was refunded at the store. The first download is refused as ended: the
@@ -725,6 +922,134 @@ class LicenceChecks(unittest.TestCase):
                     self.assertEqual(refreshed, [1])
             finally:
                 plugin._deadline_timer.stop()
+                plugin.dock = None
+                panel.close()
+
+    def test_09d_a_key_that_ends_in_another_qgis_window_locks_this_one(self):
+        """Two QGIS windows share the licence file. A refund is recorded by the
+        other one (it writes the file); this window is told nothing. Within a
+        few seconds its panel shows the lock screen and its buttons follow,
+        with no request to the licence service and no click. A key the other
+        window brings back unlocks it the same way. Nothing is redrawn while
+        the file does not change."""
+        panel_module = module('gui.main_panel')
+        plugin_module = module('plugin')
+        prefix = config.SETTINGS_PREFIX
+        settings = {f'{prefix}/settings_version': 3, f'{prefix}/classifier_id': 'railway'}
+
+        class Settings:
+            def value(self, key, default=None, **kwargs):
+                return settings.get(key, default)
+
+            def setValue(self, key, value):
+                settings[key] = value
+
+        class Iface:
+            def messageBar(self):
+                return None
+
+        def written_by_another_window(change):
+            """The file replaced in one step, as the plugin writes it."""
+            path = licence.state_path()
+            state = json.loads(path.read_text(encoding='utf-8'))
+            for entry in state['licences']:
+                change(entry)
+            part = path.with_name(path.name + '.other.part')
+            part.write_text(json.dumps(state, indent=1), encoding='utf-8')
+            for attempt in range(8):        # as the plugin does: the file may be open for an instant
+                try:
+                    os.replace(part, path)
+                    break
+                except OSError:
+                    if attempt == 7:
+                        raise
+                    time.sleep(0.05)
+
+        def settled():
+            """How many times the locks were redrawn, once it stops moving."""
+            self._pump_until(lambda: False, 0.6)
+            count = len(refreshed)
+            self._pump_until(lambda: False, 0.6)
+            self.assertEqual(len(refreshed), count)
+            return count
+
+        licence.activate('GOOD-KEY')
+        active = json.loads(licence.state_path().read_text(encoding='utf-8'))['licences'][0]
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(panel_module, 'QgsSettings', Settings))
+            stack.enter_context(patch.object(panel_module, 'get_gpu_info', return_value={'available': False}))
+            stack.enter_context(patch.object(manager_module.ModelManager, 'is_model_available', return_value=True))
+            panel = panel_module.ClassifierDockWidget(None)
+            plugin = plugin_module.AerialLidarClassifierPlugin(Iface())
+            plugin.dock = panel
+            plugin._LICENCE_LOOK_MS = 150
+            refreshed = []
+            refresh_locks = plugin.refresh_locks
+
+            def counted():
+                refreshed.append(time.monotonic())
+                refresh_locks()
+            plugin.refresh_locks = counted
+            plugin._watch_licence()
+            try:
+                self.assertTrue(plugin._licence_look_timer.isActive())
+                self.assertEqual(plugin._licence_look_timer.interval(), 150)
+                self.assertEqual(type(plugin)._LICENCE_LOOK_MS, 2000)
+                self.assertTrue(panel.lock_overlay.isHidden())
+                asked = len(self.relay.requests)
+                # The file does not change: several looks, nothing redrawn.
+                self._pump_until(lambda: False, 1.0)
+                self.assertEqual(refreshed, [])
+                # The other window records a refund.
+                written_by_another_window(lambda entry: entry.update(
+                    status='disabled', why='refund', reason='This licence key has ended.',
+                    validated_at=time.time()))
+                start = time.monotonic()
+                self.assertTrue(self._pump_until(lambda: not panel.lock_overlay.isHidden(), 5.0))
+                print(f'RESULT a refund written by another window locks this one in '
+                      f'{time.monotonic() - start:.2f} s (look every 0.15 s here, 2 s in QGIS)')
+                self.assertTrue(registry.RAILWAY.locked)
+                self.assertTrue(panel.licence_btn.isHidden())
+                self.assertEqual(panel.classifier_label.text(), 'Railway classifier (members only)')
+                # Redrawn for this writing (once; once more if the file had to be
+                # read again by its thread), then nothing while it does not change.
+                count = settled()
+                self.assertIn(count, (1, 2))
+                # The other window activates the key again.
+                written_by_another_window(lambda entry: (entry.clear(), entry.update(active)))
+                self.assertTrue(self._pump_until(lambda: panel.lock_overlay.isHidden(), 5.0))
+                self.assertFalse(registry.RAILWAY.locked)
+                self.assertFalse(panel.licence_btn.isHidden())
+                # A change this window makes itself and redraws at once (as the
+                # licence window does) does not come back as a second redraw: the
+                # redraw takes the date of the file.
+                count = settled()
+                plugin._licence_look_timer.stop()
+                written_by_another_window(lambda entry: entry.update(asked_at=time.time()))
+                plugin.refresh_locks()
+                plugin._licence_look_timer.start()
+                self.assertEqual(settled(), count + 1)
+                # The file removed by the other window (its last key removed).
+                for attempt in range(8):
+                    try:
+                        licence.state_path().unlink()
+                        break
+                    except OSError:
+                        if attempt == 7:
+                            raise
+                        time.sleep(0.05)
+                self.assertTrue(self._pump_until(lambda: not panel.lock_overlay.isHidden(), 5.0))
+                self.assertEqual(len(self.relay.requests), asked)      # the service was never asked
+                # One look is one query of the file where it is written: the move
+                # of a file left by an earlier version is never started by it.
+                with patch.object(licence, '_move_old_file', side_effect=AssertionError('moved')), \
+                        patch.object(licence, 'state_path', side_effect=AssertionError('resolved')):
+                    self.assertIsNone(licence.file_stamp())
+            finally:
+                plugin._licence_look_timer.stop()
+                plugin._deadline_timer.stop()
+                licence.stop_hearing(plugin._licence_heard)
+                plugin._licence_look_timer = None
                 plugin.dock = None
                 panel.close()
 
@@ -1340,6 +1665,12 @@ class LicenceChecks(unittest.TestCase):
             self.assertFalse(ok)
             self.assertIn('Cannot write the model file', message)
             self.assertIn('MB free', message)
+            # The reason of the system and the folder that holds the models,
+            # without the folder or the file of this model (internal names).
+            self.assertIn('No space left on device', message)
+            self.assertIn(str(manager.models_root()), message)
+            for word in (manager.spec.id, manager.spec.weights_filename, 'Errno'):
+                self.assertNotIn(word, message)
             self.assertEqual(list(manager.model_dir().glob('*.part')), [])
             self.assertEqual(list(manager.model_dir().glob('*.resume')), [])
             # What a QGIS that was killed left behind is cleared at the next download.
@@ -1353,8 +1684,149 @@ class LicenceChecks(unittest.TestCase):
             self.assertFalse(old.exists())
             self.assertTrue(young.exists())
             # No download token in a text shown or logged.
+            # (Since 1.4.1 the whole address goes: the host says where it came from.)
             self.assertEqual(manager._without_token('error for https://x/v1/models/m?token=abc.def-123 (reset)'),
-                             'error for https://x/v1/models/m?token=... (reset)')
+                             'error for x (reset)')
+            self.assertEqual(manager._without_token('token=abc.def-123 was refused'),
+                             'token=... was refused')
+
+    def test_23b_errors_of_the_network_and_the_system_name_the_model(self):
+        """What the network and the system say about a weights file reaches
+        the user with the name of the model: a download refused by the server
+        (QGIS quotes the whole address), weights kept by version 1.0 moved to
+        their folder, a weights file that went away or cannot be opened. An
+        address that cannot be read does not stop the next one, which
+        delivers the model. The files and folders keep their names on disk."""
+        import errno
+        import re
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        weights_module = module('utils.weights')
+        forbidden = re.compile('litept|segformer|treeaibox|urbanfiltering|transformer|pointcept|ptv3',
+                               re.IGNORECASE)
+        mobile = registry.MODELS[2]
+        content = b'mobile mapping weights for the test ' * 2048
+        served = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                served.append(self.path)
+                if self.path == '/good/' + mobile.weights_filename:
+                    self.send_response(200)
+                    self.send_header('Content-Length', str(len(content)))
+                    self.end_headers()
+                    self.wfile.write(content)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    self.wfile.write(b'not found')
+
+            def log_message(self, *_args):
+                pass
+
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        base = f'http://127.0.0.1:{server.server_port}'
+        missing = f'{base}/gone/{mobile.weights_filename}'
+        good = f'{base}/good/{mobile.weights_filename}'
+        models = self.folder / 'models'
+        models.mkdir(parents=True, exist_ok=True)
+        lines = []
+        saved_url = {}
+
+        def neutral(text, *names):
+            self.assertIsNone(forbidden.search(text), text)
+            for name in names:
+                self.assertNotIn(name, text)
+
+        try:
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(manager_module.ModelManager, 'models_root',
+                                                 staticmethod(lambda: models)))
+                stack.enter_context(patch.object(
+                    manager_module.QgsSettings, 'value',
+                    lambda self, key, default=None, **kw: saved_url.get(key, default)))
+                for name in ('log_info', 'log_warning', 'log_error'):
+                    stack.enter_context(patch.object(manager_module, name, lines.append))
+                # 1. The server refuses the file: QGIS quotes its whole address.
+                spec = replace(mobile, weights_sha256=hashlib.sha256(content).hexdigest(),
+                               weights_urls=(missing,), weights_size_mb=len(content) / 1e6)
+                manager = manager_module.ModelManager(spec)
+                ok, message = manager.ensure_available()
+                self.assertFalse(ok)
+                self.assertIn('Could not get the Mobile mapping model weights', message)
+                self.assertIn('127.0.0.1', message)
+                for text in [message] + lines:
+                    neutral(text, mobile.id, mobile.weights_filename, '/gone/')
+                self.assertTrue(any('127.0.0.1' in line and 'failed' in line for line in lines), lines)
+                # 2. A saved address that cannot be read, then one that works:
+                # both are tried, and the model arrives from the second.
+                del lines[:]
+                del served[:]
+                saved_url[manager._url_setting_key()] = 'http://[bad'
+                spec = replace(spec, weights_urls=(good,))
+                manager = manager_module.ModelManager(spec)
+                self.assertEqual(manager.get_candidate_urls(), ['http://[bad', good])
+                ok, message = manager.ensure_available()
+                self.assertTrue(ok, message)
+                self.assertEqual(manager.get_model_path().read_bytes(), content)
+                self.assertEqual(served, ['/good/' + mobile.weights_filename])
+                self.assertTrue(any('source 1 of 2: the download address' in line for line in lines), lines)
+                self.assertTrue(any('source 2 of 2: 127.0.0.1' in line for line in lines), lines)
+                for text in lines:
+                    neutral(text, mobile.id, mobile.weights_filename)
+                saved_url.clear()
+                # 3. Weights kept by version 1.0, directly in the models folder.
+                del lines[:]
+                standard = registry.MODELS[1]
+                payload = b'weights kept by an earlier version'
+                kept = replace(standard, weights_sha256=hashlib.sha256(payload).hexdigest())
+                legacy = models / kept.weights_filename
+                legacy.write_bytes(payload)
+                manager = manager_module.ModelManager(kept)
+                path = manager.get_model_path()
+                self.assertEqual(path.read_bytes(), payload)
+                self.assertEqual(path, models / kept.id / kept.weights_filename)   # names on disk unchanged
+                self.assertFalse(legacy.exists())
+                self.assertEqual(len(lines), 1, lines)
+                self.assertIn('Airborne standard engine', lines[0])
+                neutral(lines[0], kept.id, kept.weights_filename)
+                # ... and when they cannot be moved, with the reason of the system only.
+                del lines[:]
+                path.unlink()
+                legacy.write_bytes(payload)
+
+                def refused(self, target):
+                    raise PermissionError(errno.EACCES, 'Permission denied', str(self), None, str(target))
+                with patch.object(type(legacy), 'replace', refused):
+                    self.assertEqual(manager.get_model_path(), legacy)
+                self.assertEqual(len(lines), 1, lines)
+                self.assertIn('Permission denied', lines[0])
+                neutral(lines[0], kept.id, kept.weights_filename, str(models))
+            # 4. A weights file that went away, or that cannot be opened, when the run loads it.
+            for spec in registry.MODELS:
+                gone = self.folder / spec.id / spec.weights_filename
+                with self.assertRaises(weights_module.WeightsUnreadable) as caught:
+                    with weights_module.verified_weights(gone, spec.id):
+                        self.fail('a file that is not there was opened')
+                text = str(caught.exception)
+                self.assertIn(spec.short_name, text)
+                self.assertIn('downloads it again', text)
+                neutral(text, spec.id, spec.weights_filename, str(self.folder))
+                self.assertIsInstance(caught.exception, OSError)
+                self.assertIsNone(caught.exception.__cause__)
+                self.assertTrue(caught.exception.__suppress_context__)
+                denied = PermissionError(errno.EACCES, 'Permission denied', str(gone))
+                with patch('builtins.open', side_effect=denied):
+                    with self.assertRaises(weights_module.WeightsUnreadable) as caught:
+                        with weights_module.verified_weights(gone, spec.id):
+                            self.fail('a file that cannot be opened was opened')
+                text = str(caught.exception)
+                self.assertIn(spec.short_name, text)
+                self.assertIn('Permission denied', text)
+                neutral(text, spec.id, spec.weights_filename, str(self.folder))
+        finally:
+            server.shutdown()
+            server.server_close()
 
     def test_24_no_key_and_no_token_in_the_log(self):
         import logging
@@ -3378,6 +3850,15 @@ class LicenceChecks(unittest.TestCase):
         thread.start()
         return thread, lambda: None
 
+    # The longest stop of the QGIS window that test 53 accepts. A window that
+    # waited for the held file would stop for the retries of one reading
+    # (0.63 s) at each reading, or for the whole hold (2 s). A computer under
+    # load delays a 50 ms timer by itself (0.109 s was measured during a
+    # release run, where a bound of 0.1 s failed for no fault of the plugin):
+    # 0.4 s tells the two apart. The control inside the test shows that the
+    # same measure does catch a reading that waits.
+    _WINDOW_FREE_S = 0.4
+
     def test_53_a_licence_file_held_by_another_program_never_stops_the_window(self):
         """CL-10: with the licence file held for 2 s by another program (an
         exclusive Windows handle), the licence window opens at once and a 50
@@ -3407,12 +3888,27 @@ class LicenceChecks(unittest.TestCase):
                 thread.join()
                 undo()
             print(f'RESULT held licence file, status read: {spent:.3f} s')
-            self.assertLess(spent, 0.1)
+            self.assertLess(spent, self._WINDOW_FREE_S)
             self.assertEqual(kind, 'active')
             self.assertFalse(locked)
             self.assertEqual(problem['kind'], 'unreadable')
             self.assertIn('What is shown here is what was last read', problem['text'])
             self.assertIn('being read again', problem['text'])
+            self.assertTrue(self._pump_until(lambda: not licence.rereading(), 10))
+            # Control: the same measure catches a reading that waits. With the
+            # wait of a task thread forced in this thread, the same status read
+            # stops for the retries of the held file, longer than the bound.
+            thread, undo = self._hold_exclusively(path, 1.0)
+            try:
+                with patch.object(licence, "_on_gui_thread", return_value=False):
+                    start = time.monotonic()
+                    licence.describe()
+                    waited = time.monotonic() - start
+            finally:
+                thread.join()
+                undo()
+            print(f'RESULT held licence file, a reading that waits (control): {waited:.3f} s')
+            self.assertGreater(waited, self._WINDOW_FREE_S)
             self.assertTrue(self._pump_until(lambda: not licence.rereading(), 10))
             # The licence window opened while the file is held for 2 s, as the
             # review measured it: a 50 ms timer, the window opened after 100 ms.
@@ -3452,9 +3948,12 @@ class LicenceChecks(unittest.TestCase):
                   f'{len(ticks)} ticks of 50 ms, largest gap {gap:.3f} s')
             window = windows[0]
             try:
-                self.assertLess(gap, 0.1)
-                self.assertLess(opened[0], 0.1)
-                self.assertGreaterEqual(len(ticks), 40)
+                # The window is back and its timer fires while the file is still
+                # held (a window stopped for the 2 s of the hold leaves 20 ticks
+                # at most in these 3 s).
+                self.assertLess(gap, self._WINDOW_FREE_S)
+                self.assertLess(opened[0], self._WINDOW_FREE_S)
+                self.assertGreaterEqual(len(ticks), 30)
                 self.assertIsNotNone(during)
                 hidden, said, rows, state = during
                 self.assertFalse(hidden)
@@ -3488,7 +3987,7 @@ class LicenceChecks(unittest.TestCase):
                 undo()
             try:
                 print(f'RESULT held licence file, nothing read before: window opened in {spent:.3f} s')
-                self.assertLess(spent, 0.1)
+                self.assertLess(spent, self._WINDOW_FREE_S)
                 self.assertEqual(kind, 'reading')
                 self.assertIn('being read', first[0])
                 self.assertNotIn('No licence', first[0])
