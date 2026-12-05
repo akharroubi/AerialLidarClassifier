@@ -248,14 +248,16 @@ class LockNotice(QWidget):
         return max((max(b.minimumWidth(), b.sizeHint().width()) for b in shown), default=0)
 
     def _same_width(self):
-        """The two step buttons as wide as each other, one above the other."""
+        """The two step buttons as wide as each other, one above the other.
+        Called again each time the card is placed (a font or style change
+        while the lock screen is shown changes their natural width); it only
+        changes a minimum width that differs, so placing never loops."""
         shown = [b for b in (self.button, self.key_button) if not b.isHidden()]
+        width = max(b.sizeHint().width() for b in shown) if len(shown) == 2 else 0
         for button in (self.button, self.key_button):
-            button.setMinimumWidth(0)
-        if len(shown) == 2:
-            width = max(b.sizeHint().width() for b in shown)
-            for button in shown:
-                button.setMinimumWidth(width)
+            wanted = width if button in shown else 0
+            if button.minimumWidth() != wanted:
+                button.setMinimumWidth(wanted)
 
     def _open(self):
         if self._classifier is not None:
@@ -312,6 +314,7 @@ class LockOverlay(QWidget):
             top = self._below.geometry().bottom() + 1
         self.setGeometry(0, top, self._host.width(), max(0, self._host.height() - top))
         self.notice.ensurePolished()
+        self.notice._same_width()
         size = self.notice.sizeHint()
         # The card is never narrower than its step buttons and its own margins:
         # in a narrow panel it takes some of the space kept around it instead,

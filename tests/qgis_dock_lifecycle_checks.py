@@ -894,6 +894,11 @@ class QuietCheckInATask(unittest.TestCase):
         self.relay = StandInRelay()
         self.relay.add_key('RAIL-KEY', limit=1, entitlements=['railway'])
         os.environ['ALC_LICENCE_RELAY'] = self.relay.start()
+        # The key is on this computer before QGIS starts, so the buttons say
+        # what the licence says (an activation in the licence window refreshes
+        # them; a check that ends compares them with the licence, see
+        # plugin._locks_on_screen_differ).
+        licence.activate('RAIL-KEY')
         self.iface = Interface()
         self.plugin = plugin_module.AerialLidarClassifierPlugin(self.iface)
         self.plugin.initGui()
@@ -911,7 +916,6 @@ class QuietCheckInATask(unittest.TestCase):
             self.plugin, 'refresh_locks',
             lambda: (self.refreshed.append(threading.current_thread() is threading.main_thread()),
                      original())[1]))
-        licence.activate('RAIL-KEY')
 
     def tearDown(self):
         self.stack.close()

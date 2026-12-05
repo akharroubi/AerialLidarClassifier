@@ -432,6 +432,47 @@ class LicenceChecks(unittest.TestCase):
             finally:
                 panel.close()
 
+    def test_07c_setup_says_a_refunded_key_ended_and_tells_the_plugin(self):
+        """Setup fetches the weights of the unlocked models; the key of both
+        was refunded at the store. The first download is refused as ended: the
+        key ends here, the plugin is told (toolbar and menu follow without a
+        panel run), Setup says why instead of "will be downloaded later", and
+        the second model of the same key is not asked for."""
+        worker_module = module('workers.deps_install_worker')
+        venv_module = module('utils.venv_manager')
+        models = self.folder / 'models'
+        heard = []
+
+        def hear():
+            heard.append(1)
+        licence.when_read(hear)
+        try:
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(manager_module.ModelManager, 'models_root',
+                                                 staticmethod(lambda: models)))
+                stack.enter_context(patch.object(manager_module.QgsSettings, 'value',
+                                                 lambda self, key, default=None, **kw: default))
+                stack.enter_context(patch.object(registry, 'MODELS',
+                                                 (registry.LITEPT_L_POWER, registry.LITEPT_L_RAIL)))
+                stack.enter_context(patch.object(venv_module, '_read_install_marker',
+                                                 return_value={'spconv_version': '2.3.8'}))
+                for spec in (registry.LITEPT_L_POWER, registry.LITEPT_L_RAIL):
+                    self.relay.add_model(spec.id, b'not used', entitlement=(
+                        'power_lines' if spec is registry.LITEPT_L_POWER else 'railway'))
+                licence.activate('GOOD-KEY')
+                self.relay.keys['GOOD-KEY'].update(status='disabled', reason='refund')
+                worker = worker_module.DepsInstallWorker(cuda_enabled=True)
+                said = worker._download_weights('Virtual environment ready')
+            self.assertTrue(said.startswith('Virtual environment ready. This licence key has ended'), said)
+            self.assertTrue(said.endswith('is locked again on this computer.'), said)
+            self.assertNotIn('will be downloaded', said)
+            self.assertEqual(said.count('has ended'), 1)
+            self.assertEqual(self.posts('/v1/download'), 1)       # the second model was not asked for
+            self.assertTrue(registry.POWER_LINES.locked and registry.RAILWAY.locked)
+            self.assertEqual(heard, [1])                          # the plugin is told once
+        finally:
+            licence.stop_hearing(hear)
+
     def test_07_a_members_model_downloads_by_itself_and_is_verified(self):
         content = b'railway weights for the test ' * 4096
         self.relay.add_model(RAIL.id, content, entitlement='railway')
@@ -634,6 +675,17 @@ class LicenceChecks(unittest.TestCase):
                 plugin._show_classifier('railway')
                 self.assertFalse(panel.lock_overlay.isHidden())
                 self.assertTrue(panel.licence_btn.isHidden())
+                # A quiet check ends: what is on screen follows the file also when
+                # the locks look unchanged since the check started (the key may
+                # have locked by itself meanwhile and been extended by the answer).
+                refreshed = []
+                with patch.object(plugin, 'refresh_locks', lambda: refreshed.append(1)):
+                    before = [item.locked for item in registry.CLASSIFIERS]
+                    plugin._on_licence_checked(before, 'railway')
+                    self.assertEqual(refreshed, [])        # the screen says what the file says
+                    panel._shown_lock = ('railway', False)   # the screen says "unlocked", the file "ended"
+                    plugin._on_licence_checked(before, 'railway')
+                    self.assertEqual(refreshed, [1])
             finally:
                 plugin._deadline_timer.stop()
                 plugin.dock = None
@@ -677,6 +729,19 @@ class LicenceChecks(unittest.TestCase):
                                         (service, button.text(), button.geometry(), card))
                         self.assertGreaterEqual(button.width(), button.sizeHint().width())
                     self.assertTrue(overlay.rect().contains(overlay.notice.geometry()))
+                    if service:
+                        # A bigger font while the lock screen is shown (QGIS Options,
+                        # Appearance): the two buttons stay as wide as each other.
+                        host.resize(max(width, 600), 800)
+                        host.setStyleSheet('QPushButton { font-size: 22pt; }')
+                        app.processEvents()
+                        overlay._place()
+                        app.processEvents()
+                        widths = {overlay.button.minimumWidth(), overlay.key_button.minimumWidth()}
+                        self.assertEqual(len(widths), 1, widths)
+                        self.assertGreaterEqual(min(widths), max(overlay.button.sizeHint().width(),
+                                                                 overlay.key_button.sizeHint().width()))
+                        self.assertEqual(overlay.button.width(), overlay.key_button.width())
             finally:
                 os.environ['ALC_LICENCE_RELAY'] = self.base
                 host.close()

@@ -756,7 +756,8 @@ def _read_text(path: Path, wait: Optional[bool] = None):
 
 def when_read(callback) -> None:
     """Call ``callback()`` (from another thread) each time a licence file
-    that the QGIS window could not read was read again. Kept by a weak
+    that the QGIS window could not read was read again, and each time a
+    refusal of the relay outside a check ended a key. Kept by a weak
     reference: the caller keeps the callable alive for as long as it wants
     it called. A window that lives in the QGIS thread should emit a Qt
     signal from it (Qt then delivers it in the QGIS thread)."""
@@ -819,6 +820,13 @@ def _reread(path: Path) -> None:
     finally:
         with _REREAD_LOCK:
             _REREADING.discard(name)
+    _tell_listeners()
+
+
+def _tell_listeners() -> None:
+    """Call the ``when_read`` callbacks: what the licence file says changed
+    (read again after it could not be read, or a key ended by a refusal of
+    the relay outside a check), and what is on screen follows."""
     for callback in list(_LISTENERS):
         try:
             callback()
@@ -1920,10 +1928,18 @@ def _record_refusal(seat: tuple, answer: dict) -> bool:
                 if not _take_refusal(entry, answer, now):
                     return False
                 _put_answers(base, state)
-                return before == "active" and entry.get("status") != "active"
+                ended = before == "active" and entry.get("status") != "active"
+                break
+            else:
+                return False
     except Exception:
         _LOG.debug("Ignored non-fatal error", exc_info=True)
-    return False
+        return False
+    if ended:
+        # The toolbar, the menu and an open panel follow at once, also when the
+        # refusal came from Processing or Setup (no panel run to tell them).
+        _tell_listeners()
+    return ended
 
 
 def _ask_relay(state: dict, force: bool, freeing: set, asking: set,
