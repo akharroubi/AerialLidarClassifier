@@ -163,8 +163,19 @@ class LicenceChecks(unittest.TestCase):
             help_text = module('processing.classify_algorithm').ClassifyLidarAlgorithm._classifiers_help()
             self.assertNotIn('Enter your key', help_text)
             self.assertIn('Buy a licence:', help_text)
+            algorithms = module('processing.classify_algorithm')
+            for algorithm in (algorithms.ClassifyPointCloudAlgorithm(), algorithms.ClassifyLidarAlgorithm()):
+                whole = algorithm.shortHelpString()
+                self.assertNotIn('entered in the plugin', whole)
+                self.assertIn('cannot take a licence key', whole)
             self.assertFalse(module('gui.main_panel')._has_licence_window(registry.RAILWAY))
             self.assertEqual(notice.text.text(), 'A licence key unlocks this model for one year.')
+        # With the service of this build, the help says where the key is entered.
+        os.environ['ALC_LICENCE_RELAY'] = self.base
+        algorithms = module('processing.classify_algorithm')
+        for algorithm in (algorithms.ClassifyPointCloudAlgorithm(), algorithms.ClassifyLidarAlgorithm()):
+            self.assertIn('entered in the plugin', algorithm.shortHelpString())
+        os.environ.pop('ALC_LICENCE_RELAY')
         # Only HTTPS, or this computer itself.
         for url, accepted in (('http://example.org', False), ('ftp://example.org', False),
                               ('https://licence.example.org/', True),
