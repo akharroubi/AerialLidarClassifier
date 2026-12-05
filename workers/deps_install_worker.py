@@ -20,6 +20,11 @@ class DepsInstallWorker(QThread):
 
     progress = pyqtSignal(int, str)
     completed = pyqtSignal(bool, str)
+    # A licence key the licence service said had ended (a refund, for
+    # instance) while Setup fetched a model: why, in the service's words. The
+    # Setup panel closes when Setup succeeds, so the plugin shows it in the
+    # QGIS message bar.
+    licence_ended = pyqtSignal(str)
 
     def __init__(self, cuda_enabled: bool = False, parent=None):
         """Initialize the worker.
@@ -251,6 +256,7 @@ class DepsInstallWorker(QThread):
                 # its weights will not come later. Its own message says why.
                 if msg not in ended:
                     ended.append(msg)
+                    self.licence_ended.emit(msg)
             else:
                 failed.append(spec.short_name)
         if failed:

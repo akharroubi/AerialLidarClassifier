@@ -473,14 +473,40 @@ class LicenceChecks(unittest.TestCase):
                 licence.activate('GOOD-KEY')
                 self.relay.keys['GOOD-KEY'].update(status='disabled', reason='refund')
                 worker = worker_module.DepsInstallWorker(cuda_enabled=True)
-                said = worker._download_weights('Virtual environment ready')
-            self.assertTrue(said.startswith('Virtual environment ready. This licence key has ended'), said)
-            self.assertTrue(said.endswith('is locked again on this computer.'), said)
-            self.assertNotIn('will be downloaded', said)
-            self.assertEqual(said.count('has ended'), 1)
-            self.assertEqual(self.posts('/v1/download'), 1)       # the second model was not asked for
+                signalled = []
+                worker.licence_ended.connect(signalled.append)
+                tried = []
+                real = manager_module.ModelManager.ensure_available
+
+                def counted(manager, *args, **kwargs):
+                    tried.append(manager.spec.id)
+                    return real(manager, *args, **kwargs)
+                with patch.object(manager_module.ModelManager, 'ensure_available', counted):
+                    said = worker._download_weights('Virtual environment ready')
+            self.assertEqual(said, 'Virtual environment ready. This licence key has ended: a full refund '
+                                   'of its order, or the withdrawal of its licence benefit, ends the key. '
+                                   'The Power lines classifier is locked again on this computer.')
+            self.assertEqual(tried, [registry.LITEPT_L_POWER.id])  # the second model was not tried
+            self.assertEqual(self.posts('/v1/download'), 1)
             self.assertTrue(registry.POWER_LINES.locked and registry.RAILWAY.locked)
             self.assertEqual(heard, [1])                          # the plugin is told once
+            # The Setup panel closes when Setup succeeds: the reason goes to the
+            # QGIS message bar, where it stays until closed.
+            self.assertEqual(len(signalled), 1)
+            self.assertTrue(signalled[0].startswith('This licence key has ended'))
+            pushed = []
+
+            class Bar:
+                def pushMessage(self, *args, **kwargs):
+                    pushed.append((args, kwargs))
+
+            class Iface:
+                def messageBar(self):
+                    return Bar()
+            plugin = module('plugin').AerialLidarClassifierPlugin(Iface())
+            plugin._on_licence_ended_in_setup(signalled[0])
+            self.assertEqual(pushed[0][0][1], signalled[0])
+            self.assertEqual(pushed[0][1]['duration'], 0)
         finally:
             licence.stop_hearing(hear)
 
