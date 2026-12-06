@@ -183,6 +183,10 @@ class ReleaseChecks(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn('writable', msg)
         self.assertNotIn('internet', msg)
+        # The folder that holds the models is named, not the folder of this
+        # model (its name is the internal id).
+        self.assertIn(str(manager.models_root()), msg)
+        self.assertNotIn(manager.spec.id, msg)
         with patch.object(manager_module.ModelManager, 'is_model_available', return_value=True), \
              patch.object(manager_module.ModelManager, 'download_model') as download:
             self.assertEqual(manager.ensure_available(), (True, ''))

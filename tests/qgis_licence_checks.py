@@ -53,6 +53,31 @@ def settle(dialog, timeout=90.0):
     return not dialog.is_busy()
 
 
+def say_why_not_settled(dialog, doing):
+    """A request of the licence window did not end: everything that can tell
+    why goes to the log before the error is raised. The error is raised in a
+    slot (the click of a button), where PyQt ends the process without a
+    word: without these lines the log would stop in the middle of a test."""
+    import faulthandler
+    from qgis.core import QgsApplication
+    lines = [f'NOT SETTLED: the request "{doing}" of the licence window did not end.']
+    try:
+        task = dialog._task
+        lines.append(f'  its task: {task!r}, ran {getattr(task, "ran", None)}, '
+                     f'status {task.status() if task is not None else None}, '
+                     f'error {getattr(task, "error", None)!r}, done set {getattr(task, "done", None) is not None}')
+        manager = QgsApplication.taskManager()
+        lines.append(f'  task manager: {manager.count()} tasks, {manager.countActiveTasks()} active')
+        for other in manager.tasks():
+            lines.append(f'    task "{other.description()}" status {other.status()}')
+        lines.append('  threads: ' + ', '.join(thread.name for thread in threading.enumerate()))
+    except Exception as error:      # the report must not hide the failure it reports
+        lines.append(f'  (the report itself failed: {error!r})')
+    print('\n'.join(lines), file=sys.stderr, flush=True)
+    faulthandler.dump_traceback(file=sys.stderr, all_threads=True)
+    sys.stderr.flush()
+
+
 def waiting_start(original):
     """LicenceDialog._start that returns once the request (and one it starts in
     turn) has ended, for the checks that read the window right after a click."""
@@ -62,6 +87,7 @@ def waiting_start(original):
             dialog._settling = True
             try:
                 if not settle(dialog):
+                    say_why_not_settled(dialog, doing)
                     raise AssertionError('the request of the licence window did not end')
             finally:
                 dialog._settling = False
@@ -1046,12 +1072,21 @@ class LicenceChecks(unittest.TestCase):
                         patch.object(licence, 'state_path', side_effect=AssertionError('resolved')):
                     self.assertIsNone(licence.file_stamp())
             finally:
+                # As unload does, and nothing of this plugin object is left for
+                # the garbage collector to find later, in another test.
                 plugin._licence_look_timer.stop()
+                plugin._licence_look_timer.timeout.disconnect(plugin._look_at_licence_file)
                 plugin._deadline_timer.stop()
+                plugin._deadline_timer.timeout.disconnect(plugin.refresh_locks)
                 licence.stop_hearing(plugin._licence_heard)
-                plugin._licence_look_timer = None
+                plugin._licence_watcher.read.disconnect(plugin.refresh_locks)
+                plugin._licence_watcher.deleteLater()
+                plugin._licence_watcher = plugin._licence_heard = None
+                plugin._licence_look_timer = plugin._deadline_timer = None
+                del plugin.refresh_locks
                 plugin.dock = None
                 panel.close()
+                app.processEvents()
 
     def test_09c_the_two_steps_fit_a_narrow_panel(self):
         """A narrow panel (201 px, or the narrowest the buttons allow with the
@@ -2502,6 +2537,72 @@ class LicenceChecks(unittest.TestCase):
         # The first computer must activate the key again.
         self.use_state('licence.json')
         self.assertEqual(licence.refresh(force=True)[0]['status'], 'instance_unknown')
+
+    def test_34b_what_follows_a_request_is_never_started_inside_finished(self):
+        """A task given to the QGIS task manager from inside ``finished`` of
+        another task is sometimes never started (utils.tasks: measured with
+        QGIS alone). The licence window starts a request right after another
+        (a key is activated once its places were freed), so the answer of a
+        request reaches the window from the event loop, after ``finished``
+        returned. The same holds for the two licence tasks of the plugin.
+        Then 400 pairs of requests, the second started by the answer of the
+        first: every one of them ends."""
+        import inspect
+        dialog_module = module('dialogs.licence_dialog')
+        plugin_module = module('plugin')
+        told = []
+
+        def inside_finished():
+            return any(frame.function == 'finished' for frame in inspect.stack())
+
+        cases = (
+            (lambda: dialog_module._RequestTask('a request of the test', lambda: 1), 'request'),
+            (plugin_module._FreePlacesTask, 'places'),
+            (plugin_module._QuietCheckTask, 'check'),
+        )
+        for make, name in cases:
+            del told[:]
+            task = make()
+            task.done = lambda *answer, _name=name: told.append((_name, inside_finished()))
+            task.finished(True)
+            self.assertEqual(told, [], name)                 # not from inside finished
+            self.assertTrue(self._pump_until(lambda: told, 5.0), name)
+            self.assertEqual(told, [(name, False)])
+            self.assertIsNone(task.done)
+            # Let go of between the two (the plugin unloaded, the window closed
+            # for good): nobody is told.
+            del told[:]
+            task = make()
+            task.done = lambda *answer, _name=name: told.append(_name)
+            task.finished(True)
+            task.done = None
+            self._pump_until(lambda: False, 0.3)
+            self.assertEqual(told, [], name)
+        # The pairs, through the window and the real task manager.
+        dialog = dialog_module.LicenceDialog()
+        answers = []
+        try:
+            started = time.monotonic()
+            for number in range(400):
+                def second(error, result, _number=number):
+                    answers.append((_number, error, result))
+
+                def first(error, result, _number=number, _second=second):
+                    # As the window does after "free the places": the next
+                    # request at once, from the answer of the first.
+                    self.assertTrue(dialog._start(lambda: ('second', _number), _second, 'second'))
+
+                self.assertTrue(dialog._start(lambda: ('first', number), first, 'first'), number)
+                self.assertFalse(dialog.is_busy(), number)
+                self.assertEqual(answers[-1], (number, '', ('second', number)))
+            print(f'RESULT 400 pairs of licence requests, the second started by the answer of the '
+                  f'first: all ended, in {time.monotonic() - started:.1f} s')
+            self.assertEqual(len(answers), 400)
+            from qgis.core import QgsApplication
+            self.assertTrue(self._pump_until(
+                lambda: QgsApplication.taskManager().countActiveTasks() == 0, 10.0))
+        finally:
+            dialog.close()
 
     def test_35_the_confirmation_says_what_freeing_the_places_means(self):
         dialog_module = module('dialogs.licence_dialog')

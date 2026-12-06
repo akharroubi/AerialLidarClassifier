@@ -44,6 +44,7 @@ from ..core import licence_config
 from ..core.run_lock import session_object
 from ..utils import licence
 from ..utils.compat import scoped_enum
+from ..utils.tasks import after_finished
 
 _LOG = logging.getLogger(__name__)
 _KEY_ROLE = Qt.ItemDataRole.UserRole
@@ -102,8 +103,17 @@ class _RequestTask(QgsTask):
 
     def finished(self, _result):
         _TASKS.discard(self)
-        done, self.done = self.done, None
         self.call = None
+        # The window is told from the event loop, not from here: it may start
+        # the next request at once (a key is activated right after its places
+        # were freed), and a task added inside ``finished`` is sometimes never
+        # started by QGIS (utils.tasks).
+        after_finished(lambda: self._tell_window())
+
+    def _tell_window(self):
+        """In the QGIS window, after ``finished``: the answer goes to the
+        window that asked, unless it let go of the request meanwhile."""
+        done, self.done = self.done, None
         if done is not None:
             try:
                 done(self)

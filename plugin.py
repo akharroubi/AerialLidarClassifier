@@ -27,6 +27,7 @@ from . import tr
 from .config import PLUGIN_NAME
 from .core.registry import CLASSIFIERS, get_classifier
 from .utils.logger import log_info, log_warning
+from .utils.tasks import after_finished
 import logging
 
 _LOG = logging.getLogger(__name__)
@@ -109,6 +110,10 @@ class _FreePlacesTask(QgsTask):
 
     def finished(self, _result):
         _PLACES_TASKS.discard(self)
+        # Told from the event loop, never from inside ``finished`` (utils.tasks).
+        after_finished(lambda: self._tell())
+
+    def _tell(self):
         done, self.done = self.done, None
         if done is not None:
             try:
@@ -156,6 +161,10 @@ class _QuietCheckTask(QgsTask):
 
     def finished(self, _result):
         _CHECK_TASKS.discard(self)
+        # Told from the event loop, never from inside ``finished`` (utils.tasks).
+        after_finished(lambda: self._tell())
+
+    def _tell(self):
         done, self.done = self.done, None
         if done is not None:
             try:
