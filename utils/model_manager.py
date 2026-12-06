@@ -265,7 +265,7 @@ class ModelManager:
                 # The file could not be written or put in place: a folder or
                 # disk problem, not a network one.
                 advice = (
-                    f"Check that {_MODELS_FOLDER} can be written ({self.models_root()}), "
+                    f"Check that {_MODELS_FOLDER} is writable ({self.models_root()}), "
                     "that the disk has about "
                     f"{2 * self.spec.weights_size_mb:.0f} MB free and, on "
                     "Windows, that its full path stays under 260 characters."

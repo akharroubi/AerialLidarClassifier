@@ -47,6 +47,13 @@ and the project follows [Semantic Versioning](https://semver.org/).
 - Licence: when the service says a key has ended and the licence file of the
   computer cannot be written, the message says so and names the folder to
   check, instead of advice about the network.
+- Licence window: "Free the places of my other computers" activates the key
+  right after the places are freed. About once in a few hundred times that
+  activation was never started by QGIS, and the window kept saying that it
+  was asking the licence service until QGIS was restarted (1.4.0, QGIS 3 and
+  QGIS 4). A QGIS task started from inside the completion of another task is
+  sometimes left unstarted; the window and the background licence tasks of
+  the plugin now start what follows from the event loop.
 - Weights download: an address that cannot be read (a saved address with a
   typing error) no longer stops the other addresses from being tried.
 

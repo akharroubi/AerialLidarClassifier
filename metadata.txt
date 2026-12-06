@@ -81,6 +81,10 @@ changelog=
           a model download stays active); two QGIS windows open on one
           computer follow each other within a few seconds; a key that
           ended while the licence file cannot be written is said so.
+        - Licence window: after "Free the places of my other computers"
+          the key is always activated (about once in a few hundred times
+          the window stayed on "asking the licence service" until QGIS was
+          restarted).
         - Weights download: an address that cannot be read no longer
           stops the other addresses from being tried.
         - Nothing else changes: same models, same results, same settings,
