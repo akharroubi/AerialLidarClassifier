@@ -160,6 +160,94 @@ def test_compile_spconv_kernels_runs_the_inference_path():
         backend.unload()
 
 
+def test_a_gtx10_capability_runs_the_kernels_of_its_generation():
+    """Compute capability 6.1 (GeForce GTX 10 series, Quadro P series) has no
+    compiled convolution kernels of its own in spconv's wheels. Pretended on
+    this GPU: spconv is given 6.0, nothing is compiled at run time, and the
+    labels are those of the normal run."""
+    ok, why = _ready()
+    if not ok:
+        pytest.skip(why)
+    from unittest import mock
+
+    import torch
+    import spconv.pytorch.ops as ops
+    from spconv.core_cc.cumm.common import CompileInfo
+    litept = load_plugin_module("core.backends.litept")
+    kernels = load_plugin_module("core.spconv_kernels")
+
+    # The gap this test is about, in the installed spconv build.
+    assert not CompileInfo.arch_is_compiled_gemm((6, 1))
+    assert CompileInfo.arch_is_compiled_gemm((6, 0))
+    assert kernels.route_for((6, 1), CompileInfo) == (kernels.SAME_GENERATION, (6, 0))
+
+    rng = np.random.default_rng(11)
+    n = 30_000
+    ground = np.column_stack([rng.uniform(0, 60, n), rng.uniform(0, 60, n), rng.normal(0, 0.05, n)])
+    box = np.column_stack([rng.uniform(20, 35, 6000), rng.uniform(20, 35, 6000), rng.uniform(0, 8, 6000)])
+    pts = np.vstack([ground, box])
+
+    def labels(messages):
+        backend = litept.LitePTBackend(
+            PLUGIN_ROOT / "core" / "litept_l_dales_10cm.json", _find_weights(), log=messages.append)
+        backend.load("cuda")
+        try:
+            return backend.predict(pts)
+        finally:
+            backend.unload()
+
+    real = tuple(torch.cuda.get_device_capability())
+    normal_messages, messages = [], []
+    normal = labels(normal_messages)
+    assert not any("kernels compiled for" in m for m in normal_messages), normal_messages
+    assert tuple(ops.get_arch()) == real
+
+    with mock.patch.object(torch.cuda, "get_device_capability", lambda device=None: (6, 1)):
+        assert tuple(ops.get_arch()) == (6, 0)
+        pretended = labels(messages)
+    assert any("compute capability 6.1" in m and "kernels compiled for 6.0" in m
+               for m in messages), messages
+    assert any("spconv kernels ready" in m for m in messages), messages
+    assert np.array_equal(normal, pretended), (
+        f"{int((normal != pretended).sum())} of {len(pts)} labels differ")
+    assert tuple(ops.get_arch()) == real
+
+
+def test_a_gpu_older_than_every_compiled_capability_gets_a_clear_refusal():
+    """Compute capability 5.2 (GeForce GTX 900 series): spconv has no kernel
+    it can run. The crop of the check fails here on purpose; the error names
+    the GPU, its capability and what the model needs."""
+    ok, why = _ready()
+    if not ok:
+        pytest.skip(why)
+    import torch
+    litept = load_plugin_module("core.backends.litept")
+    kernels = load_plugin_module("core.spconv_kernels")
+    messages = []
+    backend = litept.LitePTBackend(
+        PLUGIN_ROOT / "core" / "litept_l_dales_10cm.json", _find_weights(), log=messages.append)
+    backend.load("cuda")
+    try:
+        def fail(points):
+            raise RuntimeError("nvrtc compile failed.\nlog: could not open source file")
+        backend._forward_crop = fail
+        with pytest.raises(RuntimeError) as caught:
+            backend._check_spconv_kernels(torch, kernels.UNCOMPILED, (5, 2), (5, 2))
+        text = str(caught.value)
+        assert "cannot run on this GPU" in text and "compute capability 5.2" in text
+        assert "compute capability 6.0 or higher" in text and "GTX 10 series" in text
+        assert "nvrtc compile failed." in text and "could not open" not in text
+        assert "standard engine" in text          # the Airborne classifier has another engine
+        assert any("tries to compile them now" in m for m in messages), messages
+        with pytest.raises(RuntimeError) as caught:
+            backend._check_spconv_kernels(torch, kernels.SAME_GENERATION, (6, 1), (6, 0))
+        text = str(caught.value)
+        assert "kernels of compute capability 6.0" in text and "compute capability 6.1" in text
+        assert "Update the NVIDIA driver" in text
+    finally:
+        backend.unload()
+
+
 def _reference_voxel_partition(local, grid_size):
     """The 1.3.2 implementation, kept as the reference for the lean one."""
     grid = np.floor(local.astype(np.float64) / float(grid_size)).astype(np.int64)

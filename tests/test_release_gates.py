@@ -513,6 +513,8 @@ def test_smoke_tests_without_their_weights_are_real_skips(monkeypatch):
                      core_smoke.test_cuda_and_cpu_agree_when_cuda_is_available,
                      airborne.test_backend_predicts_synthetic_cloud,
                      airborne.test_compile_spconv_kernels_runs_the_inference_path,
+                     airborne.test_a_gtx10_capability_runs_the_kernels_of_its_generation,
+                     airborne.test_a_gpu_older_than_every_compiled_capability_gets_a_clear_refusal,
                      mobile.test_mls_real_cuda_model,
                      mobile.test_mls_matches_reference_predictions,
                      railway.test_rail_real_cuda_model,

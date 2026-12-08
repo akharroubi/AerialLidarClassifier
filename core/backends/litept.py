@@ -326,6 +326,15 @@ class LitePTBackend:
         if build is not None:
             self._compile_spconv_kernels(torch, build)
 
+        # A GPU between two compiled capabilities (6.1: GTX 10 series, Quadro
+        # P series) gets the kernels of its generation; one older than every
+        # compiled capability has none. Both run one crop now, so a card that
+        # cannot run them is named here and not inside the first file.
+        from ..spconv_kernels import SAME_GENERATION, UNCOMPILED, use_compiled_kernels
+        route, capability, used = use_compiled_kernels(torch, self.log)
+        if route in (SAME_GENERATION, UNCOMPILED):
+            self._check_spconv_kernels(torch, route, capability, used)
+
     def _configure_crop_budget(self, total_gb: float) -> None:
         """Apply a model-specific conservative budget for smaller GPUs."""
         profiles = self.card["eval"].get("low_memory_profiles")
@@ -616,6 +625,56 @@ class LitePTBackend:
             detail = str(exc).strip().splitlines()[0] if str(exc).strip() else ""
             raise RuntimeError(
                 f"{self._the_name()} could not run spconv's CUDA {cuda} kernels on this GPU "
+                f"({type(exc).__name__}: {detail}). Update the NVIDIA driver, then "
+                "run again; if it persists, report it on the issue tracker with "
+                "the plugin log." + self._fallback_hint()
+            ) from exc
+        elapsed = time.monotonic() - start
+        self.log(f"{name}: spconv kernels ready ({elapsed:.1f} s).")
+        return elapsed
+
+    def _check_spconv_kernels(self, torch, route: str, capability, used) -> float:
+        """Run one synthetic crop on a GPU whose compute capability has no
+        compiled spconv kernels of its own: with the kernels of its
+        generation (``used``), or, when spconv has none it can run, with
+        spconv's own run-time compilation. Returns the seconds it took."""
+        import time
+
+        from ..cuda_allocator import recover_from_allocator_failure
+        from ..spconv_kernels import UNCOMPILED
+
+        name = self.card.get("display_name", "The model")
+        gpu = f"{torch.cuda.get_device_name(0)}, compute capability {capability[0]}.{capability[1]}"
+        if route == UNCOMPILED:
+            self.log(
+                f"{name}: spconv has no compiled kernels for this GPU ({gpu}); it "
+                "tries to compile them now, which needs the NVIDIA CUDA Toolkit "
+                "on this computer."
+            )
+        start = time.monotonic()
+        try:
+            try:
+                self._forward_crop(_synthetic_crop(self.grid_size, self.max_radius))
+            except RuntimeError as exc:
+                # A driver refusing expandable segments is an allocator
+                # problem, not a kernel one: standard allocator, one retry.
+                if not recover_from_allocator_failure(torch, exc, self.log):
+                    raise
+                self._forward_crop(_synthetic_crop(self.grid_size, self.max_radius))
+            torch.cuda.synchronize()
+        except Exception as exc:
+            detail = str(exc).strip().splitlines()[0] if str(exc).strip() else ""
+            if route == UNCOMPILED:
+                raise RuntimeError(
+                    f"{self._the_name()} cannot run on this GPU ({gpu}): spconv has no "
+                    "kernels for this GPU generation and could not compile them "
+                    f"({type(exc).__name__}: {detail}). It needs an NVIDIA GPU of "
+                    "compute capability 6.0 or higher (GeForce GTX 10 series and "
+                    "newer)." + self._fallback_hint()
+                ) from exc
+            raise RuntimeError(
+                f"{self._the_name()} could not run spconv's kernels of compute capability "
+                f"{used[0]}.{used[1]} on this GPU ({gpu}) "
                 f"({type(exc).__name__}: {detail}). Update the NVIDIA driver, then "
                 "run again; if it persists, report it on the issue tracker with "
                 "the plugin log." + self._fallback_hint()

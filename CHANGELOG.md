@@ -4,6 +4,29 @@ All notable changes to **LiDAR AI Classifier** will be documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project follows [Semantic Versioning](https://semver.org/).
 
+## [1.4.2] - 2026-12-08
+
+### Fixed
+- **GeForce GTX 10 series and Quadro P series GPUs** (compute capability
+  6.1): the NVIDIA GPU models (Airborne NVIDIA GPU engine, Mobile mapping,
+  Railway, Power lines) stopped at the first file with "nvrtc compile failed
+  [...] could not open source file tensorview/core/all.h". The sparse
+  convolution library (spconv) has kernels compiled for capability 6.0 but
+  not for 6.1, and tried to compile them on the computer, which needs the
+  NVIDIA CUDA Toolkit. The plugin now gives spconv the kernels of the same
+  GPU generation, which these cards run. The log says so ("uses the kernels
+  compiled for 6.0"). Checked with this capability pretended on a newer GPU:
+  the run fails as reported without the fix, and gives the same labels as a
+  normal run for every model with it.
+- A GPU older than these (compute capability below 6.0, GeForce GTX 900
+  series and earlier) cannot run the NVIDIA GPU models. The message now names
+  the GPU, its capability and what the model needs, and for the Airborne
+  classifier points to the standard engine, instead of a compiler error.
+
+### Unchanged for existing installations
+- Other GPUs: same kernels, same results, same settings. Nothing to
+  reinstall.
+
 ## [1.4.1] - 2026-12-05
 
 ### Changed

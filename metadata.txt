@@ -3,7 +3,7 @@ name=LiDAR AI Classifier
 qgisMinimumVersion=3.34
 qgisMaximumVersion=4.99
 description=Classify airborne and mobile mapping LiDAR point clouds with deep learning, extract building footprints and set classes from polygons; railway and power line models with a licence key.
-version=1.4.1
+version=1.4.2
 author=Abderrazzaq Kharroubi (GeoScITY Lab, University of Liege)
 email=akharroubi2@gmail.com
 license=GPL-3.0-or-later
@@ -57,6 +57,19 @@ hasProcessingProvider=yes
 server=False
 
 changelog=
+    1.4.2
+        - Fixed: on NVIDIA GPUs of the GeForce GTX 10 series and the Quadro
+          P series (compute capability 6.1), the NVIDIA GPU models stopped
+          at the first file with "nvrtc compile failed". The sparse
+          convolution library has no kernels compiled for this exact
+          capability; the plugin now gives it the kernels of the same GPU
+          generation, and the log says so. Checked with this capability
+          pretended on a newer GPU: same labels as a normal run for every
+          model.
+        - A GPU older than these (compute capability below 6.0) cannot run
+          the NVIDIA GPU models: the message now names the GPU and what the
+          model needs, instead of a compiler error.
+        - Nothing changes on other GPUs: same results, same settings.
     1.4.1
         - The models are named by what they classify: Airborne (NVIDIA GPU
           engine), Airborne (standard engine), Mobile mapping model,
