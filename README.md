@@ -807,7 +807,9 @@ the run does not finish).
 - Memory of the computer: about 0.3 GB per million points, the whole file
   being in memory.
 - Time, measured on an RTX 3090 with a file of 48 million points: about five
-  and a half minutes (trees one minute, stems four and a half, results one).
+  and a half minutes in all (reading the file and the tree model half a
+  minute, the stems three and a half minutes, the results a minute and a
+  quarter).
 
 **Limits to know**
 

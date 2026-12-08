@@ -315,7 +315,9 @@ def run(job) -> dict:
     record = {"ground": ground_record}
 
     def model_progress(fraction, stage):
-        emit(progress=round(0.08 + 0.67 * float(fraction), 4), stage=str(stage))
+        # The engine ends this part with a stage named "done": the run goes on.
+        stage = "" if str(stage) == "done" else str(stage)
+        emit(progress=round(0.08 + 0.67 * float(fraction), 4), stage=stage)
 
     def say(text):
         emit(info=str(text))

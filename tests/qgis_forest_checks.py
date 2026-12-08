@@ -76,6 +76,7 @@ forest_algorithm = module("processing.forest_algorithm")
 venv_manager = module("utils.venv_manager")
 run_lock = module("core.run_lock")
 proc = module("utils.proc")
+tool_process = module("utils.tool_process")
 panel_module = module("gui.tool_panel")
 icons = module("gui.icons")
 plugin_module = module("plugin")
@@ -104,7 +105,10 @@ def scene_tool(job) -> dict:
     """Run tests/forest_scene.py in the classifiers' environment."""
     job_path = WORK / f"scene_job_{time.monotonic_ns()}.json"
     job_path.write_text(json.dumps(job), encoding="utf-8")
-    done = proc.run([venv_python(), "-B", str(SCENE_TOOL), str(job_path)], timeout=600)
+    # Without QGIS's own Python variables, which point another interpreter
+    # at QGIS's packages.
+    done = proc.run([venv_python(), "-B", str(SCENE_TOOL), str(job_path)], timeout=600,
+                    env=tool_process.tool_environment())
     job_path.unlink()
     if done.returncode != 0:
         raise AssertionError(f"forest_scene.py failed: {done.stderr[-800:]}")
