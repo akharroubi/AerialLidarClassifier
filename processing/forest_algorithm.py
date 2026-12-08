@@ -18,6 +18,7 @@ One run at a time: the worker holds the GPU, so the run waits for a
 classification of the plugin under way in this QGIS session, and a
 classification started meanwhile waits for it (core/run_lock.py).
 """
+import collections
 import json
 import logging
 import os
@@ -35,6 +36,7 @@ from qgis.core import (
     QgsProcessingAlgorithm,
     QgsProcessingContext,
     QgsProcessingException,
+    QgsProcessingLayerPostProcessorInterface,
     QgsProcessingOutputFile,
     QgsProcessingOutputHtml,
     QgsProcessingOutputNumber,
@@ -183,6 +185,63 @@ def restore_folder(folder, name: str, before: set) -> list:
     return sorted(folder_listing(folder) ^ before)
 
 
+def horizontal_part(crs):
+    """The horizontal CRS of a compound CRS (``crs`` itself otherwise)."""
+    try:
+        part = crs.horizontalCrs()
+        if part.isValid():
+            return part
+    except AttributeError:
+        _LOG.debug("This QGIS does not split a compound CRS", exc_info=True)
+    return crs
+
+
+def engine_code_problem(code, crs) -> str:
+    """What is wrong with the EPSG code the engine uses for the results
+    (``code``) when the coordinates are in ``crs`` (as QGIS reads the same
+    header): "" (nothing), "missing" (no code: the rasters and the
+    GeoPackage are written without a CRS) or "wrong" (a code that is not
+    the one of the coordinates).
+
+    The forest engine 1.5.0 labels its rasters and its GeoPackage with an
+    EPSG code only, the last one written in the WKT of the file. A WKT
+    without codes gives none; a compound CRS without a code of its own
+    gives the code of its vertical part."""
+    if not crs.isValid():
+        return ""
+    if not code:
+        return "missing"
+    good = {epsg_of(crs), epsg_of(horizontal_part(crs))} - {None}
+    return "" if int(code) in good else "wrong"
+
+
+# Processing keeps only a weak reference to the post-processor of a layer,
+# and a run started with processing.run() works on a copy of the algorithm
+# that is gone before the layers are loaded: the post-processors of the
+# last runs are kept here.
+_KEPT_POST_PROCESSORS = collections.deque(maxlen=64)
+
+
+class _SetCrs(QgsProcessingLayerPostProcessorInterface):
+    """Gives a loaded result layer the CRS of the point cloud, then runs
+    the layer's own post-processor."""
+
+    def __init__(self, crs, then=None):
+        super().__init__()
+        self.crs = QgsCoordinateReferenceSystem(crs)
+        self.then = then
+        _KEPT_POST_PROCESSORS.append(self)
+
+    def postProcessLayer(self, layer, context, feedback):  # noqa: N802
+        try:
+            if self.crs.isValid():
+                layer.setCrs(self.crs)
+        except Exception:
+            _LOG.debug("Ignored non-fatal error", exc_info=True)
+        if self.then is not None:
+            self.then.postProcessLayer(layer, context, feedback)
+
+
 class _Layers(QObject):
     """The layers of a previous run, taken out of the project so that their
     files can be replaced, and put back when the run did not replace them.
@@ -291,6 +350,8 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
         self._cloud_layer_crs = QgsCoordinateReferenceSystem()
         self._post_processors = []
         self._report = ""
+        self._cloud = QgsCoordinateReferenceSystem()     # CRS of the coordinates
+        self._relabel = False       # the engine labels 2D results with a wrong code
 
     def createInstance(self):  # noqa: N802
         return type(self)()
@@ -581,6 +642,29 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
         area = float(self.parameterAsDouble(parameters, self.AREA_HA, context))
         return area if area > 0 else None
 
+    def _say_code_problem(self, feedback, code, crs) -> None:
+        """Warn when the engine cannot label its rasters and its GeoPackage
+        with the CRS of the coordinates; the layers loaded here then get it."""
+        problem = engine_code_problem(code, crs)
+        if not problem:
+            return
+        self._relabel = True
+        right = horizontal_part(crs)
+        named = right.authid() or right.description() or "the CRS of the point cloud"
+        if problem == "missing":
+            start = ("The CRS of this point cloud is written without an EPSG code. The forest "
+                     f"engine {forest_config.ENGINE_VERSION} then writes the rasters and the "
+                     "GeoPackage of the result without a CRS.")
+        else:
+            start = ("The CRS of this point cloud has several parts and no EPSG code of its "
+                     f"own. The forest engine {forest_config.ENGINE_VERSION} then labels the "
+                     f"rasters and the GeoPackage of the result EPSG:{code}, which is not the "
+                     "CRS of the coordinates.")
+        feedback.pushWarning(
+            f"{start} Every measure is right, and the layers loaded here get the right CRS "
+            f"({named}). When you open these files yourself or in another program, assign "
+            "them that CRS.")
+
     def _cloud_crs(self, parameters, context, feedback, probe, source_path):
         """(CRS of the coordinates, EPSG and WKT to give the engine)."""
         info = probe["file"]
@@ -607,6 +691,7 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
             feedback.pushInfo(
                 f"Point cloud CRS: {file_crs.authid() or file_crs.description() or 'in the file'} "
                 "(from the file header).")
+            self._say_code_problem(feedback, (probe.get("crs") or {}).get("epsg"), file_crs)
             if "cannot tell the units" in error and file_crs.isValid():
                 # The file names its CRS by a code alone: QGIS knows its units.
                 feedback.pushInfo("The file names its CRS by its code only: the units are "
@@ -632,6 +717,7 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
                 "give the projected CRS the coordinates are in. Nothing was run.")
         feedback.pushInfo(f"The file has no CRS: using {chosen.authid() or chosen.description()} "
                           f"(from {origin}). It is written into the results.")
+        self._say_code_problem(feedback, epsg_of(chosen), chosen)
         return chosen, epsg_of(chosen), wkt1(chosen)
 
     # ------------------------------------------------------------------
@@ -792,6 +878,7 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
         if points <= 0:
             raise QgsProcessingException(f"'{source_path.name}' holds no point. Nothing was run.")
         cloud_crs, epsg, wkt = self._cloud_crs(parameters, context, feedback, probe, source_path)
+        self._cloud = QgsCoordinateReferenceSystem(cloud_crs)
         units_value, units_label = UNITS[self.parameterAsEnum(parameters, self.UNITS, context)]
         boundary = self._boundary(parameters, context, feedback, cloud_crs)
         area = self._area(parameters, context)
@@ -947,6 +1034,18 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
             feedback.pushWarning(
                 "The input already has field(s) with the names of the results; they are "
                 "kept, and the new ones get a suffix: " + "; ".join(renamed) + ".")
+        cloud_layer_crs = None
+        if result.get("laz_crs") == "CRS added (GeoTIFF keys)":
+            # The record the engine 1.5.0 writes holds an empty key, which
+            # QGIS's reader of point clouds refuses.
+            cloud_layer_crs = self._cloud
+            feedback.pushWarning(
+                "The CRS given for the point cloud was written into the result by the forest "
+                f"engine {forest_config.ENGINE_VERSION} as a record QGIS cannot read: the "
+                "point cloud of the result shows no CRS in QGIS. The layer loaded here gets "
+                "the CRS you gave. To put it into the file, use Processing > Point cloud data "
+                "management > Assign projection. The rasters, the GeoPackage and every "
+                "measure are right.")
         feedback.pushInfo(f"Results in {files['laz'].parent}")
         stale = files["laz"].with_name(f"{name}_trees.copc.laz")
         if stale.is_file():
@@ -959,7 +1058,7 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
                     "not be removed: delete it before opening the new point cloud, or QGIS "
                     "shows the previous one.")
         if self.parameterAsBoolean(parameters, self.LOAD, context):
-            self._load(context, feedback, files, name, probe, fields)
+            self._load(context, feedback, files, name, probe, fields, cloud_layer_crs)
         self._report = (str(files["report"])
                         if self.parameterAsBoolean(parameters, self.OPEN_REPORT, context) else "")
         return {
@@ -971,7 +1070,7 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
             self.POINTS: points, self.TREES: trees, self.STEMS: stems,
         }
 
-    def _load(self, context, feedback, files, name, probe, fields):
+    def _load(self, context, feedback, files, name, probe, fields, cloud_layer_crs=None):
         project = context.project()
         if project is None:
             feedback.pushInfo("No project in this context: the results are not loaded as layers.")
@@ -995,11 +1094,22 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
                 details.layerSortKey = order
             except AttributeError:
                 _LOG.debug("Ignored non-fatal error", exc_info=True)
+            if self._relabel and order < 8:
+                # Rasters and GeoPackage layers: the CRS of the coordinates.
+                post = _SetCrs(horizontal_part(self._cloud))
+                self._post_processors.append(post)
+                details.setPostProcessor(post)
             context.addLayerToLoadOnCompletion(source, details)
         info = dict(probe["file"])
         info["extra_dimensions"] = list(info.get("extra_dimensions") or []) + list(fields.values())
         register_point_cloud_output(self, files["laz"], self.POINT_CLOUD, context, feedback,
                                     info, layer_name=f"{name}: trees (point cloud)")
+        if cloud_layer_crs is not None and cloud_layer_crs.isValid():
+            post = _SetCrs(cloud_layer_crs, getattr(self, "_post_processor", None))
+            self._post_processors.append(post)
+            for source, details in context.layersToLoadOnCompletion().items():
+                if details.outputName == self.POINT_CLOUD:
+                    context.layerToLoadOnCompletionDetails(source).setPostProcessor(post)
 
     def postProcessAlgorithm(self, context, feedback):  # noqa: N802
         """In the thread of the QGIS window, after a successful run."""

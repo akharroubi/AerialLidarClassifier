@@ -369,6 +369,7 @@ def run(job) -> dict:
         "device": device, "ground": ground_record,
         "crs": dict(crs.record(), wkt=crs.wkt),
         "laz_fields": run_record.get("laz_fields", {}),
+        "laz_crs": run_record.get("laz_crs", ""),
         "segmentation": {key: value for key, value in (record.get("segmentation") or {}).items()
                          if isinstance(value, (int, float, str, type(None)))},
         "seconds": round(time.perf_counter() - started, 1),

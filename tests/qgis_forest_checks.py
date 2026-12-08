@@ -165,6 +165,43 @@ def wait_for(condition, seconds) -> bool:
     return False
 
 
+_UTM10 = ('PROJCS["NAD83 / UTM zone 10N",GEOGCS["NAD83",DATUM["North_American_Datum_1983",'
+          'SPHEROID["GRS 1980",6378137,298.257222101]],PRIMEM["Greenwich",0],'
+          'UNIT["degree",0.0174532925199433],AUTHORITY["EPSG","4269"]],'
+          'PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",0],'
+          'PARAMETER["central_meridian",-123],PARAMETER["scale_factor",0.9996],'
+          'PARAMETER["false_easting",500000],PARAMETER["false_northing",0],UNIT["metre",1],'
+          'AXIS["Easting",EAST],AXIS["Northing",NORTH],AUTHORITY["EPSG","26910"]]')
+_NAVD88 = ('VERT_CS["NAVD88 height",VERT_DATUM["North American Vertical Datum 1988",2005,'
+           'AUTHORITY["EPSG","5103"]],UNIT["metre",1],AXIS["Gravity-related height",UP],'
+           'AUTHORITY["EPSG","5703"]]')
+# A horizontal and a vertical CRS, and no code for the two together.
+COMPOUND_WKT = f'COMPD_CS["NAD83 / UTM zone 10N + NAVD88 height",{_UTM10},{_NAVD88}]'
+# The same projection as another program writes it: no EPSG code anywhere.
+CODELESS_WKT = ('PROJCS["NAD_1983_UTM_Zone_10N",GEOGCS["GCS_North_American_1983",'
+                'DATUM["D_North_American_1983",SPHEROID["GRS_1980",6378137.0,298.257222101]],'
+                'PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]],'
+                'PROJECTION["Transverse_Mercator"],PARAMETER["False_Easting",500000.0],'
+                'PARAMETER["False_Northing",0.0],PARAMETER["Central_Meridian",-123.0],'
+                'PARAMETER["Scale_Factor",0.9996],PARAMETER["Latitude_Of_Origin",0.0],'
+                'UNIT["Meter",1.0]]')
+
+
+def run_and_load(feedback=None, **parameters):
+    """Run the tool and load its results into the project, as the Toolbox
+    does. Returns (results, feedback, {layer name: layer})."""
+    values = {"PLATFORM": PLATFORM_TLS, "LOAD_RESULTS": True, "OPEN_REPORT": False}
+    values.update(parameters)
+    feedback = feedback or Feedback()
+    project = QgsProject.instance()
+    project.clear()
+    let_go_of_layers()
+    context = QgsProcessingContext()
+    context.setProject(project)
+    results = processing.runAndLoadResults(ALGORITHM, values, feedback=feedback, context=context)
+    return results, feedback, {layer.name(): layer for layer in project.mapLayers().values()}
+
+
 def run_tool(feedback=None, context=None, **parameters):
     values = {"PLATFORM": PLATFORM_TLS, "LOAD_RESULTS": False, "OPEN_REPORT": False}
     values.update(parameters)
@@ -435,12 +472,15 @@ class ForestChecks(unittest.TestCase):
     def test_21_a_second_run_asks_nothing_and_replaces_the_results(self):
         output = WORK / "first"
         self.assertTrue((output / "plot_trees.gpkg").is_file(), "test_20 must run first")
-        before = {name: (output / name).stat().st_mtime_ns for name in listing(output)}
+        products = sorted(forest_algorithm.product_names("plot").values())
+        before = {name: (output / name).stat().st_mtime_ns for name in products}
         time.sleep(1.1)
         results, feedback = run_tool(INPUT=str(self.scene), OUTPUT=str(output),
                                      ACCEPT_LICENCE=False)
         self.assertFalse(feedback.said("First use"))
-        self.assertEqual(listing(output), sorted(before))
+        # Next to the results, only what QGIS itself wrote when a raster was read.
+        self.assertEqual([name for name in listing(output) if not name.endswith(".aux.xml")],
+                         products)
         for name in before:
             self.assertGreater((output / name).stat().st_mtime_ns, before[name], name)
         self.assertEqual(results["TREES"], 4)
@@ -613,8 +653,60 @@ class ForestChecks(unittest.TestCase):
         self.assertFalse(feedback.warned("has no coordinate reference system"))
         vector = QgsVectorLayer(f"{results['TREES_FILE']}|layername=trees", "trees", "ogr")
         self.assertEqual(vector.crs().authid(), "EPSG:32631")
+        del vector
         read = scene_tool({"read": results["POINT_CLOUD"]})
         self.assertIn("GeoKeyDirectoryVlr", read["vlrs"])
+        self.assertIn([3072, 32631], read["geo_keys"])
+
+    @needs_engine
+    def test_38_a_crs_record_qgis_cannot_read_is_said_and_the_layer_gets_the_crs(self):
+        """Forest engine 1.5.0, a LAS 1.2 file without CRS and a CRS given:
+        the record it writes into the point cloud holds an empty key."""
+        scene = WORK / "plot_nocrs.las"
+        if not scene.is_file():
+            scene_tool({"write": str(scene)})
+        output = WORK / "nocrs_loaded"
+        shutil.rmtree(output, ignore_errors=True)
+        results, feedback, layers = run_and_load(
+            INPUT=str(scene), OUTPUT=str(output),
+            CRS=QgsCoordinateReferenceSystem.fromEpsgId(32631))
+        read = scene_tool({"read": results["POINT_CLOUD"]})
+        if [0, 0] in read["geo_keys"]:
+            self.assertTrue(feedback.warned("as a record QGIS cannot read"))
+        self.assertEqual(layers["plot_nocrs: trees (point cloud)"].crs().authid(), "EPSG:32631")
+        self.assertEqual(layers["plot_nocrs: trees"].crs().authid(), "EPSG:32631")
+        self.assertEqual(layers["plot_nocrs: canopy height (CHM)"].crs().authid(), "EPSG:32631")
+        QgsProject.instance().clear()
+
+    @needs_engine
+    def test_39_results_the_engine_labels_with_another_crs_are_said_and_loaded_right(self):
+        """Forest engine 1.5.0 labels rasters and GeoPackage with the last
+        EPSG code of the file's WKT: the vertical part of a compound CRS,
+        or nothing when the WKT has no code."""
+        for name, wkt, said in (
+                ("compound", COMPOUND_WKT, "which is not the CRS of the coordinates"),
+                ("codeless", CODELESS_WKT, "writes the rasters and the GeoPackage of the "
+                                           "result without a CRS")):
+            scene = WORK / f"plot_{name}.las"
+            scene_tool({"write": str(scene), "wkt": wkt})
+            output = WORK / name
+            shutil.rmtree(output, ignore_errors=True)
+            results, feedback, layers = run_and_load(INPUT=str(scene), OUTPUT=str(output))
+            on_disk = QgsRasterLayer(results["CHM"], "chm")
+            written = on_disk.crs().authid()
+            del on_disk
+            print(f"CRS {name}: written in the rasters '{written}'; loaded layers "
+                  + ", ".join(f"{title.split(': ')[1]} {layer.crs().authid()}"
+                              for title, layer in sorted(layers.items())))
+            if written != "EPSG:26910":
+                self.assertTrue(feedback.warned(said), feedback.warnings)
+                self.assertTrue(feedback.warned("the layers loaded here get the right CRS"))
+            for title in (f"plot_{name}: trees", f"plot_{name}: crowns",
+                          f"plot_{name}: stem circles", f"plot_{name}: terrain (DTM)",
+                          f"plot_{name}: canopy height (CHM)"):
+                self.assertEqual(layers[title].crs().authid(), "EPSG:26910", title)
+            self.assertEqual(results["TREES"], 4)
+            QgsProject.instance().clear()
 
     @needs_engine
     def test_37_the_processor_runs_the_engine_too_and_says_it_is_slower(self):

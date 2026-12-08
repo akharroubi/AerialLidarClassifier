@@ -132,7 +132,7 @@ MIN_EXECUTED = {
     "qgis_promotion_crs_checks.py": 12,
     "qgis_footprints_rerun_checks.py": 6,
     "qgis_footprints_units_checks.py": 8,
-    "qgis_forest_checks.py": 26,
+    "qgis_forest_checks.py": 28,
 }
 
 # Skips that do not make a suite "not passed": text found in the line that

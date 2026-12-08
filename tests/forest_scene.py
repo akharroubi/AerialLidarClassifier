@@ -117,6 +117,7 @@ def write(job) -> dict:
     elif epsg:
         from laspy.vlrs.known import GeoKeyDirectoryVlr, GeoKeyEntryStruct
         record = GeoKeyDirectoryVlr()
+        record.geo_keys = []                # laspy starts the record with one empty key
         entries = ([(1024, 2), (1025, 1), (2048, int(epsg))] if job.get("geographic")
                    else [(1024, 1), (1025, 1), (3072, int(epsg))])
         for key, value in entries:
@@ -138,6 +139,9 @@ def read(job) -> dict:
     answer = {"points": int(len(las.points)), "fields": names,
               "version": str(las.header.version), "point_format": int(las.point_format.id),
               "vlrs": [type(record).__name__ for record in las.header.vlrs],
+              "geo_keys": [[int(key.id), int(key.value_offset)] for record in las.header.vlrs
+                           if type(record).__name__ == "GeoKeyDirectoryVlr"
+                           for key in record.geo_keys],
               "x_range": [float(las.x.min()), float(las.x.max())],
               "z_range": [float(las.z.min()), float(las.z.max())]}
     field = job.get("tree_field") or "treeID"
