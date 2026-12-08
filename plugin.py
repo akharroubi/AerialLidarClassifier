@@ -1043,7 +1043,9 @@ class AerialLidarClassifierPlugin:
             return
         action = self.tool_actions.get(key)
         # No dependency gate: the tools have their own small Python
-        # environment (utils/tools_env.py), prepared by the first run.
+        # environment (utils/tools_env.py), prepared by the first run. The
+        # Forest inventory tool runs in the classifiers' environment: its
+        # algorithm says what to do when that one is not ready.
         if dock is None:
             try:
                 dock = self._create_tool_dock(key)
