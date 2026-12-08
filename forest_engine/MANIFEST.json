@@ -1,0 +1,97 @@
+{
+ "what": "Forest tools 1.5.0 as handed over on 8 December 2026: size and SHA-256 of every file, recorded when it was copied into this folder. The files must stay byte-identical.",
+ "files": {
+  "plugin_ready/crs_units.py": {
+   "bytes": 10874,
+   "sha256": "800e123ffc7918e98f3c36c0a11caa7228b2fc315bdfbeba6dd3299de1ee4db5"
+  },
+  "plugin_ready/forest_products.py": {
+   "bytes": 31301,
+   "sha256": "48984fa70ebae8e18afa6c818018601244f9ac05e3dd80e0e067ed389c8e533d"
+  },
+  "plugin_ready/forest_tools.py": {
+   "bytes": 20398,
+   "sha256": "847312e4f9029b79326d3ffd495bdaf923301683c784133a00ac7826a5054bad"
+  },
+  "plugin_ready/tree_dbh/__init__.py": {
+   "bytes": 21759,
+   "sha256": "80802f94cbe3ae0b7d5ecf704df7d0e1738d88503e64b7378a9fcfd75b6c2fbb"
+  },
+  "plugin_ready/tree_dbh/engine/__init__.py": {
+   "bytes": 97,
+   "sha256": "f56111e374b16c3a6b257d02ed20f594fd37a9deb278eac40f7ec6c8227a1c2e"
+  },
+  "plugin_ready/tree_dbh/engine/ground.py": {
+   "bytes": 5696,
+   "sha256": "a45f567f3b40b5e0f98f5d2714e848f6e39c5618db4773a1bf67cf4ef6443b49"
+  },
+  "plugin_ready/tree_dbh/engine/stems.py": {
+   "bytes": 52768,
+   "sha256": "b4c66d6f9ad875f5d92d5b27e3c5a021a04beb1ff6e655ba0f9f1482f298c330"
+  },
+  "port/forest_its/__init__.py": {
+   "bytes": 877,
+   "sha256": "935e328cadc6139ccc0acbefe1e75702a6e845ec19d1bf1eae743a2d589fa96f"
+  },
+  "port/forest_its/checkpoint.py": {
+   "bytes": 5175,
+   "sha256": "cd54f0be9183bffd3f6ca2c0bfb9e13d00a3a8d20b27037ab06bcba4b2a5aca2"
+  },
+  "port/forest_its/common.py": {
+   "bytes": 4768,
+   "sha256": "868ef2ed8def980484c8ff5bae9f3528dd61aef10294f647e1af5eca85945b2f"
+  },
+  "port/forest_its/config.py": {
+   "bytes": 2810,
+   "sha256": "df705383f81da5a8297cd9b7197042b7bd26bed9ac59c738278a45a42d40b18d"
+  },
+  "port/forest_its/graph.py": {
+   "bytes": 6506,
+   "sha256": "44c3d01e07e930ff2030d0812e81879a90bb925a3bc77a8bc0f45ce5f59280d4"
+  },
+  "port/forest_its/lasio.py": {
+   "bytes": 1137,
+   "sha256": "7578bc171e787e339d0f47e63537cd92f4b9d40a41bec31deaae4eed7f9e2be1"
+  },
+  "port/forest_its/licenses/LICENSE-SCATR-ITS-CC-BY-NC-4.0": {
+   "bytes": 19345,
+   "sha256": "db2e35513dbadcdc67f5819a3bfee2777786538dd3531620cd5fbd4b6ed6e538"
+  },
+  "port/forest_its/licenses/LICENSE-SCATR-ITS-MIT": {
+   "bytes": 1068,
+   "sha256": "cd58f6db3718a92056228c77445f4d1ba5a3a4bc7417863a4cc0fe0e5b09c2f0"
+  },
+  "port/forest_its/licenses/LICENSE-torch-graph-components": {
+   "bytes": 1098,
+   "sha256": "9cce700a16d5ce9049a0e00a8eda2260dfb04aa507b6a535ac65c75b1e1bdc75"
+  },
+  "port/forest_its/models.py": {
+   "bytes": 15229,
+   "sha256": "29fc97f28da0b041537417df4993fd92db457725295819bf06064d1dfb3dda29"
+  },
+  "port/forest_its/ops.py": {
+   "bytes": 15861,
+   "sha256": "487de680065c4086804009d1289a74064f754792885c5f34f9e5dddf5b031262"
+  },
+  "port/forest_its/pipeline.py": {
+   "bytes": 11706,
+   "sha256": "2304a17497b1fdb31535e09d2c9b3171f47ec8e9c51d31a0ad796a4dd15a551b"
+  },
+  "port/forest_its/scatr.py": {
+   "bytes": 14511,
+   "sha256": "8a48c76990aa0db4194157b845ab8ea8cb49687052ef3d211550dc865d050e2a"
+  },
+  "port/forest_its/segment.py": {
+   "bytes": 2920,
+   "sha256": "7309864fa0bb3aea300100940780f9d56a791a761afee1a7a142a77469b3d1a5"
+  },
+  "port/forest_its/spgen.py": {
+   "bytes": 6217,
+   "sha256": "7a1dc9ecf55317f4cdf50de9037b08eb72f7ad5009a13bf909f7f5727c34f835"
+  },
+  "port/weights/SHA256SUMS.json": {
+   "bytes": 1894,
+   "sha256": "3f7fcc22d4e2176850bacadaacf04c0f4682c88a77ae3a6a819f7d8e25303326"
+  }
+ }
+}

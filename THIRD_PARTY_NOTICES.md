@@ -103,3 +103,52 @@ of its repository at tag `v1.1.0-beta.2`.
 The step that turns roofer's output into the CityJSON and GeoPackage files
 runs in the tools environment with NumPy, Shapely and pyogrio, which retain
 their own licences.
+
+## Forest engine (Forest inventory tool, since 1.5.0)
+
+The Forest inventory tool runs the forest engine 1.5.0. The forest engine is
+not included in this plugin and is not covered by the plugin's licence. The
+plugin downloads it at the first run of the tool, once the user has accepted
+its terms, checks every file against the size and SHA-256 recorded in
+`core/forest_config.py`, and runs it as a separate program in the Python
+environment of the classifiers. The engine carries its own notices
+(`NOTICE.md`) and licence texts (`port/forest_its/licenses/`); they are
+installed with it in the plugin's per-user folder (`forest/v1.5.0`).
+
+Its tree segmentation program and its tree model are for non-commercial use
+only.
+
+- **SCATR-ITS.** Lassi Ruoppa, Verneri Seppänen, Antero Kukko and Juha
+  Hyyppä, "SCATR-ITS: a scalable transformer for large-area individual tree
+  segmentation from LiDAR point clouds", preprint arXiv:2611.26715
+  (https://doi.org/10.48550/arXiv.2611.26715). MIT licence (copyright 2026
+  Lassi Ruoppa), except the code derived from ForestFormer3D, which is under
+  the Creative Commons Attribution-NonCommercial 4.0 International licence.
+  The engine holds both licence texts in full. Upstream commit b58cd52. The
+  code was ported on 8 December 2026 to run for inference only with PyTorch
+  and spconv 2.x, without MinkowskiEngine, mmcv, mmdet3d, torch_scatter or
+  torch_cluster; the network modules, their parameters and the test-time
+  settings are those of the upstream code.
+- **ForestFormer3D** (https://github.com/SmartForest-no/ForestFormer3D),
+  Binbin Xiang, Maciej Wielgosz, Stefano Puliti, Kamil Král, Martin Krůček,
+  Azim Missarov and Rasmus Astrup, ICCV 2025, and **OneFormer3D**
+  (https://github.com/filaPro/oneformer3d): SCATR-ITS builds on their code.
+- **torch-graph-components**: MIT licence, copyright 2026 Damien Robert,
+  Louis Geist and Loic Landrieu (graph functions of the tree segmentation).
+- **MMDetection** (https://github.com/open-mmlab/mmdetection): Apache License
+  2.0 (the matrix NMS function of the tree segmentation).
+- **SPFormer**: the sparse U-Net of SCATR-ITS is adapted from it.
+- **Tree model.** The two model files are the released SCATR-ITS weights,
+  converted once to files that hold tensors only (same values). Upstream
+  publishes them without a separate licence statement.
+- **Stems and diameters.** The stem detection engine is used unchanged, under
+  the terms of its author's delivery.
+- **Adapters, products and units** of the engine: copyright 2026 Abderrazzaq
+  Kharroubi.
+- **Ground.** When a file has no ground class, the ground comes from the
+  plugin's own ground filter (`core/ground.py`, GPL-3.0-or-later).
+
+Validation data of the forest tools (used to check them, not distributed):
+the LAUT terrestrial laser scanning plots (CC BY 4.0,
+https://doi.org/10.5281/zenodo.3698956) and FOR-instance (CC BY 4.0,
+https://doi.org/10.5281/zenodo.8287792).

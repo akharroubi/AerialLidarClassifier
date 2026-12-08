@@ -2,8 +2,8 @@
 name=LiDAR AI Classifier
 qgisMinimumVersion=3.34
 qgisMaximumVersion=4.99
-description=Classify airborne and mobile mapping LiDAR point clouds with deep learning, extract building footprints and set classes from polygons; railway and power line models with a licence key.
-version=1.4.2
+description=Classify airborne and mobile mapping LiDAR point clouds with deep learning, extract building footprints, set classes from polygons and inventory forest trees; railway and power line models with a licence key.
+version=1.5.0
 author=Abderrazzaq Kharroubi (GeoScITY Lab, University of Liege)
 email=akharroubi2@gmail.com
 license=GPL-3.0-or-later
@@ -25,8 +25,15 @@ about=Classifies airborne and mobile mapping LiDAR point clouds
     field, a filter on the classes that may change and a buffer) and 3D
     buildings (LoD2 models as CityJSON and GeoPackage from a classified
     point cloud and footprints, with roofer from the 3DBAG project,
-    downloaded at the first run). Each classifier and each tool has its own
-    toolbar button.
+    downloaded at the first run). A fourth tool, Forest inventory, finds
+    the individual trees of a forest point cloud scanned from a tripod, a
+    mobile scanner or a drone, and writes tree numbers on the points, stem
+    diameters, heights, crowns, stand figures per hectare, rasters and a
+    report. It runs the forest engine, a separate download with its own
+    licence (non-commercial use), accepted and fetched at the first run; it
+    uses the AI environment of the classifiers and an NVIDIA GPU when
+    there is one. Each classifier and each tool has its own toolbar
+    button.
     External dependencies: PyTorch, laspy, lazrs, timm, scipy and, on
     NVIDIA GPUs, spconv. A one-click setup installs them into a separate
     per-user folder on first use (no admin rights, nothing to
@@ -46,7 +53,7 @@ tracker=https://github.com/akharroubi/AerialLidarClassifier/issues
 repository=https://github.com/akharroubi/AerialLidarClassifier
 homepage=https://github.com/akharroubi/AerialLidarClassifier
 
-tags=lidar,point cloud,classification,semantic segmentation,deep learning,machine learning,pytorch,asprs,las,laz,copc,aerial,mobile mapping,mls,mms,railway,rail,catenary,power lines,powerline,transmission line,building footprints,vectorization,water,polygons,clip,classify by polygon
+tags=lidar,point cloud,classification,forest,forestry,tree segmentation,forest inventory,dbh,tls,uls,semantic segmentation,deep learning,machine learning,pytorch,asprs,las,laz,copc,aerial,mobile mapping,mls,mms,railway,rail,catenary,power lines,powerline,transmission line,building footprints,vectorization,water,polygons,clip,classify by polygon
 
 category=Analysis
 icon=icon.png
@@ -57,6 +64,29 @@ hasProcessingProvider=yes
 server=False
 
 changelog=
+    1.5.0
+        - New tool: Forest inventory (toolbar, panel and Processing
+          algorithm aeriallidar:forestinventory). It finds the individual
+          trees of a forest point cloud scanned from a tripod (TLS), a
+          mobile or handheld scanner (MLS) or a drone (ULS) and writes the
+          point cloud with a tree number on every point, a GeoPackage with
+          trees, crowns and stem circles, the trees and the stand figures
+          as CSV tables, terrain, surface and canopy rasters, a report and
+          a record of the run. Airborne (ALS) point clouds are not handled
+          by this version.
+        - The tool runs the forest engine, a separate package with its own
+          licence (non-commercial use). It is not part of the plugin: the
+          tool asks to accept its terms, downloads it once (about 114 MB)
+          and checks every file against its SHA-256.
+        - The engine runs in a worker process: progress, stages, and a
+          Cancel that ends it. A cancelled or failed run writes nothing
+          and leaves earlier results untouched. One GPU job at a time.
+        - Ground from class 2, else from the plugin's ground filter, with
+          a warning. Metres, international feet and US survey feet are
+          handled; results come back in the units of the file.
+        - Optional plot boundary or area for the figures per hectare.
+        - Nothing changes for the classifiers and the other tools: same
+          results, same settings, nothing to reinstall.
     1.4.2
         - Fixed: on NVIDIA GPUs of the GeForce GTX 10 series and the Quadro
           P series (compute capability 6.1), the NVIDIA GPU models stopped

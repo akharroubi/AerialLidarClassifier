@@ -1,0 +1,51 @@
+{
+ "format": "torch.save of a flat dict {str: torch.Tensor}; load with torch.load(path, map_location='cpu', weights_only=True). Sparse-conv kernels already in spconv 2.x layout (out, D, H, W, in).",
+ "created_by": "scripts/convert_weights.py",
+ "torch_version": "2.5.1+cu121",
+ "files": {
+  "spgen_FIV2_las.pt": {
+   "n_tensors": 290,
+   "n_sparse_conv_permuted": 49,
+   "n_parameters": 10968981,
+   "sha256": "fdb54d3f2a643ffa5be680a0a61b30113f7aa705e129f2ab9d205fb63767fde8",
+   "bytes": 43969656,
+   "weights": "dense",
+   "network": "spgen",
+   "source": "spgen_FIV2_las.pth",
+   "source_sha256": "feacf265f739e49f301b3c1c9291bc107936e24428b5a4b2b6aa25209f404405"
+  },
+  "model_FIV2_las.pt": {
+   "n_tensors": 425,
+   "n_sparse_conv_permuted": 49,
+   "n_parameters": 17534948,
+   "sha256": "29eae3c53e7bcacdad96dad90ed9855b0621d9467549a9cf4b0f48ab9af44869",
+   "bytes": 70276699,
+   "weights": "dense",
+   "network": "scatr",
+   "source": "model_FIV2_las.pth",
+   "source_sha256": "82fbbd819fa2ee9c207a81391e466fa57f72ec5cf74fe83a41477f46fc0afb10"
+  },
+  "spgen_ALS-XL-20-pts.pt": {
+   "n_tensors": 290,
+   "n_sparse_conv_permuted": 49,
+   "n_parameters": 10968981,
+   "sha256": "d688e74fd84844803d2226c51a5671467e5294128ce6e964566cb6e56f81b1fc",
+   "bytes": 43971126,
+   "weights": "als",
+   "network": "spgen",
+   "source": "spgen_ALS-XL-20-pts.pth",
+   "source_sha256": "57f9becce1602b2ff6301541926e7c967921e831c8bb31b59051d22a1bdee492"
+  },
+  "model_ALS-XL-20-pts.pt": {
+   "n_tensors": 425,
+   "n_sparse_conv_permuted": 49,
+   "n_parameters": 17534948,
+   "sha256": "9e88332040f468f729b4fddb29d44b9b74711e508aaf02a3d020603603b17298",
+   "bytes": 70278844,
+   "weights": "als",
+   "network": "scatr",
+   "source": "model_ALS-XL-20-pts.pth",
+   "source_sha256": "d1492315e1d24e2af7a01ce0e6d7f82dc5c9eae8e1dadea09e7cc18540252c99"
+  }
+ }
+}

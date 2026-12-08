@@ -156,7 +156,10 @@ class AboutDialog(QDialog):
             f"of version {PLUGIN_VERSION} "
             "(commercial use included, no redistribution); the Railway file once "
             f'published with version 1.3 also stays under <a href="{LICENSE_SA_URL}">'
-            "CC BY-NC-SA 4.0</a>.</small>"
+            "CC BY-NC-SA 4.0</a>. The Forest inventory tool runs the forest engine, a "
+            "separate download with its own terms: its tree segmentation program and "
+            "tree model are for non-commercial use only (parts under CC BY-NC 4.0; see "
+            "the credits below).</small>"
         )
         license_lbl.setWordWrap(True)
         license_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)

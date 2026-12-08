@@ -1,0 +1,925 @@
+"""Checks of the Forest inventory tool in a real QGIS (headless).
+
+Run with QGIS's Python (python-qgis-ltr.bat on QGIS 3, python-qgis.bat on
+QGIS 4):
+
+    python-qgis.bat tests/qgis_forest_checks.py [WORKDIR]
+
+What the run needs:
+
+  - the AI environment of the classifiers (torch, spconv, laspy): the
+    worker process of the tool runs in it;
+  - ALC_FOREST_ASSETS: a folder with the forest engine package
+    (python build_forest_engine.py writes it) and the two files of the tree
+    model. The tool installs the engine from it, with the same checks as
+    from the network. Without the variable every check that runs the engine
+    is skipped (a skipped check is not a passed one).
+
+The checks write a small synthetic forest (tests/forest_scene.py) into
+WORKDIR, a new temporary folder when none is given. They install the forest
+engine, and record the acceptance of its licence, in WORKDIR too
+(``forest_home``): the engine and the record a user may have in the
+plugin's own folder are never touched.
+
+ALC_FOREST_TESTS (optional) runs only the checks whose names start with one
+of its comma-separated prefixes. A selection that matches no check is an
+error (exit code 2), never a passed run.
+"""
+import os
+import sys
+from pathlib import Path
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+from qgis.core import (  # noqa: E402
+    QgsApplication, QgsCoordinateReferenceSystem, QgsFeature, QgsGeometry,
+    QgsProcessingContext, QgsProcessingException, QgsProcessingFeedback, QgsProject,
+    QgsRasterLayer, QgsRectangle, QgsVectorLayer,
+)
+
+app = QgsApplication([], True)
+app.initQgis()
+
+import hashlib  # noqa: E402
+import importlib  # noqa: E402
+import json  # noqa: E402
+import shutil  # noqa: E402
+import time  # noqa: E402
+import unittest  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[1]
+# The plugin has a sub-package named "processing": started from the plugin
+# folder, Python would import it instead of QGIS's Processing plugin.
+sys.path[:] = [entry for entry in sys.path
+               if entry not in ("", ".") and Path(entry).resolve() != ROOT]
+sys.path.insert(0, os.path.join(QgsApplication.prefixPath(), "python", "plugins"))
+sys.path.insert(1, str(ROOT.parent))
+import processing  # noqa: E402
+from processing.core.Processing import Processing  # noqa: E402
+
+Processing.initialize()
+
+from qgis.gui import QgsMapCanvas, QgsMessageBar  # noqa: E402
+from qgis.PyQt.QtCore import QCoreApplication  # noqa: E402
+from qgis.PyQt.QtWidgets import QMainWindow  # noqa: E402
+
+
+def module(name):
+    return importlib.import_module(ROOT.name + "." + name)
+
+
+provider_module = module("processing.provider")
+PROVIDER = provider_module.AerialLidarProvider()
+QgsApplication.processingRegistry().addProvider(PROVIDER)
+forest_config = module("core.forest_config")
+forest_engine = module("utils.forest_engine")
+forest_algorithm = module("processing.forest_algorithm")
+venv_manager = module("utils.venv_manager")
+run_lock = module("core.run_lock")
+proc = module("utils.proc")
+panel_module = module("gui.tool_panel")
+icons = module("gui.icons")
+plugin_module = module("plugin")
+
+ALGORITHM = "aeriallidar:forestinventory"
+ASSETS = os.environ.get(forest_config.LOCAL_ASSETS_VARIABLE, "").strip()
+_WORK = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("ALC_FOREST_WORK", "")
+if not _WORK:
+    import tempfile
+    _WORK = tempfile.mkdtemp(prefix="alc_forest_checks_")
+WORK = Path(_WORK).resolve()
+WORK.mkdir(parents=True, exist_ok=True)
+# The engine of these checks lives in WORKDIR, not in the plugin's folder.
+FOREST_HOME = WORK / "forest_home"
+forest_engine.root_dir = lambda: FOREST_HOME
+SCENE_TOOL = Path(__file__).resolve().parent / "forest_scene.py"
+US_FOOT = 1200 / 3937
+PLATFORM_TLS = 1
+
+
+def venv_python() -> str:
+    return venv_manager.get_venv_python_path()
+
+
+def scene_tool(job) -> dict:
+    """Run tests/forest_scene.py in the classifiers' environment."""
+    job_path = WORK / f"scene_job_{time.monotonic_ns()}.json"
+    job_path.write_text(json.dumps(job), encoding="utf-8")
+    done = proc.run([venv_python(), "-B", str(SCENE_TOOL), str(job_path)], timeout=600)
+    job_path.unlink()
+    if done.returncode != 0:
+        raise AssertionError(f"forest_scene.py failed: {done.stderr[-800:]}")
+    return json.loads(done.stdout.strip().splitlines()[-1])
+
+
+def wkt1(epsg: int) -> str:
+    return forest_algorithm.wkt1(QgsCoordinateReferenceSystem.fromEpsgId(epsg))
+
+
+class Feedback(QgsProcessingFeedback):
+    """Keeps what the run said; cancels when a stage text starts with ``stop_at``."""
+
+    def __init__(self, stop_at=""):
+        super().__init__()
+        self.infos, self.warnings, self.stages = [], [], []
+        self.stop_at = stop_at
+        self.stopped_at = None
+
+    def pushInfo(self, info):  # noqa: N802
+        self.infos.append(str(info))
+        super().pushInfo(info)
+
+    def pushWarning(self, warning):  # noqa: N802
+        self.warnings.append(str(warning))
+        super().pushWarning(warning)
+
+    def setProgressText(self, text):  # noqa: N802
+        self.stages.append(str(text))
+        if self.stop_at and self.stopped_at is None and \
+                str(text).lower().startswith(self.stop_at.lower()):
+            self.stopped_at = str(text)
+            self.cancel()
+        super().setProgressText(text)
+
+    def said(self, text) -> bool:
+        return any(text in line for line in self.infos + self.warnings)
+
+    def warned(self, text) -> bool:
+        return any(text in line for line in self.warnings)
+
+
+def let_go_of_layers():
+    """Delete the layers this script no longer uses. QGIS keeps the file of
+    a layer open until the layer is deleted, which the event loop of a QGIS
+    window does by itself; a script has to ask."""
+    QCoreApplication.sendPostedEvents(None, forest_algorithm._DEFERRED_DELETE)
+
+
+def wait_for(condition, seconds) -> bool:
+    """Turn the event loop until ``condition()`` is true (False after ``seconds``)."""
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        QCoreApplication.processEvents()
+        if condition():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def run_tool(feedback=None, context=None, **parameters):
+    values = {"PLATFORM": PLATFORM_TLS, "LOAD_RESULTS": False, "OPEN_REPORT": False}
+    values.update(parameters)
+    feedback = feedback or Feedback()
+    let_go_of_layers()
+    return processing.run(ALGORITHM, values, feedback=feedback, context=context), feedback
+
+
+def refusal(feedback=None, **parameters) -> str:
+    """The text of the refusal of a run that must not complete."""
+    try:
+        run_tool(feedback, **parameters)
+    except QgsProcessingException as exc:
+        return str(exc)
+    raise AssertionError("the run completed; a refusal was expected")
+
+
+def listing(folder) -> list:
+    folder = Path(folder)
+    if not folder.exists():
+        return []
+    return sorted(str(path.relative_to(folder)) for path in folder.rglob("*"))
+
+
+def digest(folder) -> dict:
+    return {name: hashlib.sha256((Path(folder) / name).read_bytes()).hexdigest()
+            for name in listing(folder) if (Path(folder) / name).is_file()}
+
+
+def trees_of(geopackage) -> list:
+    layer = QgsVectorLayer(f"{geopackage}|layername=trees", "trees", "ogr")
+    assert layer.isValid(), geopackage
+    names = [field.name() for field in layer.fields()]
+    rows = []
+    for feature in layer.getFeatures():
+        row = dict(zip(names, feature.attributes()))
+        point = feature.geometry().asPoint()
+        row["_x"], row["_y"] = point.x(), point.y()
+        rows.append(row)
+    del layer
+    let_go_of_layers()
+    return rows
+
+
+class RecordingBar(QgsMessageBar):
+    """The QGIS message bar, keeping what a panel pushes."""
+
+    def __init__(self):
+        super().__init__()
+        self.pushed = []
+
+    def pushMessage(self, *args, **kwargs):  # noqa: N802
+        self.pushed.append((args, kwargs))
+        return super().pushMessage(*args, **kwargs)
+
+
+class Interface:
+    """What a tool panel asks of the QGIS window."""
+
+    def __init__(self):
+        self.window = QMainWindow()
+        self.canvas = QgsMapCanvas()
+        self.bar = RecordingBar()
+
+    def mainWindow(self):  # noqa: N802
+        return self.window
+
+    def mapCanvas(self):  # noqa: N802
+        return self.canvas
+
+    def messageBar(self):  # noqa: N802
+        return self.bar
+
+    def browserModel(self):  # noqa: N802
+        return None
+
+
+def number(value):
+    try:
+        if value is None or (hasattr(value, "isNull") and value.isNull()):
+            return None
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def needs_engine(function):
+    def wrapper(self):
+        if not ASSETS:
+            self.skipTest(f"{forest_config.LOCAL_ASSETS_VARIABLE} is not set: no forest engine "
+                          "to install")
+        return function(self)
+    wrapper.__name__ = function.__name__
+    wrapper.__doc__ = function.__doc__
+    return wrapper
+
+
+class ForestChecks(unittest.TestCase):
+    maxDiff = None
+
+    @classmethod
+    def setUpClass(cls):
+        cls.scene = WORK / "plot.las"
+        cls.truth = scene_tool({"write": str(cls.scene), "epsg": 32631})
+        forest_engine.withdraw_licence()
+        shutil.rmtree(forest_engine.root_dir(), ignore_errors=True)
+
+    # ---- the form -----------------------------------------------------
+    def test_01_the_tool_is_registered_with_its_parameters(self):
+        algorithm = QgsApplication.processingRegistry().algorithmById(ALGORITHM)
+        self.assertIsNotNone(algorithm)
+        names = [definition.name() for definition in algorithm.parameterDefinitions()]
+        for name in ("INPUT", "PLATFORM", "BOUNDARY", "AREA_HA", "OUTPUT", "ACCEPT_LICENCE",
+                     "LOAD_RESULTS", "OPEN_REPORT", "DEVICE", "UNITS", "CRS", "DBH_FEET_RULE"):
+            self.assertIn(name, names)
+        options = algorithm.parameterDefinition("PLATFORM").options()
+        self.assertEqual(len(options), 6)
+        self.assertTrue(options[0].startswith("Choose"))
+        for word in ("TLS", "MLS", "ULS", "ALS, dense", "ALS, standard"):
+            self.assertTrue(any(option.startswith(word) for option in options), word)
+
+    def test_02_what_users_read_names_no_architecture_and_has_no_dash(self):
+        algorithm = QgsApplication.processingRegistry().algorithmById(ALGORITHM)
+        texts = [algorithm.shortHelpString(), algorithm.shortDescription(),
+                 algorithm.displayName(), forest_engine.LICENCE_SUMMARY_HTML,
+                 forest_algorithm.ALS_REFUSAL, forest_algorithm.PLATFORM_MISSING,
+                 forest_algorithm.LICENCE_MISSING, forest_engine.NOT_PUBLISHED]
+        texts += [definition.description() for definition in algorithm.parameterDefinitions()]
+        texts += [output.description() for output in algorithm.outputDefinitions()]
+        for path in ("processing/forest_algorithm.py", "tools/forest_worker.py",
+                     "utils/forest_engine.py", "core/forest_config.py"):
+            texts.append((ROOT / path).read_text(encoding="utf-8"))
+        for text in texts:
+            lowered = text.lower()
+            for word in ("scatr", "forestformer", "oneformer", "superpoint transformer",
+                         "fiv2", "for-instance", "laut", "—", "–"):
+                self.assertNotIn(word, lowered.replace("spgen_fiv2_las.pt", "")
+                                 .replace("model_fiv2_las.pt", ""))
+
+    def test_03_the_platform_must_be_chosen_and_airborne_is_refused(self):
+        algorithm = QgsApplication.processingRegistry().createAlgorithmById(ALGORITHM)
+        context = QgsProcessingContext()
+        base = {"INPUT": str(self.scene), "OUTPUT": str(WORK / "never"), "ACCEPT_LICENCE": True}
+        ok, message = algorithm.checkParameterValues(dict(base, PLATFORM=0), context)
+        self.assertFalse(ok)
+        self.assertIn("Choose the platform", message)
+        for index in (4, 5):
+            ok, message = algorithm.checkParameterValues(dict(base, PLATFORM=index), context)
+            self.assertFalse(ok)
+            self.assertIn("Airborne (ALS)", message)
+        text = refusal(INPUT=str(self.scene), OUTPUT=str(WORK / "never"), PLATFORM=0,
+                       ACCEPT_LICENCE=True)
+        self.assertIn("Choose the platform", text)
+        self.assertFalse((WORK / "never").exists())
+
+    # ---- licence and installation ----------------------------------------
+    def test_10_without_the_licence_nothing_is_downloaded_or_run(self):
+        forest_engine.withdraw_licence()
+        shutil.rmtree(forest_engine.root_dir(), ignore_errors=True)
+        text = refusal(INPUT=str(self.scene), OUTPUT=str(WORK / "never"), ACCEPT_LICENCE=False)
+        self.assertIn("I accept the licence of the forest engine", text)
+        self.assertIn("Nothing was downloaded or run", text)
+        self.assertFalse(forest_engine.licence_accepted())
+        self.assertFalse(forest_engine.install_dir().exists())
+        self.assertFalse((WORK / "never").exists())
+
+    @needs_engine
+    def test_11_a_file_that_is_not_the_published_one_is_not_installed(self):
+        forest_engine.withdraw_licence()
+        shutil.rmtree(forest_engine.root_dir(), ignore_errors=True)
+        bad = WORK / "bad_assets"
+        shutil.rmtree(bad, ignore_errors=True)
+        shutil.copytree(ASSETS, bad)
+        weights = bad / forest_config.WEIGHTS[0].file
+        data = bytearray(weights.read_bytes())
+        data[len(data) // 2] ^= 0xFF
+        weights.write_bytes(bytes(data))
+        os.environ[forest_config.LOCAL_ASSETS_VARIABLE] = str(bad)
+        try:
+            text = refusal(INPUT=str(self.scene), OUTPUT=str(WORK / "never"),
+                           ACCEPT_LICENCE=True)
+        finally:
+            os.environ[forest_config.LOCAL_ASSETS_VARIABLE] = ASSETS
+            shutil.rmtree(bad, ignore_errors=True)
+        self.assertIn("is not the published one", text)
+        self.assertIn("nothing was installed", text)
+        self.assertFalse((forest_engine.weights_dir() / forest_config.WEIGHTS[0].file).exists())
+        self.assertEqual([name for name in listing(forest_engine.root_dir())
+                          if name.endswith(".part") or ".partial" in name], [])
+        self.assertFalse((WORK / "never").exists())
+        # Nothing was run, but the licence was accepted: the record stays.
+        self.assertTrue(forest_engine.licence_accepted())
+
+    @needs_engine
+    def test_12_the_pinned_values_are_those_of_the_package(self):
+        package = Path(ASSETS) / forest_config.ENGINE_ARCHIVE.file
+        self.assertEqual(package.stat().st_size, forest_config.ENGINE_ARCHIVE.size)
+        self.assertEqual(forest_engine.sha256_of(package), forest_config.ENGINE_ARCHIVE.sha256)
+        for asset in forest_config.WEIGHTS:
+            path = Path(ASSETS) / asset.file
+            self.assertEqual(path.stat().st_size, asset.size)
+            self.assertEqual(forest_engine.sha256_of(path), asset.sha256)
+
+    # ---- a first run ------------------------------------------------------
+    @needs_engine
+    def test_20_first_run_installs_the_engine_and_writes_every_result(self):
+        forest_engine.withdraw_licence()
+        shutil.rmtree(forest_engine.root_dir(), ignore_errors=True)
+        output = WORK / "first"
+        shutil.rmtree(output, ignore_errors=True)
+        results, feedback = run_tool(INPUT=str(self.scene), OUTPUT=str(output),
+                                     ACCEPT_LICENCE=True)
+        self.assertTrue(forest_engine.licence_accepted())
+        self.assertTrue(forest_engine.is_installed())
+        self.assertTrue(feedback.said("checksum verified"))
+        listed = forest_engine.sums_of_package(forest_engine.install_dir())
+        for asset in forest_config.WEIGHTS:
+            self.assertEqual(listed[asset.file], asset.sha256)
+        expected = sorted(forest_algorithm.product_names("plot").values())
+        self.assertEqual(listing(output), expected)
+        self.assertEqual(results["POINTS"], self.truth["points"])
+        self.assertEqual(results["TREES"], 4)
+        read = scene_tool({"read": results["POINT_CLOUD"]})
+        self.assertEqual(read["points"], self.truth["points"])
+        for field in ("treeID", "tree_score", "hag", "truth_tree", "intensity"):
+            self.assertIn(field, read["fields"])
+        self.assertEqual(read["tree_ids"], 4)
+        self.assertEqual(len({found for _tree, found, _share in read["purity"]}), 4)
+        for _tree, found, share in read["purity"]:
+            self.assertNotEqual(found, 0)
+            self.assertGreaterEqual(share, 0.9)
+        self.assertGreaterEqual(read["ground_not_tree"], 0.9)
+        # Every other field of the input is unchanged.
+        source = scene_tool({"read": str(self.scene)})
+        self.assertEqual(read["intensity"], source["intensity"])
+        self.assertEqual(read["truth_tree"], source["truth_tree"])
+        rows = trees_of(results["TREES_FILE"])
+        stems = [row for row in rows if number(row.get("dbh_cm")) is not None]
+        self.assertEqual(len(stems), 4, [row.get("dbh_cm") for row in rows])
+        origin = self.truth["origin"]
+        for tree in self.truth["truth"]:
+            near = min(stems, key=lambda row: (row["_x"] - origin[0] - tree["x"]) ** 2
+                       + (row["_y"] - origin[1] - tree["y"]) ** 2)
+            self.assertLess(abs(near["_x"] - origin[0] - tree["x"]), 0.1)
+            self.assertLess(abs(near["_y"] - origin[1] - tree["y"]), 0.1)
+            self.assertLess(abs(number(near["dbh_cm"]) - 200 * tree["radius"]), 1.5)
+            self.assertLess(abs(number(near["tree_height_m"]) - tree["height"]), 0.5)
+        for layer in ("crowns", "stem_circles"):
+            vector = QgsVectorLayer(f"{results['TREES_FILE']}|layername={layer}", layer, "ogr")
+            self.assertTrue(vector.isValid(), layer)
+            self.assertGreaterEqual(vector.featureCount(), 4)
+            self.assertEqual(vector.crs().authid(), "EPSG:32631")
+        for key in ("DTM", "DSM", "CHM"):
+            raster = QgsRasterLayer(results[key], key)
+            self.assertTrue(raster.isValid(), key)
+            self.assertEqual(raster.crs().authid(), "EPSG:32631")
+        record = json.loads(Path(results["RUN_RECORD"]).read_text(encoding="utf-8"))
+        self.assertEqual(record["ground"], "class 2 of the file")
+        self.assertEqual(record["platform"], "TLS")
+        self.assertEqual(record["crs"]["epsg"], 32631)
+        self.assertIn("forest engine", record["software"])
+        self.assertTrue(Path(results["REPORT"]).read_text(encoding="utf-8").startswith("<!doctype"))
+        self.assertTrue(feedback.warned("No plot boundary or area is given"))
+        self.assertTrue(feedback.said("Ground: class 2 of the file"))
+        self.assertFalse(feedback.warned("ground filter"))
+
+    @needs_engine
+    def test_21_a_second_run_asks_nothing_and_replaces_the_results(self):
+        output = WORK / "first"
+        self.assertTrue((output / "plot_trees.gpkg").is_file(), "test_20 must run first")
+        before = {name: (output / name).stat().st_mtime_ns for name in listing(output)}
+        time.sleep(1.1)
+        results, feedback = run_tool(INPUT=str(self.scene), OUTPUT=str(output),
+                                     ACCEPT_LICENCE=False)
+        self.assertFalse(feedback.said("First use"))
+        self.assertEqual(listing(output), sorted(before))
+        for name in before:
+            self.assertGreater((output / name).stat().st_mtime_ns, before[name], name)
+        self.assertEqual(results["TREES"], 4)
+
+    @needs_engine
+    def test_22_results_loaded_in_the_project_are_released_and_loaded_again(self):
+        output = WORK / "first"
+        self.assertTrue((output / "plot_trees.gpkg").is_file(), "test_20 must run first")
+        project = QgsProject.instance()
+        project.clear()
+        held = QgsVectorLayer(f"{output / 'plot_trees.gpkg'}|layername=trees", "old trees", "ogr")
+        raster = QgsRasterLayer(str(output / "plot_chm.tif"), "old chm")
+        self.assertTrue(held.isValid() and raster.isValid())
+        project.addMapLayers([held, raster])
+        del held, raster
+        context = QgsProcessingContext()
+        context.setProject(project)
+        results, feedback = run_tool(context=context, INPUT=str(self.scene), OUTPUT=str(output),
+                                     LOAD_RESULTS=True)
+        self.assertTrue(feedback.said("were taken out of the project"))
+        self.assertEqual(results["TREES"], 4)
+        waiting = context.layersToLoadOnCompletion()
+        sources = " ".join(str(key) for key in waiting.keys())
+        for part in ("layername=trees", "layername=crowns", "layername=stem_circles",
+                     "plot_dtm.tif", "plot_dsm.tif", "plot_chm.tif", "plot_trees.csv",
+                     "plot_stand.csv", "plot_trees"):
+            self.assertIn(part, sources)
+        self.assertEqual([layer.name() for layer in project.mapLayers().values()
+                          if layer.name().startswith("old")], [])
+        project.clear()
+
+    # ---- units, ground, area ----------------------------------------------
+    @needs_engine
+    def test_30_the_same_forest_in_us_survey_feet_gives_the_same_trees(self):
+        metres = WORK / "first" / "plot_trees.gpkg"
+        self.assertTrue(metres.is_file(), "test_20 must run first")
+        scene = WORK / "plot_ft.las"
+        scene_tool({"write": str(scene), "unit_m": US_FOOT, "wkt": wkt1(2277)})
+        output = WORK / "feet"
+        shutil.rmtree(output, ignore_errors=True)
+        results, feedback = run_tool(INPUT=str(scene), OUTPUT=str(output))
+        self.assertTrue(feedback.warned("It is measured in metres and every result is written "
+                                        "back in the units of the file"))
+        stems_ft = [row for row in trees_of(results["TREES_FILE"])
+                    if number(row.get("dbh_cm")) is not None]
+        stems_m = [row for row in trees_of(metres) if number(row.get("dbh_cm")) is not None]
+        self.assertEqual(len(stems_ft), len(stems_m))
+        self.assertEqual(len(stems_ft), 4)
+        used = set()
+        for metre in stems_m:
+            # Positions come back in the units of the file; sizes are the same trees.
+            foot = min(stems_ft, key=lambda row: (row["_x"] * US_FOOT - metre["_x"]) ** 2
+                       + (row["_y"] * US_FOOT - metre["_y"]) ** 2)
+            used.add(id(foot))
+            self.assertLess(abs(foot["_x"] * US_FOOT - metre["_x"]), 0.05)
+            self.assertLess(abs(foot["_y"] * US_FOOT - metre["_y"]), 0.05)
+            difference = abs(number(foot["dbh_cm"]) - number(metre["dbh_cm"]))
+            print(f"TWIN metres {number(metre['dbh_cm'])} cm / feet {number(foot['dbh_cm'])} cm, "
+                  f"height {number(metre['tree_height_m'])} / {number(foot['tree_height_m'])} m")
+            self.assertLess(difference, 0.5)
+            self.assertLess(
+                abs(number(foot["tree_height_m"]) - number(metre["tree_height_m"])), 0.1)
+            self.assertLess(abs(number(foot["dbh_in"]) - number(foot["dbh_cm"]) / 2.54), 0.06)
+        self.assertEqual(len(used), 4)
+        read = scene_tool({"read": results["POINT_CLOUD"]})
+        self.assertEqual(read["tree_ids"], 4)
+        # Height above ground in the file's unit: about 3.28 times the metres.
+        top = max(tree["height"] for tree in self.truth["truth"])
+        self.assertLess(abs(read["hag"][1] * US_FOOT - top), 0.5)
+        record = json.loads(Path(results["RUN_RECORD"]).read_text(encoding="utf-8"))
+        self.assertLess(abs(record["crs"]["horizontal_unit_to_m"] - US_FOOT), 1e-9)
+        raster = QgsRasterLayer(results["CHM"], "chm")
+        self.assertTrue(raster.isValid())
+        self.assertEqual(raster.crs().authid(), "EPSG:2277")
+        del raster
+
+    @needs_engine
+    def test_31_units_set_by_hand_against_the_crs_are_said(self):
+        output = WORK / "forced"
+        shutil.rmtree(output, ignore_errors=True)
+        _results, feedback = run_tool(INPUT=str(self.scene), OUTPUT=str(output), UNITS=2)
+        self.assertTrue(feedback.warned("The units were set by hand (International feet), but "
+                                        "the CRS of the point cloud says"))
+
+    @needs_engine
+    def test_32_without_a_ground_class_the_plugin_filter_is_used_and_said(self):
+        scene = WORK / "plot_noground.las"
+        scene_tool({"write": str(scene), "epsg": 32631, "ground_class": False})
+        output = WORK / "noground"
+        shutil.rmtree(output, ignore_errors=True)
+        results, feedback = run_tool(INPUT=str(scene), OUTPUT=str(output))
+        self.assertTrue(feedback.warned("has no ground class (class 2): the ground is computed "
+                                        "by the plugin's ground filter (SMRF)"))
+        record = json.loads(Path(results["RUN_RECORD"]).read_text(encoding="utf-8"))
+        self.assertIn("SMRF of the plugin", record["ground"])
+        self.assertEqual(record["run"]["ground"]["class2_points"], 0)
+        self.assertGreater(record["run"]["ground"]["ground_points"],
+                           0.9 * self.truth["ground_points"])
+        self.assertEqual(results["TREES"], 4)
+
+    @needs_engine
+    def test_33_a_plot_boundary_gives_the_area_and_the_population(self):
+        origin = self.truth["origin"]
+        # 9 x 9 m around the first tree only.
+        box = QgsRectangle(origin[0] - 4.5, origin[1] - 4.5, origin[0] + 4.5, origin[1] + 4.5)
+        layer = QgsVectorLayer("Polygon?crs=EPSG:32631", "plot", "memory")
+        feature = QgsFeature()
+        feature.setGeometry(QgsGeometry.fromRect(box))
+        layer.dataProvider().addFeatures([feature])
+        project = QgsProject.instance()
+        project.addMapLayer(layer)
+        try:
+            output = WORK / "boundary"
+            shutil.rmtree(output, ignore_errors=True)
+            results, feedback = run_tool(INPUT=str(self.scene), OUTPUT=str(output),
+                                         BOUNDARY=layer.id())
+            self.assertFalse(feedback.warned("No plot boundary or area is given"))
+            record = json.loads(Path(results["RUN_RECORD"]).read_text(encoding="utf-8"))
+            self.assertEqual(record["area"]["source"], "plot boundary given")
+            self.assertAlmostEqual(record["area"]["area_ha"], 0.0081, places=4)
+            self.assertEqual(record["stand"]["stems"], 1)
+            self.assertEqual(results["STEMS"], 1)
+            output = WORK / "area"
+            shutil.rmtree(output, ignore_errors=True)
+            results, feedback = run_tool(INPUT=str(self.scene), OUTPUT=str(output), AREA_HA=0.05)
+            record = json.loads(Path(results["RUN_RECORD"]).read_text(encoding="utf-8"))
+            self.assertEqual(record["area"]["source"], "area given")
+            self.assertAlmostEqual(record["area"]["area_ha"], 0.05, places=4)
+            self.assertEqual(record["stand"]["stems"], 4)
+        finally:
+            project.removeMapLayer(layer.id())
+
+    @needs_engine
+    def test_34_degrees_are_refused_before_any_work(self):
+        scene = WORK / "plot_degrees.las"
+        scene_tool({"write": str(scene), "geographic": True})
+        output = WORK / "degrees"
+        shutil.rmtree(output, ignore_errors=True)
+        text = refusal(INPUT=str(scene), OUTPUT=str(output))
+        self.assertIn("geographic coordinates (degrees)", text)
+        self.assertIn("reproject the file", text)
+        self.assertFalse(output.exists())
+
+    @needs_engine
+    def test_35_a_field_of_the_input_with_our_name_is_kept(self):
+        scene = WORK / "plot_field.las"
+        scene_tool({"write": str(scene), "epsg": 32631, "tree_field": True})
+        output = WORK / "field"
+        shutil.rmtree(output, ignore_errors=True)
+        results, feedback = run_tool(INPUT=str(scene), OUTPUT=str(output))
+        self.assertTrue(feedback.warned("treeID is written as treeID_1"))
+        read = scene_tool({"read": results["POINT_CLOUD"], "tree_field": "treeID_1"})
+        self.assertEqual(read["first_treeID"], [7])
+        self.assertEqual(read["tree_ids"], 4)
+
+    @needs_engine
+    def test_36_a_file_without_crs_takes_the_crs_given_and_says_so(self):
+        scene = WORK / "plot_nocrs.las"
+        scene_tool({"write": str(scene)})
+        output = WORK / "nocrs"
+        shutil.rmtree(output, ignore_errors=True)
+        _results, feedback = run_tool(INPUT=str(scene), OUTPUT=str(output))
+        self.assertTrue(feedback.warned("has no coordinate reference system: its coordinates "
+                                        "are taken as metres"))
+        shutil.rmtree(output, ignore_errors=True)
+        results, feedback = run_tool(INPUT=str(scene), OUTPUT=str(output),
+                                     CRS=QgsCoordinateReferenceSystem.fromEpsgId(32631))
+        self.assertTrue(feedback.said("The file has no CRS: using EPSG:32631 (from the CRS "
+                                      "parameter)"))
+        self.assertFalse(feedback.warned("has no coordinate reference system"))
+        vector = QgsVectorLayer(f"{results['TREES_FILE']}|layername=trees", "trees", "ogr")
+        self.assertEqual(vector.crs().authid(), "EPSG:32631")
+        read = scene_tool({"read": results["POINT_CLOUD"]})
+        self.assertIn("GeoKeyDirectoryVlr", read["vlrs"])
+
+    @needs_engine
+    def test_37_the_processor_runs_the_engine_too_and_says_it_is_slower(self):
+        output = WORK / "cpu"
+        shutil.rmtree(output, ignore_errors=True)
+        results, feedback = run_tool(INPUT=str(self.scene), OUTPUT=str(output), DEVICE=2)
+        self.assertTrue(feedback.warned("runs on the processor (CPU)"))
+        self.assertEqual(results["TREES"], 4)
+
+    # ---- cancel -------------------------------------------------------------
+    def _cancel_at(self, stage, output, scene=None):
+        feedback = Feedback(stop_at=stage)
+        text = refusal(feedback, INPUT=str(scene or self.scene), OUTPUT=str(output))
+        self.assertIsNotNone(feedback.stopped_at, f"the run never reached '{stage}': "
+                             f"{feedback.stages}")
+        self.assertIn("Cancelled", text)
+        return feedback
+
+    @needs_engine
+    def test_40_cancel_at_every_stage_leaves_no_output(self):
+        large = WORK / "plot_large.las"
+        scene_tool({"write": str(large), "epsg": 32631, "copies": 6})
+        for stage in ("Reading the point cloud", "Ground", "Trees", "Stems and DBH",
+                      "Tree attributes", "Point cloud", "GeoPackage and tables", "Rasters"):
+            output = WORK / "cancelled"
+            shutil.rmtree(output, ignore_errors=True)
+            started = time.monotonic()
+            self._cancel_at(stage, output, large)
+            seconds = time.monotonic() - started
+            left = listing(output)
+            print(f"CANCEL at '{stage}': output folder exists={output.exists()} "
+                  f"content={left} ({seconds:.1f} s)")
+            self.assertEqual(left, [], stage)
+            self.assertFalse(output.exists(), stage)
+        # The report is the last thing written before the results are put in
+        # place, a few milliseconds later: a Cancel that arrives there either
+        # stops the run (nothing written) or finds it complete (everything
+        # written). Never a part of the results.
+        output = WORK / "cancelled"
+        shutil.rmtree(output, ignore_errors=True)
+        feedback = Feedback(stop_at="Report")
+        try:
+            run_tool(feedback, INPUT=str(large), OUTPUT=str(output))
+            complete = True
+        except QgsProcessingException as exc:
+            complete = False
+            self.assertIn("Cancelled", str(exc))
+        left = listing(output)
+        print(f"CANCEL at 'Report': completed={complete} content={left}")
+        self.assertIsNotNone(feedback.stopped_at)
+        if complete:
+            self.assertEqual(left, sorted(forest_algorithm.product_names("plot_large").values()))
+            self.assertTrue(feedback.said("Cancel arrived after the results were complete"))
+        else:
+            self.assertFalse(output.exists())
+
+    @needs_engine
+    def test_41_cancel_leaves_the_previous_results_byte_for_byte(self):
+        output = WORK / "first"
+        self.assertTrue((output / "plot_trees.gpkg").is_file(), "test_20 must run first")
+        before = digest(output)
+        for stage in ("Trees", "Point cloud", "Rasters"):
+            self._cancel_at(stage, output)
+            after = digest(output)
+            print(f"CANCEL over previous results at '{stage}': {len(after)} files, "
+                  f"identical={after == before}")
+            self.assertEqual(after, before, stage)
+
+    @needs_engine
+    def test_42_a_run_ended_from_outside_is_cleaned_up(self):
+        """What the engine leaves when its process is ended while it writes:
+        its staging folder, the previous results moved aside, a new file."""
+        output = WORK / "killed"
+        shutil.rmtree(output, ignore_errors=True)
+        output.mkdir()
+        names = forest_algorithm.product_names("plot")
+        (output / names["laz"]).write_bytes(b"old laz")
+        (output / names["csv"]).write_bytes(b"old csv")
+        (output / "notes.txt").write_bytes(b"mine")
+        before = forest_algorithm.folder_listing(output)
+        kept = digest(output)
+        stage = output / ".staging_plot_1a2b3c4d"
+        stage.mkdir()
+        (stage / names["gpkg"]).write_bytes(b"half")
+        aside = output / ".previous_5e6f7a8b"
+        aside.mkdir()
+        os.replace(output / names["laz"], aside / names["laz"])
+        (output / names["laz"]).write_bytes(b"new laz")
+        (output / names["report"]).write_bytes(b"new report")
+        different = forest_algorithm.restore_folder(output, "plot", before)
+        self.assertEqual(different, [])
+        self.assertEqual(digest(output), kept)
+
+    @needs_engine
+    def test_43_a_result_open_in_a_program_is_said_before_the_run(self):
+        output = WORK / "first"
+        target = output / "plot_stand.csv"
+        self.assertTrue(target.is_file(), "test_20 must run first")
+        if sys.platform != "win32":
+            self.skipTest("an open file can be replaced on this system")
+        before = digest(output)
+        import ctypes
+        handle = ctypes.windll.kernel32.CreateFileW(str(target), 0x80000000, 0, None, 3, 0, None)
+        self.assertNotEqual(handle, -1)
+        try:
+            started = time.monotonic()
+            text = refusal(INPUT=str(self.scene), OUTPUT=str(output))
+            self.assertLess(time.monotonic() - started, 60)
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
+        self.assertIn("plot_stand.csv", text)
+        self.assertIn("Nothing was run", text)
+        self.assertEqual(digest(output), before)
+
+    # ---- one job at a time ---------------------------------------------------
+    @needs_engine
+    def test_50_the_run_waits_for_a_classification_and_can_be_cancelled_meanwhile(self):
+        import threading
+        output = WORK / "waiting"
+        shutil.rmtree(output, ignore_errors=True)
+        entered, leave = threading.Event(), threading.Event()
+
+        def hold():
+            with run_lock.exclusive_run():
+                entered.set()
+                leave.wait(120)
+
+        holder = threading.Thread(target=hold)
+        holder.start()
+        self.assertTrue(entered.wait(10))
+        feedback = Feedback()
+        timer = threading.Timer(15.0, feedback.cancel)
+        timer.start()
+        try:
+            text = refusal(feedback, INPUT=str(self.scene), OUTPUT=str(output))
+        finally:
+            timer.cancel()
+            leave.set()
+            holder.join()
+        self.assertIn("Cancelled", text)
+        self.assertTrue(feedback.said("Another classification is running"))
+        self.assertFalse(output.exists())
+        self.assertEqual([stage for stage in feedback.stages if stage.startswith("Trees")], [])
+
+    @needs_engine
+    def test_51_an_engine_changed_after_its_installation_is_installed_again(self):
+        self.assertTrue(forest_engine.is_installed(), "test_20 must run first")
+        target = forest_engine.install_dir() / "plugin_ready" / "forest_tools.py"
+        original = target.read_bytes()
+        target.write_bytes(original + b"\n# changed\n")
+        self.assertFalse(forest_engine.engine_installed())
+        output = WORK / "repaired"
+        shutil.rmtree(output, ignore_errors=True)
+        results, feedback = run_tool(INPUT=str(self.scene), OUTPUT=str(output))
+        self.assertTrue(feedback.said("forest engine is installed (checksum verified)"))
+        self.assertEqual(target.read_bytes(), original)
+        self.assertEqual(results["TREES"], 4)
+
+
+class ForestPanel(unittest.TestCase):
+    """The panel of the tool, built from the algorithm, with real tasks."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.scene = WORK / "panel" / "plot.las"
+        shutil.rmtree(cls.scene.parent, ignore_errors=True)
+        cls.scene.parent.mkdir(parents=True)
+        cls.truth = scene_tool({"write": str(cls.scene), "epsg": 32631})
+        cls.large = WORK / "panel" / "large.las"
+        scene_tool({"write": str(cls.large), "epsg": 32631, "copies": 6})
+
+    def setUp(self):
+        QgsProject.instance().clear()
+        let_go_of_layers()
+        self.iface = Interface()
+        self.iface.window.resize(1600, 1000)
+        self.iface.window.show()
+        _key, title, icon, algorithm_id, summary = next(
+            tool for tool in plugin_module.TOOLS if tool[0] == "forest")
+        self.assertEqual(algorithm_id, ALGORITHM)
+        self.dock = panel_module.ToolDock(self.iface, algorithm_id, title, summary,
+                                          icons.tool_icon(icon))
+        self.iface.window.addDockWidget(
+            forest_algorithm.scoped_enum(forest_algorithm.Qt, "DockWidgetArea",
+                                         "RightDockWidgetArea"), self.dock)
+
+    def tearDown(self):
+        self.dock.shutdown()
+        self.iface.window.close()
+        QgsProject.instance().clear()
+        let_go_of_layers()
+
+    def _run(self, seconds=300):
+        self.dock._run()
+        if self.dock._task is None:
+            return False
+        self.assertTrue(wait_for(lambda: self.dock._task is None, seconds), "the run did not end")
+        return True
+
+    def test_60_the_panel_asks_for_the_platform_and_the_licence_in_words(self):
+        self.assertEqual(self.dock.windowTitle(), "Forest inventory")
+        for name in ("INPUT", "PLATFORM", "BOUNDARY", "AREA_HA", "OUTPUT", "ACCEPT_LICENCE"):
+            self.assertIn(name, self.dock.parameter_names())
+        forest_engine.withdraw_licence()
+        self.dock.set_value("INPUT", str(self.scene))
+        self.assertFalse(self._run())
+        self.assertIn("Choose the platform", self.dock.status.text())
+        self.dock.set_value("PLATFORM", 4)
+        self.assertFalse(self._run())
+        self.assertIn("Airborne (ALS)", self.dock.status.text())
+        self.dock.set_value("PLATFORM", PLATFORM_TLS)
+        self.assertFalse(self._run())
+        self.assertIn("I accept the licence of the forest engine", self.dock.status.text())
+        self.assertFalse((self.scene.parent / "plot_forest").exists())
+
+    @needs_engine
+    def test_61_a_run_from_the_panel_loads_the_results_and_shows_the_warnings(self):
+        forest_engine.withdraw_licence()
+        output = self.scene.parent / "plot_forest"
+        shutil.rmtree(output, ignore_errors=True)
+        self.dock.set_value("INPUT", str(self.scene))
+        self.dock.set_value("PLATFORM", PLATFORM_TLS)
+        self.dock.set_value("ACCEPT_LICENCE", True)
+        self.dock.set_value("OPEN_REPORT", False)
+        self.assertTrue(self._run())
+        status = self.dock.status.text()
+        self.assertIn("Finished in", status)
+        self.assertIn("warning(s)", status)
+        self.assertIn("Trees: 4", status)
+        self.assertTrue(forest_engine.licence_accepted())
+        self.assertTrue(any("No plot boundary or area is given" in text
+                            for text in self.dock._warnings))
+        pushed = " ".join(str(part) for args, kwargs in self.iface.bar.pushed for part in args)
+        self.assertIn("Finished with", pushed)
+        self.assertTrue((output / "plot_trees.laz").is_file(), listing(output))
+        names = sorted(layer.name() for layer in QgsProject.instance().mapLayers().values())
+        print("LAYERS loaded by the panel:", names)
+        for name in ("plot: trees", "plot: crowns", "plot: stem circles", "plot: terrain (DTM)",
+                     "plot: surface (DSM)", "plot: canopy height (CHM)", "plot: trees (table)",
+                     "plot: stand figures (table)", "plot: trees (point cloud)"):
+            self.assertIn(name, names)
+        for layer in QgsProject.instance().mapLayers().values():
+            self.assertTrue(layer.isValid(), layer.name())
+        # A second run into the same folder, with the results loaded: their
+        # layers are released from the task's thread, the files are replaced,
+        # and the layers of the new results are loaded.
+        before = {name: (output / name).stat().st_mtime_ns
+                  for name in forest_algorithm.product_names("plot").values()}
+        time.sleep(1.1)
+        self.dock.set_value("ACCEPT_LICENCE", False)
+        self.assertTrue(self._run())
+        status = self.dock.status.text()
+        self.assertIn("Finished in", status, self.dock.log.toPlainText()[-1500:])
+        self.assertIn("were taken out of the project", self.dock.log.toPlainText())
+        for name, stamp in before.items():
+            self.assertGreater((output / name).stat().st_mtime_ns, stamp, name)
+        names = sorted(layer.name() for layer in QgsProject.instance().mapLayers().values())
+        for name in ("plot: trees", "plot: crowns", "plot: stand figures (table)",
+                     "plot: trees (point cloud)"):
+            self.assertEqual(names.count(name), 1, names)
+
+    @needs_engine
+    def test_62_cancel_from_the_panel_ends_the_worker_and_leaves_nothing(self):
+        if not forest_engine.licence_accepted():
+            forest_engine.accept_licence()
+        output = self.large.parent / "large_forest"
+        shutil.rmtree(output, ignore_errors=True)
+        self.dock.set_value("INPUT", str(self.large))
+        self.dock.set_value("PLATFORM", PLATFORM_TLS)
+        self.dock.set_value("OPEN_REPORT", False)
+        self.dock._run()
+        self.assertIsNotNone(self.dock._task)
+        self.assertTrue(wait_for(lambda: self.dock.progress.value() >= 30, 240),
+                        self.dock.log.toPlainText()[-800:])
+        self.dock.cancel_button.click()
+        started = time.monotonic()
+        self.assertTrue(wait_for(lambda: self.dock._task is None, 120))
+        print(f"PANEL cancel: returned in {time.monotonic() - started:.1f} s; status "
+              f"'{self.dock.status.text()}'; output folder exists={output.exists()}")
+        self.assertEqual(self.dock.status.text(), "Cancelled.")
+        self.assertFalse(output.exists())
+        workers = proc.run(["wmic", "process", "where", "name='python.exe'", "get",
+                            "commandline"], timeout=60) if sys.platform == "win32" else None
+        if workers is not None:
+            self.assertNotIn("forest_worker.py", workers.stdout)
+
+
+def _selected(suite, prefixes):
+    picked = unittest.TestSuite()
+    for test in suite:
+        if any(test.id().split(".")[-1].startswith(prefix) for prefix in prefixes):
+            picked.addTest(test)
+    return picked
+
+
+if __name__ == "__main__":
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(ForestChecks)
+    suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(ForestPanel))
+    wanted = [part.strip() for part in os.environ.get("ALC_FOREST_TESTS", "").split(",")
+              if part.strip()]
+    if wanted:
+        suite = _selected(suite, wanted)
+        if suite.countTestCases() == 0:
+            print(f"ALC_FOREST_TESTS={wanted} matches no check")
+            sys.exit(2)
+    outcome = unittest.TextTestRunner(verbosity=2).run(suite)
+    QgsApplication.processingRegistry().removeProvider(PROVIDER)
+    sys.exit(0 if outcome.wasSuccessful() else 1)

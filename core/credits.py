@@ -9,6 +9,8 @@ from __future__ import annotations
 
 LITEPT_URL = "https://github.com/prs-eth/LitePT"
 TREEAIBOX_URL = "https://github.com/NRCan/TreeAIBox"
+SCATR_ITS_URL = "https://doi.org/10.48550/arXiv.2611.26715"
+FORESTFORMER3D_URL = "https://github.com/SmartForest-no/ForestFormer3D"
 
 # (title, credit, address)
 CREDITS = (
@@ -26,6 +28,24 @@ CREDITS = (
         "Copyright, Government of Canada, CC BY-NC 4.0. Code adapted and weights "
         "distributed unchanged; use in this plugin permitted by the authors.",
         TREEAIBOX_URL,
+    ),
+    (
+        "SCATR-ITS",
+        "Lassi Ruoppa, Verneri Seppänen, Antero Kukko and Juha Hyyppä, \"SCATR-ITS: a "
+        "scalable transformer for large-area individual tree segmentation from LiDAR point "
+        "clouds\", preprint arXiv:2611.26715, 2026. Code under the MIT licence; the parts "
+        "derived from ForestFormer3D are under CC BY-NC 4.0 (non-commercial use). Ported "
+        "to run with PyTorch and spconv alone; downloaded separately, not part of the "
+        "plugin.",
+        SCATR_ITS_URL,
+    ),
+    (
+        "ForestFormer3D",
+        "Binbin Xiang, Maciej Wielgosz, Stefano Puliti, Kamil Král, Martin Krůček, "
+        "Azim Missarov and Rasmus Astrup, \"ForestFormer3D: A Unified Framework for "
+        "End-to-End Segmentation of Forest LiDAR 3D Point Clouds\", ICCV 2025. Code under "
+        "CC BY-NC 4.0.",
+        FORESTFORMER3D_URL,
     ),
 )
 

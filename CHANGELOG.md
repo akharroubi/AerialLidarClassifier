@@ -4,6 +4,58 @@ All notable changes to **LiDAR AI Classifier** will be documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project follows [Semantic Versioning](https://semver.org/).
 
+## [1.5.0] - unreleased
+
+### Added
+- **Forest inventory**, a fourth tool (toolbar button, panel and Processing
+  algorithm `aeriallidar:forestinventory`). It finds the individual trees of
+  a forest point cloud scanned from a tripod (TLS), a mobile or handheld
+  scanner (MLS) or a drone (ULS), and writes:
+  - the point cloud with the number of its tree on every point, a score and
+    the height above ground (every input point and field kept);
+  - a GeoPackage with the trees (position, diameter at breast height,
+    height, crown base, flags to review), their crowns and the measured stem
+    circles, and the same trees as a CSV table;
+  - the stand figures (stems per hectare, basal area, mean, Lorey and
+    dominant height, diameter and height classes) as a CSV table;
+  - terrain, surface and canopy height rasters, a one-page report and a
+    record of the run.
+- The platform is a mandatory choice with no default. Airborne (ALS) point
+  clouds are not handled by this version: the tool says so and runs nothing.
+- The work is done by the **forest engine**, a separate package with its own
+  licence (non-commercial use for its tree segmentation program and its tree
+  model). It is not part of the plugin: the tool asks to accept its terms,
+  then downloads it once (about 114 MB), checks every file against its
+  SHA-256, and checks the installed files again before every run.
+- The engine runs in a **worker process** of its own, in the AI environment
+  of the classifiers: QGIS stays responsive, the progress and the stage are
+  shown, and Cancel ends the process. One GPU job runs at a time: the tool
+  waits for a classification under way, and a classification waits for it.
+- **Cancel writes nothing.** The results of a run appear together at its end.
+  A cancelled or failed run leaves the output folder as it was, and the
+  results of a previous run untouched.
+- **Ground**: class 2 of the file when it has one, else the plugin's ground
+  filter, with a warning. **Units**: metres, international feet and US survey
+  feet, read from the CRS; the tool measures in metres and writes every
+  result back in the units of the file. Geographic coordinates are refused
+  with the way out.
+- **Plot area**: an optional boundary polygon or an area in hectares for the
+  figures per hectare; without them the area covered by the data is used and
+  labelled as an estimate.
+- Warnings where they are seen (panel, message bar, Processing log): ground
+  computed by the filter, units converted or set by hand against the CRS, no
+  CRS, area estimated, experimental diameters on drone data, stems scanned
+  too sparsely, too little memory, GPU memory or disk space.
+- Before a rerun into the same folder, the layers of the previous results
+  are taken out of the project so that their files can be replaced; they
+  come back with the new results, or as they were if the run does not finish.
+
+### Unchanged for existing installations
+- The classifiers, the three other tools, their settings, saved class codes,
+  downloaded weights and licence keys. The AI environment is not changed:
+  nothing to reinstall. Processing ids and parameters of the existing
+  algorithms are the same.
+
 ## [1.4.2] - 2026-12-08
 
 ### Fixed

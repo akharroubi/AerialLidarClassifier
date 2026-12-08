@@ -38,6 +38,11 @@ copy of the ZIP that plugins.qgis.org served for the previous release
 check uses it. Existing users upgrade from that ZIP, which is not the tree
 of the git tag.
 
+The checks of the Forest inventory tool (qgis_forest_checks.py) install the
+forest engine from the folder named by ALC_FOREST_ASSETS: the package
+written by build_forest_engine.py and the two files of the tree model.
+Without it they are skipped, which is not passed.
+
 Paths: the options, or the environment variables ALC_VENV_PYTHON,
 ALC_TOOLS_PYTHON, ALC_QGIS3_PYTHON and ALC_QGIS4_PYTHON. Without them the
 plugin's environments are looked up in the per-user folder of the plugin
@@ -127,6 +132,7 @@ MIN_EXECUTED = {
     "qgis_promotion_crs_checks.py": 12,
     "qgis_footprints_rerun_checks.py": 6,
     "qgis_footprints_units_checks.py": 8,
+    "qgis_forest_checks.py": 26,
 }
 
 # Skips that do not make a suite "not passed": text found in the line that

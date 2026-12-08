@@ -37,7 +37,8 @@ import pytest
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 
-FORBIDDEN = re.compile(r"litept|segformer|treeaibox|urbanfiltering|transformer|pointcept|ptv3",
+FORBIDDEN = re.compile(r"litept|segformer|treeaibox|urbanfiltering|transformer|pointcept|ptv3"
+                       r"|scatr|forestformer|oneformer|spformer|mmdet",
                        re.IGNORECASE)
 
 # Identifiers, file names and addresses: kept as they are (see the module text).
@@ -71,7 +72,10 @@ CREDIT_MODULES = {"core/credits.py"}
 # Not text of the plugin: the vendored upstream code (its own names, under its
 # own licence), the tests, and build or validation helpers that are not shipped.
 SKIPPED_DIRS = {"tests", "validation", "reviews", "dist", "__pycache__"}
-VENDORED = ("core/litept/",)
+# forest_engine/ is the code of the forest engine as handed over: a separate
+# package with its own licence and notices, which the plugin ZIP never holds
+# (tests/test_forest_engine_files.py).
+VENDORED = ("core/litept/", "forest_engine/")
 
 
 def _strip(text):
@@ -301,16 +305,22 @@ def test_credits_name_the_works_and_their_authors():
     from _load import load_plugin_module
     credits = load_plugin_module("core.credits")
     titles = [title for title, _credit, _url in credits.CREDITS]
-    assert titles == ["LitePT", "TreeAIBox, UrbanFiltering 3D SegFormer"]
+    assert titles == ["LitePT", "TreeAIBox, UrbanFiltering 3D SegFormer", "SCATR-ITS",
+                      "ForestFormer3D"]
     text = credits.credits_html()
     for part in ("Yuanwen Yue", "Damien Robert", "Jianyuan Wang", "Sunghwan Hong",
                  "Jan Dirk Wegner", "Christian Rupprecht", "Konrad Schindler", "CVPR 2026",
                  "ETH Zurich", "MIT licence", "https://github.com/prs-eth/LitePT",
                  "Zhouxin Xi", "Charumitha Selvaraj", "Natural Resources Canada",
-                 "Crown Copyright", "CC BY-NC 4.0", "https://github.com/NRCan/TreeAIBox"):
+                 "Crown Copyright", "CC BY-NC 4.0", "https://github.com/NRCan/TreeAIBox",
+                 "Lassi Ruoppa", "Verneri Seppänen", "Antero Kukko", "Juha Hyyppä",
+                 "arXiv:2611.26715", "https://doi.org/10.48550/arXiv.2611.26715",
+                 "non-commercial use", "Binbin Xiang", "Rasmus Astrup", "ICCV 2025",
+                 "https://github.com/SmartForest-no/ForestFormer3D"):
         assert part in text, part
     # The credits name works, and no classifier of the plugin.
-    for word in ("Airborne", "Mobile mapping", "Railway", "Power lines", "engine"):
+    for word in ("Airborne", "Mobile mapping", "Railway", "Power lines", "engine",
+                 "Forest inventory"):
         assert word not in text, word
 
 
@@ -409,8 +419,16 @@ def test_store_text_names_the_works_in_one_credit_sentence():
 def test_notices_name_the_works_in_their_own_sections_only():
     notices = (PLUGIN_ROOT / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
     sections = _sections(notices, "## ")
-    credit_sections = {"LitePT", "TreeAIBox, UrbanFiltering 3D SegFormer"}
+    credit_sections = {"LitePT", "TreeAIBox, UrbanFiltering 3D SegFormer",
+                       "Forest engine (Forest inventory tool, since 1.5.0)"}
     assert credit_sections <= set(sections), sorted(sections)
+    forest = sections["Forest engine (Forest inventory tool, since 1.5.0)"]
+    for part in ("not included in this plugin", "non-commercial use", "Lassi Ruoppa",
+                 "arXiv:2611.26715", "MIT licence", "Attribution-NonCommercial 4.0",
+                 "commit b58cd52", "ported on 8 December 2026", "ForestFormer3D",
+                 "torch-graph-components", "Damien Robert", "Apache License", "SPFormer",
+                 "core/forest_config.py", "10.5281/zenodo.3698956", "10.5281/zenodo.8287792"):
+        assert part in forest, part
     problems = []
     for heading, text in sections.items():
         if heading not in credit_sections:

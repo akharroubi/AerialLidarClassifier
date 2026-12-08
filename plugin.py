@@ -6,7 +6,7 @@ The plugin contributes:
     They all drive the same classification panel, docked on the right,
     which shows the classifier of the button last clicked,
   - one button per tool (``TOOLS``: building footprints, class from
-    polygons, 3D buildings), each with its own panel stacked as a tab on the first,
+    polygons, 3D buildings, forest inventory), each with its own panel stacked as a tab on the first,
   - a Processing provider registered with the QGIS Processing registry,
   - menu actions for opening the documentation, the About dialog and
     for clearing GPU memory.
@@ -51,6 +51,9 @@ TOOLS = (
     ("buildings3d", "3D buildings (LoD2)", "buildings3d", "aeriallidar:buildings3d",
      "Reconstruct a 3D model of every building from a classified point cloud and "
      "building footprints, as CityJSON and GeoPackage."),
+    ("forest", "Forest inventory", "forest", "aeriallidar:forestinventory",
+     "Segment the trees of a forest point cloud (terrestrial, mobile or drone scanner) "
+     "and measure stems, heights, crowns and stand figures."),
 )
 
 

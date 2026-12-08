@@ -1,0 +1,430 @@
+"""Worker process of the Forest inventory tool.
+
+    python forest_worker.py probe JOB.json
+    python forest_worker.py run JOB.json
+
+Runs outside QGIS, in the Python environment of the classifiers (torch,
+spconv, numpy, scipy, laspy), started and followed by
+processing/forest_algorithm.py. It holds the GPU for the time of one run
+and can be ended at any moment: the tree model cannot be stopped from
+inside while it computes, a process can.
+
+It does not contain the forest tools: it calls the forest engine installed
+by utils/forest_engine.py, as its interface says,
+
+    crs_units.resolve()  ->  forest_tools.run_dense()  ->  forest_tools.write_products()
+
+with the points of the file as they are (never thinned), the ground of the
+file (class 2) or, when the file has none, the plugin's own ground filter
+(core/ground.py, SMRF).
+
+Everything it says is one JSON object per line on standard output:
+
+    {"progress": 0..1, "stage": text}    {"info": text}    {"warning": text}
+    {"phase": "products"}                 from here on the outputs are being written
+    {"error": text}                       the reason of a failure, for the user
+    {"cancelled": true}
+    {"result": {...}}                     last line of a successful run or probe
+
+Exit code 0 (done), 1 (error), 2 (cancelled). Cancel: the caller creates
+the file named by ``cancel_file``; the engine then stops at its next check
+and removes what it had staged. The caller ends the process when that
+takes too long (see the algorithm for when that is safe).
+"""
+import importlib.util
+import json
+import os
+import sys
+import time
+import traceback
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+PLUGIN = HERE.parent
+GROUND_WARN_SHARE = 0.01       # the engine's own limit for its ground warning
+
+
+def emit(**message) -> None:
+    sys.stdout.write(json.dumps(message, default=str) + "\n")
+    sys.stdout.flush()
+
+
+def load_module(name: str, path: Path):
+    """A module of the plugin loaded from its file, without the plugin's
+    package (which needs QGIS)."""
+    spec = importlib.util.spec_from_file_location(name, str(path))
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+class WorkerError(Exception):
+    """A failure whose message is written for the user."""
+
+
+class CancelFile:
+    """True once the caller has created the cancel file. Looked at each
+    time the engine asks (one file check, a few microseconds), so that a
+    Cancel is seen at the engine's very next check."""
+
+    def __init__(self, path):
+        self.path = str(path or "")
+        self.seen = False
+
+    def __call__(self) -> bool:
+        if not self.seen and self.path:
+            self.seen = os.path.exists(self.path)
+        return self.seen
+
+
+def use_engine(job):
+    """Make the installed engine importable; returns (crs_units, forest_tools)."""
+    engine = Path(job["engine"])
+    os.environ["FOREST_ITS_WEIGHTS"] = str(job["weights"])
+    for folder in (engine / "port", engine / "plugin_ready"):
+        if str(folder) not in sys.path:
+            sys.path.insert(0, str(folder))
+    import crs_units
+    import forest_tools
+    return crs_units, forest_tools
+
+
+def gpu_state() -> dict:
+    """What the environment can run the tree model on."""
+    state = {"torch": None, "spconv": importlib.util.find_spec("spconv") is not None,
+             "cuda": False, "gpu": "", "gpu_free_gib": None, "gpu_total_gib": None}
+    try:
+        import torch
+    except Exception as exc:
+        state["torch_error"] = f"{type(exc).__name__}: {exc}"
+        return state
+    state["torch"] = str(torch.__version__)
+    try:
+        if torch.cuda.is_available():
+            free, total = torch.cuda.mem_get_info()
+            state.update(cuda=True, gpu=str(torch.cuda.get_device_name(0)),
+                         gpu_free_gib=round(free / 2 ** 30, 2),
+                         gpu_total_gib=round(total / 2 ** 30, 2))
+    except Exception as exc:
+        state["cuda_error"] = f"{type(exc).__name__}: {exc}"
+    return state
+
+
+def unit_text(crs) -> str:
+    name = crs.unit_name or "unit"
+    if abs(crs.h_to_m - crs.v_to_m) < 1e-12:
+        return f"{name} ({crs.h_to_m:.10g} m)"
+    return f"{name} (horizontal {crs.h_to_m:.10g} m, vertical {crs.v_to_m:.10g} m)"
+
+
+# ---------------------------------------------------------------------------
+# probe: the header of the file and the state of the computer, in seconds
+# ---------------------------------------------------------------------------
+def probe(job) -> dict:
+    las_info = load_module("alc_las_info", HERE / "las_info.py")
+    memory = load_module("alc_memory", PLUGIN / "core" / "memory.py")
+    info = las_info.describe(job["input"])
+    crs_units, _tools = use_engine(job)
+    import laspy
+    result = {"file": info, "crs": None, "crs_error": "", "memory_free_gib": None}
+    with laspy.open(str(job["input"])) as reader:
+        try:
+            crs = crs_units.resolve(reader, None, "", None)
+            result["crs"] = dict(crs.record(), wkt=crs.wkt)
+        except crs_units.CrsError as exc:
+            result["crs_error"] = str(exc)
+    free = memory.available_memory_bytes()
+    if free:
+        result["memory_free_gib"] = round(free / 2 ** 30, 2)
+    result.update(gpu_state())
+    return result
+
+
+# ---------------------------------------------------------------------------
+# run
+# ---------------------------------------------------------------------------
+def resolve_crs(crs_units, las, job):
+    """The CRS and the factors to metres, with what the user must know."""
+    epsg, wkt, units = job.get("epsg"), job.get("wkt") or "", job.get("units")
+    try:
+        crs = crs_units.resolve(las, epsg, wkt, units)
+    except crs_units.CrsError as exc:
+        text = str(exc)
+        if "geographic" in text:
+            raise WorkerError(
+                "The point cloud is in geographic coordinates (degrees). Stems and heights "
+                "cannot be measured in degrees: reproject the file to a projected CRS in "
+                "metres or feet (Processing > Point cloud data management > Reproject), then "
+                "run the tool again.") from exc
+        if "cannot tell the units" in text:
+            raise WorkerError(
+                "The units of the point cloud's CRS could not be read. Choose the units of "
+                "the file in 'Units of the point cloud' (advanced parameters) and run "
+                "again.") from exc
+        raise WorkerError(f"The CRS of the point cloud cannot be used: {text}") from exc
+    if units:
+        # Forced units are used as given. Say so when the CRS tells otherwise.
+        try:
+            told = crs_units.resolve(las, epsg, wkt, None)
+        except crs_units.CrsError:
+            told = None
+        if told is not None and told.source != "none" and (
+                abs(told.h_to_m - crs.h_to_m) > 1e-9 or abs(told.v_to_m - crs.v_to_m) > 1e-9):
+            emit(warning=(
+                f"The units were set by hand ({job.get('units_label') or units}), but the CRS "
+                f"of the point cloud says {unit_text(told)}. The units set by hand are used: "
+                "every diameter, height and area is wrong if they are not the units of the "
+                "file. Set 'Units of the point cloud' back to 'From the CRS' unless the CRS "
+                "of the file is wrong."))
+        else:
+            emit(info=f"Units set by hand: {job.get('units_label') or units}.")
+    elif crs.source == "none":
+        emit(warning=(
+            "The point cloud has no coordinate reference system: its coordinates are taken "
+            "as metres. If they are in feet, every diameter, height and area is wrong: set "
+            "'CRS of the point cloud' or 'Units of the point cloud' (advanced parameters) "
+            "and run again."))
+    elif not crs.metric:
+        emit(warning=(
+            f"The point cloud is in {unit_text(crs)}. It is measured in metres and every "
+            "result is written back in the units of the file: coordinates, rasters and the "
+            "height above ground of the points. The tables give diameters in cm and inches "
+            "and heights in m and feet."))
+    else:
+        emit(info=f"Units of the point cloud: {unit_text(crs)}.")
+    for note in crs.notes:
+        if note.startswith(("no CRS", "units given")):
+            continue
+        emit(info=f"CRS: {note}.")
+    return crs
+
+
+def find_ground(xyz, las, cancel):
+    """(mask, record, source): class 2 when the file has it, else the
+    plugin's ground filter."""
+    import numpy as np
+    class2 = np.asarray(las.classification) == 2
+    count = int(class2.sum())
+    if count >= 3:
+        mask, source = class2, "class 2 of the file"
+        emit(info=f"Ground: class 2 of the file ({count:,} points).")
+    else:
+        emit(warning=(
+            "The point cloud has no ground class (class 2): the ground is computed by the "
+            "plugin's ground filter (SMRF). Terrain model, tree heights and breast height "
+            "follow from it: check the terrain raster of the result, above all on steep "
+            "ground or under dense low vegetation."))
+        ground = load_module("alc_ground", PLUGIN / "core" / "ground.py")
+        emit(progress=0.06, stage="ground filter")
+        with ground.watch(cancel_callback=cancel):
+            mask = ground.smrf(xyz)[0]
+        source = "SMRF of the plugin (no class 2 in the file)"
+    share = float(mask.mean()) if len(mask) else 0.0
+    if int(mask.sum()) < 3:
+        raise WorkerError(
+            "No ground was found in the point cloud, so heights above ground cannot be "
+            "computed. Classify the ground first (the classifiers of the plugin write "
+            "class 2), then run the tool again.")
+    if share < GROUND_WARN_SHARE:
+        emit(warning=(
+            f"Only {100 * share:.2f} % of the points are ground. Check the ground "
+            "classification of the file: heights and breast height depend on it."))
+    record = {"source": source, "class2_points": count, "ground_points": int(mask.sum()),
+              "ground_share": round(share, 5)}
+    return mask, record, source
+
+
+def choose_device(job, points: int) -> str:
+    config = load_module("alc_forest_config", PLUGIN / "core" / "forest_config.py")
+    wanted = job.get("device") or "auto"
+    state = gpu_state()
+    if not state["spconv"]:
+        raise WorkerError(
+            "The plugin's AI environment has no sparse convolution library (spconv), which "
+            "the tree model needs. The Setup of the plugin installs it on computers with an "
+            "NVIDIA GPU: open a classifier from the toolbar, run its Setup, then run this "
+            "tool again.")
+    if wanted == "cuda" and not state["cuda"]:
+        raise WorkerError(
+            "The NVIDIA GPU was asked for, but the plugin's AI environment cannot use one on "
+            "this computer. Choose 'Automatic' or 'Processor (CPU)' as the device.")
+    device = "cuda" if (wanted in ("auto", "cuda") and state["cuda"]) else "cpu"
+    if device == "cpu":
+        emit(warning=(
+            "The tree model runs on the processor (CPU): much slower than on an NVIDIA GPU, "
+            "and its trees are not identical to those of a GPU run."))
+        return device
+    try:
+        import torch
+        core = load_module("alc_spconv_kernels", PLUGIN / "core" / "spconv_kernels.py")
+        core.use_compiled_kernels(torch, lambda text: emit(info=str(text)))
+    except Exception:
+        emit(info="The GPU kernels were left to spconv's own choice.")
+    millions = points / 1e6
+    if points > config.ENGINE_GRID_POINTS:
+        emit(warning=(
+            f"The point cloud has {millions:.0f} million points. Above "
+            f"{config.ENGINE_GRID_POINTS / 1e6:.0f} million the tree model of the engine "
+            "works on its working grid (one point per small cell; every input point takes "
+            "the tree of its cell). Trees can differ slightly from a run at full detail."))
+    else:
+        need = millions * config.GPU_GIB_PER_MILLION_POINTS
+        free = state.get("gpu_free_gib")
+        if free is not None and need > free:
+            emit(warning=(
+                f"The tree model needs about {need:.1f} GB of GPU memory for {millions:.0f} "
+                f"million points; {state['gpu']} has {free:.1f} GB free. The run may stop "
+                "for lack of GPU memory: close other programs that use the GPU, or choose "
+                "'Processor (CPU)' as the device."))
+    emit(info=f"Device: {state['gpu']} ({state.get('gpu_free_gib')} GB free).")
+    return device
+
+
+def run(job) -> dict:
+    started = time.perf_counter()
+    cancel = CancelFile(job.get("cancel_file"))
+    crs_units, forest_tools = use_engine(job)
+    import laspy
+    import numpy as np
+    from tree_dbh import Settings
+
+    platform = str(job["platform"])
+    source = Path(job["input"])
+    emit(progress=0.0, stage="reading the point cloud")
+    emit(info=f"Reading {source.name}...")
+    las = laspy.read(str(source))
+    points = int(len(las.points))
+    declared = int(las.header.point_count)
+    if points != declared:
+        raise WorkerError(
+            f"The header of {source.name} declares {declared:,} points but {points:,} were "
+            "read: the file is truncated or damaged.")
+    if points == 0:
+        raise WorkerError(f"{source.name} holds no point.")
+    if cancel():
+        raise InterruptedError()
+    crs = resolve_crs(crs_units, las, job)
+    xyz = np.column_stack([las.x * crs.h_to_m, las.y * crs.h_to_m, las.z * crs.v_to_m])
+    emit(progress=0.05, stage="ground")
+    ground, ground_record, ground_source = find_ground(xyz, las, cancel)
+    if cancel():
+        raise InterruptedError()
+    device = choose_device(job, points)
+    settings = Settings(dbh_height=float(job.get("dbh_height") or 1.3))
+    record = {"ground": ground_record}
+
+    def model_progress(fraction, stage):
+        emit(progress=round(0.08 + 0.67 * float(fraction), 4), stage=str(stage))
+
+    def say(text):
+        emit(info=str(text))
+
+    emit(info=f"{points:,} points. Segmenting the trees, then measuring the stems...")
+    tree_id, score, rows, ground_model = forest_tools.run_dense(
+        xyz, ground, platform, device=device, settings=settings, progress=model_progress,
+        cancel=cancel, log=say, record=record)
+    if cancel():
+        raise InterruptedError()
+
+    boundary = job.get("boundary")
+    boundary = np.asarray(boundary, float) if boundary else None
+    meta = {
+        "input": str(source), "platform": platform,
+        "created": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime()),
+        "points": points, "ground": ground_source, "dbh_height_m": settings.dbh_height,
+        "segmentation": "tree model of the forest engine", "stems": "cloud",
+        "software": str(job.get("software") or ""),
+    }
+    emit(phase="products")
+
+    def products_progress(fraction, stage):
+        emit(progress=round(0.75 + 0.25 * float(fraction), 4), stage=str(stage))
+
+    result = forest_tools.write_products(
+        job["output_folder"], job["name"], las, xyz, tree_id, score, rows, ground_model, meta,
+        epsg=job.get("epsg"), crs_wkt=job.get("wkt") or "", units=job.get("units"),
+        area_ha=job.get("area_ha"), boundary=boundary, progress=products_progress,
+        cancel=cancel, log=say, record=record)
+    files = {key: str(path) for key, path in result["files"].items()}
+    with laspy.open(files["laz"]) as written:
+        written_points = int(written.header.point_count)
+    if written_points != points:
+        raise WorkerError(
+            f"The output point cloud holds {written_points:,} points for {points:,} in the "
+            "input. This must never happen: do not use the result, and report it on the "
+            "issue tracker of the plugin.")
+    run_record = {}
+    try:
+        run_record = json.loads(Path(files["run"]).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        run_record = {}
+    if run_record.get("warning"):
+        emit(warning=str(run_record["warning"]))
+    summary = {key: value for key, value in result["summary"].items()
+               if not isinstance(value, (list, dict))}
+    return {
+        "files": files, "summary": summary, "points": points, "points_written": written_points,
+        "trees": int(len(np.unique(tree_id[tree_id > 0]))), "rows": len(result["rows"]),
+        "device": device, "ground": ground_record,
+        "crs": dict(crs.record(), wkt=crs.wkt),
+        "laz_fields": run_record.get("laz_fields", {}),
+        "segmentation": {key: value for key, value in (record.get("segmentation") or {}).items()
+                         if isinstance(value, (int, float, str, type(None)))},
+        "seconds": round(time.perf_counter() - started, 1),
+    }
+
+
+def out_of_gpu_memory(error) -> bool:
+    text = f"{type(error).__name__} {error}".lower()
+    return "out of memory" in text or "outofmemory" in text
+
+
+def main(argv=None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            continue
+    if len(argv) != 2 or argv[0] not in ("probe", "run"):
+        emit(error="Usage: forest_worker.py probe|run JOB.json")
+        return 1
+    try:
+        job = json.loads(Path(argv[1]).read_text(encoding="utf-8"))
+        emit(result=probe(job) if argv[0] == "probe" else run(job))
+        return 0
+    except WorkerError as exc:
+        emit(error=str(exc))
+        return 1
+    except InterruptedError:
+        emit(cancelled=True)
+        return 2
+    except PermissionError as exc:
+        emit(error=(f"An output file could not be replaced ({exc}). The previous results "
+                    "are unchanged."))
+        return 1
+    except MemoryError:
+        emit(error=("The computer ran out of memory during the run. Close other programs, "
+                    "or process a smaller part of the point cloud. No output was written."))
+        return 1
+    except Exception as exc:
+        if type(exc).__name__ == "Cancelled":
+            emit(cancelled=True)
+            return 2
+        sys.stderr.write(traceback.format_exc())
+        sys.stderr.flush()
+        if out_of_gpu_memory(exc):
+            emit(error=("The GPU ran out of memory during the run. Close other programs that "
+                        "use the GPU, or choose 'Processor (CPU)' as the device, and run "
+                        "again. No output was written."))
+        elif type(exc).__name__ in ("WeightsError", "WeightsNotFound"):
+            emit(error=("The files of the tree model are not the ones the engine expects "
+                        f"({exc}). Run the tool again: it installs them again."))
+        else:
+            emit(error=f"The forest engine stopped: {type(exc).__name__}: {exc}")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

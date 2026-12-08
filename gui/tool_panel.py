@@ -293,6 +293,7 @@ DEFAULT_OUTPUTS = {
     "aeriallidar:classfrompolygons": {"OUTPUT": ("INPUT", "{stem}_classes.laz")},
     "aeriallidar:buildingfootprints": {"OUTPUT": ("INPUT", "{stem}_footprints")},
     "aeriallidar:buildings3d": {"OUTPUT": ("INPUT", "{stem}_buildings3d")},
+    "aeriallidar:forestinventory": {"OUTPUT": ("INPUT", "{stem}_forest")},
 }
 
 
