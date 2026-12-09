@@ -267,7 +267,9 @@ def _download(asset, target: Path, report, cancelled) -> None:
             percent = int(received * 100 / total)
             if percent >= shown["percent"] + 25:
                 shown["percent"] = percent
-                report(f"Downloading the {asset.label}: {percent} % of {total / 1e6:.0f} MB")
+                size = (f"{total / 1e6:.0f} MB" if total >= 1e6
+                        else f"{max(1, round(total / 1e3))} KB")
+                report(f"Downloading the {asset.label}: {percent} % of {size}")
 
     ok, message = ModelManager._download_one(
         forest_config.RELEASE_URL + asset.file, target, progress, cancelled)
