@@ -76,11 +76,13 @@ ENGINE_TREE_SHA256 = (
 #   (key given to the engine, label, handled by the engine)
 PLATFORMS = (
     ("", "Choose the platform...", False),
-    ("TLS", "TLS: terrestrial scanner on a tripod", True),
-    ("MLS", "MLS: mobile or handheld scanner", True),
-    ("ULS", "ULS: drone (UAV) laser scanner", True),
-    ("ALS_dense", "ALS, dense: airborne, many points per square metre", False),
-    ("ALS_standard", "ALS, standard: airborne, national survey density", False),
+    ("TLS", "TLS: scanner on a tripod (trees, heights, crowns, diameters)", True),
+    ("MLS", "MLS: mobile or handheld scanner (trees, heights, crowns, diameters)", True),
+    ("ULS", "ULS: drone scanner (trees, heights, crowns; diameters experimental)", True),
+    ("ALS_dense", "ALS, dense: airborne, many points per square metre (not in this version)",
+     False),
+    ("ALS_standard", "ALS, standard: airborne, national survey density (not in this version)",
+     False),
 )
 # Stem diameters from drone data are experimental (the engine's own status).
 EXPERIMENTAL_DBH = ("ULS",)

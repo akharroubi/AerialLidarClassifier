@@ -736,7 +736,7 @@ with a new version of the plugin.
 | Parameter | Meaning |
 |---|---|
 | Point cloud | A LAS / LAZ file. Every point is used and written back; the tool never thins the point cloud. |
-| Platform | How the point cloud was scanned. There is no default: choose TLS (scanner on a tripod), MLS (mobile or handheld scanner) or ULS (drone). Airborne (ALS) point clouds are not handled by this version. |
+| Platform | How the point cloud was scanned. There is no default: choose TLS (scanner on a tripod), MLS (mobile or handheld scanner) or ULS (drone). Airborne (ALS) point clouds are not handled by this version. See the table below for what each platform gives. |
 | Plot boundary, plot area | Optional. One polygon, or an area in hectares, for the figures per hectare. Without them the area is the ground covered by the data, labelled as an estimate. With a boundary, only the trees whose stem is inside enter the stand figures. |
 | Output folder | Where the results go, named after the input file. |
 | I accept the licence of the forest engine | Asked once on a computer; needed before the first download. |
@@ -744,6 +744,23 @@ with a new version of the plugin.
 | Units of the point cloud (advanced) | Read from the CRS by default. Set them by hand only when the CRS of the file is wrong; the run says when they contradict it. |
 | CRS of the point cloud (advanced) | Only for a file that has none. |
 | Diameter at 4.5 ft (advanced) | Measures the diameter at 4.5 ft (1.37 m) instead of 1.3 m. |
+
+**What each platform gives**
+
+| Platform | Tree number of every point | Height and crown of every tree | Stem diameter (DBH) | Stand figures per hectare |
+|---|---|---|---|---|
+| TLS: scanner on a tripod | yes | yes | yes, validated | yes |
+| MLS: mobile or handheld scanner | yes | yes | yes, validated | yes |
+| ULS: drone scanner | yes | yes | **experimental**: good on dense drone data, unreliable on sparse data; many trees stay without a diameter | indicative only: they rest on the stems that got a diameter |
+| ALS: airborne scanner | not in this version: the tool stops and says so | | | |
+
+The terrain, surface and canopy height rasters, the tables and the report are
+written for TLS, MLS and ULS alike.
+
+**The plot boundary does not cut the point cloud.** The whole file is
+processed. With a boundary, only the trees whose stem is inside enter the
+stand figures; trees found outside it, or objects taken for trees such as
+parts of buildings, stay in the point cloud and in the layers.
 
 **What the run tells you.** Anything that can change the result is shown as a
 warning in the panel, the QGIS message bar and the Processing log:
@@ -762,7 +779,7 @@ warning in the panel, the QGIS message bar and the Processing log:
 
 | File | Content |
 |---|---|
-| `<name>_trees.laz` | Every input point and field, plus `treeID` (0 = no tree), `tree_score` and `hag` (height above ground, in the file's unit). A field of the input with one of these names is kept and the new one gets a suffix (`_1`). |
+| `<name>_trees.laz` | Every input point and field, plus three fields stored with each point: `treeID` (the number of its tree, a whole number; 0 = no tree), `tree_score` (how sure the tree is, 0 to 1) and `hag` (height above ground, in the file's unit). A field of the input with one of these names is kept and the new one gets a suffix (`_1`). The same tree number is the column `tree_id` of the tables and layers; a stem measured in points that belong to no tree has a negative number there. |
 | `<name>_trees.gpkg` | Layers `trees` (points at the stems, all attributes), `crowns` (polygons) and `stem_circles` (the measured diameters). |
 | `<name>_trees.csv`, `<name>_stand.csv` | The trees as a table; the stand figures with diameter and height classes. |
 | `<name>_dtm.tif`, `_dsm.tif`, `_chm.tif` | Terrain, surface and canopy height rasters. |
