@@ -22,7 +22,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 SOURCE = ROOT / "forest_engine"
 FIXED_TIME = (2026, 12, 8, 0, 0, 0)
-EXTRA = ("NOTICE.md", "MANIFEST.json")
+EXTRA = ("NOTICE.md", "MANIFEST.json",
+         # licence texts the handed-over files name without holding them
+         "licenses/LICENSE-Apache-2.0-matrix-nms", "licenses/LICENSE-MIT-sparse-unet")
 
 
 def engine_version() -> str:

@@ -1474,9 +1474,16 @@ code adapted from it and distributes its weights unchanged, as published in
 
 **SCATR-ITS.** *SCATR-ITS: a scalable transformer for large-area individual
 tree segmentation from LiDAR point clouds*, by Lassi Ruoppa, Verneri
-Seppänen, Antero Kukko and Juha Hyyppä (preprint
-[arXiv:2611.26715](https://doi.org/10.48550/arXiv.2611.26715)). The forest
-engine runs a port of its code and its released weights. It builds on
+Seppänen, Antero Kukko and Juha Hyyppä, Finnish Geospatial Research Institute
+FGI and Aalto University (preprint
+[arXiv:2611.26715](https://doi.org/10.48550/arXiv.2611.26715), code and
+original weights at [ruoppa/scatr_its](https://github.com/ruoppa/scatr_its)).
+The forest engine runs a port of its code. The tree model of the Forest
+inventory tool is theirs: the weights they published, converted to files
+that hold tensors only (same values, not retrained), hosted with their
+credits in the
+[v1.5 release](https://github.com/akharroubi/AerialLidarClassifier/releases/tag/v1.5)
+of this repository. It builds on
 **ForestFormer3D** (Binbin Xiang, Maciej Wielgosz, Stefano Puliti, Kamil Král,
 Martin Krůček, Azim Missarov and Rasmus Astrup, ICCV 2025,
 [SmartForest-no/ForestFormer3D](https://github.com/SmartForest-no/ForestFormer3D))

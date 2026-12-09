@@ -31,12 +31,14 @@ CREDITS = (
     ),
     (
         "SCATR-ITS",
-        "Lassi Ruoppa, Verneri Seppänen, Antero Kukko and Juha Hyyppä, \"SCATR-ITS: a "
-        "scalable transformer for large-area individual tree segmentation from LiDAR point "
-        "clouds\", preprint arXiv:2611.26715, 2026. Code under the MIT licence; the parts "
-        "derived from ForestFormer3D are under CC BY-NC 4.0 (non-commercial use). Ported "
-        "to run with PyTorch and spconv alone; downloaded separately, not part of the "
-        "plugin.",
+        "Lassi Ruoppa, Verneri Seppänen, Antero Kukko and Juha Hyyppä, Finnish Geospatial "
+        "Research Institute FGI and Aalto University, \"SCATR-ITS: a scalable transformer "
+        "for large-area individual tree segmentation from LiDAR point clouds\", preprint "
+        "arXiv:2611.26715, 2026. The tree segmentation model is theirs: "
+        "the weights they published (github.com/ruoppa/scatr_its), converted to files that "
+        "hold tensors only, not retrained. Code under the MIT licence; the parts derived "
+        "from ForestFormer3D are under CC BY-NC 4.0 (non-commercial use). Ported to run "
+        "with PyTorch and spconv alone; downloaded separately, not part of the plugin.",
         SCATR_ITS_URL,
     ),
     (

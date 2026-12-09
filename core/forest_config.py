@@ -28,11 +28,12 @@ ENGINE_VERSION = "1.5.0"
 LICENCE_ID = "forest-engine-1.5.0"
 
 # Where the files are published: the address of the folder that holds them,
-# ending with "/". Empty until the files are published; the tool then says
-# so instead of trying a download. ``ALC_FOREST_ASSETS`` (a folder on this
-# computer holding the same files) replaces it for tests and for computers
-# without internet.
-RELEASE_URL = ""
+# ending with "/" (a release of the plugin's repository, like the model
+# files of the classifiers). When it is empty the tool says the files are
+# not published instead of trying a download. ``ALC_FOREST_ASSETS`` (a
+# folder on this computer holding the same files) replaces it for tests and
+# for computers without internet.
+RELEASE_URL = "https://github.com/akharroubi/AerialLidarClassifier/releases/download/v1.5/"
 LOCAL_ASSETS_VARIABLE = "ALC_FOREST_ASSETS"
 
 
@@ -45,8 +46,8 @@ class Asset(NamedTuple):
 
 
 ENGINE_ARCHIVE = Asset(
-    "engine", f"forest_engine_v{ENGINE_VERSION}.zip", 264171,
-    "fec8811d63b1e748ee7fffbbc77cabc62e7bed09ce633b95188b54c7b43068b8",  # noqa: E501  # pragma: allowlist secret
+    "engine", f"forest_engine_v{ENGINE_VERSION}.zip", 277967,
+    "d31246a94176fb3b52682a56a339b02471646b6d89cc7ec3abcf8d13b493ef47",  # noqa: E501  # pragma: allowlist secret
     "forest engine")
 
 # The two files of the tree model. Their SHA-256 are those of the engine's
@@ -68,7 +69,7 @@ DOWNLOAD_BYTES = sum(asset.size for asset in ASSETS)
 # unpacked engine, sorted by path: checked before each run, so an engine
 # changed after its installation is installed again, never run.
 ENGINE_TREE_SHA256 = (
-    "8068216bb26c5bfb2002b065bbb49336dd7f0717b13efe9e6f66baeb20590577")  # noqa: E501  # pragma: allowlist secret
+    "99160804d6bba65e89fff288f297a109369f12e24895836ef90c88ab89fa3ab2")  # noqa: E501  # pragma: allowlist secret
 
 # Platforms, in the order of the tool's list. The first entry is no
 # platform: the choice is mandatory and has no default.

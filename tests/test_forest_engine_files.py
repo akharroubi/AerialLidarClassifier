@@ -51,7 +51,9 @@ def test_no_file_was_added_to_the_copied_code():
     manifest = json.loads((ENGINE / "MANIFEST.json").read_text(encoding="utf-8"))["files"]
     found = sorted(path.relative_to(ENGINE).as_posix() for path in ENGINE.rglob("*")
                    if path.is_file() and "__pycache__" not in path.parts)
-    extra = sorted(set(found) - set(manifest) - {"MANIFEST.json", "NOTICE.md", "README.md"})
+    extra = sorted(set(found) - set(manifest) - {
+        "MANIFEST.json", "NOTICE.md", "README.md",
+        "licenses/LICENSE-Apache-2.0-matrix-nms", "licenses/LICENSE-MIT-sparse-unet"})
     assert extra == []
 
 

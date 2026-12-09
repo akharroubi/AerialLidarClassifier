@@ -119,9 +119,12 @@ Its tree segmentation program and its tree model are for non-commercial use
 only.
 
 - **SCATR-ITS.** Lassi Ruoppa, Verneri Seppänen, Antero Kukko and Juha
-  Hyyppä, "SCATR-ITS: a scalable transformer for large-area individual tree
-  segmentation from LiDAR point clouds", preprint arXiv:2611.26715
-  (https://doi.org/10.48550/arXiv.2611.26715). MIT licence (copyright 2026
+  Hyyppä (Department of Remote Sensing and Photogrammetry, Finnish
+  Geospatial Research Institute FGI; Department of Computer Science, Aalto
+  University), "SCATR-ITS: a scalable transformer for large-area individual
+  tree segmentation from LiDAR point clouds", preprint arXiv:2611.26715
+  (https://doi.org/10.48550/arXiv.2611.26715). Source:
+  https://github.com/ruoppa/scatr_its. MIT licence (copyright 2026
   Lassi Ruoppa), except the code derived from ForestFormer3D, which is under
   the Creative Commons Attribution-NonCommercial 4.0 International licence.
   The engine holds both licence texts in full. Upstream commit b58cd52. The
@@ -136,15 +139,28 @@ only.
 - **torch-graph-components**: MIT licence, copyright 2026 Damien Robert,
   Louis Geist and Loic Landrieu (graph functions of the tree segmentation).
 - **MMDetection** (https://github.com/open-mmlab/mmdetection): Apache License
-  2.0 (the matrix NMS function of the tree segmentation).
-- **SPFormer**: the sparse U-Net of SCATR-ITS is adapted from it.
-- **Tree model.** The two model files are the released SCATR-ITS weights,
-  converted once to files that hold tensors only (same values). Upstream
-  publishes them without a separate licence statement.
-- **Stems and diameters.** The stem detection engine is used unchanged, under
-  the terms of its author's delivery.
-- **Adapters, products and units** of the engine: copyright 2026 Abderrazzaq
-  Kharroubi.
+  2.0, copyright 2018-2023 OpenMMLab (the matrix NMS function of the tree
+  segmentation). The engine holds the licence text.
+- **SPFormer** (https://github.com/sunjiahao1999/SPFormer): MIT licence,
+  copyright 2022 Jiahao Sun. The sparse U-Net of SCATR-ITS is adapted from
+  it. The engine holds the licence text.
+- **Tree model.** The two model files (`spgen_FIV2_las.pt`,
+  `model_FIV2_las.pt`) are the weights the authors of SCATR-ITS trained and
+  published with their code (https://github.com/ruoppa/scatr_its, section
+  "Pretrained weights", rows "FOR-InstanceV2 (las)"). They were converted
+  once to files that hold tensors only (same values, not retrained). They
+  are hosted, with their authors and sources, in the release `v1.5` of the
+  plugin's repository
+  (https://github.com/akharroubi/AerialLidarClassifier/releases/tag/v1.5).
+  The authors publish them without a separate licence statement; the plugin
+  offers them for non-commercial use only, and all rights in the model stay
+  with its authors. Works to cite with them: the SCATR-ITS preprint above
+  and ForestFormer3D (ICCV 2025, https://doi.org/10.1109/ICCV51701.2025.02292),
+  whose data they were trained on.
+- **Stems and diameters, adapters, products and units** of the engine:
+  copyright 2026 Abderrazzaq Kharroubi, all rights reserved. They may be
+  used, with the engine, through the plugin for non-commercial purposes; any
+  other use needs the author's written permission.
 - **Ground.** When a file has no ground class, the ground comes from the
   plugin's own ground filter (`core/ground.py`, GPL-3.0-or-later).
 
