@@ -235,6 +235,35 @@ def find_ground(xyz, las, cancel):
     return mask, record, source
 
 
+def points_inside(np, ring, x, y, block: int = 2_000_000):
+    """True for the points inside the ring (even-odd rule, the rule the engine
+    uses for the trees of a plot, with the same arithmetic so that a point and
+    a stem at one place get one answer), computed block by block: the engine's
+    own function builds one row per point and per side of the ring at once.
+    A point on the boundary itself is inside on the west and south sides of
+    a ring and outside on the east and north sides."""
+    ring = np.asarray(ring, dtype=np.float64)
+    xi, yi = ring[:, 0], ring[:, 1]
+    xj, yj = np.roll(xi, 1), np.roll(yi, 1)
+    run = xj - xi
+    rise = np.where(yj == yi, 1e-300, yj - yi)
+    answer = np.zeros(len(x), dtype=bool)
+    low_x, high_x, low_y, high_y = xi.min(), xi.max(), yi.min(), yi.max()
+    for start in range(0, len(x), block):
+        px = np.asarray(x[start:start + block], dtype=np.float64)
+        py = np.asarray(y[start:start + block], dtype=np.float64)
+        near = np.flatnonzero((px >= low_x) & (px <= high_x) & (py >= low_y) & (py <= high_y))
+        if not len(near):
+            continue
+        qx, qy = px[near], py[near]
+        crossings = np.zeros(len(near), dtype=np.int32)
+        for k in range(len(xi)):
+            crossings += (((yi[k] > qy) != (yj[k] > qy))
+                          & (qx < run[k] * (qy - yi[k]) / rise[k] + xi[k]))
+        answer[start + near] = crossings % 2 == 1
+    return answer
+
+
 def choose_device(job, points: int) -> str:
     config = load_module("alc_forest_config", PLUGIN / "core" / "forest_config.py")
     wanted = job.get("device") or "auto"
@@ -306,11 +335,46 @@ def run(job) -> dict:
         raise InterruptedError()
     crs = resolve_crs(crs_units, las, job)
     xyz = np.column_stack([las.x * crs.h_to_m, las.y * crs.h_to_m, las.z * crs.v_to_m])
+    boundary = job.get("boundary")
+    boundary = np.asarray(boundary, float) if boundary else None
     emit(progress=0.05, stage="ground")
     ground, ground_record, ground_source = find_ground(xyz, las, cancel)
     if cancel():
         raise InterruptedError()
-    device = choose_device(job, points)
+    # Only the points inside the plot boundary, when asked: the trees and the
+    # stems are looked for among them alone. The ground above is that of the
+    # whole file, and every point is written back.
+    plot = None
+    if job.get("inside_only"):
+        if boundary is None:
+            raise WorkerError(
+                "Only the points inside the plot boundary were asked for, but no plot "
+                "boundary reached the worker.")
+        plot = points_inside(np, boundary * crs.h_to_m, xyz[:, 0], xyz[:, 1])
+        kept = int(plot.sum())
+        if kept == 0:
+            raise WorkerError(
+                "No point of the file is inside the plot boundary. Check that the boundary "
+                "and the point cloud are in the same coordinate system.")
+        if int((ground & plot).sum()) < 3:
+            raise WorkerError(
+                "Fewer than 3 ground points are inside the plot boundary: the trees cannot "
+                "be measured without ground. Check the boundary and the ground class of "
+                "the file.")
+        if kept == points:
+            emit(info="Every point of the file is inside the plot boundary.")
+            plot = None
+        else:
+            emit(info=(
+                f"Only the points inside the plot boundary are processed: {kept:,} of "
+                f"{points:,}. The {points - kept:,} others are written back with the tree "
+                "number 0."))
+            emit(warning=(
+                "Trees are cut at the plot boundary: a crown that reaches over it is "
+                "measured on the part inside (crown size, and possibly height). The tree "
+                "table does not mark these trees."))
+    processed = points if plot is None else int(plot.sum())
+    device = choose_device(job, processed)
     settings = Settings(dbh_height=float(job.get("dbh_height") or 1.3))
     record = {"ground": ground_record}
 
@@ -322,15 +386,29 @@ def run(job) -> dict:
     def say(text):
         emit(info=str(text))
 
-    emit(info=f"{points:,} points. Segmenting the trees, then measuring the stems...")
-    tree_id, score, rows, ground_model = forest_tools.run_dense(
-        xyz, ground, platform, device=device, settings=settings, progress=model_progress,
-        cancel=cancel, log=say, record=record)
+    emit(info=f"{processed:,} points. Segmenting the trees, then measuring the stems...")
+    if plot is None:
+        tree_id, score, rows, ground_model = forest_tools.run_dense(
+            xyz, ground, platform, device=device, settings=settings, progress=model_progress,
+            cancel=cancel, log=say, record=record)
+    else:
+        from tree_dbh import ground_from_class
+        part_id, part_score, rows, _part_ground = forest_tools.run_dense(
+            xyz[plot], ground[plot], platform, device=device, settings=settings,
+            progress=model_progress, cancel=cancel, log=say, record=record)
+        tree_id = np.zeros(points, dtype=np.asarray(part_id).dtype)
+        tree_id[plot] = part_id
+        score = np.zeros(points, dtype=np.asarray(part_score).dtype)
+        score[plot] = part_score
+        del part_id, part_score, _part_ground
+        # Heights above ground, terrain and surfaces of the results are those
+        # of the whole file: the ground model of the whole file.
+        ground_model = ground_from_class(xyz, ground)
+        record["inside_boundary_only"] = {"points_processed": processed,
+                                          "points_outside": points - processed}
     if cancel():
         raise InterruptedError()
 
-    boundary = job.get("boundary")
-    boundary = np.asarray(boundary, float) if boundary else None
     meta = {
         "input": str(source), "platform": platform,
         "created": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime()),
@@ -367,6 +445,7 @@ def run(job) -> dict:
                if not isinstance(value, (list, dict))}
     return {
         "files": files, "summary": summary, "points": points, "points_written": written_points,
+        "points_processed": processed,
         "trees": int(len(np.unique(tree_id[tree_id > 0]))), "rows": len(result["rows"]),
         "device": device, "ground": ground_record,
         "crs": dict(crs.record(), wkt=crs.wkt),

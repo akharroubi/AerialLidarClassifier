@@ -737,6 +737,7 @@ with a new version of the plugin.
 |---|---|
 | Point cloud | A LAS / LAZ file. Every point is used and written back; the tool never thins the point cloud. |
 | Platform | How the point cloud was scanned. There is no default: choose TLS (scanner on a tripod), MLS (mobile or handheld scanner) or ULS (drone). Airborne (ALS) point clouds are not handled by this version. See the table below for what each platform gives. |
+| Process only the points inside the plot boundary | Off by default. Tick it when the file holds more than the plot (buildings, roads). The trees and stems are then looked for among the points inside the boundary alone; every point of the file is still written back, those outside with the tree number 0. |
 | Plot boundary, plot area | Optional. One polygon, or an area in hectares, for the figures per hectare. Without them the area is the ground covered by the data, labelled as an estimate. With a boundary, only the trees whose stem is inside enter the stand figures. |
 | Output folder | Where the results go, named after the input file. |
 | I accept the licence of the forest engine | Asked once on a computer; needed before the first download. |
@@ -757,10 +758,16 @@ with a new version of the plugin.
 The terrain, surface and canopy height rasters, the tables and the report are
 written for TLS, MLS and ULS alike.
 
-**The plot boundary does not cut the point cloud.** The whole file is
-processed. With a boundary, only the trees whose stem is inside enter the
-stand figures; trees found outside it, or objects taken for trees such as
-parts of buildings, stay in the point cloud and in the layers.
+**A file that holds more than the plot.** By itself the plot boundary does
+not cut the point cloud: the whole file is processed, only the trees whose
+stem is inside the boundary enter the stand figures, and trees found outside
+it, or objects taken for trees such as parts of buildings, stay in the point
+cloud and in the layers. Tick **Process only the points inside the plot
+boundary** to look for trees and stems among the points inside it alone (also
+faster). Every point of the file is still written back, those outside with
+the tree number 0, and the rasters cover the whole file. Trees are cut at the
+boundary: a crown that reaches over it is measured on the part inside, and
+the run says so.
 
 **What the run tells you.** Anything that can change the result is shown as a
 warning in the panel, the QGIS message bar and the Processing log:

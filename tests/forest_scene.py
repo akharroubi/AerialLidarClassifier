@@ -32,6 +32,9 @@ import numpy as np
 
 ORIGIN = np.array([500000.0, 5600000.0, 100.0])        # metres
 SPACING = 9.0
+BUILDING_X = 34.0           # west wall of the optional building, metres east of the first tree
+BUILDING_HEIGHT = 6.0
+BUILDING_LABEL = 9000
 
 
 def make_forest(trees=4, seed=0):
@@ -85,6 +88,27 @@ def write(job) -> dict:
         xyz = np.vstack([xyz + [k * width, 0, 0] for k in range(copies)])
         labels = np.concatenate([np.where(labels > 0, labels + k * 1000, 0)
                                  for k in range(copies)])
+    if job.get("building"):
+        # A flat-roofed building 8 x 8 x 6 m and its ground, 20 m east of the trees.
+        rng = np.random.default_rng(7)
+        x0, y0, side, height = BUILDING_X, 0.0, 8.0, BUILDING_HEIGHT
+        n = 40000
+        around = np.c_[rng.uniform(x0 - 4, x0 + side + 4, n), rng.uniform(y0 - 4, y0 + side + 4, n),
+                       rng.normal(0, 0.02, n)]
+        inside = ((around[:, 0] > x0) & (around[:, 0] < x0 + side)
+                  & (around[:, 1] > y0) & (around[:, 1] < y0 + side))
+        around = around[~inside]
+        roof = np.c_[rng.uniform(x0, x0 + side, n), rng.uniform(y0, y0 + side, n),
+                     np.full(n, height) + rng.normal(0, 0.01, n)]
+        t = rng.uniform(0, 4 * side, n)
+        wall_x = np.select([t < side, t < 2 * side, t < 3 * side], [x0 + t, x0 + side,
+                           x0 + 3 * side - t], x0)
+        wall_y = np.select([t < side, t < 2 * side, t < 3 * side], [y0, y0 + t - side,
+                           y0 + side], y0 + 4 * side - t)
+        walls = np.c_[wall_x, wall_y, rng.uniform(0, height, n)]
+        xyz = np.vstack([xyz, around, roof, walls])
+        labels = np.concatenate([labels, np.zeros(len(around), int),
+                                 np.full(len(roof) + len(walls), BUILDING_LABEL)])
     unit = float(job.get("unit_m", 1.0))
     if job.get("geographic"):
         coordinates = np.c_[5.0 + xyz[:, 0] / 70000.0, 50.0 + xyz[:, 1] / 111000.0,
@@ -100,7 +124,7 @@ def write(job) -> dict:
     las = laspy.LasData(header)
     las.x, las.y, las.z = coordinates[:, 0], coordinates[:, 1], coordinates[:, 2]
     las.intensity = (np.arange(len(xyz)) % 65536).astype(np.uint16)
-    classes = np.where(labels == 0, 2, 5).astype(np.uint8)
+    classes = np.where(labels == 0, 2, np.where(labels == BUILDING_LABEL, 6, 5)).astype(np.uint8)
     if job.get("ground_class") is False:
         classes[:] = 1
     las.classification = classes
@@ -159,6 +183,19 @@ def read(job) -> dict:
                                round(float(counts.max() / counts.sum()), 4)])
             answer["purity"] = purity
             answer["ground_not_tree"] = round(float(np.mean(ids[truth == 0] == 0)), 4)
+    if job.get("east_of") is not None and field in names:
+        # The points east of a line: those outside a plot boundary in the checks.
+        far = np.asarray(las.x) > float(job["east_of"])
+        answer["far_points"] = int(far.sum())
+        answer["far_tree_points"] = int((ids[far] > 0).sum())
+        answer["far_tree_ids"] = int(len(np.unique(ids[far][ids[far] > 0])))
+        answer["near_tree_ids"] = int(len(np.unique(ids[~far][ids[~far] > 0])))
+        if "hag" in names:
+            heights = np.asarray(las.hag)[far].astype(np.float64)
+            answer["far_hag"] = [float(np.nanmin(heights)), float(np.nanmax(heights)),
+                                 bool(np.isfinite(heights).all())]
+        if "tree_score" in names:
+            answer["far_score_max"] = float(np.asarray(las.tree_score)[far].max())
     for name in ("hag", "hag_1", "tree_score", "intensity", "truth_tree"):
         if name in names:
             values = np.asarray(las[name]).astype(np.float64)

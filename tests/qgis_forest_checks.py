@@ -318,9 +318,11 @@ class ForestChecks(unittest.TestCase):
         algorithm = QgsApplication.processingRegistry().algorithmById(ALGORITHM)
         self.assertIsNotNone(algorithm)
         names = [definition.name() for definition in algorithm.parameterDefinitions()]
-        for name in ("INPUT", "PLATFORM", "BOUNDARY", "AREA_HA", "OUTPUT", "ACCEPT_LICENCE",
-                     "LOAD_RESULTS", "OPEN_REPORT", "DEVICE", "UNITS", "CRS", "DBH_FEET_RULE"):
+        for name in ("INPUT", "PLATFORM", "BOUNDARY", "INSIDE_ONLY", "AREA_HA", "OUTPUT",
+                     "ACCEPT_LICENCE", "LOAD_RESULTS", "OPEN_REPORT", "DEVICE", "UNITS", "CRS",
+                     "DBH_FEET_RULE"):
             self.assertIn(name, names)
+        self.assertFalse(algorithm.parameterDefinition("INSIDE_ONLY").defaultValue())
         options = algorithm.parameterDefinition("PLATFORM").options()
         self.assertEqual(len(options), 6)
         self.assertTrue(options[0].startswith("Choose"))
@@ -836,20 +838,34 @@ class ForestChecks(unittest.TestCase):
         def hold():
             with run_lock.exclusive_run():
                 entered.set()
-                leave.wait(120)
+                leave.wait(600)
 
         holder = threading.Thread(target=hold)
         holder.start()
         self.assertTrue(entered.wait(10))
         feedback = Feedback()
-        timer = threading.Timer(15.0, feedback.cancel)
-        timer.start()
+        stop = threading.Event()
+
+        def cancel_once_it_waits():
+            # Cancel when the tool has said that it waits, however long the computer
+            # takes to get there (a fixed delay failed on a loaded computer).
+            limit = time.monotonic() + 480
+            while time.monotonic() < limit and not stop.is_set():
+                if feedback.said("Another classification is running"):
+                    break
+                time.sleep(0.2)
+            stop.wait(2.0)
+            feedback.cancel()
+
+        watcher = threading.Thread(target=cancel_once_it_waits, daemon=True)
+        watcher.start()
         try:
             text = refusal(feedback, INPUT=str(self.scene), OUTPUT=str(output))
         finally:
-            timer.cancel()
+            stop.set()
             leave.set()
             holder.join()
+            watcher.join(10)
         self.assertIn("Cancelled", text)
         self.assertTrue(feedback.said("Another classification is running"))
         self.assertFalse(output.exists())
@@ -868,6 +884,83 @@ class ForestChecks(unittest.TestCase):
         self.assertTrue(feedback.said("forest engine is installed (checksum verified)"))
         self.assertEqual(target.read_bytes(), original)
         self.assertEqual(results["TREES"], 4)
+
+    # ---- only the points inside the plot boundary ----------------------
+    def test_52_inside_only_without_a_boundary_is_refused(self):
+        output = WORK / "inside_refused"
+        shutil.rmtree(output, ignore_errors=True)
+        text = refusal(INPUT=str(self.scene), OUTPUT=str(output), INSIDE_ONLY=True)
+        self.assertIn("no plot boundary is given", text)
+        self.assertIn("Nothing was run", text)
+        self.assertEqual(listing(output), [])
+
+    @needs_engine
+    def test_53_only_the_points_inside_the_boundary_are_processed(self):
+        """A file with the forest and a building 20 m away, and a boundary
+        around the forest: with the option, nothing outside the boundary is
+        a tree, every point is written back, and the trees of the plot are
+        those of the forest alone."""
+        scene = WORK / "with_building.las"
+        made = scene_tool({"write": str(scene), "epsg": 32631, "building": True})
+        origin = made["origin"]
+        line = origin[0] + 20.0                      # between the forest and the building
+        # Half a metre wider than the ground of the forest (-4.5 to 13.5 m), so that no
+        # point lies on the boundary itself: outside it is then east of the line.
+        box = QgsRectangle(origin[0] - 5.0, origin[1] - 5.0, origin[0] + 14.0, origin[1] + 14.0)
+        layer = QgsVectorLayer("Polygon?crs=EPSG:32631", "plot", "memory")
+        feature = QgsFeature()
+        feature.setGeometry(QgsGeometry.fromRect(box))
+        layer.dataProvider().addFeatures([feature])
+        project = QgsProject.instance()
+        project.addMapLayer(layer)
+        try:
+            output = WORK / "inside_only"
+            shutil.rmtree(output, ignore_errors=True)
+            results, feedback = run_tool(INPUT=str(scene), OUTPUT=str(output),
+                                         BOUNDARY=layer.id(), INSIDE_ONLY=True)
+            self.assertTrue(feedback.said("Only the points inside the plot boundary are processed"))
+            self.assertTrue(feedback.warned("Trees are cut at the plot boundary"))
+            self.assertEqual(results["POINTS"], made["points"])
+            read = scene_tool({"read": results["POINT_CLOUD"], "east_of": line})
+            self.assertEqual(read["points"], made["points"])          # every point written back
+            self.assertEqual(read["tree_field_type"], "int32")
+            self.assertGreater(read["far_points"], 100000)
+            self.assertEqual(read["far_tree_points"], 0)              # nothing outside is a tree
+            self.assertEqual(read["far_score_max"], 0.0)
+            self.assertTrue(read["far_hag"][2])                       # heights of the whole file
+            self.assertAlmostEqual(read["far_hag"][1], 6.0, delta=0.3)     # the roof
+            self.assertEqual(read["near_tree_ids"], 4)
+            rows = trees_of(results["TREES_FILE"])
+            self.assertTrue(all(row["_x"] < line for row in rows), rows)
+            stems = [row for row in rows if number(row.get("dbh_cm")) is not None]
+            self.assertEqual(len(stems), 4)
+            for row in stems:
+                truth = min(self.truth["truth"], key=lambda t: (
+                    (origin[0] + t["x"] - row["_x"]) ** 2 + (origin[1] + t["y"] - row["_y"]) ** 2))
+                self.assertAlmostEqual(number(row["dbh_cm"]), 200 * truth["radius"], delta=1.0)
+                self.assertAlmostEqual(number(row["tree_height_m"]), truth["height"], delta=0.5)
+            record = json.loads(Path(results["RUN_RECORD"]).read_text(encoding="utf-8"))
+            self.assertEqual(record["area"]["source"], "plot boundary given")
+            self.assertEqual(record["stand"]["stems"], 4)
+            counted = record["run"]["inside_boundary_only"]
+            self.assertEqual(counted["points_outside"], read["far_points"])
+            self.assertEqual(counted["points_processed"] + counted["points_outside"],
+                             made["points"])
+            # The same file without the option: the whole file is processed; what the
+            # tree model makes of the building is printed, and the stand is the same.
+            output = WORK / "inside_whole"
+            shutil.rmtree(output, ignore_errors=True)
+            results, feedback = run_tool(INPUT=str(scene), OUTPUT=str(output),
+                                         BOUNDARY=layer.id())
+            self.assertFalse(feedback.said("Only the points inside the plot boundary"))
+            whole = scene_tool({"read": results["POINT_CLOUD"], "east_of": line})
+            print(f"BUILDING without the option: {whole['far_tree_ids']} tree number(s) on "
+                  f"{whole['far_tree_points']:,} of {whole['far_points']:,} points outside the "
+                  "boundary; with it: 0")
+            record = json.loads(Path(results["RUN_RECORD"]).read_text(encoding="utf-8"))
+            self.assertEqual(record["stand"]["stems"], 4)
+        finally:
+            project.removeMapLayer(layer.id())
 
 
 class ForestPanel(unittest.TestCase):

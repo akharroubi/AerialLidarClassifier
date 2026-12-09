@@ -22,6 +22,12 @@ and the project follows [Semantic Versioning](https://semver.org/).
     record of the run.
 - The platform is a mandatory choice with no default. Airborne (ALS) point
   clouds are not handled by this version: the tool says so and runs nothing.
+  The help has a table of what each platform gives.
+- **Process only the points inside the plot boundary** (off by default), for
+  files that hold more than the plot, such as buildings around a stand. The
+  trees and the stems are looked for among the points inside the boundary
+  alone; every point of the file is still written back, those outside with
+  the tree number 0.
 - The work is done by the **forest engine**, a separate package with its own
   licence (non-commercial use for its tree segmentation program and its tree
   model). It is not part of the plugin: the tool asks to accept its terms,

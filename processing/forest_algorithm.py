@@ -99,6 +99,10 @@ ALS_REFUSAL = (
     "engine measures trees from terrestrial, mobile and drone scans. Nothing was run.")
 PLATFORM_MISSING = ("Choose the platform the point cloud was scanned from (TLS, MLS or ULS): "
                     "the tool has no default for it.")
+INSIDE_NEEDS_BOUNDARY = (
+    "'Process only the points inside the plot boundary' is ticked, but no plot boundary is "
+    "given. Give the boundary (one polygon), or untick the box to process the whole file. "
+    "Nothing was run.")
 LICENCE_MISSING = (
     "Read the licence of the forest engine in the description of the tool (the ? button), "
     "then tick 'I accept the licence of the forest engine'. It is asked once on this "
@@ -322,6 +326,7 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
     INPUT = "INPUT"
     PLATFORM = "PLATFORM"
     BOUNDARY = "BOUNDARY"
+    INSIDE_ONLY = "INSIDE_ONLY"
     AREA_HA = "AREA_HA"
     OUTPUT = "OUTPUT"
     ACCEPT_LICENCE = "ACCEPT_LICENCE"
@@ -420,10 +425,17 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
             "(one polygon) or the plot area in hectares when you know it. Without them the "
             "area is the ground covered by the data, which is an estimate and is labelled "
             "so. With a boundary, only the trees whose stem is inside enter the stand "
-            "figures. The boundary does not cut the point cloud: the whole file is "
-            "processed, and trees found outside it (or objects taken for trees, such as "
+            "figures. By itself the boundary does not cut the point cloud: the whole file "
+            "is processed, and trees found outside it (or objects taken for trees, such as "
             "parts of buildings) stay in the point cloud and in the layers, outside the "
             "stand figures.</p>"
+            "<p><b>Process only the points inside the plot boundary.</b> Tick it when the "
+            "file holds more than the plot, for example buildings or roads around a "
+            "stand. The trees and the stems are then looked for among the points inside "
+            "the boundary alone, which is also faster. Every point of the file is still "
+            "written back: those outside get the tree number 0. The rasters cover the "
+            "whole file. Trees are cut at the boundary: a crown that reaches over it is "
+            "measured on the part inside.</p>"
             "<p><b>Results</b>, in the output folder, named after the input file:</p><ul>"
             "<li><code>_trees.laz</code>: every input point and field, plus three fields "
             "stored with each point: <code>treeID</code> (the number of its tree, a whole "
@@ -474,6 +486,9 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
         self.addParameter(QgsProcessingParameterFeatureSource(
             self.BOUNDARY, "Plot boundary (one polygon, optional)",
             [QgsProcessing.TypeVectorPolygon], optional=True))
+        self.addParameter(QgsProcessingParameterBoolean(
+            self.INSIDE_ONLY, "Process only the points inside the plot boundary",
+            defaultValue=False))
         area = QgsProcessingParameterNumber(
             self.AREA_HA, "Plot area in hectares (optional, when there is no boundary)",
             type=_NUMBER_DOUBLE, optional=True, minValue=0.0001, maxValue=1000000.0)
@@ -534,6 +549,9 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
             return False, PLATFORM_MISSING
         if not handled:
             return False, ALS_REFUSAL
+        if (self.parameterAsBoolean(parameters, self.INSIDE_ONLY, context)
+                and parameters.get(self.BOUNDARY) in (None, "")):
+            return False, INSIDE_NEEDS_BOUNDARY
         from ..utils import forest_engine
         if not (forest_engine.licence_accepted()
                 or self.parameterAsBoolean(parameters, self.ACCEPT_LICENCE, context)):
@@ -908,6 +926,9 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
                     "Both a plot boundary and a plot area are given: the area given by hand "
                     f"({area:g} ha) is used for the figures per hectare, and the boundary "
                     "says which trees are in the plot.")
+        inside_only = self.parameterAsBoolean(parameters, self.INSIDE_ONLY, context)
+        if inside_only and boundary is None:
+            raise QgsProcessingException(INSIDE_NEEDS_BOUNDARY)
         if boundary is None and area is None:
             feedback.pushWarning(
                 "No plot boundary or area is given: figures per hectare use the area covered "
@@ -924,7 +945,7 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
             base_job, output_folder=str(output_folder), name=name, platform=platform,
             device=DEVICES[self.parameterAsEnum(parameters, self.DEVICE, context)],
             epsg=epsg, wkt=wkt, units=units_value, units_label=units_label,
-            area_ha=area, boundary=boundary,
+            area_ha=area, boundary=boundary, inside_only=bool(inside_only),
             dbh_height=(forest_config.DBH_HEIGHT_FT_RULE_M
                         if self.parameterAsBoolean(parameters, self.DBH_FEET_RULE, context)
                         else forest_config.DBH_HEIGHT_M),
@@ -1030,6 +1051,11 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
         points = int(result.get("points") or 0)
         trees = int(result.get("trees") or 0)
         stems = int(summary.get("stems") or 0)
+        processed = int(result.get("points_processed") or points)
+        if processed != points:
+            feedback.pushInfo(
+                f"{processed:,} of the {points:,} points are inside the plot boundary and were "
+                "processed; the others are written back with the tree number 0.")
         feedback.pushInfo(
             f"{points:,} points in, {int(result.get('points_written') or 0):,} points out. "
             f"{trees} tree(s) segmented; {stems} counted stem(s) with a diameter; "
