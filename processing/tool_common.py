@@ -7,6 +7,7 @@ once the algorithm has finished.
 import logging
 import os
 import re
+from contextlib import contextmanager
 from pathlib import Path
 
 from qgis.core import (
@@ -232,3 +233,35 @@ def register_point_cloud_output(algorithm, output_path, output_name, context, fe
     details.setPostProcessor(algorithm._post_processor)
     force_layer_name(details)
     context.addLayerToLoadOnCompletion(str(view_path), details)
+
+
+@contextmanager
+def tool_output_lock(target, tool: str, what: str, feedback=None):
+    """One run of a tool writes ``target`` (a path, or several parts that
+    name a result together) at a time, across the QGIS windows of this
+    computer: its files are written, replaced and, on a Cancel, cleaned up
+    under names that a second run on the same result would share.
+
+    A second run on the same result is refused before any work, with the
+    way out. Where the plugin's folder cannot hold a lock, the run goes on
+    without it (said in the log)."""
+    from ..utils.venv_manager import CACHE_DIR
+    from ..utils.window_lock import LockBusy, lock_name, window_lock
+
+    parts = target if isinstance(target, (list, tuple)) else (target,)
+
+    def no_lock(error):
+        if feedback is not None:
+            feedback.pushInfo(
+                f"The plugin's folder cannot hold a lock between QGIS windows "
+                f"({type(error).__name__}): do not start two {tool} runs on the same output "
+                "at the same time.")
+
+    try:
+        with window_lock(Path(CACHE_DIR) / "output_locks", lock_name("output", *parts),
+                         wait=False, on_unavailable=no_lock):
+            yield
+    except LockBusy:
+        raise QgsProcessingException(
+            f"Another {tool} run is writing {what}. Wait for it to finish, or choose "
+            "another output. Nothing was run.") from None

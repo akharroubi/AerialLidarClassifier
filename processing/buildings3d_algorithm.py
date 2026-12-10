@@ -80,6 +80,7 @@ written. The work folder is removed at the end, also after a failure or
 a Cancel; one left by a run that QGIS could not end (QGIS closed or
 stopped) is removed at the start of the next run, which says so.
 """
+import contextlib
 import json
 import logging
 import os
@@ -127,7 +128,7 @@ from .polygon_class_algorithm import (
 )
 from .tool_common import (
     POINT_CLOUD_FILTER, TOOLS_DIR, force_layer_name, las_info, point_cloud_crs,
-    point_cloud_file, prepare_tools,
+    point_cloud_file, prepare_tools, tool_output_lock,
 )
 
 _LOG = logging.getLogger(__name__)
@@ -2420,6 +2421,10 @@ class Buildings3DAlgorithm(QgsProcessingAlgorithm):
                 "the result next to them is complete.")
 
     def processAlgorithm(self, parameters, context, feedback):  # noqa: N802
+        with contextlib.ExitStack() as held:
+            return self._process(parameters, context, feedback, held)
+
+    def _process(self, parameters, context, feedback, held):
         from ..utils import roofer_program, tools_env
 
         declared = self.parameterAsCrs(parameters, self.CRS, context)
@@ -2455,6 +2460,12 @@ class Buildings3DAlgorithm(QgsProcessingAlgorithm):
         problem = output_path_problem(output_folder, name, keep_raw)
         if problem:
             raise QgsProcessingException(problem)
+        # Two runs that deliver the same result at the same moment could mix
+        # their files (CityJSON of one, GeoPackage of the other): one at a
+        # time per result, until this run has delivered or cleaned up.
+        held.enter_context(tool_output_lock(
+            (output_folder, name), "3D buildings",
+            f"the result '{name}' in this output folder", feedback))
         output_folder.mkdir(parents=True, exist_ok=True)
         final_names = result_names(name)
         record = output_folder / final_names["record"]

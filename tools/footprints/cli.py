@@ -666,7 +666,11 @@ def cmd_validate(a):
     if ref.crs is not None and pred.crs is not None and ref.crs != pred.crs:
         ref = ref.to_crs(pred.crs)
     area = box(*a.core) if a.core else None
-    r = validate(pred, ref, label=a.label or Path(a.pred).stem, eval_area=area, min_area=a.min_area)
+    try:
+        r = validate(pred, ref, label=a.label or Path(a.pred).stem, eval_area=area,
+                     min_area=a.min_area)
+    except ValueError as exc:
+        raise SystemExit(f"REFUSED: {exc}") from None
     print(to_markdown([r]))
     if a.json:
         dump_json([r], a.json)

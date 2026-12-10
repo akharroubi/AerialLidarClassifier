@@ -271,17 +271,17 @@ def streaming_tiled_classify(
     # Working directory for per-tile sidecars, removed at the end (also on
     # failure or cancel).
     workdir = Path(tempfile.mkdtemp(prefix=f"{Path(output_path).stem}.alc-tiles-", dir=str(workroot)))
-    log_info(f"Streaming: temporary tile files in {workdir} (removed at the end)")
-    tile_dirs = [workdir / f"tile_{i:05d}" for i in range(n_tiles)]
-    for d in tile_dirs:
-        d.mkdir()
-
-    # A model that takes the height above ground computes the ground of the
-    # whole file after pass 2: pass 2 then ends at GROUND_PROGRESS[0].
-    needs_ground = getattr(predict_fn, "needs_ground", None)
-    pass2_end = GROUND_PROGRESS[0] if needs_ground is not None and needs_ground() else 40.0
-
     try:
+        log_info(f"Streaming: temporary tile files in {workdir} (removed at the end)")
+        tile_dirs = [workdir / f"tile_{i:05d}" for i in range(n_tiles)]
+        for d in tile_dirs:
+            d.mkdir()
+
+        # A model that takes the height above ground computes the ground of the
+        # whole file after pass 2: pass 2 then ends at GROUND_PROGRESS[0].
+        needs_ground = getattr(predict_fn, "needs_ground", None)
+        pass2_end = GROUND_PROGRESS[0] if needs_ground is not None and needs_ground() else 40.0
+
         for attempt in (1, 2):
             grid = PointCountGrid(xmin, ymin, xmax, ymax)
             counts = [0] * n_tiles
@@ -393,10 +393,10 @@ def streaming_tiled_classify(
         if set_origin is not None:
             set_origin(None)
         # Free the per-tile sidecar staging directory.
-        try:
-            shutil.rmtree(workdir, ignore_errors=True)
-        except Exception as exc:
-            log_warning(f"Streaming: failed to clean up {workdir}: {exc}")
+        shutil.rmtree(workdir, ignore_errors=True)
+        if workdir.exists():
+            log_warning(f"Streaming: the temporary folder {workdir} could not be removed "
+                        "completely; it can be deleted by hand.")
 
         # Release any CUDA memory the model held during inference.
         # Important for streaming because tiles can be processed back

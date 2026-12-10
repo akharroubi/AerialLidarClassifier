@@ -1059,6 +1059,8 @@ def roof_fallback_heights(cloud, outlines, building_class, ground_class,
     centres = shapely.points(x0 + (key % columns + 0.5) * cell,
                              y0 + (key // columns + 0.5) * cell)
     cell_index, outline_index = shapely.STRtree(outlines).query(centres, predicate="within")
+    if not len(cell_index):
+        return heights
     order = np.argsort(outline_index, kind="stable")
     cell_index, outline_index = cell_index[order], outline_index[order]
     starts = np.flatnonzero(np.r_[True, outline_index[1:] != outline_index[:-1]])

@@ -126,11 +126,20 @@ def write_audited(bundle: Path, out: Path, recs: list, crs) -> int:
 
 
 def main_bundle(a):
-    from _bundle import check_bundle_crs, metre_factor, scaled
-    crs = check_bundle_crs(a.bundle)
-    unit = metre_factor(crs)
+    from _bundle import check_bundle_crs, metre_factor, scaled, _same
     # clouds: (path, core or None); with a core only the points inside it count (a tile set)
     clouds = getattr(a, "clouds", None) or [(p, None) for p in a.points]
+    out = Path(a.out) if a.out else Path(a.bundle).with_name(Path(a.bundle).stem + "_coverage_patches.gpkg")
+    outputs = [out] + ([Path(a.out_bundle)] if a.out_bundle else [])
+    inputs = [Path(a.bundle)] + [Path(path) for path, _bounds in clouds]
+    for destination in outputs:
+        for source in inputs:
+            if _same(destination, source):
+                raise SystemExit(f"REFUSED: an audit output is an input file ({source})")
+    if len(outputs) == 2 and _same(*outputs):
+        raise SystemExit("REFUSED: --out and --out-bundle must be different files")
+    crs = check_bundle_crs(a.bundle)
+    unit = metre_factor(crs)
     st, recs = audit_delivery(Path(a.bundle).stem, [Path(a.bundle)], clouds, a.scheme,
                               a.min_cells or 10, a.min_pts or 30, xy_to_metre=unit)
     if unit != 1.0:
@@ -141,9 +150,6 @@ def main_bundle(a):
             if q.get("wkt"):
                 q["wkt"] = shapely.to_wkt(scaled(shapely.from_wkt(q["wkt"]), 1.0 / unit), rounding_precision=-1)
     print(json.dumps(st, indent=1))
-    out = Path(a.out) if a.out else Path(a.bundle).with_name(Path(a.bundle).stem + "_coverage_patches.gpkg")
-    if out.resolve() == Path(a.bundle).resolve():
-        raise SystemExit("REFUSED: --out is the bundle itself")
     out.unlink(missing_ok=True)
     if a.out_bundle:
         n = write_audited(Path(a.bundle), Path(a.out_bundle), recs, crs)

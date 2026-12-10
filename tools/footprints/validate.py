@@ -198,12 +198,51 @@ def _wilson(k, n, z=1.96):
 
 
 # ------------------------------------------------------------------ main
+def _metric_inputs(pred, ref, eval_area):
+    """Check one projected CRS and return geometries in metres for the metrics.
+
+    Files remain in their own CRS. This only scales private copies for measurement;
+    ``eval_area`` is supplied in the coordinates of the input layers, too.
+    """
+    from pyproj import CRS
+    from .io_las import horizontal_unit
+    if pred.crs is None or ref.crs is None:
+        # Nothing says the units: the coordinates are taken as metres, as before, and said.
+        import warnings
+        warnings.warn("Validation: a layer has no CRS; its coordinates are taken as metres. "
+                      "Assign the true CRS of both layers for figures in feet to be right.",
+                      stacklevel=3)
+        return pred, ref, eval_area
+    pc, rc = CRS.from_user_input(pred.crs), CRS.from_user_input(ref.crs)
+    if not pc.equals(rc, ignore_axis_order=True):
+        raise ValueError("Validation needs both layers in the same CRS; reproject the reference first.")
+    _unit, factor = horizontal_unit(pc)
+    if factor is None:
+        raise ValueError("Validation needs a projected CRS with a known unit of length.")
+    if factor == 1.0:
+        return pred, ref, eval_area
+
+    def scale(g):
+        return shapely.transform(g, lambda c: c * factor)
+
+    def frame(g):
+        result = g.copy()
+        result.geometry = scale(np.asarray(g.geometry.values, dtype=object))
+        return result
+
+    return frame(pred), frame(ref), None if eval_area is None else scale(eval_area)
+
+
 def validate(pred_gdf, ref_gdf, *, label: str = "", min_area: float = 2.5, step: float = 0.25,
              iou_thr: float = 0.5, eval_area=None, buffer_search: bool = True) -> dict:
     """Compare predicted footprints with reference footprints.
 
-    eval_area: optional polygon; objects whose representative point is outside
-    are ignored (ownership), both sides."""
+    Distances and step are in metres, min_area is in square metres. Both layers
+    must share a projected CRS of known length units; coordinates in feet are
+    converted for measurement. Layers without a CRS are measured as metres,
+    with a warning. eval_area is in the input CRS; objects whose
+    representative point is outside are ignored (ownership), both sides."""
+    pred_gdf, ref_gdf, eval_area = _metric_inputs(pred_gdf, ref_gdf, eval_area)
     pred = [g for g in pred_gdf.geometry if g is not None and not g.is_empty and g.is_valid and g.area >= min_area]
     ref = [g for g in ref_gdf.geometry if g is not None and not g.is_empty and g.area >= min_area]
     ref = [g if g.is_valid else shapely.make_valid(g) for g in ref]

@@ -40,7 +40,7 @@ from qgis.core import (
 from ..utils.compat import scoped_enum
 from .tool_common import (
     POINT_CLOUD_FILTER, las_info, point_cloud_crs, point_cloud_file, prepare_tools,
-    register_point_cloud_output,
+    register_point_cloud_output, tool_output_lock,
 )
 
 _LOG = logging.getLogger(__name__)
@@ -326,6 +326,15 @@ class ClassFromPolygonsAlgorithm(QgsProcessingAlgorithm):
         return items
 
     def processAlgorithm(self, parameters, context, feedback):  # noqa: N802
+        # The temporary files of a run are named after its output file: two
+        # runs on one output file would clean up each other's.
+        output = Path(self.parameterAsFileOutput(parameters, self.OUTPUT, context))
+        if output.suffix.lower() not in (".las", ".laz"):
+            output = output.with_name(output.name + ".laz")
+        with tool_output_lock(output, "Class from polygons", "this output file", feedback):
+            return self._process(parameters, context, feedback)
+
+    def _process(self, parameters, context, feedback):
         from ..utils.tool_process import ToolCancelled, run_tool
 
         source_path, layer = point_cloud_file(self, parameters, self.INPUT, context)
@@ -461,10 +470,16 @@ class ClassFromPolygonsAlgorithm(QgsProcessingAlgorithm):
     @staticmethod
     def _remove_partial(output: Path) -> None:
         """Temporary files of a stopped engine (it could not remove them itself)."""
+        import glob
+        pattern = f".{glob.escape(output.stem)}.partial-*{glob.escape(output.suffix)}"
         try:
-            import glob
-            pattern = f".{glob.escape(output.stem)}.partial-*{glob.escape(output.suffix)}"
-            for leftover in output.parent.glob(pattern):
-                leftover.unlink(missing_ok=True)
+            leftovers = list(output.parent.glob(pattern))
         except OSError:
             _LOG.debug("Ignored non-fatal error", exc_info=True)
+            return
+        for leftover in leftovers:
+            # One file that cannot be removed does not keep the others.
+            try:
+                leftover.unlink(missing_ok=True)
+            except OSError:
+                _LOG.debug("Ignored non-fatal error", exc_info=True)
