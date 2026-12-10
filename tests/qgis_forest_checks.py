@@ -285,6 +285,28 @@ class Interface:
         return None
 
 
+def own_workers():
+    """Command lines of the running workers of this copy of the plugin (other
+    copies, tested at the same time on this computer, are not ours). None
+    when Windows gave no list of processes."""
+    worker = os.path.normcase(str(forest_algorithm.WORKER))
+    listings = (
+        ["wmic", "process", "where", "name='python.exe'", "get", "commandline"],
+        ["powershell", "-NoProfile", "-Command",
+         "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | "
+         "ForEach-Object { $_.CommandLine }"],
+    )
+    for command in listings:
+        try:
+            done = proc.run(command, timeout=120)
+        except Exception:
+            continue
+        if done.returncode == 0:
+            return [line.strip() for line in (done.stdout or "").splitlines()
+                    if worker in os.path.normcase(line)]
+    return None
+
+
 def number(value):
     try:
         if value is None or (hasattr(value, "isNull") and value.isNull()):
@@ -1270,10 +1292,10 @@ class ForestPanel(unittest.TestCase):
               f"'{self.dock.status.text()}'; output folder exists={output.exists()}")
         self.assertEqual(self.dock.status.text(), "Cancelled.")
         self.assertFalse(output.exists())
-        workers = proc.run(["wmic", "process", "where", "name='python.exe'", "get",
-                            "commandline"], timeout=60) if sys.platform == "win32" else None
-        if workers is not None:
-            self.assertNotIn("forest_worker.py", workers.stdout)
+        if sys.platform == "win32":
+            left = own_workers()
+            self.assertIsNotNone(left, "the running processes could not be listed")
+            self.assertEqual(left, [])
 
 
 def _selected(suite, prefixes):

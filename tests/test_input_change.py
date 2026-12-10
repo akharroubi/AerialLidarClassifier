@@ -14,6 +14,7 @@ No QGIS, no GPU, no network.
 """
 
 import os
+import time
 import sys
 from pathlib import Path
 
@@ -128,7 +129,15 @@ def test_replaced_file_with_same_content_is_refused_when_its_change_time_differs
     other = tmp_path / "other.las"
     _write(source, b"A" * 4096)
     signature = safety.file_signature(source)
-    _write(other, b"A" * 4096)
+    for _attempt in range(400):
+        # The copy is made at another moment than the input: on a computer
+        # whose clock moves in steps of 15 ms, two files written one after
+        # the other can carry the same creation time.
+        _write(other, b"A" * 4096)
+        if os.stat(other).st_ctime_ns != signature[2]:
+            break
+        other.unlink()
+        time.sleep(0.005)
     os.replace(other, source)
     _same_tick(source, signature)
     if os.stat(source).st_ctime_ns == signature[2]:
