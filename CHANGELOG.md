@@ -35,26 +35,60 @@ and the project follows [Semantic Versioning](https://semver.org/).
   SHA-256, and checks the installed files again before every run.
 - The engine runs in a **worker process** of its own, in the AI environment
   of the classifiers: QGIS stays responsive, the progress and the stage are
-  shown, and Cancel ends the process. One GPU job runs at a time: the tool
-  waits for a classification under way, and a classification waits for it.
+  shown, and Cancel ends the process. Within a QGIS window one model runs at
+  a time: the tool waits for a classification under way, and a classification
+  waits for it. One run at a time writes into an output folder, also from two
+  QGIS windows: the second waits. Two windows do not install the forest engine
+  at the same time either.
 - **Cancel writes nothing.** The results of a run appear together at its end.
   A cancelled or failed run leaves the output folder as it was, and the
-  results of a previous run untouched.
+  results of a previous run untouched. If a previous result cannot be put
+  back because a program holds its file, it is kept in a `.previous_` folder
+  and the run says so. A run that stops after its results were written says
+  that the files in the folder are the new ones.
 - **Ground**: class 2 of the file when it has one, else the plugin's ground
   filter, with a warning. **Units**: metres, international feet and US survey
-  feet, read from the CRS; the tool measures in metres and writes every
-  result back in the units of the file. Geographic coordinates are refused
-  with the way out.
+  feet, read from the CRS; the tool measures in metres and writes
+  coordinates, rasters and point heights in the units of the file, and the
+  tables give diameters in cm and inches and heights in metres and feet.
+  Geographic coordinates are refused with the way out.
 - **Plot area**: an optional boundary polygon or an area in hectares for the
   figures per hectare; without them the area covered by the data is used and
   labelled as an estimate.
 - Warnings where they are seen (panel, message bar, Processing log): ground
   computed by the filter, units converted or set by hand against the CRS, no
   CRS, area estimated, experimental diameters on drone data, stems scanned
-  too sparsely, too little memory, GPU memory or disk space.
+  too sparsely, too little memory, GPU memory or disk space, records of a
+  LAS 1.4 file stored after its points (the forest engine does not copy them
+  into the result point cloud; every point and every point field is copied).
 - Before a rerun into the same folder, the layers of the previous results
   are taken out of the project so that their files can be replaced; they
-  come back with the new results, or as they were if the run does not finish.
+  come back with the new results, or as they were (style, name, place in the
+  layer list) if the run does not finish. A result layer that is being edited
+  stops the rerun before anything is removed.
+- The tree model needs the library the Setup installs on computers with an
+  NVIDIA GPU. On a computer without it the tool says so before it reads the
+  file.
+
+### Fixed
+- **3D buildings**: two runs that delivered the same result into the same
+  folder at the same moment could leave the CityJSON of one with the
+  GeoPackage and run record of the other. One run at a time now writes a
+  result; a second run on the same result is refused before any work.
+- **3D buildings**: footprints that hold no roof or ground point (a small
+  selection, a courtyard) stopped the preparation with an error; they now get
+  an unknown height like any footprint without a roof.
+- **Class from polygons**: the cleanup of a cancelled run could remove the
+  temporary file of another run writing the same output file. One run at a
+  time now writes an output file.
+- **Classifiers, streaming**: a failure while the temporary tile folders were
+  made left an empty work folder next to the output.
+- **Footprint tools run by hand** (not reachable from QGIS): the coverage
+  audit refuses an output path that is one of its inputs (it deleted the input
+  point cloud), and the validation against reference footprints measures in
+  metres when the layers are in feet.
+- About window: the licence of the plugin code reads GPL-3.0-or-later, as in
+  the metadata and the README.
 
 ### Unchanged for existing installations
 - The classifiers, the three other tools, their settings, saved class codes,

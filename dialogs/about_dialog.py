@@ -215,7 +215,7 @@ class AboutDialog(QDialog):
             "Abderrazzaq Kharroubi<br>"
             "GeoScITY Lab - University of Liege<br>"
             f'<a href="{REPO_URL}">{REPO_URL}</a><br>'
-            "<small>Plugin code: GPL-3.0</small>"
+            "<small>Plugin code: GPL-3.0-or-later</small>"
             "</div>"
         )
         plugin_block.setWordWrap(True)

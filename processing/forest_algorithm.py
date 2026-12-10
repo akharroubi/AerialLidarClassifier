@@ -19,6 +19,7 @@ classification of the plugin under way in this QGIS session, and a
 classification started meanwhile waits for it (core/run_lock.py).
 """
 import collections
+import contextlib
 import json
 import logging
 import os
@@ -32,6 +33,9 @@ from qgis.core import (
     QgsCoordinateReferenceSystem,
     QgsCoordinateTransform,
     QgsGeometry,
+    QgsLayerTree,
+    QgsLayerTreeLayer,
+    QgsMessageLog,
     QgsProcessing,
     QgsProcessingAlgorithm,
     QgsProcessingContext,
@@ -48,9 +52,11 @@ from qgis.core import (
     QgsProcessingParameterFile,
     QgsProcessingParameterFolderDestination,
     QgsProcessingParameterNumber,
+    QgsReadWriteContext,
 )
 from qgis.PyQt.QtCore import QCoreApplication, QEvent, QObject, Qt, QThread, QUrl, pyqtSignal
 from qgis.PyQt.QtGui import QDesktopServices
+from qgis.PyQt.QtXml import QDomDocument
 
 from ..config import PLUGIN_NAME, PLUGIN_VERSION
 from ..core import forest_config
@@ -72,6 +78,7 @@ except AttributeError:
     _FLAG_ADVANCED = scoped_enum(QgsProcessingParameterDefinition, "Flag", "FlagAdvanced")
     _NUMBER_DOUBLE = scoped_enum(QgsProcessingParameterNumber, "Type", "Double")
 
+_WARNING = scoped_enum(_Qgis, "MessageLevel", "Warning")
 _BLOCKING = scoped_enum(Qt, "ConnectionType", "BlockingQueuedConnection")
 _QUEUED = scoped_enum(Qt, "ConnectionType", "QueuedConnection")
 _DEFERRED_DELETE = scoped_enum(QEvent, "Type", "DeferredDelete")
@@ -165,7 +172,11 @@ def restore_folder(folder, name: str, before: set) -> list:
     outside, from what the engine left: its staging folder is removed, the
     previous results it had moved aside are moved back, and a new result
     that had no previous version is removed. Returns the names that still
-    differ from ``before`` (empty when the folder is as it was)."""
+    differ from ``before`` (empty when the folder is as it was).
+
+    A previous result that cannot be moved back (its place is held by a
+    program) stays in its ``.previous_`` folder, which is then kept: it is
+    the only copy left."""
     folder = Path(folder)
     planned = set(product_names(name).values())
     for entry in sorted(folder_listing(folder) - before):
@@ -175,11 +186,14 @@ def restore_folder(folder, name: str, before: set) -> list:
                 try:
                     os.replace(kept, folder / kept.name)
                 except OSError:
-                    _LOG.debug("Ignored non-fatal error", exc_info=True)
-            shutil.rmtree(path, ignore_errors=True)
+                    _LOG.warning("A previous result could not be put back: %s", kept)
+            try:
+                path.rmdir()                # only when everything was put back
+            except OSError:
+                _LOG.warning("Previous results kept for recovery in %s", path)
     for entry in sorted(folder_listing(folder) - before):
         path = folder / entry
-        if entry.startswith((".staging_", ".previous_")) and path.is_dir():
+        if entry.startswith(".staging_") and path.is_dir():
             shutil.rmtree(path, ignore_errors=True)
         elif entry in planned and path.is_file():
             try:
@@ -259,7 +273,9 @@ class _Layers(QObject):
         super().__init__(QgsApplication.instance())
         self.project = project
         self.files = []
-        self.removed = []           # (source, name, provider, class of the layer)
+        self.removed = []           # one record per layer: see _state_of
+        self._relations = []
+        self._refusal = ""
         self.ask_release.connect(self._release, _BLOCKING)
         self.ask_restore.connect(self._restore, _QUEUED)
 
@@ -268,7 +284,9 @@ class _Layers(QObject):
 
     def release(self, files) -> int:
         """Take the layers that show ``files`` out of the project; returns
-        how many. Returns once it is done, from any thread."""
+        how many. Returns once it is done, from any thread. Raises
+        QgsProcessingException, with no layer removed, when one of them is
+        being edited (its unsaved edits would be lost)."""
         self.files = [os.path.normcase(os.path.abspath(str(path))) for path in files]
         if self._here():
             self._release()
@@ -277,6 +295,8 @@ class _Layers(QObject):
             QCoreApplication.sendPostedEvents(None, _DEFERRED_DELETE)
         else:
             self.ask_release.emit()
+        if self._refusal:
+            raise QgsProcessingException(self._refusal)
         return len(self.removed)
 
     def restore(self) -> None:
@@ -291,32 +311,159 @@ class _Layers(QObject):
     def forget(self) -> None:
         """The files were replaced and their new layers are loaded."""
         self.removed = []
+        self._relations = []
         self.deleteLater()
+
+    def _xml_context(self):
+        context = QgsReadWriteContext()
+        try:
+            context.setTransformContext(self.project.transformContext())
+        except Exception:
+            _LOG.debug("Ignored non-fatal error", exc_info=True)
+        return context
+
+    def _state_of(self, layer, root, context) -> dict:
+        """What brings ``layer`` back as it is: its definition (style,
+        labels, id, CRS) and its places in the layer tree (group by names,
+        position, visibility). Without them it comes back as a new layer."""
+        state = {"source": layer.source(), "name": layer.name(),
+                 "provider": layer.providerType(), "kind": type(layer), "xml": None,
+                 "places": []}
+        try:
+            document = QDomDocument("forest-result")
+            element = document.createElement("maplayer")
+            document.appendChild(element)
+            if layer.writeLayerXml(element, document, context):
+                state["xml"] = document
+            for node in root.findLayers():
+                if node.layerId() != layer.id():
+                    continue
+                parent = node.parent()
+                path, group = [], parent
+                while group is not None and group is not root and group.parent() is not None:
+                    path.insert(0, group.name())
+                    group = group.parent()
+                saved = QDomDocument("forest-result-tree")
+                holder = saved.createElement("saved-tree")
+                saved.appendChild(holder)
+                node.writeXml(holder, context)
+                state["places"].append((path, parent.children().index(node), saved))
+        except Exception:
+            _LOG.debug("The state of a result layer could not be saved", exc_info=True)
+            state["xml"], state["places"] = None, []
+        return state
 
     def _release(self):
         wanted = set(self.files)
-        gone = []
+        saved, gone = [], []
+        self._refusal = ""
         try:
+            context = self._xml_context()
+            root = self.project.layerTreeRoot()
             for layer in list(self.project.mapLayers().values()):
                 source = (layer.source() or "").split("|")[0]
                 if source.lower().startswith("file:"):
                     source = QUrl(source.split("?")[0]).toLocalFile()
-                if source and os.path.normcase(os.path.abspath(source)) in wanted:
-                    self.removed.append((layer.source(), layer.name(), layer.providerType(),
-                                         type(layer)))
-                    gone.append(layer.id())
+                if not source or os.path.normcase(os.path.abspath(source)) not in wanted:
+                    continue
+                if getattr(layer, "isEditable", lambda: False)():
+                    self._refusal = (
+                        f"The layer '{layer.name()}' of the previous results is being edited. "
+                        "Save or discard its edits, then run the tool again. Nothing was run "
+                        "and no layer was removed.")
+                    return
+                saved.append(self._state_of(layer, root, context))
+                gone.append(layer.id())
+            # QGIS drops a relation when one of its layers goes.
+            try:
+                self._relations.extend(
+                    relation for relation in
+                    self.project.relationManager().relations().values()
+                    if relation.referencingLayerId() in gone
+                    or relation.referencedLayerId() in gone)
+            except Exception:
+                _LOG.debug("Ignored non-fatal error", exc_info=True)
+            self.removed.extend(saved)
             if gone:
                 self.project.removeMapLayers(gone)
         except Exception:
             _LOG.debug("Ignored non-fatal error", exc_info=True)
 
+    @staticmethod
+    def _group(root, path):
+        """The group of the layer tree named by ``path`` (names from the
+        top), or the top when it is no longer there."""
+        group = root
+        for name in path:
+            found = None
+            for child in group.children():
+                if QgsLayerTree.isGroup(child) and child.name() == name:
+                    found = child
+                    break
+            if found is None:
+                return root
+            group = found
+        return group
+
     def _restore(self):
         removed, self.removed = self.removed, []
-        for source, name, provider, kind in removed:
+        context = self._xml_context()
+        root = self.project.layerTreeRoot()
+        placed, plain = [], []
+        for state in removed:
             try:
-                layer = kind(source, name, provider)
-                if layer.isValid():
+                kind, source = state["kind"], state["source"]
+                layer = kind(source, state["name"], state["provider"])
+                full = False
+                if state["xml"] is not None:
+                    try:
+                        full = bool(layer.readLayerXml(state["xml"].documentElement(), context)
+                                    and layer.isValid())
+                    except Exception:
+                        _LOG.debug("Ignored non-fatal error", exc_info=True)
+                    if not full:
+                        layer = kind(source, state["name"], state["provider"])
+                if not layer.isValid():
+                    continue
+                if full and state["places"]:
+                    # The definition gave the layer its former id; its nodes
+                    # of the layer tree are put back below.
+                    self.project.addMapLayer(layer, False)
+                    placed.extend((path, index, saved, layer)
+                                  for path, index, saved in state["places"])
+                else:
                     self.project.addMapLayer(layer)
+                    if not full:
+                        plain.append(state["name"])
+            except Exception:
+                _LOG.debug("Ignored non-fatal error", exc_info=True)
+        for path, index, saved, layer in sorted(placed, key=lambda item: item[1]):
+            try:
+                node = QgsLayerTreeLayer.readXml(
+                    saved.documentElement().firstChildElement("layer-tree-layer"),
+                    self.project, context)
+                parent = self._group(root, path)
+                parent.insertChildNode(min(index, len(parent.children())), node)
+            except Exception:
+                _LOG.debug("Ignored non-fatal error", exc_info=True)
+                if root.findLayer(layer.id()) is None:
+                    root.addLayer(layer)
+        try:
+            manager = self.project.relationManager()
+            for relation in self._relations:
+                if relation.id() not in manager.relations():
+                    relation.updateRelationStatus()
+                    if relation.isValid():
+                        manager.addRelation(relation)
+        except Exception:
+            _LOG.debug("Ignored non-fatal error", exc_info=True)
+        self._relations = []
+        if plain:
+            try:
+                QgsMessageLog.logMessage(
+                    "These layers of the previous Forest inventory results are back in the "
+                    "project without their style: " + ", ".join(plain) + ".",
+                    PLUGIN_NAME, _WARNING)
             except Exception:
                 _LOG.debug("Ignored non-fatal error", exc_info=True)
         self.deleteLater()
@@ -412,13 +559,19 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
             "<p>The terrain, surface and canopy height rasters, the tables and the report "
             "are written for TLS, MLS and ULS alike.</p>"
             "<p><b>Points.</b> Every point of the file is used and written back; the tool "
-            "never thins the point cloud.</p>"
+            "never thins the point cloud. Above "
+            f"{forest_config.ENGINE_GRID_POINTS / 1e6:.0f} million points the tree model works "
+            "on a working grid (one point per small cell, and every point takes the tree of "
+            "its cell): the run says so, and trees can differ slightly from a run at full "
+            "detail.</p>"
             "<p><b>Ground.</b> The ground class of the file (class 2) is used when the file "
             "has one. Without it, the plugin's ground filter computes the ground, and the "
             "run says so: check the terrain raster.</p>"
             "<p><b>Units and CRS.</b> The CRS is read from the file. Metres, international "
             "feet and US survey feet are handled: the tool measures in metres and writes "
-            "every result back in the units of the file. Geographic coordinates (degrees) "
+            "coordinates, rasters and the height above ground of the points in the units of "
+            "the file. The tables give diameters in cm and inches and heights in metres and "
+            "feet. Geographic coordinates (degrees) "
             "cannot be measured in: reproject the file first. Fill <i>CRS of the point "
             "cloud</i> only for a file that has none.</p>"
             "<p><b>Plot area.</b> Figures per hectare need an area. Give the plot boundary "
@@ -464,14 +617,20 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
             "and the column <code>flags</code> says what to review.</p>"
             "<p><b>Cancel and rerun.</b> The results of a run appear together at its end. "
             "A cancelled or failed run writes nothing and leaves the results of a previous "
-            "run as they were. Before a rerun into the same folder, the layers of the "
-            "previous results are taken out of the project so that their files can be "
-            "replaced.</p>"
+            "run as they were. If a previous result cannot be put back because a program "
+            "holds its file, it is kept in a folder whose name starts with "
+            "<code>.previous_</code>, and the run says so. Before a rerun into the same "
+            "folder, the layers of the previous results are taken out of the project so "
+            "that their files can be replaced; they come back with their style and their "
+            "place in the layer list when the run does not finish. One run at a time writes "
+            "into an output folder: a second one, in this or another QGIS window, waits.</p>"
             "<p><b>What it needs.</b> The AI environment of the classifiers (their Setup "
             "installs it) and the forest engine, downloaded at the first run "
-            f"({megabytes:.0f} MB, once). An NVIDIA GPU is recommended: about 0.15 GB of GPU "
-            "memory per million points. Memory of the computer: about 0.3 GB per million "
-            "points.</p>"
+            f"({megabytes:.0f} MB, once). The tree model needs a library (spconv) that the "
+            "Setup installs on computers with an NVIDIA GPU: without such a GPU the tool "
+            "cannot run, and it says so at once. About 0.15 GB of GPU memory per million "
+            "points; memory of the computer: about 0.3 GB per million points. These are "
+            "estimates: wide extents and many extra fields need more.</p>"
             + LICENCE_SUMMARY_HTML
         )
 
@@ -762,6 +921,7 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
     def _worker(self, python, mode, job, work, feedback, on_message=None, cancelled=None):
         """Run the worker; returns (exit code, {"result", "error", "cancelled"}).
         Raises ToolCancelled when it was ended from outside."""
+        from ..utils import forest_engine
         from ..utils.tool_process import run_tool, tool_environment
 
         job_path = Path(work) / f"{mode}.json"
@@ -790,6 +950,7 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
 
         env = tool_environment()
         env["PYTHONDONTWRITEBYTECODE"] = "1"
+        forest_engine.drop_bytecode()
         try:
             code = run_tool([python, "-B", str(WORKER), mode, str(job_path)], on_line,
                             cancelled or feedback.isCanceled, env=env, cwd=str(work))
@@ -801,7 +962,8 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
 
     def processAlgorithm(self, parameters, context, feedback):  # noqa: N802
         try:
-            results = self._process(parameters, context, feedback)
+            with contextlib.ExitStack() as held:
+                results = self._process(parameters, context, feedback, held)
         except BaseException:
             # The previous results are still there: their layers come back.
             layers, self._layers = self._layers, None
@@ -818,10 +980,11 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
                 layers.restore()
         return results
 
-    def _process(self, parameters, context, feedback):
+    def _process(self, parameters, context, feedback, held):
         from ..core.run_lock import exclusive_run
         from ..utils import forest_engine
         from ..utils.tool_process import ToolCancelled
+        from ..utils.window_lock import LockWaitCancelled, lock_name
         from ..utils.venv_manager import get_venv_python_path, get_venv_status
 
         key, label, handled = self._platform(parameters, context)
@@ -864,6 +1027,19 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
         if feedback.isCanceled():
             raise QgsProcessingException("Cancelled: nothing was run.")
 
+        # One run writes into an output folder at a time, in this QGIS and
+        # in any other window: a run puts the folder back after a Cancel from
+        # what it finds there, which must not be the files of another run.
+        # Taken before the layers are released and the folder is listed.
+        try:
+            held.enter_context(forest_engine.between_windows(
+                lock_name("output", output_folder), feedback.isCanceled, feedback.pushInfo,
+                "Another Forest inventory run is writing into this output folder (in this "
+                "or another QGIS window): waiting for it to finish.",
+                feedback.pushWarning))
+        except LockWaitCancelled:
+            raise QgsProcessingException("Cancelled: nothing was run.") from None
+
         self._release_layers(feedback, output_folder, name, files)
         locked = [path.name for path in files.values() if not replaceable(path)]
         if locked:
@@ -883,7 +1059,8 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
             shutil.rmtree(work, ignore_errors=True)
 
     def _leave_folder_as_it_was(self, output_folder, name, before, existed, feedback):
-        """After a run that wrote no result: the output folder as before it."""
+        """After a run that wrote no result: the output folder as before it.
+        Returns True when it is."""
         different = restore_folder(output_folder, name, before)
         if not existed and not folder_listing(output_folder):
             try:
@@ -891,9 +1068,15 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
             except OSError:
                 _LOG.debug("Ignored non-fatal error", exc_info=True)
         if different:
+            kept = [entry for entry in different if entry.startswith(".previous_")]
             feedback.pushWarning(
                 f"The output folder {output_folder} could not be put back exactly as it was "
-                f"before the run. Check: {', '.join(different)}.")
+                f"before the run. Check: {', '.join(different)}."
+                + (" Do not delete " + ", ".join(kept) + ": it holds results of the previous "
+                   "run that could not be put back, probably because a program has their "
+                   "files open. Close that program, then move its files back into the output "
+                   "folder." if kept else ""))
+        return not different
 
     def _run(self, parameters, context, feedback, python, installation, source_path,
              output_folder, name, files, platform, platform_label, work, exclusive_run,
@@ -915,6 +1098,28 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
         points = int(probe["file"]["points"])
         if points <= 0:
             raise QgsProcessingException(f"'{source_path.name}' holds no point. Nothing was run.")
+        # The probe looked at the environment: what cannot run the tree model
+        # is said now, not after the file was read and the ground computed.
+        device = DEVICES[self.parameterAsEnum(parameters, self.DEVICE, context)]
+        if "torch" in probe and not probe.get("torch"):
+            raise QgsProcessingException(
+                "The AI environment of the plugin could not load PyTorch"
+                + (f" ({probe['torch_error']})" if probe.get("torch_error") else "")
+                + f". Run Plugins > {PLUGIN_NAME} > Repair dependencies, then run this tool "
+                "again. Nothing was run.")
+        if "spconv" in probe and not probe.get("spconv"):
+            raise QgsProcessingException(
+                "The plugin's AI environment has no sparse convolution library (spconv), "
+                "which the tree model needs, also for a run on the processor. The Setup of "
+                "the plugin installs it on computers with an NVIDIA GPU. With such a GPU, run "
+                f"Plugins > {PLUGIN_NAME} > Repair dependencies, then run this tool again; "
+                "without one, the Forest inventory tool cannot run on this computer. Nothing "
+                "was run.")
+        if device == "cuda" and "cuda" in probe and not probe.get("cuda"):
+            raise QgsProcessingException(
+                "The NVIDIA GPU was asked for, but the plugin's AI environment cannot use one "
+                "on this computer. Choose 'Automatic' or 'Processor (CPU)' as the device. "
+                "Nothing was run.")
         cloud_crs, epsg, wkt = self._cloud_crs(parameters, context, feedback, probe, source_path)
         self._cloud = QgsCoordinateReferenceSystem(cloud_crs)
         units_value, units_label = UNITS[self.parameterAsEnum(parameters, self.UNITS, context)]
@@ -943,7 +1148,7 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
 
         job = dict(
             base_job, output_folder=str(output_folder), name=name, platform=platform,
-            device=DEVICES[self.parameterAsEnum(parameters, self.DEVICE, context)],
+            device=device,
             epsg=epsg, wkt=wkt, units=units_value, units_label=units_label,
             area_ha=area, boundary=boundary, inside_only=bool(inside_only),
             dbh_height=(forest_config.DBH_HEIGHT_FT_RULE_M
@@ -987,32 +1192,58 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
             if not feedback.isCanceled():
                 return False
             ask_to_stop()
-            if run["phase"] != "products":
+            if run["phase"] not in ("products", "written"):
                 # Nothing is written before the products: ending it is safe.
                 return True
             return time.monotonic() - run["asked"] > PRODUCTS_GRACE_S
 
+        def written_note(reason):
+            """The run stopped after the engine had put its results in place."""
+            return (f"{reason}\nThe results of this run were already written when it stopped: "
+                    f"the files in {output_folder} are the new ones, and their last check did "
+                    "not finish. Run the tool again to be sure of them. The input file is "
+                    "unchanged.")
+
+        def recover():
+            return self._leave_folder_as_it_was(output_folder, name, before, existed, feedback)
+
+        cancelled_text = ("Cancelled: no result was written; the output folder is as it was "
+                          "before the run.")
+        not_restored = ("Cancelled: the results of the previous run could not all be put "
+                        "back. Read the warning above.")
         try:
             with exclusive_run(feedback.isCanceled, feedback.pushInfo):
                 try:
                     code, state = self._worker(python, "run", job, work, feedback,
                                                on_message, cancelled)
                 except ToolCancelled:
-                    self._leave_folder_as_it_was(output_folder, name, before, existed, feedback)
+                    if run["phase"] == "written":
+                        raise QgsProcessingException(
+                            written_note("Cancelled while the written results were being "
+                                         "checked.")) from None
                     raise QgsProcessingException(
-                        "Cancelled: no result was written; the output folder is as it was "
-                        "before the run.") from None
+                        cancelled_text if recover() else not_restored) from None
         except InterruptedError:
             raise QgsProcessingException("Cancelled: nothing was run.") from None
+        except QgsProcessingException:
+            raise
+        except BaseException:
+            # An error of the messages or of the process itself: the worker
+            # was ended, and what it had staged is cleared like after a Cancel.
+            if run["phase"] != "written":
+                recover()
+            raise
         result = state["result"]
         if state["cancelled"] or (feedback.isCanceled() and not isinstance(result, dict)):
-            self._leave_folder_as_it_was(output_folder, name, before, existed, feedback)
-            raise QgsProcessingException(
-                "Cancelled: no result was written; the output folder is as it was before "
-                "the run.")
+            if run["phase"] == "written":
+                raise QgsProcessingException(
+                    written_note("Cancelled while the written results were being checked."))
+            raise QgsProcessingException(cancelled_text if recover() else not_restored)
         if code != 0 or not isinstance(result, dict):
-            self._leave_folder_as_it_was(output_folder, name, before, existed, feedback)
             reason = state["error"] or f"the worker stopped with code {code}"
+            if run["phase"] == "written":
+                raise QgsProcessingException(written_note(reason))
+            recover()
             raise QgsProcessingException(
                 f"{reason}\nNo result was written; the input file is unchanged.")
         if feedback.isCanceled():
@@ -1092,6 +1323,9 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
                 "the CRS you gave. To put it into the file, use Processing > Point cloud data "
                 "management > Assign projection. The rasters, the GeoPackage and every "
                 "measure are right.")
+        if result.get("crs_record_lost") and cloud_layer_crs is None:
+            # The worker said it: the CRS was in a record the engine does not copy.
+            cloud_layer_crs = self._cloud
         feedback.pushInfo(f"Results in {files['laz'].parent}")
         stale = files["laz"].with_name(f"{name}_trees.copc.laz")
         if stale.is_file():

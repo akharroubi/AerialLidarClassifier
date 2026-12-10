@@ -825,13 +825,20 @@ the run does not finish).
   coordinates (degrees) are refused with the way out: reproject the file.
 - Ground points in class 2 for the best result. The classifiers of the plugin
   write them.
-- An NVIDIA GPU is recommended: about 0.15 GB of GPU memory per million
-  points (a file of 48 million points used 6.6 GB). Above 60 million points
+- The setup of a computer with an NVIDIA GPU: the tree model needs a library
+  (spconv) that the Setup of the plugin installs there. Without it the tool
+  cannot run and says so before it reads the file. About 0.15 GB of GPU memory
+  per million points (a file of 48 million points used 6.6 GB). Above 60 million points
   the engine's tree model works on its working grid by itself, which needs
   far less; the run says so. The tool does not change the engine's settings
   for a small GPU: it warns before the run.
 - Memory of the computer: about 0.3 GB per million points, the whole file
   being in memory.
+- One run at a time writes into an output folder. A second run into the same
+  folder, from this or another QGIS window, waits for the first.
+- A previous result that cannot be put back after a Cancel, because a program
+  holds its file, is kept in a folder whose name starts with `.previous_`; the
+  run names it. Close the program and move the file back.
 - Time, measured on an RTX 3090 with a file of 48 million points: about five
   and a half minutes in all (reading the file and the tree model half a
   minute, the stems three and a half minutes, the results a minute and a
@@ -1511,8 +1518,11 @@ of this repository. It builds on
 **ForestFormer3D** (Binbin Xiang, Maciej Wielgosz, Stefano Puliti, Kamil Král,
 Martin Krůček, Azim Missarov and Rasmus Astrup, ICCV 2025,
 [SmartForest-no/ForestFormer3D](https://github.com/SmartForest-no/ForestFormer3D))
-and OneFormer3D, and uses graph functions of torch-graph-components (Damien
-Robert, Louis Geist and Loic Landrieu).
+and **OneFormer3D** (Maxim Kolodiazhnyi, Anna Vorontsova, Anton Konushin and
+Danila Rukhovich, CVPR 2024,
+[filaPro/oneformer3d](https://github.com/filaPro/oneformer3d), CC BY-NC 4.0),
+and uses graph functions of torch-graph-components (Damien Robert, Louis Geist
+and Loic Landrieu).
 
 **Models.** The Airborne (NVIDIA GPU engine), Mobile mapping, Railway and
 Power lines weights are © 2026 Abderrazzaq Kharroubi.

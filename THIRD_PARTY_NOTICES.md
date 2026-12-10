@@ -135,7 +135,9 @@ only.
 - **ForestFormer3D** (https://github.com/SmartForest-no/ForestFormer3D),
   Binbin Xiang, Maciej Wielgosz, Stefano Puliti, Kamil Král, Martin Krůček,
   Azim Missarov and Rasmus Astrup, ICCV 2025, and **OneFormer3D**
-  (https://github.com/filaPro/oneformer3d): SCATR-ITS builds on their code.
+  (https://github.com/filaPro/oneformer3d), Maxim Kolodiazhnyi, Anna
+  Vorontsova, Anton Konushin and Danila Rukhovich, CVPR 2024, under
+  CC BY-NC 4.0: SCATR-ITS builds on their code.
 - **torch-graph-components**: MIT licence, copyright 2026 Damien Robert,
   Louis Geist and Loic Landrieu (graph functions of the tree segmentation).
 - **MMDetection** (https://github.com/open-mmlab/mmdetection): Apache License

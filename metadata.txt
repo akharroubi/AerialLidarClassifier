@@ -31,8 +31,8 @@ about=Classifies airborne and mobile mapping LiDAR point clouds
     diameters, heights, crowns, stand figures per hectare, rasters and a
     report. It runs the forest engine, a separate download with its own
     licence (non-commercial use), accepted and fetched at the first run; it
-    uses the AI environment of the classifiers and an NVIDIA GPU when
-    there is one. Each classifier and each tool has its own toolbar
+    uses the AI environment of the classifiers as set up on a computer
+    with an NVIDIA GPU. Each classifier and each tool has its own toolbar
     button.
     External dependencies: PyTorch, laspy, lazrs, timm, scipy and, on
     NVIDIA GPUs, spconv. A one-click setup installs them into a separate
@@ -80,11 +80,20 @@ changelog=
           and checks every file against its SHA-256.
         - The engine runs in a worker process: progress, stages, and a
           Cancel that ends it. A cancelled or failed run writes nothing
-          and leaves earlier results untouched. One GPU job at a time.
+          and leaves earlier results untouched. One model run at a time
+          in a QGIS window, one writer at a time in an output folder.
         - Ground from class 2, else from the plugin's ground filter, with
           a warning. Metres, international feet and US survey feet are
-          handled; results come back in the units of the file.
-        - Optional plot boundary or area for the figures per hectare.
+          handled; coordinates and rasters come back in the units of the
+          file, tables give cm and inches, metres and feet.
+        - Optional plot boundary or area for the figures per hectare, and
+          an option to process only the points inside the boundary.
+        - Needs the setup of a computer with an NVIDIA GPU; without it
+          the tool says so before reading the file.
+        - Fixed in the other tools: two 3D buildings runs or two Class
+          from polygons runs on the same output no longer mix or remove
+          each other's files; footprints without any roof point no
+          longer stop 3D buildings.
         - Nothing changes for the classifiers and the other tools: same
           results, same settings, nothing to reinstall.
     1.4.2

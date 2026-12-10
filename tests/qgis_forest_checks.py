@@ -60,6 +60,7 @@ Processing.initialize()
 
 from qgis.gui import QgsMapCanvas, QgsMessageBar  # noqa: E402
 from qgis.PyQt.QtCore import QCoreApplication  # noqa: E402
+from qgis.PyQt.QtGui import QColor  # noqa: E402
 from qgis.PyQt.QtWidgets import QMainWindow  # noqa: E402
 
 
@@ -75,6 +76,7 @@ forest_engine = module("utils.forest_engine")
 forest_algorithm = module("processing.forest_algorithm")
 venv_manager = module("utils.venv_manager")
 run_lock = module("core.run_lock")
+window_lock = module("utils.window_lock")
 proc = module("utils.proc")
 tool_process = module("utils.tool_process")
 panel_module = module("gui.tool_panel")
@@ -444,6 +446,8 @@ class ForestChecks(unittest.TestCase):
         source = scene_tool({"read": str(self.scene)})
         self.assertEqual(read["intensity"], source["intensity"])
         self.assertEqual(read["truth_tree"], source["truth_tree"])
+        for field, checksum in source["fields_sha256"].items():
+            self.assertEqual(read["fields_sha256"][field], checksum, field)
         rows = trees_of(results["TREES_FILE"])
         stems = [row for row in rows if number(row.get("dbh_cm")) is not None]
         self.assertEqual(len(stems), 4, [row.get("dbh_cm") for row in rows])
@@ -517,6 +521,123 @@ class ForestChecks(unittest.TestCase):
         self.assertEqual([layer.name() for layer in project.mapLayers().values()
                           if layer.name().startswith("old")], [])
         project.clear()
+
+    @needs_engine
+    def test_23_a_cancelled_rerun_gives_the_layers_back_as_they_were(self):
+        """Style, id, name, place in the layer tree and visibility of the
+        layers of the previous results, after a rerun that did not finish."""
+        output = WORK / "first"
+        self.assertTrue((output / "plot_trees.gpkg").is_file(), "test_20 must run first")
+        project = QgsProject.instance()
+        project.clear()
+        trees = QgsVectorLayer(f"{output / 'plot_trees.gpkg'}|layername=trees", "my trees", "ogr")
+        raster = QgsRasterLayer(str(output / "plot_chm.tif"), "my chm")
+        other = QgsVectorLayer("Point?crs=EPSG:32631", "not a result", "memory")
+        self.assertTrue(trees.isValid() and raster.isValid() and other.isValid())
+        trees.setCustomProperty("alc_test/note", "kept")
+        trees.renderer().symbol().setColor(QColor(12, 34, 56))
+        trees.setOpacity(0.5)
+        project.addMapLayer(other)
+        root = project.layerTreeRoot()
+        group = root.addGroup("Plot results")
+        project.addMapLayer(trees, False)
+        project.addMapLayer(raster, False)
+        group.addLayer(raster)
+        group.addLayer(trees)
+        root.findLayer(trees.id()).setItemVisibilityChecked(False)
+        ids = (trees.id(), raster.id())
+        del trees, raster, other, group
+        context = QgsProcessingContext()
+        context.setProject(project)
+        before = digest(output)
+        feedback = Feedback(stop_at="Trees")
+        text = refusal(feedback, context=context, INPUT=str(self.scene), OUTPUT=str(output),
+                       LOAD_RESULTS=True)
+        self.assertIn("Cancelled", text)
+        self.assertTrue(feedback.said("were taken out of the project"))
+        self.assertEqual(digest(output), before)
+        back = project.mapLayer(ids[0])
+        self.assertIsNotNone(back, "the trees layer did not come back with its id")
+        self.assertTrue(back.isValid())
+        self.assertEqual(back.name(), "my trees")
+        self.assertEqual(back.customProperty("alc_test/note"), "kept")
+        self.assertEqual(back.renderer().symbol().color().name(), QColor(12, 34, 56).name())
+        self.assertAlmostEqual(back.opacity(), 0.5)
+        self.assertIsNotNone(project.mapLayer(ids[1]), "the raster did not come back")
+        group = project.layerTreeRoot().findGroup("Plot results")
+        self.assertEqual([node.layerId() for node in group.findLayers()], [ids[1], ids[0]])
+        self.assertFalse(project.layerTreeRoot().findLayer(ids[0]).itemVisibilityChecked())
+        self.assertTrue(project.layerTreeRoot().findLayer(ids[1]).itemVisibilityChecked())
+        self.assertEqual(len(project.mapLayers()), 3)
+        del back, group
+        project.clear()
+        let_go_of_layers()
+
+    @needs_engine
+    def test_24_a_result_layer_being_edited_stops_the_rerun_before_anything(self):
+        output = WORK / "first"
+        self.assertTrue((output / "plot_trees.gpkg").is_file(), "test_20 must run first")
+        project = QgsProject.instance()
+        project.clear()
+        trees = QgsVectorLayer(f"{output / 'plot_trees.gpkg'}|layername=trees", "edited", "ogr")
+        self.assertTrue(trees.isValid())
+        project.addMapLayer(trees)
+        self.assertTrue(trees.startEditing())
+        context = QgsProcessingContext()
+        context.setProject(project)
+        try:
+            text = refusal(context=context, INPUT=str(self.scene), OUTPUT=str(output))
+            self.assertIn("is being edited", text)
+            self.assertIn("Nothing was run", text)
+            self.assertTrue(trees.isEditable())
+            self.assertIsNotNone(project.mapLayer(trees.id()))
+        finally:
+            trees.rollBack()
+            del trees
+            project.clear()
+            let_go_of_layers()
+        self.assertEqual(self._run_again_in(output), 4)
+
+    def _run_again_in(self, output):
+        results, _feedback = run_tool(INPUT=str(self.scene), OUTPUT=str(output))
+        return results["TREES"]
+
+    @needs_engine
+    def test_25_an_environment_that_cannot_run_the_model_is_refused_at_once(self):
+        """What the first look at the computer finds is said before the file
+        is read: no worker run is started."""
+        algorithm = forest_algorithm.ForestInventoryAlgorithm
+        original = algorithm._worker
+        cases = (
+            ({"spconv": False}, {}, "no sparse convolution library"),
+            ({"torch": None, "torch_error": "ImportError: no torch here"}, {},
+             "could not load PyTorch (ImportError: no torch here)"),
+            ({"cuda": False}, {"DEVICE": forest_algorithm.DEVICES.index("cuda")},
+             "cannot use one on this computer"),
+        )
+        output = WORK / "no_model"
+        for change, parameters, said in cases:
+            modes = []
+
+            def worker(self_, python, mode, job, work, feedback, on_message=None,
+                       cancelled=None, change=change, modes=modes):
+                modes.append(mode)
+                code, state = original(self_, python, mode, job, work, feedback, on_message,
+                                       cancelled)
+                if mode == "probe" and isinstance(state["result"], dict):
+                    state["result"].update(change)
+                return code, state
+
+            shutil.rmtree(output, ignore_errors=True)
+            algorithm._worker = worker
+            try:
+                text = refusal(INPUT=str(self.scene), OUTPUT=str(output), **parameters)
+            finally:
+                algorithm._worker = original
+            self.assertIn(said, text)
+            self.assertIn("Nothing was run", text)
+            self.assertEqual(modes, ["probe"], said)
+            self.assertEqual(listing(output), [], said)
 
     # ---- units, ground, area ----------------------------------------------
     @needs_engine
@@ -806,6 +927,40 @@ class ForestChecks(unittest.TestCase):
         self.assertEqual(different, [])
         self.assertEqual(digest(output), kept)
 
+    def test_44_previous_results_that_cannot_be_put_back_are_kept(self):
+        """The engine was ended while it replaced the results, and the place
+        of a previous result cannot be taken back: its only copy stays."""
+        output = WORK / "kept"
+        shutil.rmtree(output, ignore_errors=True)
+        output.mkdir()
+        names = forest_algorithm.product_names("plot")
+        (output / names["csv"]).write_bytes(b"old csv")
+        (output / names["laz"]).write_bytes(b"old laz")
+        before = forest_algorithm.folder_listing(output)
+        aside = output / ".previous_5e6f7a8b"
+        aside.mkdir()
+        for key in ("csv", "laz"):
+            os.replace(output / names[key], aside / names[key])
+        # The place of the table is held by something that cannot be replaced.
+        (output / names["csv"]).mkdir()
+        (output / names["csv"] / "held").write_bytes(b"x")
+        different = forest_algorithm.restore_folder(output, "plot", before)
+        self.assertEqual((output / names["laz"]).read_bytes(), b"old laz")      # put back
+        self.assertEqual((aside / names["csv"]).read_bytes(), b"old csv")       # kept
+        self.assertIn(".previous_5e6f7a8b", different)
+
+        class Said:
+            warnings = []
+
+            def pushWarning(self, text):  # noqa: N802
+                self.warnings.append(str(text))
+
+        algorithm = forest_algorithm.ForestInventoryAlgorithm()
+        said = Said()
+        self.assertFalse(algorithm._leave_folder_as_it_was(output, "plot", before, True, said))
+        self.assertIn("Do not delete .previous_5e6f7a8b", said.warnings[0])
+        self.assertEqual((aside / names["csv"]).read_bytes(), b"old csv")
+
     @needs_engine
     def test_43_a_result_open_in_a_program_is_said_before_the_run(self):
         output = WORK / "first"
@@ -866,8 +1021,9 @@ class ForestChecks(unittest.TestCase):
             leave.set()
             holder.join()
             watcher.join(10)
+        self.assertTrue(feedback.said("Another classification is running"),
+                        "the run never said that it waits for the classification")
         self.assertIn("Cancelled", text)
-        self.assertTrue(feedback.said("Another classification is running"))
         self.assertFalse(output.exists())
         self.assertEqual([stage for stage in feedback.stages if stage.startswith("Trees")], [])
 
@@ -961,6 +1117,35 @@ class ForestChecks(unittest.TestCase):
             self.assertEqual(record["stand"]["stems"], 4)
         finally:
             project.removeMapLayer(layer.id())
+
+
+    @needs_engine
+    def test_54_a_run_waits_for_another_run_on_the_same_output_folder(self):
+        """Another QGIS window (here: another holder of the lock) is writing
+        into the output folder: the run waits, says so, and can be cancelled
+        with nothing touched."""
+        output = WORK / "shared"
+        shutil.rmtree(output, ignore_errors=True)
+
+        class Waiting(Feedback):
+            def pushInfo(self, info):  # noqa: N802
+                super().pushInfo(info)
+                if "writing into this output folder" in str(info):
+                    self.cancel()
+
+        feedback = Waiting()
+        with window_lock.window_lock(forest_engine.root_dir() / "locks",
+                                     window_lock.lock_name("output", output)) as held:
+            self.assertTrue(held)
+            text = refusal(feedback, INPUT=str(self.scene), OUTPUT=str(output))
+        self.assertIn("Cancelled: nothing was run", text)
+        self.assertTrue(feedback.said("Another Forest inventory run is writing into this "
+                                      "output folder"))
+        self.assertFalse(output.exists())
+        # The other run is done: the same run goes through.
+        results, feedback = run_tool(INPUT=str(self.scene), OUTPUT=str(output))
+        self.assertFalse(feedback.said("writing into this output folder"))
+        self.assertEqual(results["TREES"], 4)
 
 
 class ForestPanel(unittest.TestCase):

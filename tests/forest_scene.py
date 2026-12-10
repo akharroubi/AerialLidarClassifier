@@ -156,11 +156,14 @@ def write(job) -> dict:
 
 
 def read(job) -> dict:
+    import hashlib
     import laspy
 
     las = laspy.read(str(job["read"]))
     names = list(las.point_format.dimension_names)
     answer = {"points": int(len(las.points)), "fields": names,
+              "fields_sha256": {name: hashlib.sha256(np.asarray(las[name]).tobytes())
+                                .hexdigest() for name in names},
               "version": str(las.header.version), "point_format": int(las.point_format.id),
               "vlrs": [type(record).__name__ for record in las.header.vlrs],
               "geo_keys": [[int(key.id), int(key.value_offset)] for record in las.header.vlrs

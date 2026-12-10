@@ -28,6 +28,7 @@ one, or that was cancelled, stops at once.
 
 No QGIS imports at module level (the download step imports them).
 """
+import contextlib
 import hashlib
 import json
 import logging
@@ -41,6 +42,7 @@ from pathlib import Path
 from typing import Callable, Dict, NamedTuple, Optional
 
 from ..core import forest_config
+from .window_lock import LockWaitCancelled
 
 _LOG = logging.getLogger(__name__)
 _LOCK = threading.Lock()
@@ -65,6 +67,43 @@ def root_dir() -> Path:
     """Folder of the forest engine, next to the plugin's environments."""
     from .venv_manager import CACHE_DIR
     return Path(CACHE_DIR) / "forest"
+
+
+@contextlib.contextmanager
+def between_windows(name: str, cancelled: Callable[[], bool], say: Callable[[str], None],
+                    waiting: str, unlocked: Optional[Callable[[str], None]] = None):
+    """One holder of ``name`` at a time among the QGIS windows of this
+    computer that share the plugin's folder (utils/window_lock.py, lock files
+    in ``forest/locks``). ``say(waiting)`` is called once when another window
+    holds it; the wait ends with LockWaitCancelled when ``cancelled()``
+    becomes true. Where the folder cannot hold a lock, the work goes on
+    without it and ``unlocked(text)`` says so."""
+    from .window_lock import window_lock
+
+    def no_lock(error):
+        (unlocked or say)(
+            "The plugin's folder cannot hold a lock between QGIS windows "
+            f"({type(error).__name__}): do not run the Forest inventory tool in two QGIS "
+            "windows at the same time.")
+
+    with window_lock(root_dir() / "locks", name, cancelled=cancelled,
+                     on_wait=lambda: say(waiting), on_unavailable=no_lock,
+                     keep_file=(name == "install")):
+        yield
+
+
+def drop_bytecode() -> None:
+    """Remove compiled files left in the installed engine. The engine is
+    checked file by file before every run; compiled copies are not part of
+    it and are never written by the plugin (the worker runs with -B), so
+    any that appear are removed before Python could prefer them."""
+    folder = install_dir()
+    try:
+        caches = [path for path in folder.rglob("__pycache__") if path.is_dir()]
+    except OSError:
+        return
+    for path in caches:
+        shutil.rmtree(path, ignore_errors=True)
 
 
 def install_dir() -> Path:
@@ -353,7 +392,15 @@ def ensure(report: Callable[[str], None] = lambda _text: None,
         if cancelled():
             raise ForestEngineUnavailable("Cancelled.")
     try:
-        return _ensure_locked(report, cancelled, download)
+        # Two QGIS windows must not install at once: one would remove the
+        # folder the other has just checked.
+        with between_windows(
+                "install", cancelled, report,
+                "Another QGIS window is checking or installing the forest engine: waiting "
+                "for it."):
+            return _ensure_locked(report, cancelled, download)
+    except LockWaitCancelled:
+        raise ForestEngineUnavailable("Cancelled.") from None
     finally:
         _LOCK.release()
 

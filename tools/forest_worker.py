@@ -22,6 +22,7 @@ Everything it says is one JSON object per line on standard output:
 
     {"progress": 0..1, "stage": text}    {"info": text}    {"warning": text}
     {"phase": "products"}                 from here on the outputs are being written
+    {"phase": "written"}                  the outputs are in place; they are being checked
     {"error": text}                       the reason of a failure, for the user
     {"cancelled": true}
     {"result": {...}}                     last line of a successful run or probe
@@ -264,6 +265,42 @@ def points_inside(np, ring, x, y, block: int = 2_000_000):
     return answer
 
 
+def records_not_copied(las) -> dict:
+    """What the forest engine 1.5.0 does not carry into the result point
+    cloud, said as warnings: the records stored after the points of a LAS 1.4
+    file (EVLR), and the waveform data some point formats refer to. Every
+    point and every point field is copied. Returns {"evlrs": count, "crs":
+    True when the CRS of the file is one of these records}."""
+    found = {"evlrs": 0, "crs": False}
+    try:
+        records = list(getattr(las, "evlrs", None) or [])
+    except Exception:
+        records = []
+    found["evlrs"] = len(records)
+    if records:
+        found["crs"] = any("Wkt" in type(record).__name__ or
+                           "GeoKey" in type(record).__name__ for record in records)
+        emit(warning=(
+            f"The file stores {len(records)} record(s) after its points (extended variable "
+            "length records). The forest engine does not copy these records into the result "
+            "point cloud; every point and every field of the points is copied."
+            + (" The CRS of the file is one of them: the result point cloud carries no CRS "
+               "record. The layer loaded here gets the CRS of the input; to put it into the "
+               "file, use Processing > Point cloud data management > Assign projection."
+               if found["crs"] else "")))
+    try:
+        names = set(las.point_format.dimension_names)
+        waves = "wavepacket_index" in names and bool((las["wavepacket_index"] != 0).any())
+    except Exception:
+        waves = False
+    if waves:
+        emit(warning=(
+            "The points of this file refer to waveform data. The result point cloud keeps "
+            "these references but holds no waveform data: use the input file for the "
+            "waveforms."))
+    return found
+
+
 def choose_device(job, points: int) -> str:
     config = load_module("alc_forest_config", PLUGIN / "core" / "forest_config.py")
     wanted = job.get("device") or "auto"
@@ -322,7 +359,16 @@ def run(job) -> dict:
     source = Path(job["input"])
     emit(progress=0.0, stage="reading the point cloud")
     emit(info=f"Reading {source.name}...")
-    las = laspy.read(str(source))
+    try:
+        las = laspy.read(str(source))
+    except MemoryError:
+        raise
+    except Exception as exc:
+        # A file cut inside a point record, or whose records do not fit its header.
+        raise WorkerError(
+            f"{source.name} could not be read to its end ({type(exc).__name__}: {exc}). The "
+            "file is probably truncated or damaged (cut during a copy or a download?). Get a "
+            "complete copy of the file and run again. Nothing was written.") from exc
     points = int(len(las.points))
     declared = int(las.header.point_count)
     if points != declared:
@@ -334,6 +380,7 @@ def run(job) -> dict:
     if cancel():
         raise InterruptedError()
     crs = resolve_crs(crs_units, las, job)
+    lost = records_not_copied(las)
     xyz = np.column_stack([las.x * crs.h_to_m, las.y * crs.h_to_m, las.z * crs.v_to_m])
     boundary = job.get("boundary")
     boundary = np.asarray(boundary, float) if boundary else None
@@ -427,6 +474,7 @@ def run(job) -> dict:
         area_ha=job.get("area_ha"), boundary=boundary, progress=products_progress,
         cancel=cancel, log=say, record=record)
     files = {key: str(path) for key, path in result["files"].items()}
+    emit(phase="written")
     with laspy.open(files["laz"]) as written:
         written_points = int(written.header.point_count)
     if written_points != points:
@@ -445,7 +493,7 @@ def run(job) -> dict:
                if not isinstance(value, (list, dict))}
     return {
         "files": files, "summary": summary, "points": points, "points_written": written_points,
-        "points_processed": processed,
+        "points_processed": processed, "crs_record_lost": bool(lost.get("crs")),
         "trees": int(len(np.unique(tree_id[tree_id > 0]))), "rows": len(result["rows"]),
         "device": device, "ground": ground_record,
         "crs": dict(crs.record(), wkt=crs.wkt),

@@ -97,7 +97,7 @@ GPU_SCRIPTS = ("qgis_mls_gpu.py", "qgis_rail_gpu.py", "qgis_power_gpu.py")
 # (shapely, geopandas, numba): run with its Python, pytest taken from the
 # plugin's environment (appended last, so the tools' own packages win).
 TOOLS_TESTS = ("test_polygon_classify.py", "test_footprints_mosaic.py",
-               "test_footprints_synthetic.py")
+               "test_footprints_synthetic.py", "test_tools_safety.py")
 
 # Fewest tests each suite must have executed (run and not skipped) to count
 # as passed: the numbers of release 1.4.2. Tests are added, not removed, so a
@@ -105,8 +105,8 @@ TOOLS_TESTS = ("test_polygon_classify.py", "test_footprints_mosaic.py",
 # not collected, a filter, a class-level skip). Raise a number when its suite
 # grows; a suite that is not listed must still execute at least one test.
 MIN_EXECUTED = {
-    "pytest": 377,
-    "tools tests": 102,
+    "pytest": 390,
+    "tools tests": 115,
     "qgis_release_checks.py": 21,
     "qgis_mls_checks.py": 13,
     "qgis_rail_checks.py": 21,
@@ -132,7 +132,7 @@ MIN_EXECUTED = {
     "qgis_promotion_crs_checks.py": 12,
     "qgis_footprints_rerun_checks.py": 6,
     "qgis_footprints_units_checks.py": 8,
-    "qgis_forest_checks.py": 30,
+    "qgis_forest_checks.py": 35,
 }
 
 # Skips that do not make a suite "not passed": text found in the line that
