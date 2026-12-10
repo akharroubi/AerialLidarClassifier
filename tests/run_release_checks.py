@@ -111,7 +111,7 @@ MIN_EXECUTED = {
     "qgis_mls_checks.py": 13,
     "qgis_rail_checks.py": 21,
     "qgis_gpu_readiness_checks.py": 25,
-    "qgis_pointcloud_view_checks.py": 10,
+    "qgis_pointcloud_view_checks.py": 11,
     "qgis_numpy_host_checks.py": 13,
     "qgis_review_fix_checks.py": 23,
     "qgis_setup_env_checks.py": 35,

@@ -97,6 +97,33 @@ class PointCloudViews(unittest.TestCase):
         self.assertEqual(layer.dataProvider().pointCount(), 50)
         self.assertIn('source_index', [a.name() for a in layer.dataProvider().attributes().attributes()])
 
+    def test_a_field_the_converter_renames_is_not_a_lost_field(self):
+        """Forest inventory writes the height above ground as "hag"; the
+        converter of QGIS names that field HeightAboveGround in the view."""
+        path = self.fixture / 'trees.laz'
+        header = laspy.LasHeader(point_format=7, version='1.4')
+        header.scales = [.001] * 3
+        header.offsets = [500000., 5600000., 100.]
+        header.add_extra_dim(laspy.ExtraBytesParams(name='treeID', type='int32'))
+        header.add_extra_dim(laspy.ExtraBytesParams(name='hag', type='float32'))
+        cloud = laspy.LasData(header)
+        cloud.points = laspy.ScaleAwarePointRecord.zeros(50, header=header)
+        i = np.arange(50)
+        cloud.X, cloud.Y, cloud.Z = i % 10 * 1000, i // 10 * 1000, i % 3 * 500
+        cloud.treeID = i % 4
+        cloud.hag = (i % 3 * 0.5).astype(np.float32)
+        cloud.write(path)
+        said, warned = [], []
+        made = view.prepare_qgis_view(path, laspy_module=laspy, info_callback=said.append,
+                                      warning_callback=warned.append, timeout_seconds=60)
+        self.assertEqual(warned, [])
+        self.assertTrue(made.name.endswith('.qgis-view.copc.laz'), made)
+        names = {d.name for d in laspy.read(made).point_format.extra_dimensions}
+        self.assertIn('treeID', names)
+        self.assertEqual(len(names), 2)
+        if 'hag' not in names:
+            self.assertTrue(any('hag' in line and 'appear as' in line for line in said), said)
+
     def test_no_converter_for_standard_only_legacy_or_existing_copc(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(proc, 'Background') as start:
             folder = Path(folder)

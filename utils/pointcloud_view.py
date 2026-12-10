@@ -136,6 +136,7 @@ def prepare_qgis_view(source, *, laspy_module=None, cancel_callback=None,
             if any(getattr(v, "user_id", "") == "copc" and v.record_id == 1 for v in header.vlrs):
                 return source
             count = int(header.point_count)
+        renamed = ""
         executable = _untwine_path()
         if not executable.is_file():
             raise FileNotFoundError(
@@ -181,8 +182,17 @@ def prepare_qgis_view(source, *, laspy_module=None, cancel_callback=None,
                 view_header = reader.header
                 if int(view_header.point_count) != count:
                     raise ValueError("COPC view point count differs from the primary classified output")
-                if not extra_names.issubset({d.name for d in view_header.point_format.extra_dimensions}):
+                view_names = {d.name for d in view_header.point_format.extra_dimensions}
+                absent, new = extra_names - view_names, view_names - extra_names
+                # The converter gives some fields its own name ("hag" becomes
+                # "HeightAboveGround"): a field under another name is not a
+                # lost field. A field is lost when fewer came out than went in.
+                if len(absent) > len(new):
                     raise ValueError("COPC view is missing input extra dimensions")
+                if absent:
+                    renamed = (f"In the view QGIS shows, the field(s) {', '.join(sorted(absent))} "
+                               f"appear as {', '.join(sorted(new))} (the name the converter "
+                               "gives them). The file itself keeps its field names.")
                 if not any(getattr(v, "user_id", "") == "copc" and v.record_id == 1
                            for v in view_header.vlrs):
                     raise ValueError("untwine did not produce a COPC index")
@@ -205,6 +215,8 @@ def prepare_qgis_view(source, *, laspy_module=None, cancel_callback=None,
                 process.stop()
             shutil.rmtree(str(work), ignore_errors=True)
         info(f"Compatible QGIS view ready: {view.name}. Primary classified output: {source.name}.")
+        if renamed:
+            info(renamed)
         return view
     except InterruptedError as exc:
         warning(f"{exc}. The classified output is ready and unchanged: {source}")
