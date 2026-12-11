@@ -425,8 +425,17 @@ class WoodLeafSeparationAlgorithm(QgsProcessingAlgorithm):
         except OSError:
             _LOG.debug("Ignored non-fatal error", exc_info=True)
             return
+        # A worker that was just ended can hold its file for a moment
+        # (Windows): try again for a few seconds before giving up.
+        deadline = time.monotonic() + 10.0
         for leftover in leftovers:
-            try:
-                leftover.unlink(missing_ok=True)
-            except OSError:
-                _LOG.debug("Ignored non-fatal error", exc_info=True)
+            while True:
+                try:
+                    leftover.unlink(missing_ok=True)
+                    break
+                except OSError:
+                    if time.monotonic() > deadline:
+                        _LOG.warning("A temporary file of the stopped run could not be "
+                                     "removed: %s", leftover)
+                        break
+                    time.sleep(0.25)

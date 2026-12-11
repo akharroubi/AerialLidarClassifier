@@ -1225,8 +1225,17 @@ class ForestPanel(unittest.TestCase):
         self.assertIn("Choose the platform", self.dock.status.text())
         self.dock.set_value("PLATFORM", 4)
         self.assertFalse(self._run())
-        self.assertIn("Airborne (ALS)", self.dock.status.text())
+        self.assertIn("not available yet", self.dock.status.text())
         self.dock.set_value("PLATFORM", PLATFORM_TLS)
+        # Drone and airborne are greyed out in the list; what TLS gives is shown under it.
+        from qgis.PyQt.QtWidgets import QComboBox, QLabel
+        combo = next(c for c in self.dock.findChildren(QComboBox)
+                     if c.count() == 6 and c.itemText(1).startswith("TLS"))
+        model = combo.model()
+        self.assertEqual([model.item(i).isEnabled() for i in range(6)],
+                         [True, True, True, False, False, False])
+        self.assertTrue(any(label.text().startswith("Gives:") and "diameter" in label.text()
+                            for label in self.dock.findChildren(QLabel)))
         self.assertFalse(self._run())
         self.assertIn("I accept the licence of the forest engine", self.dock.status.text())
         self.assertFalse((self.scene.parent / "plot_forest").exists())
