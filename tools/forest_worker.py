@@ -563,19 +563,28 @@ def add_crown_volume(np, files, rows, xyz, hag) -> None:
 
     volumes = crown_volumes(np, rows, xyz, hag)
     values = {tree_id: (round(v, 1), round(v * _FT3_PER_M3, 0)) for tree_id, v in volumes.items()}
+    # Fixed statements (no names put together at run time).
+    statements = {
+        "trees": ('ALTER TABLE "trees" ADD COLUMN "crown_volume_m3" REAL',
+                  'ALTER TABLE "trees" ADD COLUMN "crown_volume_ft3" REAL',
+                  'UPDATE "trees" SET "crown_volume_m3" = ?, "crown_volume_ft3" = ? '
+                  'WHERE tree_id = ?'),
+        "crowns": ('ALTER TABLE "crowns" ADD COLUMN "crown_volume_m3" REAL',
+                   'ALTER TABLE "crowns" ADD COLUMN "crown_volume_ft3" REAL',
+                   'UPDATE "crowns" SET "crown_volume_m3" = ?, "crown_volume_ft3" = ? '
+                   'WHERE tree_id = ?'),
+    }
     connection = sqlite3.connect(files["gpkg"])
     try:
         layers = {name for (name,) in connection.execute(
             "SELECT table_name FROM gpkg_contents")}
-        for layer in ("trees", "crowns"):
+        for layer, (add_m3, add_ft3, update) in statements.items():
             if layer not in layers:
                 continue
-            for field in CROWN_VOLUME_FIELDS:
-                connection.execute(f'ALTER TABLE "{layer}" ADD COLUMN "{field}" REAL')
+            connection.execute(add_m3)
+            connection.execute(add_ft3)
             connection.executemany(
-                f'UPDATE "{layer}" SET "{CROWN_VOLUME_FIELDS[0]}" = ?, '
-                f'"{CROWN_VOLUME_FIELDS[1]}" = ? WHERE tree_id = ?',
-                [(m3, ft3, tree_id) for tree_id, (m3, ft3) in values.items()])
+                update, [(m3, ft3, tree_id) for tree_id, (m3, ft3) in values.items()])
         connection.commit()
     finally:
         connection.close()
