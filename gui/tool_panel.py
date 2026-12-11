@@ -294,6 +294,7 @@ DEFAULT_OUTPUTS = {
     "aeriallidar:buildingfootprints": {"OUTPUT": ("INPUT", "{stem}_footprints")},
     "aeriallidar:buildings3d": {"OUTPUT": ("INPUT", "{stem}_buildings3d")},
     "aeriallidar:forestinventory": {"OUTPUT": ("INPUT", "{stem}_forest")},
+    "aeriallidar:woodleafseparation": {"OUTPUT": ("INPUT", "{stem}_wood_leaf.laz")},
 }
 
 

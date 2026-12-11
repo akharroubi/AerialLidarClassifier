@@ -11,6 +11,7 @@ LITEPT_URL = "https://github.com/prs-eth/LitePT"
 TREEAIBOX_URL = "https://github.com/NRCan/TreeAIBox"
 SCATR_ITS_URL = "https://doi.org/10.48550/arXiv.2611.26715"
 FORESTFORMER3D_URL = "https://github.com/SmartForest-no/ForestFormer3D"
+FORPT_URL = "https://github.com/prs-eth/ForPT"
 
 # (title, credit, address)
 CREDITS = (
@@ -48,6 +49,16 @@ CREDITS = (
         "End-to-End Segmentation of Forest LiDAR 3D Point Clouds\", ICCV 2025. Code under "
         "CC BY-NC 4.0.",
         FORESTFORMER3D_URL,
+    ),
+    (
+        "ForPT",
+        "Photogrammetry and Remote Sensing Lab, ETH Zurich, \"ForPT\", preprint "
+        "arXiv:2609.24787, 2026. The wood and leaf model is theirs: the ground, wood and "
+        "leaf weights they published (huggingface.co/prs-eth/ForPT), converted to a file "
+        "that holds tensors only, not retrained. Code under the MIT licence; its backbone is "
+        "ported to run with PyTorch and spconv alone. Trained on FOR-instanceV2 (Xiang et "
+        "al., the ForestFormer3D data, zenodo.org/records/16742708).",
+        FORPT_URL,
     ),
 )
 

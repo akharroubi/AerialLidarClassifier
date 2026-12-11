@@ -183,7 +183,7 @@ def force_layer_name(details) -> None:
 
 
 def register_point_cloud_output(algorithm, output_path, output_name, context, feedback,
-                                info=None, layer_name=None):
+                                info=None, layer_name=None, class_mapping=None):
     """Ask Processing to load ``output_path`` when the algorithm finishes.
 
     Runs in the Processing worker thread, so nothing is added to the
@@ -192,7 +192,9 @@ def register_point_cloud_output(algorithm, output_path, output_name, context, fe
     to show the file itself: a LAS 1.4 file with extra fields. Only then
     is a display copy prepared, which needs laspy inside QGIS, that is the
     classifiers' environment; without it the file itself is loaded. The
-    result is always the file returned by the algorithm.
+    result is always the file returned by the algorithm. ``class_mapping``
+    ({id: ClassInfo}): the layer is drawn by these classes of its
+    classification field, in 2D and 3D.
     """
     from .classify_algorithm import _PointCloud3DPostProcessor
 
@@ -229,7 +231,8 @@ def register_point_cloud_output(algorithm, output_path, output_name, context, fe
         layer_name or output_path.stem, project, output_name, _POINT_CLOUD_HINT)
     # Processing keeps a weak reference to the post-processor: the
     # algorithm instance holds it until the layer is loaded.
-    algorithm._post_processor = _PointCloud3DPostProcessor(primary_output=output_path)
+    algorithm._post_processor = _PointCloud3DPostProcessor(
+        class_mapping, classify_2d=bool(class_mapping), primary_output=output_path)
     details.setPostProcessor(algorithm._post_processor)
     force_layer_name(details)
     context.addLayerToLoadOnCompletion(str(view_path), details)

@@ -170,3 +170,27 @@ Validation data of the forest tools (used to check them, not distributed):
 the LAUT terrestrial laser scanning plots (CC BY 4.0,
 https://doi.org/10.5281/zenodo.3698956) and FOR-instance (CC BY 4.0,
 https://doi.org/10.5281/zenodo.8287792).
+
+## Wood and leaf model (Wood and leaf separation tool, since 1.5.0)
+
+- **ForPT** (https://github.com/prs-eth/ForPT), Photogrammetry and Remote
+  Sensing Lab, ETH Zurich, preprint arXiv:2609.24787. MIT licence (copyright
+  2026 Photogrammetry and Remote Sensing Lab). The backbone of its ground,
+  wood and leaf model (`forpt/models/litept/litept_v1m2_pretrain.py`) is
+  ported in `core/litept/model_v1m2.py` for inference with PyTorch and
+  spconv alone; it reuses the LitePT port above. The inference steps of
+  `core/woodleaf.py` (5 cm voxels, 20 m tiles with a 5 m buffer, XYZ input)
+  follow the test settings of its configuration
+  `configs/01_forinstancev2_sem/semseg-forpt-ft-p100.py`.
+- **Wood and leaf weights.** The weights of that configuration, published by
+  its authors on https://huggingface.co/prs-eth/ForPT
+  (`01_forinstancev2_sem/semseg-forpt-ft-p100/model/model_best.pth`),
+  converted once to a file that holds tensors only, in half precision (same
+  network, not retrained), pinned by size and SHA-256 in
+  `core/woodleaf_config.py`. The authors publish them without a licence
+  statement. The plugin does not include them and has no public address for
+  them: the tool installs them only from a folder given on the computer.
+  All rights in the model stay with its authors.
+- **FOR-instanceV2**, the training data of the model: the ForestFormer3D data
+  (Xiang et al., ICCV 2025), https://zenodo.org/records/16742708, published
+  under GPL-3.0-or-later.

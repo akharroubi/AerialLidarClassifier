@@ -7,6 +7,14 @@ and the project follows [Semantic Versioning](https://semver.org/).
 ## [1.5.0] - unreleased
 
 ### Added
+- **Wood and leaf separation**, a fifth tool (toolbar button, panel and
+  Processing algorithm `aeriallidar:woodleafseparation`). It gives every point
+  of a dense forest point cloud the class ground (2), wood (67) or leaf (68),
+  keeps every point and field, and keeps the input's classification in the
+  field `input_class`. For terrestrial, mobile, handheld or dense drone scans
+  where the stems are visible; the run warns, in the log and the message bar,
+  when the points are too far apart (sparse airborne data). GPU or CPU. The
+  model is installed at the first run; its weights are not published yet.
 - **Forest inventory**, a fourth tool (toolbar button, panel and Processing
   algorithm `aeriallidar:forestinventory`). It finds the individual trees of
   a forest point cloud scanned from a tripod (TLS), a mobile or handheld

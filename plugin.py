@@ -6,7 +6,8 @@ The plugin contributes:
     They all drive the same classification panel, docked on the right,
     which shows the classifier of the button last clicked,
   - one button per tool (``TOOLS``: building footprints, class from
-    polygons, 3D buildings, forest inventory), each with its own panel stacked as a tab on the first,
+    polygons, 3D buildings, forest inventory, wood and leaf separation), each with its own
+    panel stacked as a tab on the first,
   - a Processing provider registered with the QGIS Processing registry,
   - menu actions for opening the documentation, the About dialog and
     for clearing GPU memory.
@@ -54,6 +55,11 @@ TOOLS = (
     ("forest", "Forest inventory", "forest", "aeriallidar:forestinventory",
      "Segment the trees of a forest point cloud (terrestrial, mobile or drone scanner) "
      "and measure stems, heights, crowns and stand figures."),
+    ("woodleaf", "Wood and leaf separation", "woodleaf", "aeriallidar:woodleafseparation",
+     "Give every point of a dense forest point cloud the class ground, wood (stems and "
+     "branches) or leaf. For terrestrial, mobile, handheld or dense drone scans where the "
+     "stems are visible; sparse airborne data is not suitable. On leaf-off (winter) scans "
+     "the fine branches come out as leaf."),
 )
 
 
@@ -1044,8 +1050,9 @@ class AerialLidarClassifierPlugin:
         action = self.tool_actions.get(key)
         # No dependency gate: the tools have their own small Python
         # environment (utils/tools_env.py), prepared by the first run. The
-        # Forest inventory tool runs in the classifiers' environment: its
-        # algorithm says what to do when that one is not ready.
+        # Forest inventory and Wood and leaf separation tools run in the
+        # classifiers' environment: their algorithms say what to do when that
+        # one is not ready.
         if dock is None:
             try:
                 dock = self._create_tool_dock(key)

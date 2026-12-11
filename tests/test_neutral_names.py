@@ -63,7 +63,7 @@ CODE_VALUE_MODULES = {
     "core/backends/__init__.py", "core/backends/litept.py", "core/backends/segformer.py",
     "core/memory.py", "core/registry.py", "gui/main_panel.py",
     "processing/classify_algorithm.py", "utils/backend_readiness.py",
-    "workers/deps_install_worker.py",
+    "workers/deps_install_worker.py", "tools/woodleaf_worker.py",
 }
 
 # The one module that holds the credits.
@@ -306,7 +306,7 @@ def test_credits_name_the_works_and_their_authors():
     credits = load_plugin_module("core.credits")
     titles = [title for title, _credit, _url in credits.CREDITS]
     assert titles == ["LitePT", "TreeAIBox, UrbanFiltering 3D SegFormer", "SCATR-ITS",
-                      "ForestFormer3D"]
+                      "ForestFormer3D", "ForPT"]
     text = credits.credits_html()
     for part in ("Yuanwen Yue", "Damien Robert", "Jianyuan Wang", "Sunghwan Hong",
                  "Jan Dirk Wegner", "Christian Rupprecht", "Konrad Schindler", "CVPR 2026",
@@ -316,7 +316,8 @@ def test_credits_name_the_works_and_their_authors():
                  "Lassi Ruoppa", "Verneri Seppänen", "Antero Kukko", "Juha Hyyppä",
                  "arXiv:2611.26715", "https://doi.org/10.48550/arXiv.2611.26715",
                  "non-commercial use", "Binbin Xiang", "Rasmus Astrup", "ICCV 2025",
-                 "https://github.com/SmartForest-no/ForestFormer3D"):
+                 "https://github.com/SmartForest-no/ForestFormer3D",
+                 "arXiv:2609.24787", "https://github.com/prs-eth/ForPT", "FOR-instanceV2"):
         assert part in text, part
     # The credits name works, and no classifier of the plugin.
     for word in ("Airborne", "Mobile mapping", "Railway", "Power lines", "engine",
@@ -420,7 +421,8 @@ def test_notices_name_the_works_in_their_own_sections_only():
     notices = (PLUGIN_ROOT / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
     sections = _sections(notices, "## ")
     credit_sections = {"LitePT", "TreeAIBox, UrbanFiltering 3D SegFormer",
-                       "Forest engine (Forest inventory tool, since 1.5.0)"}
+                       "Forest engine (Forest inventory tool, since 1.5.0)",
+                       "Wood and leaf model (Wood and leaf separation tool, since 1.5.0)"}
     assert credit_sections <= set(sections), sorted(sections)
     forest = sections["Forest engine (Forest inventory tool, since 1.5.0)"]
     for part in ("not included in this plugin", "non-commercial use", "Lassi Ruoppa",

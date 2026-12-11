@@ -1,0 +1,449 @@
+"""Checks of the Wood and leaf separation tool in a real QGIS (headless).
+
+Run with QGIS's Python (python-qgis-ltr.bat on QGIS 3, python-qgis.bat on
+QGIS 4):
+
+    python-qgis.bat tests/qgis_woodleaf_checks.py [WORKDIR]
+
+What the run needs:
+
+  - the AI environment of the classifiers (torch, spconv, laspy): the
+    worker process of the tool runs in it;
+  - ALC_WOODLEAF_ASSETS: a folder holding the weights file of the wood and
+    leaf model (core/woodleaf_config.py names it). The tool installs it from
+    there, with its checks. Without the variable every check that runs the
+    model is skipped (a skipped check is not a passed one).
+
+The checks write small synthetic forests (tests/woodleaf_scene.py) into
+WORKDIR, a new temporary folder when none is given, and install the model
+there too: the plugin's own folder is never touched.
+
+ALC_WOODLEAF_TESTS (optional) runs only the checks whose names start with
+one of its comma-separated prefixes; a selection that matches none is an
+error (exit code 2).
+"""
+import os
+import sys
+from pathlib import Path
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+from qgis.core import (  # noqa: E402
+    QgsApplication, QgsProcessingContext, QgsProcessingException, QgsProcessingFeedback,
+    QgsProject,
+)
+
+app = QgsApplication([], True)
+app.initQgis()
+
+import hashlib  # noqa: E402
+import importlib  # noqa: E402
+import json  # noqa: E402
+import re  # noqa: E402
+import shutil  # noqa: E402
+import time  # noqa: E402
+import unittest  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:] = [entry for entry in sys.path
+               if entry not in ("", ".") and Path(entry).resolve() != ROOT]
+sys.path.insert(0, os.path.join(QgsApplication.prefixPath(), "python", "plugins"))
+sys.path.insert(1, str(ROOT.parent))
+import processing  # noqa: E402
+from processing.core.Processing import Processing  # noqa: E402
+
+Processing.initialize()
+
+from qgis.gui import QgsMapCanvas  # noqa: E402
+from qgis.PyQt.QtCore import QCoreApplication, Qt  # noqa: E402
+from qgis.PyQt.QtWidgets import QMainWindow  # noqa: E402
+
+
+def module(name):
+    return importlib.import_module(ROOT.name + "." + name)
+
+
+provider_module = module("processing.provider")
+PROVIDER = provider_module.AerialLidarProvider()
+QgsApplication.processingRegistry().addProvider(PROVIDER)
+config = module("core.woodleaf_config")
+woodleaf_model = module("utils.woodleaf_model")
+algorithm_module = module("processing.woodleaf_algorithm")
+venv_manager = module("utils.venv_manager")
+proc = module("utils.proc")
+tool_process = module("utils.tool_process")
+panel_module = module("gui.tool_panel")
+icons = module("gui.icons")
+plugin_module = module("plugin")
+
+ALGORITHM = "aeriallidar:woodleafseparation"
+ASSETS = os.environ.get(config.LOCAL_ASSETS_VARIABLE, "").strip()
+_WORK = sys.argv[1] if len(sys.argv) > 1 else ""
+if not _WORK:
+    import tempfile
+    _WORK = tempfile.mkdtemp(prefix="alc_woodleaf_checks_")
+WORK = Path(_WORK).resolve()
+WORK.mkdir(parents=True, exist_ok=True)
+HOME = WORK / "woodleaf_home"
+woodleaf_model.root_dir = lambda: HOME
+SCENE_TOOL = Path(__file__).resolve().parent / "woodleaf_scene.py"
+FORBIDDEN = re.compile(r"litept|forpt|transformer|segformer|pointcept", re.IGNORECASE)
+needs_model = unittest.skipUnless(ASSETS, f"set {config.LOCAL_ASSETS_VARIABLE} to run the model")
+
+
+def venv_python() -> str:
+    return venv_manager.get_venv_python_path()
+
+
+def in_venv(code: str, *args) -> str:
+    """Run Python ``code`` in the classifiers' environment; its last line."""
+    script = WORK / f"snippet_{time.monotonic_ns()}.py"
+    script.write_text(code, encoding="utf-8")
+    done = proc.run([venv_python(), "-B", str(script), *map(str, args)], timeout=600,
+                    env=tool_process.tool_environment())
+    script.unlink()
+    if done.returncode != 0:
+        raise AssertionError(done.stderr[-1500:])
+    return done.stdout.strip().splitlines()[-1]
+
+
+def make_scene(path, **job) -> int:
+    job["write"] = str(path)
+    job_path = WORK / f"scene_{time.monotonic_ns()}.json"
+    job_path.write_text(json.dumps(job), encoding="utf-8")
+    done = proc.run([venv_python(), "-B", str(SCENE_TOOL), str(job_path)], timeout=600,
+                    env=tool_process.tool_environment())
+    job_path.unlink()
+    if done.returncode != 0:
+        raise AssertionError(f"woodleaf_scene.py failed: {done.stderr[-800:]}")
+    return json.loads(done.stdout.strip().splitlines()[-1])["points"]
+
+
+COMPARE = r'''
+import json, sys
+import laspy, numpy as np
+src, out = laspy.read(sys.argv[1]), laspy.read(sys.argv[2])
+field = sys.argv[3]
+report = {"points_in": len(src.points), "points_out": len(out.points),
+          "codes": sorted(int(c) for c in np.unique(np.asarray(out.classification))),
+          "input_class_kept": bool(np.array_equal(np.asarray(out[field]),
+                                                  np.asarray(src.classification))),
+          "version": str(out.header.version), "format": int(out.header.point_format.id),
+          "differing_fields": []}
+for name in src.point_format.dimension_names:
+    if name == "classification":
+        continue
+    if name not in out.point_format.dimension_names:
+        report["differing_fields"].append(name + " (missing)")
+    elif not np.array_equal(np.asarray(src[name]), np.asarray(out[name])):
+        report["differing_fields"].append(name)
+print(json.dumps(report))
+'''
+
+LABELS = r'''
+import json, sys
+import laspy, numpy as np
+a, b = laspy.read(sys.argv[1]), laspy.read(sys.argv[2])
+same = np.asarray(a.classification) == np.asarray(b.classification)
+print(json.dumps({"agreement": float(same.mean()), "points": int(len(same))}))
+'''
+
+
+class Feedback(QgsProcessingFeedback):
+    def __init__(self, stop_at=""):
+        super().__init__()
+        self.infos, self.warnings, self.stages = [], [], []
+        self.stop_at = stop_at
+
+    def pushInfo(self, info):  # noqa: N802
+        self.infos.append(str(info))
+        super().pushInfo(info)
+
+    def pushWarning(self, warning):  # noqa: N802
+        self.warnings.append(str(warning))
+        super().pushWarning(warning)
+
+    def setProgressText(self, text):  # noqa: N802
+        self.stages.append(str(text))
+        if self.stop_at and str(text).lower().startswith(self.stop_at):
+            self.cancel()
+        super().setProgressText(text)
+
+
+class RecordingBar:
+    def __init__(self):
+        self.pushed = []
+
+    def pushMessage(self, *args, **kwargs):  # noqa: N802
+        self.pushed.append((args, kwargs))
+
+    def pushWidget(self, *args, **kwargs):  # noqa: N802
+        self.pushed.append((args, kwargs))
+
+
+class Interface:
+    def __init__(self):
+        self.window = QMainWindow()
+        self.canvas = QgsMapCanvas()
+        self.bar = RecordingBar()
+
+    def mainWindow(self):  # noqa: N802
+        return self.window
+
+    def mapCanvas(self):  # noqa: N802
+        return self.canvas
+
+    def messageBar(self):  # noqa: N802
+        return self.bar
+
+    def browserModel(self):  # noqa: N802
+        return None
+
+
+def wait_for(condition, seconds) -> bool:
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        QCoreApplication.processEvents()
+        if condition():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def sha(path) -> str:
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def run(parameters, feedback=None, context=None):
+    feedback = feedback or Feedback()
+    context = context or QgsProcessingContext()
+    params = dict({"LOAD_RESULT": False}, **parameters)
+    results = processing.run(ALGORITHM, params, feedback=feedback, context=context)
+    return results, feedback
+
+
+class WoodLeafChecks(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        cls.dense = WORK / "dense.las"
+        cls.points = make_scene(cls.dense)
+        cls.sparse = WORK / "sparse.las"
+        make_scene(cls.sparse, keep=0.004)
+        cls.feet = WORK / "dense_feet.las"
+        make_scene(cls.feet, feet=True)
+        cls.las14 = WORK / "dense_pf6.las"
+        make_scene(cls.las14, point_format=6, extra="returns_id", input_class_field=True)
+
+    def test_01_the_tool_is_registered_with_its_panel_and_icon(self):
+        algorithm = QgsApplication.processingRegistry().algorithmById(ALGORITHM)
+        self.assertIsNotNone(algorithm)
+        names = [p.name() for p in algorithm.parameterDefinitions()]
+        for name in ("INPUT", "OUTPUT", "LOAD_RESULT", "DEVICE", "UNITS"):
+            self.assertIn(name, names)
+        self.assertEqual(algorithm.groupId(), "tools")
+        key, title, icon, algorithm_id, summary = next(
+            tool for tool in plugin_module.TOOLS if tool[0] == "woodleaf")
+        self.assertEqual(algorithm_id, ALGORITHM)
+        self.assertEqual(title, "Wood and leaf separation")
+        self.assertTrue(Path(icons.icon_path(icon)).is_file())
+        self.assertFalse(icons.tool_icon(icon).isNull())
+
+    def test_02_what_users_read_names_no_model_and_says_what_data(self):
+        algorithm = QgsApplication.processingRegistry().algorithmById(ALGORITHM)
+        summary = next(tool[4] for tool in plugin_module.TOOLS if tool[0] == "woodleaf")
+        texts = [algorithm.shortHelpString(), algorithm.shortDescription(),
+                 algorithm.displayName(), summary, algorithm_module.SUITABLE_DATA,
+                 algorithm_module.LEAF_OFF, woodleaf_model.NOT_PUBLISHED]
+        texts += [p.description() for p in algorithm.parameterDefinitions()]
+        for text in texts:
+            self.assertIsNone(FORBIDDEN.search(text), text)
+            self.assertNotIn("—", text)
+        help_text = algorithm.shortHelpString()
+        for part in ("terrestrial", "handheld", "drone", "airborne", "not suitable",
+                     "Leaf-off", "fine branches", "<code>67</code> wood",
+                     "<code>68</code> leaf", config.INPUT_CLASS_FIELD):
+            self.assertIn(part, help_text)
+        for part in ("sparse airborne data is not suitable", "leaf-off"):
+            self.assertIn(part, summary)
+
+    def test_03_without_the_model_folder_nothing_is_installed_or_run(self):
+        saved = os.environ.pop(config.LOCAL_ASSETS_VARIABLE, None)
+        shutil.rmtree(HOME, ignore_errors=True)
+        output = WORK / "refused.laz"
+        try:
+            with self.assertRaises(QgsProcessingException) as caught:
+                run({"INPUT": str(self.dense), "OUTPUT": str(output)})
+        finally:
+            if saved is not None:
+                os.environ[config.LOCAL_ASSETS_VARIABLE] = saved
+        self.assertIn("not published yet", str(caught.exception))
+        self.assertFalse(output.exists())
+        self.assertFalse(woodleaf_model.weights_path().exists())
+
+    @needs_model
+    def test_10_gpu_or_automatic_run_keeps_every_point_and_field(self):
+        output = WORK / "dense_wood_leaf.laz"
+        output.unlink(missing_ok=True)
+        results, feedback = run({"INPUT": str(self.dense), "OUTPUT": str(output)})
+        self.assertTrue(woodleaf_model.is_installed())
+        self.assertEqual(results["POINTS"], self.points)
+        self.assertEqual(results["GROUND"] + results["WOOD"] + results["LEAF"], self.points)
+        report = json.loads(in_venv(COMPARE, self.dense, output, config.INPUT_CLASS_FIELD))
+        print("DENSE", report, {k: results[k] for k in ("GROUND", "WOOD", "LEAF")})
+        self.assertEqual(report["points_out"], report["points_in"])
+        self.assertEqual(report["differing_fields"], [])
+        self.assertTrue(report["input_class_kept"])
+        self.assertTrue(set(report["codes"]) <= set(config.CODES))
+        self.assertEqual((report["version"], report["format"]), ("1.4", 7))
+        self.assertGreater(results["WOOD"], 0)
+        self.assertGreater(results["GROUND"], 0)
+        self.assertFalse(any("too far apart" in w for w in feedback.warnings))
+        self.assertTrue(any("Leaf-off" in text for text in feedback.infos))
+        self.assertFalse(list(WORK.glob(".dense_wood_leaf.partial-*")))
+
+    @needs_model
+    def test_11_sparse_data_is_warned_in_the_log_and_the_message_bar(self):
+        import qgis.utils
+        output = WORK / "sparse_wood_leaf.laz"
+        interface = Interface()
+        saved, qgis.utils.iface = qgis.utils.iface, interface
+        try:
+            results, feedback = run({"INPUT": str(self.sparse), "OUTPUT": str(output)})
+        finally:
+            qgis.utils.iface = saved
+        self.assertTrue(output.is_file())
+        self.assertTrue(any("too far apart" in w for w in feedback.warnings), feedback.warnings)
+        pushed = " ".join(str(part) for args, _kw in interface.bar.pushed for part in args)
+        self.assertIn("too far apart", pushed)
+
+    @needs_model
+    def test_12_the_same_forest_in_us_survey_feet_gets_the_same_classes(self):
+        metric, feet = WORK / "twin_m.laz", WORK / "twin_ft.laz"
+        run({"INPUT": str(self.dense), "OUTPUT": str(metric)})
+        _results, feedback = run({"INPUT": str(self.feet), "OUTPUT": str(feet)})
+        self.assertTrue(any("US survey foot" in text for text in feedback.infos), feedback.infos)
+        agreement = json.loads(in_venv(LABELS, metric, feet))["agreement"]
+        print(f"FEET twin agreement {agreement * 100:.3f} %")
+        self.assertGreater(agreement, 0.995)
+
+    @needs_model
+    def test_13_a_las14_file_keeps_its_format_and_a_field_named_like_ours(self):
+        output = WORK / "pf6_wood_leaf.laz"
+        _results, feedback = run({"INPUT": str(self.las14), "OUTPUT": str(output)})
+        report = json.loads(in_venv(COMPARE, self.las14, output, "input_class_1"))
+        self.assertEqual(report["format"], 6)
+        self.assertEqual(report["differing_fields"], [])
+        self.assertTrue(report["input_class_kept"])
+        self.assertTrue(any("input_class_1" in w for w in feedback.warnings), feedback.warnings)
+
+    @needs_model
+    def test_14_the_processor_gives_the_classes_of_the_gpu(self):
+        gpu, cpu = WORK / "dev_gpu.laz", WORK / "dev_cpu.laz"
+        run({"INPUT": str(self.dense), "OUTPUT": str(gpu)})
+        started = time.monotonic()
+        _results, feedback = run({"INPUT": str(self.dense), "OUTPUT": str(cpu), "DEVICE": 2})
+        seconds = time.monotonic() - started
+        self.assertTrue(any("processor (CPU)" in w for w in feedback.warnings))
+        agreement = json.loads(in_venv(LABELS, gpu, cpu))["agreement"]
+        print(f"CPU vs GPU agreement {agreement * 100:.4f} %, CPU run {seconds:.0f} s")
+        self.assertGreater(agreement, 0.999)
+
+    @needs_model
+    def test_20_cancel_leaves_the_previous_output_byte_for_byte(self):
+        output = WORK / "cancel_wood_leaf.laz"
+        run({"INPUT": str(self.dense), "OUTPUT": str(output)})
+        before = sha(output)
+        for stage in ("wood and leaf", "writing"):
+            feedback = Feedback(stop_at=stage)
+            with self.assertRaises(QgsProcessingException) as caught:
+                run({"INPUT": str(self.dense), "OUTPUT": str(output)}, feedback)
+            self.assertIn("Cancelled", str(caught.exception))
+            self.assertEqual(sha(output), before, stage)
+            self.assertFalse(list(WORK.glob(".cancel_wood_leaf.partial-*")), stage)
+
+    @needs_model
+    def test_21_the_output_cannot_be_the_input(self):
+        copy = WORK / "self.las"
+        shutil.copyfile(self.dense, copy)
+        with self.assertRaises(QgsProcessingException) as caught:
+            run({"INPUT": str(copy), "OUTPUT": str(copy)})
+        self.assertIn("replace the input", str(caught.exception))
+        self.assertEqual(sha(copy), sha(self.dense))
+
+
+class WoodLeafPanel(unittest.TestCase):
+
+    def setUp(self):
+        QgsProject.instance().clear()
+        self.iface = Interface()
+        self.iface.window.resize(1400, 900)
+        self.iface.window.show()
+        _key, title, icon, algorithm_id, summary = next(
+            tool for tool in plugin_module.TOOLS if tool[0] == "woodleaf")
+        self.dock = panel_module.ToolDock(self.iface, algorithm_id, title, summary,
+                                          icons.tool_icon(icon))
+        self.iface.window.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.dock)
+
+    def tearDown(self):
+        self.dock.shutdown()
+        self.iface.window.close()
+        QgsProject.instance().clear()
+
+    def test_30_the_panel_proposes_the_output_name(self):
+        self.assertEqual(self.dock.windowTitle(), "Wood and leaf separation")
+        self.dock.set_value("INPUT", str(WORK / "dense.las"))
+        values = self.dock.parameter_values()
+        self.dock._propose_outputs(values)
+        proposed = Path(str(values["OUTPUT"]))
+        # Next to the input, never over a file that exists.
+        self.assertEqual(proposed.parent, WORK)
+        self.assertRegex(proposed.name, r"^dense(_\d+)?_wood_leaf\.laz$")
+        self.assertFalse(proposed.exists())
+
+    @needs_model
+    def test_31_a_run_from_the_panel_loads_the_result_with_a_colour_per_class(self):
+        source = WORK / "dense.las"
+        output = WORK / "panel_wood_leaf.laz"
+        output.unlink(missing_ok=True)
+        self.dock.set_value("INPUT", str(source))
+        self.dock.set_value("OUTPUT", str(output))
+        self.dock._run()
+        self.assertIsNotNone(self.dock._task)
+        self.assertTrue(wait_for(lambda: self.dock._task is None, 600), "the run did not end")
+        status = self.dock.status.text()
+        self.assertIn("Finished in", status, self.dock.log.toPlainText()[-1500:])
+        self.assertIn("Wood points", status)
+        layers = list(QgsProject.instance().mapLayers().values())
+        self.assertEqual(len(layers), 1, [layer.name() for layer in layers])
+        layer = layers[0]
+        self.assertTrue(layer.isValid())
+        renderer = layer.renderer()
+        self.assertEqual(renderer.type(), "classified")
+        categories = {c.value(): c.color().name().upper() for c in renderer.categories()}
+        print("PANEL categories", categories)
+        self.assertEqual(set(categories), set(config.CODES))
+        for code, colour in zip(config.CODES, config.COLOURS):
+            self.assertEqual(categories[code], colour.upper())
+
+
+def _selected(suite, prefixes):
+    picked = unittest.TestSuite()
+    for test in suite:
+        if any(test.id().split(".")[-1].startswith(prefix) for prefix in prefixes):
+            picked.addTest(test)
+    return picked
+
+
+if __name__ == "__main__":
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(WoodLeafChecks)
+    suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(WoodLeafPanel))
+    wanted = [part.strip() for part in os.environ.get("ALC_WOODLEAF_TESTS", "").split(",")
+              if part.strip()]
+    if wanted:
+        suite = _selected(suite, wanted)
+        if suite.countTestCases() == 0:
+            print(f"ALC_WOODLEAF_TESTS={wanted} matches no check")
+            sys.exit(2)
+    outcome = unittest.TextTestRunner(verbosity=2).run(suite)
+    QgsApplication.processingRegistry().removeProvider(PROVIDER)
+    sys.exit(0 if outcome.wasSuccessful() else 1)

@@ -43,6 +43,11 @@ forest engine from the folder named by ALC_FOREST_ASSETS: the package
 written by build_forest_engine.py and the two files of the tree model.
 Without it they are skipped, which is not passed.
 
+The checks of the Wood and leaf separation tool (qgis_woodleaf_checks.py)
+install the wood and leaf model from the folder named by ALC_WOODLEAF_ASSETS,
+which holds its weights file (core/woodleaf_config.py names it). Without it
+the checks that run the model are skipped, which is not passed.
+
 Paths: the options, or the environment variables ALC_VENV_PYTHON,
 ALC_TOOLS_PYTHON, ALC_QGIS3_PYTHON and ALC_QGIS4_PYTHON. Without them the
 plugin's environments are looked up in the per-user folder of the plugin
@@ -133,6 +138,7 @@ MIN_EXECUTED = {
     "qgis_footprints_rerun_checks.py": 6,
     "qgis_footprints_units_checks.py": 8,
     "qgis_forest_checks.py": 35,
+    "qgis_woodleaf_checks.py": 12,
 }
 
 # Skips that do not make a suite "not passed": text found in the line that
