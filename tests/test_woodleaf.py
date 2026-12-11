@@ -184,10 +184,31 @@ def test_codes_do_not_clash_with_the_other_models():
     assert list(woodleaf.codes_of(np.array([0, 1, 2, 2]))) == [ground, wood, leaf, leaf]
 
 
-def test_weights_are_pinned_and_not_published():
+def test_weights_are_pinned_and_published_with_the_forest_files():
     assert len(config.WEIGHTS.sha256) == 64 and config.WEIGHTS.size > 1_000_000
-    assert config.RELEASE_URL == ""
+    assert config.RELEASE_URL == (
+        "https://github.com/akharroubi/AerialLidarClassifier/releases/download/v1.5/")
     assert "forpt" not in config.WEIGHTS.file.lower()
+
+
+def test_the_download_is_checked_like_a_local_copy(model_module, monkeypatch):
+    module, _folder, payload = model_module
+    monkeypatch.delenv(config.LOCAL_ASSETS_VARIABLE, raising=False)
+    calls = []
+
+    def fake_download(asset, target, report, cancelled):
+        calls.append(asset.file)
+        target.write_bytes(payload[:-1] + b"X")
+
+    monkeypatch.setattr(module, "_download", fake_download)
+    with pytest.raises(module.WoodLeafModelUnavailable, match="not the expected one"):
+        module.ensure()
+    assert not module.weights_path().exists() and not list(module.root_dir().glob("*.part"))
+    monkeypatch.setattr(module, "_download",
+                        lambda asset, target, report, cancelled: target.write_bytes(payload))
+    said = []
+    assert module.ensure(said.append).read_bytes() == payload
+    assert calls == ["weights_test.pth"] and any("non-commercial" in s for s in said)
 
 
 @pytest.fixture
@@ -203,9 +224,10 @@ def model_module(tmp_path, monkeypatch):
     return module, folder, payload
 
 
-def test_install_needs_the_local_folder(model_module, monkeypatch):
+def test_without_any_source_nothing_is_installed(model_module, monkeypatch):
     module, _folder, _payload = model_module
     monkeypatch.delenv(config.LOCAL_ASSETS_VARIABLE, raising=False)
+    monkeypatch.setattr(module.config, "RELEASE_URL", "")
     with pytest.raises(module.WoodLeafModelUnavailable, match="not published yet"):
         module.ensure()
     assert not module.is_installed()

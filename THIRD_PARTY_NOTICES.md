@@ -190,9 +190,10 @@ https://doi.org/10.5281/zenodo.8287792).
   converted once to a file that holds tensors only, in half precision (same
   network, not retrained), pinned by size and SHA-256 in
   `core/woodleaf_config.py`. The authors publish them without a licence
-  statement. The plugin does not include them and has no public address for
-  them: the tool installs them only from a folder given on the computer.
-  All rights in the model stay with its authors.
+  statement. The plugin does not include them: the tool downloads the
+  converted file at its first run from the release `v1.5` of the plugin's
+  repository, where it is published with the authors' credits for
+  non-commercial use only. All rights in the model stay with its authors.
 - **FOR-instanceV2**, the training data of the model: the ForestFormer3D data
   (Xiang et al., ICCV 2025), https://zenodo.org/records/16742708, published
   under GPL-3.0-or-later.

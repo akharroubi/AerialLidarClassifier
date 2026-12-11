@@ -104,8 +104,7 @@ changelog=
           the input classification in the field input_class. For tripod,
           mobile, handheld or dense drone scans; the run warns when the
           points are too far apart (sparse airborne data). GPU or CPU.
-          The model is installed at the first run once its weights are
-          published; they are not published yet.
+          The model (32 MB) is downloaded once, at the first run.
         - Fixed in the other tools: two 3D buildings runs or two Class
           from polygons runs on the same output no longer mix or remove
           each other's files; footprints without any roof point no

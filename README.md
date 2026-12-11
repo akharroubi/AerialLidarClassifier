@@ -929,9 +929,9 @@ twigs as leaf.
   estimate. The run warns when the computer has less memory free.
 - Coordinates in metres, international feet or US survey feet. Geographic
   coordinates (degrees) are refused: reproject the file first.
-- The model is installed at the first run of the tool once its weights are
-  published. They are not published yet: until then the tool says so and
-  runs nothing.
+- The model (32 MB) is downloaded once, at the first run of the tool, from
+  the release `v1.5` of the plugin's repository, and its checksum is
+  verified. It is by its authors (see Credits): non-commercial use only.
 
 ### The tools' own Python environment
 

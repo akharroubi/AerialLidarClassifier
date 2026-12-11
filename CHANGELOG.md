@@ -16,8 +16,8 @@ and the project follows [Semantic Versioning](https://semver.org/).
   drone scans where the stems are visible; the run warns, in the log and the
   message bar, when the points are more than about 10 cm apart (sparse
   airborne data). On leaf-off scans the fine branches come out as leaf. GPU
-  or CPU. The model is installed at the first run once its weights are
-  published; they are not published yet.
+  or CPU. The model (32 MB) is downloaded once, at the first run, from the
+  release v1.5 of the repository, with its checksum verified.
 - **Forest inventory**, a fourth tool (toolbar button, panel and Processing
   algorithm `aeriallidar:forestinventory`). It finds the individual trees of
   a forest point cloud scanned from a tripod (TLS) or a mobile or handheld

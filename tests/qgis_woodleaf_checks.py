@@ -266,19 +266,30 @@ class WoodLeafChecks(unittest.TestCase):
         for part in ("sparse airborne data is not suitable", "leaf-off"):
             self.assertIn(part, summary)
 
-    def test_03_without_the_model_folder_nothing_is_installed_or_run(self):
+    def test_03_the_model_is_downloaded_at_first_use_and_refused_without_a_source(self):
         saved = os.environ.pop(config.LOCAL_ASSETS_VARIABLE, None)
+        address = config.RELEASE_URL
         shutil.rmtree(HOME, ignore_errors=True)
         output = WORK / "refused.laz"
         try:
+            config.RELEASE_URL = ""
             with self.assertRaises(QgsProcessingException) as caught:
                 run({"INPUT": str(self.dense), "OUTPUT": str(output)})
+            self.assertIn("not published yet", str(caught.exception))
+            self.assertFalse(output.exists())
+            self.assertFalse(woodleaf_model.weights_path().exists())
+            # The published file, downloaded from the release and checked.
+            config.RELEASE_URL = address
+            said = []
+            path = woodleaf_model.ensure(said.append)
+            self.assertTrue(woodleaf_model.is_installed())
+            self.assertEqual(path.stat().st_size, config.WEIGHTS.size)
+            self.assertTrue(any("GitHub release" in text for text in said), said)
+            print("DOWNLOAD", said[-1], flush=True)
         finally:
+            config.RELEASE_URL = address
             if saved is not None:
                 os.environ[config.LOCAL_ASSETS_VARIABLE] = saved
-        self.assertIn("not published yet", str(caught.exception))
-        self.assertFalse(output.exists())
-        self.assertFalse(woodleaf_model.weights_path().exists())
 
     @needs_model
     def test_10_gpu_or_automatic_run_keeps_every_point_and_field(self):

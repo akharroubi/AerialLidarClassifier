@@ -4,16 +4,14 @@ The weights are one file (core/woodleaf_config.py: name, size, SHA-256).
 ``ensure`` returns its path in ``<plugin data>/woodleaf/``, installing it
 first when it is missing or no longer the pinned file:
 
-  1. the file is copied from the folder named by ``ALC_WOODLEAF_ASSETS``
-     to a temporary file next to its place;
+  1. the file is downloaded from the release (or copied from the folder
+     named by ``ALC_WOODLEAF_ASSETS``) to a temporary file next to its place;
   2. its size and SHA-256 must be the pinned ones, else it is deleted and
      nothing is installed;
   3. only then does it take its name.
 
-The weights are not published (core/woodleaf_config.py says why): without
-``ALC_WOODLEAF_ASSETS`` the tool says so and nothing is downloaded. One
-installation runs at a time, also between QGIS windows; a second run waits
-for it.
+One installation runs at a time, also between QGIS windows; a second run
+waits for it.
 
 No QGIS imports.
 """
@@ -78,7 +76,32 @@ def local_assets_folder() -> Optional[Path]:
 
 def source_available() -> bool:
     """True when the weights can be installed from somewhere."""
-    return local_assets_folder() is not None
+    return local_assets_folder() is not None or bool(config.RELEASE_URL)
+
+
+def _download(asset, target: Path, report, cancelled) -> None:
+    """``asset`` from the release into ``target`` (the plugin's downloader:
+    QGIS proxy settings, resumable, cancellable)."""
+    from .model_manager import ModelManager
+
+    shown = {"percent": -25}
+
+    def progress(received, total):
+        if total > 0:
+            percent = int(received * 100 / total)
+            if percent >= shown["percent"] + 25:
+                shown["percent"] = percent
+                report(f"Downloading the {asset.label}: {percent} % of {total / 1e6:.0f} MB")
+
+    ok, message = ModelManager._download_one(config.RELEASE_URL + asset.file, target,
+                                             progress, cancelled)
+    if not ok:
+        if cancelled():
+            raise WoodLeafModelUnavailable(_CANCELLED)
+        raise WoodLeafModelUnavailable(
+            f"The {asset.label} could not be downloaded ({message}). Check the internet "
+            "connection and the proxy settings of QGIS (Settings > Options > Network), then "
+            "run the tool again. Nothing was installed.")
 
 
 def ensure(report: Callable[[str], None] = lambda _text: None,
@@ -113,11 +136,11 @@ def _ensure_locked(report, cancelled) -> Path:
     if cancelled():
         raise WoodLeafModelUnavailable(_CANCELLED)
     folder = local_assets_folder()
-    if folder is None:
+    if folder is None and not config.RELEASE_URL:
         raise WoodLeafModelUnavailable(NOT_PUBLISHED)
     asset = config.WEIGHTS
-    source = folder / asset.file
-    if not source.is_file():
+    source = folder / asset.file if folder is not None else None
+    if source is not None and not source.is_file():
         raise WoodLeafModelUnavailable(
             f"The folder {folder} ({config.LOCAL_ASSETS_VARIABLE}) does not hold the "
             f"{asset.label} ({asset.size / 1e6:.0f} MB). Nothing was installed.")
@@ -134,22 +157,30 @@ def _ensure_locked(report, cancelled) -> Path:
             f"The disk of {root} has {free / 1e6:.0f} MB free; the {asset.label} needs "
             f"{2 * asset.size / 1e6:.0f} MB while it is installed. Free some space and run "
             "the tool again. Nothing was installed.")
+    where = folder if source is not None else "the plugin's GitHub release"
     report(f"First use of the Wood and leaf separation tool: installing the {asset.label} "
-           f"({asset.size / 1e6:.0f} MB, once) from {folder} into {root}.")
+           f"({asset.size / 1e6:.0f} MB, once) from {where} into {root}. The model is by its "
+           "authors (see About): non-commercial use only.")
     part = root / f"{asset.file}.{uuid.uuid4().hex[:10]}.part"
     try:
-        with open(source, "rb") as data, open(part, "wb") as out:
-            for block in iter(lambda: data.read(8 * 1024 * 1024), b""):
-                if cancelled():
-                    raise WoodLeafModelUnavailable(_CANCELLED)
-                out.write(block)
-        size = part.stat().st_size
-        actual = sha256_of(part)
+        if source is not None:
+            with open(source, "rb") as data, open(part, "wb") as out:
+                for block in iter(lambda: data.read(8 * 1024 * 1024), b""):
+                    if cancelled():
+                        raise WoodLeafModelUnavailable(_CANCELLED)
+                    out.write(block)
+        else:
+            _download(asset, part, report, cancelled)
+        if cancelled():
+            raise WoodLeafModelUnavailable(_CANCELLED)
+        size = part.stat().st_size if part.is_file() else -1
+        actual = sha256_of(part) if size >= 0 else ""
         if size != asset.size or actual != asset.sha256:
             raise WoodLeafModelUnavailable(
-                f"The file given for the {asset.label} is not the expected one (size {size} "
-                f"for {asset.size}, SHA-256 {actual[:16]}... for {asset.sha256[:16]}...). "
-                "Nothing was installed.")
+                f"The file received for the {asset.label} is not the expected one (size {size} "
+                f"for {asset.size}, SHA-256 {actual[:16]}... for {asset.sha256[:16]}...). It "
+                "was deleted and nothing was installed. Run the tool again; if this repeats, a "
+                "proxy or an antivirus is altering the download.")
         os.replace(part, weights_path())
     finally:
         try:

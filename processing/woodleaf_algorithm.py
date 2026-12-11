@@ -142,8 +142,9 @@ class WoodLeafSeparationAlgorithm(QgsProcessingAlgorithm):
             "installs it). An NVIDIA GPU is much faster; the processor (CPU) works too. The "
             "whole file is read into memory: about "
             f"{woodleaf_config.HOST_GIB_PER_MILLION_POINTS:g} GB per million points, an "
-            "estimate. The model is installed at the first run once its weights are "
-            "published; until then the tool says so and runs nothing.</p>"
+            "estimate. The model (32 MB) is downloaded once, at the first run, and its "
+            "checksum is verified. It is by its authors (see About): non-commercial use "
+            "only.</p>"
             "<p><b>Cancel.</b> A cancelled or failed run writes nothing and leaves an "
             "existing output file as it was.</p>"
         )

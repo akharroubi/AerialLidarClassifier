@@ -7,11 +7,10 @@ with a linear head, run on XYZ alone.
 
 Its weights are one file, pinned below by size and SHA-256 like the model
 files of the classifiers, and installed into the plugin's folder at the
-first run of the tool (utils/woodleaf_model.py), from the folder named by
-``ALC_WOODLEAF_ASSETS``. They are not published yet: the licence of the
-original weights does not say whether they may be redistributed, so the
-plugin has no public address for them (``RELEASE_URL`` empty) and the tool
-says so instead of downloading anything.
+first run of the tool (utils/woodleaf_model.py): downloaded from the
+release ``RELEASE_URL`` (published with the authors' credits and terms,
+non-commercial use), or copied from the folder named by
+``ALC_WOODLEAF_ASSETS`` (tests, offline installs).
 
 The inference follows the reference pipeline of the model exactly (checked
 point by point against it): one point per 5 cm voxel (the first one, on a
@@ -44,7 +43,7 @@ WEIGHTS = Asset(
 
 # Where the weights are published: the address of the folder that holds
 # them, ending with "/". Empty: not published (see the module text).
-RELEASE_URL = ""
+RELEASE_URL = "https://github.com/akharroubi/AerialLidarClassifier/releases/download/v1.5/"
 LOCAL_ASSETS_VARIABLE = "ALC_WOODLEAF_ASSETS"
 
 # ---- Network -----------------------------------------------------------------
