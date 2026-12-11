@@ -111,9 +111,12 @@ def test_the_platform_list_is_the_engine_s():
     text = (ENGINE / "plugin_ready" / "forest_tools.py").read_text(encoding="utf-8")
     assert 'DENSE = ("TLS", "MLS", "ULS")' in text
     handled = [key for key, _label, runs in forest_config.PLATFORMS if runs]
-    assert handled == ["TLS", "MLS", "ULS"]
+    assert handled == ["TLS", "MLS"]
     assert [key for key, _label, runs in forest_config.PLATFORMS if key and not runs] == [
-        "ALS_dense", "ALS_standard"]
+        "ULS", "ALS_dense", "ALS_standard"]
+    for key, label, runs in forest_config.PLATFORMS:
+        assert key in forest_config.PLATFORM_PRODUCTS
+        assert runs or not key or label.endswith("(coming)")
     assert forest_config.PLATFORMS[0][0] == ""          # no default platform
     assert f'forest_tools {forest_config.ENGINE_VERSION} ' in text
 

@@ -391,6 +391,32 @@ class ToolDock(QDockWidget):
         from . import theme
         theme.set_muted(widget)
 
+    def _shape_options(self, widget, options, layout) -> None:
+        """A list parameter whose metadata names options that are not ready
+        (greyed out, cannot be chosen) and a text per option, shown under
+        the list for the chosen one."""
+        combo = widget if isinstance(widget, QComboBox) else widget.findChild(QComboBox)
+        if combo is None:
+            return
+        model = combo.model()
+        for index in options.get("disabled", ()):
+            item = model.item(index) if hasattr(model, "item") else None
+            if item is not None and index < combo.count():
+                item.setEnabled(False)
+        details = list(options.get("details", ()))
+        if not details:
+            return
+        note = QLabel()
+        note.setWordWrap(True)
+        self._secondary(note)
+        layout.addWidget(note)
+
+        def show(index):
+            note.setText(details[index] if 0 <= index < len(details) else "")
+
+        combo.currentIndexChanged.connect(show)
+        show(combo.currentIndex())
+
     def _build(self, summary, icon):
         from .main_panel import _qgis_icon
         content = QWidget()
@@ -499,6 +525,9 @@ class ToolDock(QDockWidget):
             if widget is not None:
                 widget.setToolTip(definition.toolTip() if hasattr(definition, "toolTip") else "")
                 layout.addWidget(widget)
+                options = (definition.metadata() or {}).get("alc_options")
+                if options:
+                    self._shape_options(widget, options, layout)
             self.wrappers[definition.name()] = wrapper
         every = list(self.wrappers.values())
         for wrapper in every:

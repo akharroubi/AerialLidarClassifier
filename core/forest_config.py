@@ -76,14 +76,28 @@ ENGINE_TREE_SHA256 = (
 #   (key given to the engine, label, handled by the engine)
 PLATFORMS = (
     ("", "Choose the platform...", False),
-    ("TLS", "TLS: scanner on a tripod (trees, heights, crowns, diameters)", True),
-    ("MLS", "MLS: mobile or handheld scanner (trees, heights, crowns, diameters)", True),
-    ("ULS", "ULS: drone scanner (trees, heights, crowns; diameters experimental)", True),
-    ("ALS_dense", "ALS, dense: airborne, many points per square metre (not in this version)",
-     False),
-    ("ALS_standard", "ALS, standard: airborne, national survey density (not in this version)",
-     False),
+    ("TLS", "TLS: scanner on a tripod", True),
+    ("MLS", "MLS: mobile or handheld scanner", True),
+    ("ULS", "ULS: drone scanner (coming)", False),
+    ("ALS_dense", "ALS dense: airborne, many points per m² (coming)", False),
+    ("ALS_standard", "ALS standard: airborne, national survey density (coming)", False),
 )
+# What a run gives for each platform, shown under the list in the tool panel.
+PLATFORM_PRODUCTS = {
+    "": "Choose how the point cloud was scanned. Tripod (TLS) and mobile or handheld (MLS) "
+        "scans are ready; drone and airborne scans are coming.",
+    "TLS": "Gives: the tree number of every point; for every tree its position, height, crown "
+           "area and outline, and the stem diameter at breast height (DBH) where the stem is "
+           "visible; stems and basal area per hectare; terrain, surface and canopy height "
+           "rasters; a report.",
+    "MLS": "Gives: the tree number of every point; for every tree its position, height, crown "
+           "area and outline, and the stem diameter at breast height (DBH) where the stem is "
+           "visible; stems and basal area per hectare; terrain, surface and canopy height "
+           "rasters; a report.",
+    "ULS": "Coming in a later version.",
+    "ALS_dense": "Coming in a later version.",
+    "ALS_standard": "Coming in a later version.",
+}
 # Stem diameters from drone data are experimental (the engine's own status).
 EXPERIMENTAL_DBH = ("ULS",)
 

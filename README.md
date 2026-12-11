@@ -748,15 +748,12 @@ with a new version of the plugin.
 
 **What each platform gives**
 
-| Platform | Tree number of every point | Height and crown of every tree | Stem diameter (DBH) | Stand figures per hectare |
-|---|---|---|---|---|
-| TLS: scanner on a tripod | yes | yes | yes, validated | yes |
-| MLS: mobile or handheld scanner | yes | yes | yes, validated | yes |
-| ULS: drone scanner | yes | yes | **experimental**: good on dense drone data, unreliable on sparse data; many trees stay without a diameter | indicative only: they rest on the stems that got a diameter |
-| ALS: airborne scanner | not in this version: the tool stops and says so | | | |
-
-The terrain, surface and canopy height rasters, the tables and the report are
-written for TLS, MLS and ULS alike.
+| Platform | Status | Products |
+|---|---|---|
+| TLS: scanner on a tripod | ready | tree number of every point; position, height, crown area and outline of every tree; stem diameter at breast height (DBH) where the stem is visible; stems and basal area per hectare; terrain, surface and canopy height rasters; report |
+| MLS: mobile or handheld scanner | ready | the same as TLS |
+| ULS: drone scanner | coming | not available yet: greyed out in the panel, and the tool stops and says so |
+| ALS dense and ALS standard: airborne | coming | not available yet: greyed out in the panel, and the tool stops and says so |
 
 **A file that holds more than the plot.** By itself the plot boundary does
 not cut the point cloud: the whole file is processed, only the trees whose
@@ -778,7 +775,6 @@ warning in the panel, the QGIS message bar and the Processing log:
   has no CRS (its coordinates are taken as metres);
 - the units were set by hand against the CRS;
 - no plot boundary or area was given, so the area is an estimate;
-- drone (ULS) data: the diameters are experimental;
 - the points on the stems are too far apart for reliable diameters;
 - the computer has too little memory, GPU memory or disk space for the file.
 
@@ -811,8 +807,6 @@ the run does not finish).
   totals with them are given next to the main figures.
 - The column `flags` says what to review: no stem found, second stem in a
   tree, fork above breast height, crown near the edge of the data, and so on.
-- Drone (ULS) data: the diameters are **experimental**, good on dense data and
-  unreliable on sparse data.
 - Two runs on the same file can differ slightly in which points belong to
   which tree, on any GPU: the tree model is not strictly repeatable. On a
   plot of 48 million points, four runs gave 79 to 81 trees, 98.3 to 99.98

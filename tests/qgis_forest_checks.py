@@ -350,14 +350,18 @@ class ForestChecks(unittest.TestCase):
         options = algorithm.parameterDefinition("PLATFORM").options()
         self.assertEqual(len(options), 6)
         self.assertTrue(options[0].startswith("Choose"))
-        for word in ("TLS", "MLS", "ULS", "ALS, dense", "ALS, standard"):
+        for word in ("TLS", "MLS", "ULS", "ALS dense", "ALS standard"):
             self.assertTrue(any(option.startswith(word) for option in options), word)
+        self.assertEqual([o for o in options if o.endswith("(coming)")], options[3:])
+        shape = algorithm.parameterDefinition("PLATFORM").metadata()["alc_options"]
+        self.assertEqual(shape["disabled"], [3, 4, 5])
+        self.assertEqual(len(shape["details"]), 6)
 
     def test_02_what_users_read_names_no_architecture_and_has_no_dash(self):
         algorithm = QgsApplication.processingRegistry().algorithmById(ALGORITHM)
         texts = [algorithm.shortHelpString(), algorithm.shortDescription(),
                  algorithm.displayName(), forest_engine.LICENCE_SUMMARY_HTML,
-                 forest_algorithm.ALS_REFUSAL, forest_algorithm.PLATFORM_MISSING,
+                 forest_algorithm.NOT_READY, forest_algorithm.PLATFORM_MISSING,
                  forest_algorithm.LICENCE_MISSING, forest_engine.NOT_PUBLISHED]
         texts += [definition.description() for definition in algorithm.parameterDefinitions()]
         texts += [output.description() for output in algorithm.outputDefinitions()]
@@ -378,10 +382,11 @@ class ForestChecks(unittest.TestCase):
         ok, message = algorithm.checkParameterValues(dict(base, PLATFORM=0), context)
         self.assertFalse(ok)
         self.assertIn("Choose the platform", message)
-        for index in (4, 5):
+        for index, name in ((3, "ULS: drone scanner"), (4, "ALS dense"), (5, "ALS standard")):
             ok, message = algorithm.checkParameterValues(dict(base, PLATFORM=index), context)
             self.assertFalse(ok)
-            self.assertIn("Airborne (ALS)", message)
+            self.assertIn(name, message)
+            self.assertIn("not available yet", message)
         text = refusal(INPUT=str(self.scene), OUTPUT=str(WORK / "never"), PLATFORM=0,
                        ACCEPT_LICENCE=True)
         self.assertIn("Choose the platform", text)

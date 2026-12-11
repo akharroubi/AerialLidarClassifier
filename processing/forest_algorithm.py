@@ -101,10 +101,10 @@ PRODUCTS_GRACE_S = 90.0
 PRODUCTS = (("laz", "_trees.laz"), ("gpkg", "_trees.gpkg"), ("csv", "_trees.csv"),
             ("stand", "_stand.csv"), ("dtm", "_dtm.tif"), ("dsm", "_dsm.tif"),
             ("chm", "_chm.tif"), ("report", "_report.html"), ("run", "_run.json"))
-ALS_REFUSAL = (
-    "Airborne (ALS) point clouds are not handled by this version of the tool: the forest "
-    "engine measures trees from terrestrial, mobile and drone scans. Nothing was run.")
-PLATFORM_MISSING = ("Choose the platform the point cloud was scanned from (TLS, MLS or ULS): "
+NOT_READY = (
+    "{label}: not available yet. This version measures trees from tripod (TLS) and mobile "
+    "or handheld (MLS) scans; drone and airborne scans are coming. Nothing was run.")
+PLATFORM_MISSING = ("Choose the platform the point cloud was scanned from (TLS or MLS): "
                     "the tool has no default for it.")
 INSIDE_NEEDS_BOUNDARY = (
     "'Process only the points inside the plot boundary' is ticked, but no plot boundary is "
@@ -543,21 +543,16 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
             "<p><b>Platform, and what each one gives.</b> Say how the point cloud was "
             "scanned; there is no default.</p>"
             "<table border='1' cellspacing='0' cellpadding='4'>"
-            "<tr><th>Platform</th><th>Tree number of every point</th>"
-            "<th>Height and crown of every tree</th><th>Stem diameter (DBH)</th>"
-            "<th>Stand figures per hectare</th></tr>"
-            "<tr><td>TLS: scanner on a tripod</td><td>yes</td><td>yes</td>"
-            "<td>yes, validated</td><td>yes</td></tr>"
-            "<tr><td>MLS: mobile or handheld scanner</td><td>yes</td><td>yes</td>"
-            "<td>yes, validated</td><td>yes</td></tr>"
-            "<tr><td>ULS: drone scanner</td><td>yes</td><td>yes</td>"
-            "<td><b>experimental</b>: good on dense drone data, unreliable on sparse "
-            "data; many trees stay without a diameter</td>"
-            "<td>indicative only: they rest on the stems that got a diameter</td></tr>"
-            "<tr><td>ALS: airborne scanner</td><td colspan='4'>not in this version: the "
-            "tool stops and says so</td></tr></table>"
-            "<p>The terrain, surface and canopy height rasters, the tables and the report "
-            "are written for TLS, MLS and ULS alike.</p>"
+            "<tr><th>Platform</th><th>Status</th><th>Products</th></tr>"
+            "<tr><td>TLS: scanner on a tripod</td><td>ready</td><td rowspan='2'>"
+            "tree number of every point; position, height, crown area and outline of every "
+            "tree; stem diameter at breast height (DBH) where the stem is visible; stems and "
+            "basal area per hectare; terrain, surface and canopy height rasters; report</td></tr>"
+            "<tr><td>MLS: mobile or handheld scanner</td><td>ready</td></tr>"
+            "<tr><td>ULS: drone scanner</td><td>coming</td><td rowspan='3'>not available "
+            "yet: the tool stops and says so</td></tr>"
+            "<tr><td>ALS dense: airborne</td><td>coming</td></tr>"
+            "<tr><td>ALS standard: airborne</td><td>coming</td></tr></table>"
             "<p><b>Points.</b> Every point of the file is used and written back; the tool "
             "never thins the point cloud. Above "
             f"{forest_config.ENGINE_GRID_POINTS / 1e6:.0f} million points the tree model works "
@@ -638,10 +633,18 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
         self.addParameter(QgsProcessingParameterFile(
             self.INPUT, "Point cloud (LAS / LAZ)", behavior=_FILE,
             fileFilter=POINT_CLOUD_FILTER))
-        self.addParameter(QgsProcessingParameterEnum(
+        platform = QgsProcessingParameterEnum(
             self.PLATFORM, "Platform (how the point cloud was scanned)",
             options=[label for _key, label, _handled in forest_config.PLATFORMS],
-            defaultValue=0))
+            defaultValue=0)
+        # The tool panel greys out the platforms that are not ready and shows
+        # what the chosen one gives.
+        platform.setMetadata({"alc_options": {
+            "disabled": [i for i, (key, _l, handled) in enumerate(forest_config.PLATFORMS)
+                         if key and not handled],
+            "details": [forest_config.PLATFORM_PRODUCTS[key]
+                        for key, _l, _h in forest_config.PLATFORMS]}})
+        self.addParameter(platform)
         self.addParameter(QgsProcessingParameterFeatureSource(
             self.BOUNDARY, "Plot boundary (one polygon, optional)",
             [QgsProcessing.TypeVectorPolygon], optional=True))
@@ -703,11 +706,11 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
         ok, message = super().checkParameterValues(parameters, context)
         if not ok:
             return ok, message
-        key, _label, handled = self._platform(parameters, context)
+        key, label, handled = self._platform(parameters, context)
         if not key:
             return False, PLATFORM_MISSING
         if not handled:
-            return False, ALS_REFUSAL
+            return False, NOT_READY.format(label=label.split(" (")[0])
         if (self.parameterAsBoolean(parameters, self.INSIDE_ONLY, context)
                 and parameters.get(self.BOUNDARY) in (None, "")):
             return False, INSIDE_NEEDS_BOUNDARY
@@ -991,7 +994,7 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
         if not key:
             raise QgsProcessingException(PLATFORM_MISSING)
         if not handled:
-            raise QgsProcessingException(ALS_REFUSAL)
+            raise QgsProcessingException(NOT_READY.format(label=label.split(" (")[0]))
         source_path, _layer = point_cloud_file(self, parameters, self.INPUT, context)
         output_folder = Path(self.parameterAsString(parameters, self.OUTPUT, context))
         name = file_stem(source_path)
