@@ -1,7 +1,7 @@
 """Processing algorithm: forest inventory from a point cloud.
 
 ``aeriallidar:forestinventory`` segments the individual trees of a forest
-point cloud (terrestrial, mobile or drone scanner), measures their stems
+point cloud (tripod or mobile scanner), measures their stems
 and writes the inventory: the point cloud with a tree number on every
 point, the trees with their diameter, height and crown, the stand figures,
 terrain, surface and canopy rasters, and a report.

@@ -53,8 +53,9 @@ TOOLS = (
      "Reconstruct a 3D model of every building from a classified point cloud and "
      "building footprints, as CityJSON and GeoPackage."),
     ("forest", "Forest inventory", "forest", "aeriallidar:forestinventory",
-     "Segment the trees of a forest point cloud (terrestrial, mobile or drone scanner) "
-     "and measure stems, heights, crowns and stand figures."),
+     "Segment the trees of a forest point cloud from a tripod (TLS) or a mobile or "
+     "handheld scanner (MLS) and measure stems, heights, crowns, crown volumes and stand "
+     "figures. Drone and airborne scans are coming."),
     ("woodleaf", "Wood and leaf separation", "woodleaf", "aeriallidar:woodleafseparation",
      "Give every point of a dense forest point cloud the class ground, wood (stems and "
      "branches) or leaf. For terrestrial, mobile, handheld or dense drone scans where the "
