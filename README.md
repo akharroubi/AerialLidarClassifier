@@ -31,10 +31,11 @@ on the classified result: **Building footprints** (wall footprint, roof
 outline and a review worklist from an airborne point cloud, one tile or
 several tiles as one mosaic), **Class from polygons** (water or any other
 class from a polygon layer) and, since 1.4, **3D buildings** (LoD2 models
-from the point cloud and footprints). Since 1.5 a fourth tool,
-**Forest inventory**, segments the trees of a forest point cloud
-(terrestrial, mobile or drone scanner) and measures stems, heights, crowns
-and stand figures. See [Tools](#tools).
+from the point cloud and footprints). Since 1.5 two forest tools follow:
+**Forest inventory** segments the trees of a forest point cloud scanned from
+a tripod or a mobile scanner and measures stems, heights, crowns and stand
+figures, and **Wood and leaf separation** gives every point of a dense forest
+point cloud the class ground, wood or leaf. See [Tools](#tools).
 
 ### Members' models
 
@@ -218,6 +219,9 @@ viewing copy when loading the result.
   number on every point, diameter at breast height, height, crown, stand
   figures per hectare, terrain and canopy rasters and a report. See
   [Tools](#forest-inventory).
+- **Wood and leaf separation.** Ground, wood (stems and branches) or leaf for
+  every point of a dense forest point cloud, every point and field kept. See
+  [Tools](#wood-and-leaf-separation).
 - **Your class codes for mobile mapping (and railway).** Each class gets the
   code you choose (0 to 255), saved per classifier, or merged with another
   class by giving both the same code. The editor shows the ASPRS meaning of
@@ -418,13 +422,16 @@ hidden from the Toolbox but still runs from saved models, Python and
 ## Tools
 
 Since 1.3.5 the toolbar has tools next to the classifiers (three since 1.4.0,
-four since 1.5.0). Each opens a
+five since 1.5.0). Each opens a
 panel, and each is also a Processing algorithm (Toolbox, Graphical Modeler,
 batch mode, `qgis_process`) with the same parameters, because the panel is
 built from the algorithm. The first three tools need neither PyTorch nor a GPU;
 Building footprints runs the Airborne classifier first on a file that is not
-classified. Forest inventory runs a tree model: it uses the AI environment of
-the classifiers and, when there is one, the NVIDIA GPU.
+classified. Forest inventory and Wood and leaf separation run deep-learning
+models: they use the AI environment of the classifiers and, when there is one,
+the NVIDIA GPU. On Windows the process of a tool, and any process it started,
+ends when QGIS ends, even after a crash of QGIS. On Linux and macOS the
+Forest inventory worker stops when QGIS is gone.
 
 ### Class from polygons
 
@@ -735,14 +742,14 @@ with a new version of the plugin.
 
 | Parameter | Meaning |
 |---|---|
-| Point cloud | A LAS / LAZ file. Every point is used and written back; the tool never thins the point cloud. |
-| Platform | How the point cloud was scanned. There is no default: choose TLS (scanner on a tripod), MLS (mobile or handheld scanner) or ULS (drone). Airborne (ALS) point clouds are not handled by this version. See the table below for what each platform gives. |
+| Point cloud | A LAS / LAZ file. Every point is written back; the tool never thins the point cloud. Above 60 million points the tree model works on a working grid (one point per small cell) and every point takes the tree of its cell; the run says so. |
+| Platform | How the point cloud was scanned. There is no default: choose TLS (scanner on a tripod) or MLS (mobile or handheld scanner). Drone (ULS) and airborne (ALS) scans are coming: they are greyed out in the panel, and Processing refuses them. See the table below for what each platform gives. |
 | Process only the points inside the plot boundary | Off by default. Tick it when the file holds more than the plot (buildings, roads). The trees and stems are then looked for among the points inside the boundary alone; every point of the file is still written back, those outside with the tree number 0. |
-| Plot boundary, plot area | Optional. One polygon, or an area in hectares, for the figures per hectare. Without them the area is the ground covered by the data, labelled as an estimate. With a boundary, only the trees whose stem is inside enter the stand figures. |
+| Plot boundary, plot area | Optional. One polygon, or an area in hectares, for the figures per hectare. Without them the area is the ground covered by the data, labelled as an estimate. With a boundary, only the trees whose stem is inside its outer line enter the stand figures; holes of the polygon are ignored, with a warning. When both are given, the area given is used for the figures per hectare. |
 | Output folder | Where the results go, named after the input file. |
-| I accept the licence of the forest engine | Asked once on a computer; needed before the first download. |
-| Device (advanced) | Automatic, NVIDIA GPU or processor. The processor works and is much slower. |
-| Units of the point cloud (advanced) | Read from the CRS by default. Set them by hand only when the CRS of the file is wrong; the run says when they contradict it. |
+| I accept the licence of the forest engine | Needed before the first download. The acceptance is kept for your user account on this computer, and asked again when a new engine comes with other terms. |
+| Device (advanced) | Automatic, NVIDIA GPU or processor. The processor is much slower, and it works only on a computer whose Setup installed the library of the tree model (see *What it needs*). |
+| Units of the point cloud (advanced) | Read from the CRS by default. Set them by hand when the file has no CRS or its CRS gives the wrong units; the run warns when they contradict the CRS. |
 | CRS of the point cloud (advanced) | Only for a file that has none. |
 | Diameter at 4.5 ft (advanced) | Measures the diameter at 4.5 ft (1.37 m) instead of 1.3 m. |
 
@@ -766,34 +773,51 @@ the tree number 0, and the rasters cover the whole file. Trees are cut at the
 boundary: a crown that reaches over it is measured on the part inside, and
 the run says so.
 
-**What the run tells you.** Anything that can change the result is shown as a
-warning in the panel, the QGIS message bar and the Processing log:
+**What the run tells you.** The conditions the tool detects that can change
+the result are shown as warnings in the panel, the QGIS message bar and the
+Processing log, among them:
 
-- the file has no ground class (class 2), so the ground comes from the
-  plugin's ground filter instead;
-- the file is in feet (it is measured in metres and written back in feet), or
-  has no CRS (its coordinates are taken as metres);
+- the file has fewer than three ground points (class 2), so the ground comes
+  from the plugin's ground filter instead;
+- the file is in feet (it is measured in metres; coordinates, rasters and the
+  height above ground are written back in feet, and the tables give both
+  units), or has no CRS (its coordinates are taken as metres);
 - the units were set by hand against the CRS;
 - no plot boundary or area was given, so the area is an estimate;
 - the points on the stems are too far apart for reliable diameters;
-- the computer has too little memory, GPU memory or disk space for the file.
+- the memory, GPU memory or disk space the run is estimated to need is more
+  than the computer has free (an estimate: a run can still stop for lack of
+  memory without this warning);
+- the file stores records after its points (extended records of LAS 1.4),
+  which the forest engine does not copy into the result point cloud; when the
+  CRS is one of them, the layer loaded in QGIS still gets the right CRS;
+- the points refer to waveform data, which the result point cloud does not
+  hold;
+- the CRS of the file has no EPSG code of its own, so the rasters and the
+  GeoPackage are written without the right CRS; the layers loaded in QGIS get
+  it.
 
 **Results**, in the output folder:
 
 | File | Content |
 |---|---|
 | `<name>_trees.laz` | Every input point and field, plus three fields stored with each point: `treeID` (the number of its tree, a whole number; 0 = no tree), `tree_score` (how sure the tree is, 0 to 1) and `hag` (height above ground, in the file's unit). A field of the input with one of these names is kept and the new one gets a suffix (`_1`). The same tree number is the column `tree_id` of the tables and layers; a stem measured in points that belong to no tree has a negative number there. |
-| `<name>_trees.gpkg` | Layers `trees` (points at the stems, all attributes), `crowns` (polygons) and `stem_circles` (the measured diameters). |
+| `<name>_trees.gpkg` | Layers `trees` (points at the stems, all attributes), `crowns` (polygons) and `stem_circles` (the stem diameters at breast height; the field `dbh_status` says whether each one is measured, extrapolated or predicted). |
 | `<name>_trees.csv`, `<name>_stand.csv` | The trees as a table; the stand figures with diameter and height classes. |
 | `<name>_dtm.tif`, `_dsm.tif`, `_chm.tif` | Terrain, surface and canopy height rasters. |
 | `<name>_report.html`, `<name>_run.json` | A one-page report, and the record of the run (inputs, units, ground, settings, versions, timings). |
 
 The results of a run appear together at its end. **Cancel** stops the worker
-process and writes nothing: the output folder is left as it was, and the
-results of a previous run stay untouched. Before a rerun into the same folder,
+process and puts the output folder back as it was, with the results of a
+previous run. A previous result that cannot be put back is kept (see *What it
+needs*). A Cancel that arrives once the results are complete keeps them, and
+a run that stops while its written results are being checked says that the
+files in the folder are the new ones. Before a rerun into the same folder,
 the layers of the previous results are taken out of the project so that their
-files can be replaced, and come back with the new results (or as they were if
-the run does not finish).
+files can be replaced, and come back with the new results, or with their
+style and place in the layer list if the run does not finish. A layer whose
+style cannot be read back returns without it, and the log says so. A result
+layer that is being edited stops the rerun before anything is removed.
 
 **How to read the figures**
 
@@ -801,8 +825,11 @@ the run does not finish).
   are computed on one population: the *counted stems*, which have a diameter
   and are not doubtful. The report and `_stand.csv` state that population and
   the area behind every figure.
-- A tree without a visible stem keeps its height and crown and has an **empty
-  DBH**, never a guessed one.
+- A tree for which no stem diameter can be measured or derived keeps its
+  height and crown and has an **empty DBH**. When breast height is hidden, the
+  diameter of an accepted stem is extrapolated or predicted from the taper of
+  the stem above it instead of measured; the field `dbh_status` (measured,
+  extrapolated, predicted) tells them apart.
 - Doubtful stems (low grade, outside every tree) are listed apart, and the
   totals with them are given next to the main figures.
 - The column `flags` says what to review: no stem found, second stem in a
@@ -840,16 +867,76 @@ the run does not finish).
 
 **Limits to know**
 
-- Airborne (ALS) point clouds are not handled by this version.
+- Drone (ULS) and airborne (ALS) point clouds are not handled by this
+  version.
 - The tool was tested on Windows with QGIS 3.44.10 and 4.2.2, on an NVIDIA
   GPU and on the processor. Linux and macOS have not been tested. The tree
   model needs the sparse convolution library that the classifiers' Setup
   installs on computers with an NVIDIA GPU.
 - A file is processed whole, in memory: there is no tiling for this tool yet.
 
+### Wood and leaf separation
+
+`aeriallidar:woodleafseparation`, since 1.5.0. Gives every point of a dense
+forest point cloud one of three classes, with a deep-learning model that reads
+the positions of the points only (X, Y, Z):
+
+| Class | Code |
+|---|---|
+| Ground | 2 |
+| Wood (stems and branches) | 67 |
+| Leaf (foliage and fine twigs) | 68 |
+
+Codes 67 and 68 are user codes of the LAS standard, apart from the codes of
+the other models of the plugin.
+
+**Parameters**
+
+| Parameter | Meaning |
+|---|---|
+| Point cloud | A LAS / LAZ file. |
+| Output point cloud | The LAS / LAZ file to write. It cannot be the input file. |
+| Load the result in QGIS when finished | On by default; the result is loaded with one colour per class. |
+| Device (advanced) | Automatic, NVIDIA GPU or processor. The processor works too, much slower, and a few points can get another class than on the GPU. |
+| Units of the point cloud (advanced) | Read from the CRS by default. Set them by hand for a file without a CRS; the run warns when they contradict the CRS. |
+
+**The result** is a copy of the input with every point, in the same order,
+and every field. The classes are written in the classification field, and
+the classification of the input is kept in the field `input_class` (a field
+of the input with that name is kept, and the new one gets a suffix). Classes
+above 31 need LAS 1.4: an input in an older format is written as LAS 1.4 with
+the matching point format, every field kept. A cancelled or failed run
+writes nothing and leaves an existing output file as it was.
+
+**What data.** The model needs dense point clouds in which the stems are
+visible: scans from a tripod, a mobile or handheld scanner, or a dense drone.
+Sparse airborne data, such as national surveys, is not suitable. The run
+measures the typical spacing of the points and warns, in the log and the
+message bar, when it is above about 10 cm: the result is written, but wood
+and leaf are not reliable on such a point cloud. On leaf-off (winter) scans
+the stems and the main branches come out as wood, and the fine branches and
+twigs as leaf.
+
+**What it needs**
+
+- The AI environment of the classifiers, with its sparse convolution library
+  (spconv), also for the processor. The Setup of the classifiers installs it.
+- An NVIDIA GPU is much faster; the processor (CPU) works too. When a part of
+  the point cloud does not fit in the GPU memory, it is run in smaller tiles
+  and the run says so: classes near the edges of these tiles can differ
+  slightly.
+- The whole file is read into memory: about 0.5 GB per million points, an
+  estimate. The run warns when the computer has less memory free.
+- Coordinates in metres, international feet or US survey feet. Geographic
+  coordinates (degrees) are refused: reproject the file first.
+- The model is installed at the first run of the tool once its weights are
+  published. They are not published yet: until then the tool says so and
+  runs nothing.
+
 ### The tools' own Python environment
 
-The tools run in a small Python environment of their own, in the plugin's
+Building footprints, Class from polygons and 3D buildings run in a small
+Python environment of their own, in the plugin's
 per-user folder next to the classifiers' one (`~/.qgis_aerial_lidar_classifier`,
 folder `tools_py<version>`). It is created by the first run of a tool, with the
 installer the classifiers' Setup uses (prebuilt wheels only, QGIS's proxy
@@ -857,7 +944,8 @@ settings, no admin rights). *Class from polygons* needs about 100 MB there;
 *Building footprints* adds its own packages (about 400 MB more) and *3D
 buildings* one small package. The
 classifiers' environment is not touched, and nothing of the tools is loaded
-into QGIS itself.
+into QGIS itself. Forest inventory and Wood and leaf separation run in the AI
+environment of the classifiers instead, as a separate process.
 
 ---
 
@@ -1028,7 +1116,8 @@ What the output keeps:
 A small VLR (`AerialLiDAR`, record 1) records the model, its weights hash, the
 field and the class mapping. Files that carry waveform packets are refused
 (their relocation is not supported): export a point-only copy first.
-Truncated files are refused instead of producing a shorter output.
+A file that holds fewer points than its header declares (a truncated file) is
+refused instead of producing a shorter output.
 
 Some QGIS builds refuse to open valid LAS 1.4 files that carry extra
 dimensions (seen with the PDAL reader of QGIS 3.44). When *Load classified
@@ -1426,6 +1515,11 @@ For the Forest inventory tool:
 }
 ```
 
+For the Wood and leaf separation tool: ForPT, Photogrammetry and Remote
+Sensing Lab, ETH Zurich, preprint arXiv:2609.24787 (2026), and the
+FOR-instanceV2 data of ForestFormer3D (Xiang et al., ICCV 2025) its model was
+trained on.
+
 And, optionally, the plugin itself:
 
 ```bibtex
@@ -1472,6 +1566,13 @@ And, optionally, the plugin itself:
   SCATR-ITS weights: **non-commercial use only**. The tool asks you to accept
   these terms before the first download. See
   [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+- **Wood and leaf model** (Wood and leaf separation tool, since 1.5.0): the
+  backbone of the ForPT code (MIT, Photogrammetry and Remote Sensing Lab, ETH
+  Zurich), ported to run with PyTorch and spconv alone, and the ground, wood
+  and leaf weights its authors published. They publish the weights without a
+  licence statement; the plugin does not include them, and all rights in the
+  model stay with its authors. See
+  [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 - The Airborne standard engine uses the UrbanFiltering weights of TreeAIBox,
   distributed unchanged, whose authors permitted
   their use in this plugin. See
@@ -1517,6 +1618,15 @@ Danila Rukhovich, CVPR 2024,
 [filaPro/oneformer3d](https://github.com/filaPro/oneformer3d), CC BY-NC 4.0),
 and uses graph functions of torch-graph-components (Damien Robert, Louis Geist
 and Loic Landrieu).
+
+**ForPT.** *ForPT*, Photogrammetry and Remote Sensing Lab, ETH Zurich
+(preprint arXiv:2609.24787, code at
+[prs-eth/ForPT](https://github.com/prs-eth/ForPT), MIT licence). The wood and
+leaf model of the Wood and leaf separation tool is theirs: the ground, wood
+and leaf weights they published on Hugging Face (prs-eth/ForPT), converted to
+a file that holds tensors only (not retrained), run on a port of its backbone.
+The model was trained on FOR-instanceV2, the ForestFormer3D data (Xiang et
+al., ICCV 2025, [zenodo.org/records/16742708](https://zenodo.org/records/16742708)).
 
 **Models.** The Airborne (NVIDIA GPU engine), Mobile mapping, Railway and
 Power lines weights are © 2026 Abderrazzaq Kharroubi.

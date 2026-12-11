@@ -11,26 +11,31 @@ and the project follows [Semantic Versioning](https://semver.org/).
   Processing algorithm `aeriallidar:woodleafseparation`). It gives every point
   of a dense forest point cloud the class ground (2), wood (67) or leaf (68),
   keeps every point and field, and keeps the input's classification in the
-  field `input_class`. For terrestrial, mobile, handheld or dense drone scans
-  where the stems are visible; the run warns, in the log and the message bar,
-  when the points are too far apart (sparse airborne data). GPU or CPU. The
-  model is installed at the first run; its weights are not published yet.
+  field `input_class`. An input in an older LAS format is written as LAS 1.4,
+  which the codes above 31 need. For terrestrial, mobile, handheld or dense
+  drone scans where the stems are visible; the run warns, in the log and the
+  message bar, when the points are more than about 10 cm apart (sparse
+  airborne data). On leaf-off scans the fine branches come out as leaf. GPU
+  or CPU. The model is installed at the first run once its weights are
+  published; they are not published yet.
 - **Forest inventory**, a fourth tool (toolbar button, panel and Processing
   algorithm `aeriallidar:forestinventory`). It finds the individual trees of
-  a forest point cloud scanned from a tripod (TLS), a mobile or handheld
-  scanner (MLS) or a drone (ULS), and writes:
+  a forest point cloud scanned from a tripod (TLS) or a mobile or handheld
+  scanner (MLS), and writes:
   - the point cloud with the number of its tree on every point, a score and
     the height above ground (every input point and field kept);
   - a GeoPackage with the trees (position, diameter at breast height,
-    height, crown base, flags to review), their crowns and the measured stem
-    circles, and the same trees as a CSV table;
+    height, crown base, flags to review), their crowns and the stem circles
+    at breast height (`dbh_status` says whether a diameter is measured,
+    extrapolated or predicted), and the same trees as a CSV table;
   - the stand figures (stems per hectare, basal area, mean, Lorey and
     dominant height, diameter and height classes) as a CSV table;
   - terrain, surface and canopy height rasters, a one-page report and a
     record of the run.
-- The platform is a mandatory choice with no default. Airborne (ALS) point
-  clouds are not handled by this version: the tool says so and runs nothing.
-  The help has a table of what each platform gives.
+- The platform is a mandatory choice with no default. Drone (ULS) and
+  airborne (ALS) point clouds are coming: they are greyed out in the panel,
+  and in Processing the tool says so and runs nothing. The help has a table
+  of what each platform gives.
 - **Process only the points inside the plot boundary** (off by default), for
   files that hold more than the plot, such as buildings around a stand. The
   trees and the stems are looked for among the points inside the boundary
@@ -48,32 +53,38 @@ and the project follows [Semantic Versioning](https://semver.org/).
   waits for it. One run at a time writes into an output folder, also from two
   QGIS windows: the second waits. Two windows do not install the forest engine
   at the same time either.
-- **Cancel writes nothing.** The results of a run appear together at its end.
-  A cancelled or failed run leaves the output folder as it was, and the
-  results of a previous run untouched. If a previous result cannot be put
+- **Cancel puts the folder back.** The results of a run appear together at
+  its end. A cancelled or failed run puts the output folder back as it was,
+  with the results of a previous run. If a previous result cannot be put
   back because a program holds its file, it is kept in a `.previous_` folder
-  and the run says so. A run that stops after its results were written says
-  that the files in the folder are the new ones.
-- **Ground**: class 2 of the file when it has one, else the plugin's ground
-  filter, with a warning. **Units**: metres, international feet and US survey
-  feet, read from the CRS; the tool measures in metres and writes
+  and the run says so. A Cancel that arrives once the results are complete
+  keeps them, and a run that stops after its results were written says that
+  the files in the folder are the new ones.
+- **Ground**: class 2 of the file when it has at least three such points,
+  else the plugin's ground filter, with a warning. **Units**: metres,
+  international feet and US survey feet, read from the CRS; the tool
+  measures in metres and writes
   coordinates, rasters and point heights in the units of the file, and the
   tables give diameters in cm and inches and heights in metres and feet.
   Geographic coordinates are refused with the way out.
 - **Plot area**: an optional boundary polygon or an area in hectares for the
   figures per hectare; without them the area covered by the data is used and
-  labelled as an estimate.
+  labelled as an estimate. Holes of the boundary are ignored, with a
+  warning; when both are given, the area given is used.
 - Warnings where they are seen (panel, message bar, Processing log): ground
   computed by the filter, units converted or set by hand against the CRS, no
-  CRS, area estimated, experimental diameters on drone data, stems scanned
-  too sparsely, too little memory, GPU memory or disk space, records of a
-  LAS 1.4 file stored after its points (the forest engine does not copy them
-  into the result point cloud; every point and every point field is copied).
+  CRS, area estimated, stems scanned too sparsely, estimated memory, GPU
+  memory or disk space above what is free (estimates: a run can still stop
+  for lack of memory), records of a LAS 1.4 file stored after its points (the
+  forest engine does not copy them into the result point cloud; every point
+  and every point field is copied), waveform data, a CRS without an EPSG
+  code of its own.
 - Before a rerun into the same folder, the layers of the previous results
   are taken out of the project so that their files can be replaced; they
   come back with the new results, or as they were (style, name, place in the
-  layer list) if the run does not finish. A result layer that is being edited
-  stops the rerun before anything is removed.
+  layer list) if the run does not finish. A layer whose style cannot be read
+  back returns without it, and the log says so. A result layer that is being
+  edited stops the rerun before anything is removed.
 - The tree model needs the library the Setup installs on computers with an
   NVIDIA GPU. On a computer without it the tool says so before it reads the
   file.
@@ -95,14 +106,22 @@ and the project follows [Semantic Versioning](https://semver.org/).
   audit refuses an output path that is one of its inputs (it deleted the input
   point cloud), and the validation against reference footprints measures in
   metres when the layers are in feet.
+- **Classifiers, units on QGIS before 3.40**: a file whose GeoTIFF keys give
+  a CRS in US survey feet by its EPSG code alone was read as international feet
+  (about 2 mm per km off), because these QGIS versions report that unit so.
+  The unit is now read from the definition of the CRS.
+- **Tools**: on Windows the process of a tool, and the processes it started,
+  now end when QGIS ends, even after a crash of QGIS. On Linux and macOS the
+  Forest inventory worker stops when QGIS is gone.
 - About window: the licence of the plugin code reads GPL-3.0-or-later, as in
   the metadata and the README.
 
 ### Unchanged for existing installations
-- The classifiers, the three other tools, their settings, saved class codes,
-  downloaded weights and licence keys. The AI environment is not changed:
-  nothing to reinstall. Processing ids and parameters of the existing
-  algorithms are the same.
+- The settings of the classifiers and of the three other tools, saved class
+  codes, downloaded weights and licence keys. The AI environment is not
+  changed: nothing to reinstall. Processing ids and parameters of the
+  existing algorithms are the same. Results change only where a fix above
+  says so.
 
 ## [1.4.2] - 2026-12-08
 

@@ -112,7 +112,8 @@ plugin downloads it at the first run of the tool, once the user has accepted
 its terms, checks every file against the size and SHA-256 recorded in
 `core/forest_config.py`, and runs it as a separate program in the Python
 environment of the classifiers. The engine carries its own notices
-(`NOTICE.md`) and licence texts (`port/forest_its/licenses/`); they are
+(`NOTICE.md`) and licence texts (`port/forest_its/licenses/` and
+`licenses/`); they are
 installed with it in the plugin's per-user folder (`forest/v1.5.0`).
 
 Its tree segmentation program and its tree model are for non-commercial use
@@ -163,8 +164,9 @@ only.
   copyright 2026 Abderrazzaq Kharroubi, all rights reserved. They may be
   used, with the engine, through the plugin for non-commercial purposes; any
   other use needs the author's written permission.
-- **Ground.** When a file has no ground class, the ground comes from the
-  plugin's own ground filter (`core/ground.py`, GPL-3.0-or-later).
+- **Ground.** When a file has fewer than three class-2 points, the ground
+  comes from the plugin's own ground filter (`core/ground.py`,
+  GPL-3.0-or-later).
 
 Validation data of the forest tools (used to check them, not distributed):
 the LAUT terrestrial laser scanning plots (CC BY 4.0,

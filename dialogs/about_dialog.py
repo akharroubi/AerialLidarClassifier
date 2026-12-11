@@ -159,7 +159,10 @@ class AboutDialog(QDialog):
             "CC BY-NC-SA 4.0</a>. The Forest inventory tool runs the forest engine, a "
             "separate download with its own terms: its tree segmentation program and "
             "tree model are for non-commercial use only (parts under CC BY-NC 4.0; see "
-            "the credits below).</small>"
+            "the credits below). The wood and leaf model of the Wood and leaf separation "
+            "tool is not part of the plugin: its authors publish its weights without a "
+            "licence statement, and all rights in it stay with them (see the credits "
+            "below).</small>"
         )
         license_lbl.setWordWrap(True)
         license_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
