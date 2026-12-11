@@ -545,7 +545,7 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
             "<table border='1' cellspacing='0' cellpadding='4'>"
             "<tr><th>Platform</th><th>Status</th><th>Products</th></tr>"
             "<tr><td>TLS: scanner on a tripod</td><td>ready</td><td rowspan='2'>"
-            "tree number of every point; position, height, crown area and outline of every "
+            "tree number of every point; position, height, crown area, outline and volume of every "
             "tree; stem diameter at breast height (DBH) where the stem is visible; stems and "
             "basal area per hectare; terrain, surface and canopy height rasters; report</td></tr>"
             "<tr><td>MLS: mobile or handheld scanner</td><td>ready</td></tr>"

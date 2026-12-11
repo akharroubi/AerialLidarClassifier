@@ -757,7 +757,7 @@ with a new version of the plugin.
 
 | Platform | Status | Products |
 |---|---|---|
-| TLS: scanner on a tripod | ready | tree number of every point; position, height, crown area and outline of every tree; stem diameter at breast height (DBH) where the stem is visible; stems and basal area per hectare; terrain, surface and canopy height rasters; report |
+| TLS: scanner on a tripod | ready | tree number of every point; position, height, crown area, outline and volume of every tree; stem diameter at breast height (DBH) where the stem is visible; stems and basal area per hectare; terrain, surface and canopy height rasters; report |
 | MLS: mobile or handheld scanner | ready | the same as TLS |
 | ULS: drone scanner | coming | not available yet: greyed out in the panel, and the tool stops and says so |
 | ALS dense and ALS standard: airborne | coming | not available yet: greyed out in the panel, and the tool stops and says so |
@@ -802,7 +802,7 @@ Processing log, among them:
 | File | Content |
 |---|---|
 | `<name>_trees.laz` | Every input point and field, plus three fields stored with each point: `treeID` (the number of its tree, a whole number; 0 = no tree), `tree_score` (how sure the tree is, 0 to 1) and `hag` (height above ground, in the file's unit). A field of the input with one of these names is kept and the new one gets a suffix (`_1`). The same tree number is the column `tree_id` of the tables and layers; a stem measured in points that belong to no tree has a negative number there. |
-| `<name>_trees.gpkg` | Layers `trees` (points at the stems, all attributes), `crowns` (polygons) and `stem_circles` (the stem diameters at breast height; the field `dbh_status` says whether each one is measured, extrapolated or predicted). |
+| `<name>_trees.gpkg` | Layers `trees` (points at the stems, all attributes), `crowns` (polygons) and `stem_circles` (the stem diameters at breast height; the field `dbh_status` says whether each one is measured, extrapolated or predicted). `trees`, `crowns` and the trees table also carry `crown_volume_m3` and `crown_volume_ft3`: over the 0.5 m cells of the canopy height raster inside the crown polygon, the canopy height above the crown base (from the ground when the tree has none) times the cell area. It is the volume under the top of the canopy, so a tree under the crown of another gets the canopy above it: read it for the trees of the upper canopy. The same as Zonal statistics (Sum, Count) on the CHM with the layer `crowns` in QGIS, then the expression `max(0, "chm_sum" - coalesce("crown_base_m", 0) * "chm_count") * 0.25`, apart from gaps below the crown base, which the column leaves out cell by cell. |
 | `<name>_trees.csv`, `<name>_stand.csv` | The trees as a table; the stand figures with diameter and height classes. |
 | `<name>_dtm.tif`, `_dsm.tif`, `_chm.tif` | Terrain, surface and canopy height rasters. |
 | `<name>_report.html`, `<name>_run.json` | A one-page report, and the record of the run (inputs, units, ground, settings, versions, timings). |

@@ -87,11 +87,11 @@ PLATFORM_PRODUCTS = {
     "": "Choose how the point cloud was scanned. Tripod (TLS) and mobile or handheld (MLS) "
         "scans are ready; drone and airborne scans are coming.",
     "TLS": "Gives: the tree number of every point; for every tree its position, height, crown "
-           "area and outline, and the stem diameter at breast height (DBH) where the stem is "
+           "area, outline and volume, and the stem diameter at breast height (DBH) where the stem is "
            "visible; stems and basal area per hectare; terrain, surface and canopy height "
            "rasters; a report.",
     "MLS": "Gives: the tree number of every point; for every tree its position, height, crown "
-           "area and outline, and the stem diameter at breast height (DBH) where the stem is "
+           "area, outline and volume, and the stem diameter at breast height (DBH) where the stem is "
            "visible; stems and basal area per hectare; terrain, surface and canopy height "
            "rasters; a report.",
     "ULS": "Coming in a later version.",

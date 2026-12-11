@@ -474,6 +474,9 @@ def run(job) -> dict:
         area_ha=job.get("area_ha"), boundary=boundary, progress=products_progress,
         cancel=cancel, log=say, record=record)
     files = {key: str(path) for key, path in result["files"].items()}
+    if cancel():
+        raise InterruptedError()
+    add_crown_volume(np, files, result["rows"], xyz, ground_model.hag(xyz))
     emit(phase="written")
     with laspy.open(files["laz"]) as written:
         written_points = int(written.header.point_count)
@@ -503,6 +506,98 @@ def run(job) -> dict:
                          if isinstance(value, (int, float, str, type(None)))},
         "seconds": round(time.perf_counter() - started, 1),
     }
+
+
+CROWN_VOLUME_FIELDS = ("crown_volume_m3", "crown_volume_ft3")
+_FT3_PER_M3 = 1.0 / 0.3048 ** 3
+
+
+def crown_volumes(np, rows, xyz, hag, res: float = 0.5) -> dict:
+    """tree_id -> crown volume in m³: over the cells of the canopy height
+    raster (0.5 m, highest height above ground per cell, the grid the engine
+    writes) whose centre is inside the tree's crown polygon, the sum of the
+    canopy height above the crown base (0 when the tree has none) times the
+    cell area. The same as Zonal statistics on the CHM with the crowns layer
+    and the expression of the help, in QGIS. Coordinates in metres."""
+    x0 = np.floor(xyz[:, 0].min() / res) * res
+    y1 = np.ceil(xyz[:, 1].max() / res) * res
+    nx = int(np.ceil((xyz[:, 0].max() - x0) / res)) + 1
+    ny = int(np.ceil((y1 - xyz[:, 1].min()) / res)) + 1
+    col = np.clip(((xyz[:, 0] - x0) / res).astype(np.int64), 0, nx - 1)
+    row = np.clip(((y1 - xyz[:, 1]) / res).astype(np.int64), 0, ny - 1)
+    chm = np.full(nx * ny, -np.inf)
+    np.maximum.at(chm, row * nx + col, hag)
+    chm = np.where(np.isfinite(chm), np.maximum(chm, 0.0), 0.0).reshape(ny, nx)
+    volumes = {}
+    for tree in rows:
+        ring = tree.get("crown")
+        tree_id = tree.get("tree_id")
+        if ring is None or tree_id is None:
+            continue
+        ring = np.asarray(ring, float)
+        if len(ring) < 3:
+            continue
+        c0 = max(int(np.floor((ring[:, 0].min() - x0) / res)), 0)
+        c1 = min(int(np.ceil((ring[:, 0].max() - x0) / res)), nx - 1)
+        r0 = max(int(np.floor((y1 - ring[:, 1].max()) / res)), 0)
+        r1 = min(int(np.ceil((y1 - ring[:, 1].min()) / res)), ny - 1)
+        if c1 < c0 or r1 < r0:
+            volumes[int(tree_id)] = 0.0
+            continue
+        cols, rows_ = np.meshgrid(np.arange(c0, c1 + 1), np.arange(r0, r1 + 1))
+        cx = x0 + (cols.ravel() + 0.5) * res
+        cy = y1 - (rows_.ravel() + 0.5) * res
+        inside = points_inside(np, ring, cx, cy)
+        base = tree.get("crown_base_m")
+        base = float(base) if base is not None else 0.0
+        heights = chm[rows_.ravel()[inside], cols.ravel()[inside]]
+        volumes[int(tree_id)] = float(np.maximum(heights - base, 0.0).sum() * res * res)
+    return volumes
+
+
+def add_crown_volume(np, files, rows, xyz, hag) -> None:
+    """Add the crown volume (m³ and ft³) to the layers trees and crowns of
+    the GeoPackage and to the trees table, after the engine wrote them."""
+    import csv
+    import sqlite3
+
+    volumes = crown_volumes(np, rows, xyz, hag)
+    values = {tree_id: (round(v, 1), round(v * _FT3_PER_M3, 0)) for tree_id, v in volumes.items()}
+    connection = sqlite3.connect(files["gpkg"])
+    try:
+        layers = {name for (name,) in connection.execute(
+            "SELECT table_name FROM gpkg_contents")}
+        for layer in ("trees", "crowns"):
+            if layer not in layers:
+                continue
+            for field in CROWN_VOLUME_FIELDS:
+                connection.execute(f'ALTER TABLE "{layer}" ADD COLUMN "{field}" REAL')
+            connection.executemany(
+                f'UPDATE "{layer}" SET "{CROWN_VOLUME_FIELDS[0]}" = ?, '
+                f'"{CROWN_VOLUME_FIELDS[1]}" = ? WHERE tree_id = ?',
+                [(m3, ft3, tree_id) for tree_id, (m3, ft3) in values.items()])
+        connection.commit()
+    finally:
+        connection.close()
+    path = Path(files["csv"])
+    with open(path, newline="", encoding="utf-8") as handle:
+        reader = csv.DictReader(handle)
+        fields = list(reader.fieldnames or [])
+        table = list(reader)
+    at = fields.index("crown_diameter_m") + 1 if "crown_diameter_m" in fields else len(fields)
+    fields[at:at] = list(CROWN_VOLUME_FIELDS)
+    for line in table:
+        try:
+            m3, ft3 = values.get(int(line.get("tree_id") or 0), ("", ""))
+        except ValueError:
+            m3, ft3 = "", ""
+        line[CROWN_VOLUME_FIELDS[0]], line[CROWN_VOLUME_FIELDS[1]] = m3, ft3
+    part = path.with_name(path.name + ".part")
+    with open(part, "w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(table)
+    os.replace(part, path)
 
 
 def out_of_gpu_memory(error) -> bool:

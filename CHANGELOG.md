@@ -25,7 +25,8 @@ and the project follows [Semantic Versioning](https://semver.org/).
   - the point cloud with the number of its tree on every point, a score and
     the height above ground (every input point and field kept);
   - a GeoPackage with the trees (position, diameter at breast height,
-    height, crown base, flags to review), their crowns and the stem circles
+    height, crown base, crown area and crown volume, flags to review), their
+    crowns and the stem circles
     at breast height (`dbh_status` says whether a diameter is measured,
     extrapolated or predicted), and the same trees as a CSV table;
   - the stand figures (stems per hectare, basal area, mean, Lorey and
