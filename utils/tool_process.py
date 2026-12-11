@@ -145,6 +145,10 @@ def run_tool(
     process = proc._prepare(cmd, env if env is not None else tool_environment(), cwd)
     process.setProcessChannelMode(_MERGED)
     proc._start(process, cmd)
+    # The process and those it starts end with QGIS, even when QGIS crashes
+    # (Windows; elsewhere the Forest worker watches its parent itself).
+    from .process_job import end_with_this_process
+    job = end_with_this_process(int(process.processId()))
     pending = b""
 
     def drain():
@@ -168,6 +172,9 @@ def run_tool(
     except BaseException:
         kill_tree(process)
         raise
+    finally:
+        # The tool has ended: anything it left running ends with the job.
+        job.close()
     if pending.strip():
         on_line(pending.decode("utf-8", errors="replace").strip())
     return proc._returncode(process)

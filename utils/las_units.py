@@ -450,6 +450,28 @@ def _epsg_crs_unit_factor(code: int) -> Optional[float]:
         crs = QgsCoordinateReferenceSystem(f"EPSG:{int(code)}")
         if not crs.isValid() or crs.isGeographic():
             return None
+        # Before QGIS 3.40, mapUnits() gives US survey feet (and other
+        # historical feet) as the international foot (about 2 mm per km
+        # off). The unit factor of the CRS definition is exact: read it
+        # first, and fall back on mapUnits() when it cannot be read.
+        try:
+            try:
+                variant = Qgis.CrsWktVariant.Wkt2_2019
+            except AttributeError:           # QGIS before 3.36
+                variant = QgsCoordinateReferenceSystem.WKT2_2019
+            root = _parse_wkt(crs.toWkt(variant))
+            if root is not None:
+                coordinate = _find_node(root, _PROJECTED | _LOCAL)
+                if coordinate is None:
+                    coordinate = _find_node(root, _VERTICAL)
+                    # A vertical part of a CRS whose plan is in degrees: not ours to read.
+                    if coordinate is not None and _find_node(root, _GEOGRAPHIC) is not None:
+                        return None
+                factor = _find_unit_factor(coordinate) if coordinate is not None else None
+                if factor is not None:
+                    return factor
+        except Exception:
+            _LOG.debug("QGIS gave no readable definition for EPSG:%s", code, exc_info=True)
         unit = crs.mapUnits()
         metres = Qgis.DistanceUnit.Meters  # QGIS 3.30+
         factor = float(QgsUnitTypes.fromUnitToUnitFactor(unit, metres))

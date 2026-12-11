@@ -510,8 +510,29 @@ def out_of_gpu_memory(error) -> bool:
     return "out of memory" in text or "outofmemory" in text
 
 
+def end_with_parent(interval: float = 2.0) -> None:
+    """Linux and macOS: stop when QGIS is gone (its process is replaced as
+    our parent). On Windows QGIS holds a job object that ends this process
+    and its children (utils/process_job.py)."""
+    if sys.platform == "win32":
+        return
+    import threading
+    import time
+    parent = os.getppid()
+
+    def watch():
+        while True:
+            time.sleep(interval)
+            if os.getppid() != parent:
+                os._exit(3)
+
+    threading.Thread(target=watch, name="end-with-qgis", daemon=True).start()
+
+
 def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv is None or sys.argv[1:] == argv:
+        end_with_parent()
     for stream in (sys.stdout, sys.stderr):
         try:
             stream.reconfigure(encoding="utf-8", errors="replace")
