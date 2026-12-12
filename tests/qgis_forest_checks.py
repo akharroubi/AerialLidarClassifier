@@ -691,11 +691,9 @@ class ForestChecks(unittest.TestCase):
         shutil.rmtree(output, ignore_errors=True)
         none = {name: False for name, _key, _text in forest_algorithm.WRITE_PARAMETERS}
         results, feedback = run_tool(INPUT=str(self.scene), OUTPUT=str(output),
-                                     **dict(none, WRITE_CROWNS=True))
+                                     ACCEPT_LICENCE=True, **dict(none, WRITE_CROWNS=True))
         self.assertEqual(listing(output), ["plot_run.json", "plot_trees.gpkg"])
-        layers = sorted(entry.split("!!::!!")[1] for entry in QgsVectorLayer(
-            str(output / "plot_trees.gpkg"), "probe", "ogr").dataProvider().subLayers())
-        self.assertEqual(layers, ["crowns"])
+        self.assertEqual(forest_algorithm._layer_names(output / "plot_trees.gpkg"), ["crowns"])
         crowns = QgsVectorLayer(f"{output / 'plot_trees.gpkg'}|layername=crowns", "c", "ogr")
         self.assertIn("crown_volume_m3", crowns.fields().names())
         self.assertGreater(crowns.featureCount(), 0)
@@ -1335,8 +1333,10 @@ class ForestPanel(unittest.TestCase):
         self.assertEqual(names, sorted(["plot: trees", "plot: crowns", "plot: stem circles",
                                         "plot: canopy height (CHM)",
                                         "plot: trees (point cloud)"]))
-        # (QGIS may add the display index of the point cloud, .copc.laz.)
-        written = [name for name in listing(output) if not name.endswith(".copc.laz")]
+        # (QGIS may add the display index of the point cloud, .copc.laz, and
+        # its file while it builds it, .laz-indexing.)
+        written = [name for name in listing(output)
+                   if not name.endswith((".copc.laz", ".laz-indexing"))]
         self.assertEqual(written, sorted(
             f"plot{suffix}" for suffix in ("_trees.laz", "_trees.gpkg", "_trees.csv",
                                            "_chm.tif", "_stand.csv", "_report.html",
