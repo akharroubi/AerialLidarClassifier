@@ -428,7 +428,8 @@ class ClassFromPolygonsAlgorithm(QgsProcessingAlgorithm):
             job_path.write_text(json.dumps(job), encoding="utf-8")
             try:
                 code = run_tool([python, str(ENGINE), str(job_path)],
-                                on_line, feedback.isCanceled, cwd=work)
+                                on_line, feedback.isCanceled, cwd=work,
+                                warn=feedback.pushWarning)
             except ToolCancelled:
                 if state["result"] is None:
                     self._remove_partial(output)

@@ -58,7 +58,7 @@ def las_info(path, feedback, classes=False) -> dict:
     if classes:
         cmd.append("--classes")
     try:
-        code = run_tool(cmd, lines.append, feedback.isCanceled)
+        code = run_tool(cmd, lines.append, feedback.isCanceled, warn=feedback.pushWarning)
     except ToolCancelled:
         raise QgsProcessingException("Cancelled.") from None
     except FileNotFoundError as exc:
@@ -182,8 +182,40 @@ def force_layer_name(details) -> None:
         _LOG.debug("Ignored non-fatal error", exc_info=True)
 
 
+def place_in_group(details, group, order=None) -> None:
+    """Load a result layer into the layer group ``group`` (made at the top of
+    the layer list when the project has none of that name, and used again by
+    the next run), at the place ``order`` in it: a higher order is higher in
+    the group. QGIS 3.32 and later; older versions load at the top."""
+    try:
+        details.groupName = str(group)
+        if order is not None:
+            details.layerSortKey = int(order)
+    except AttributeError:
+        _LOG.debug("Ignored non-fatal error", exc_info=True)
+
+
+def geopackage_layers(path) -> list:
+    """The names of the layers of a GeoPackage (empty when it cannot be read),
+    read from its table of contents without opening it as a layer."""
+    import sqlite3
+    if not Path(path).is_file():
+        return []
+    try:
+        connection = sqlite3.connect(str(path))
+    except sqlite3.Error:
+        return []
+    try:
+        return [name for (name,) in connection.execute("SELECT table_name FROM gpkg_contents")]
+    except sqlite3.Error:
+        return []
+    finally:
+        connection.close()
+
+
 def register_point_cloud_output(algorithm, output_path, output_name, context, feedback,
-                                info=None, layer_name=None, class_mapping=None):
+                                info=None, layer_name=None, class_mapping=None,
+                                group=None, order=None):
     """Ask Processing to load ``output_path`` when the algorithm finishes.
 
     Runs in the Processing worker thread, so nothing is added to the
@@ -233,8 +265,14 @@ def register_point_cloud_output(algorithm, output_path, output_name, context, fe
     # algorithm instance holds it until the layer is loaded.
     algorithm._post_processor = _PointCloud3DPostProcessor(
         class_mapping, classify_2d=bool(class_mapping), primary_output=output_path)
+    kept = getattr(algorithm, "_post_processors", None)
+    if isinstance(kept, list):
+        # Several point clouds of one run: each post-processor is kept.
+        kept.append(algorithm._post_processor)
     details.setPostProcessor(algorithm._post_processor)
     force_layer_name(details)
+    if group:
+        place_in_group(details, group, order)
     context.addLayerToLoadOnCompletion(str(view_path), details)
 
 

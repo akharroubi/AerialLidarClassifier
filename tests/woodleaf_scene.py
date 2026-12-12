@@ -6,8 +6,9 @@ Runs in the classifiers' environment (laspy, numpy). JOB: {"write": path,
 "keep": share of the points kept (1.0 dense, 0.01 sparse), "feet": true for
 the same scene in US survey feet, "point_format": 3 or 6, "seed": int,
 "extra": name of an extra field to add, "input_class_field": true to give
-the file a field named input_class}. Prints one JSON line: the number of
-points written.
+the file a field named input_class, "geotiff_epsg": an EPSG code to write the
+file as LAS 1.2 with that code alone in GeoTIFF keys}. Prints one JSON line:
+the number of points written.
 """
 import json
 import sys
@@ -67,15 +68,28 @@ def main():
     feet = bool(job.get("feet"))
     if feet:
         xyz = xyz / US_FOOT
-    header = laspy.LasHeader(point_format=int(job.get("point_format", 3)), version="1.4")
+    epsg = int(job.get("geotiff_epsg") or 0)
+    header = laspy.LasHeader(point_format=int(job.get("point_format", 3)),
+                             version="1.2" if epsg else "1.4")
     header.scales = [0.001, 0.001, 0.001]
     header.offsets = np.floor(xyz.min(0))
     if job.get("extra"):
         header.add_extra_dim(laspy.ExtraBytesParams(name=job["extra"], type="uint16"))
     if job.get("input_class_field"):
         header.add_extra_dim(laspy.ExtraBytesParams(name="input_class", type="uint8"))
-    header.vlrs.append(laspy.vlrs.known.WktCoordinateSystemVlr(FEET_WKT if feet else UTM31_WKT))
-    header.global_encoding.wkt = True
+    if epsg:
+        # An older file whose CRS is an EPSG code alone, in GeoTIFF keys:
+        # model type projected, raster type, the code, and no unit key.
+        import struct
+        keys = [(1024, 0, 1, 1), (1025, 0, 1, 1), (3072, 0, 1, epsg)]
+        header.vlrs.append(laspy.VLR(
+            user_id="LASF_Projection", record_id=34735, description="GeoTIFF GeoKeyDirectoryTag",
+            record_data=struct.pack("<4H", 1, 1, 0, len(keys))
+            + b"".join(struct.pack("<4H", *key) for key in keys)))
+    else:
+        header.vlrs.append(laspy.vlrs.known.WktCoordinateSystemVlr(
+            FEET_WKT if feet else UTM31_WKT))
+        header.global_encoding.wkt = True
     las = laspy.LasData(header)
     las.x, las.y, las.z = xyz[:, 0], xyz[:, 1], xyz[:, 2]
     las.classification = classes

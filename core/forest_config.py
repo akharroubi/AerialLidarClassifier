@@ -101,6 +101,44 @@ PLATFORM_PRODUCTS = {
 # Stem diameters from drone data are experimental (the engine's own status).
 EXPERIMENTAL_DBH = ("ULS",)
 
+# ---- Products ---------------------------------------------------------------
+# What the user ticks, in the order of the panel:
+#   (key, files of the result, layers of the GeoPackage, written by default)
+# File keys: laz (_trees.laz), gpkg (_trees.gpkg), csv (_trees.csv),
+# stand (_stand.csv), report (_report.html), dtm, dsm, chm (.tif). The engine
+# writes every file in one call; the worker then delivers the ticked ones,
+# with the record of the run (_run.json), which is always written. The
+# GeoPackage holds the layers of the products ticked among trees and crowns.
+PRODUCTS = (
+    ("cloud", ("laz",), (), True),
+    ("trees", ("gpkg", "csv"), ("trees", "stem_circles"), True),
+    ("crowns", ("gpkg",), ("crowns",), True),
+    ("chm", ("chm",), (), True),
+    ("terrain", ("dtm", "dsm"), (), False),
+    ("report", ("stand", "report"), (), True),
+)
+PRODUCT_KEYS = tuple(key for key, _files, _layers, _default in PRODUCTS)
+GPKG_LAYERS = ("trees", "stem_circles", "crowns")
+
+
+def product_files(products) -> set:
+    """The file keys delivered for the product keys ``products``, the
+    record of the run included."""
+    wanted = set(products)
+    keys = {"run"}
+    for key, files, _layers, _default in PRODUCTS:
+        if key in wanted:
+            keys.update(files)
+    return keys
+
+
+def product_layers(products) -> set:
+    """The GeoPackage layers delivered for the product keys ``products``."""
+    wanted = set(products)
+    return {layer for key, _files, layers, _default in PRODUCTS if key in wanted
+            for layer in layers}
+
+
 # Breast height: 1.3 m, or 4.5 ft for inventories that follow that rule.
 DBH_HEIGHT_M = 1.3
 DBH_HEIGHT_FT_RULE_M = 1.3716
@@ -122,5 +160,6 @@ ENGINE_GRID_POINTS = 60_000_000
 # is reached). 0.30 leaves a margin.
 HOST_GIB_PER_MILLION_POINTS = 0.30
 # The output LAZ is about the size of the input; it is written once in a
-# staging folder next to its final place, then moved.
+# staging folder next to its final place, then moved (also when the point
+# cloud is not ticked: the engine writes every product).
 DISK_FACTOR = 1.2

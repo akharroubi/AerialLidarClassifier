@@ -114,7 +114,11 @@ def gpu_state() -> dict:
 def probe(job) -> dict:
     las_info = load_module("alc_las_info", HERE / "las_info.py")
     memory = load_module("alc_memory", PLUGIN / "core" / "memory.py")
+    safety = load_module("alc_output_safety", PLUGIN / "utils" / "output_safety.py")
+    # A header or a record before the points that does not fit: refused now.
+    safety.validate_metadata_layout(job["input"], after_points="report")
     result = {"file": las_info.describe(job["input"]), "memory_free_gib": None}
+    result.update(crs_records(job["input"], safety))
     free = memory.available_memory_bytes()
     if free:
         result["memory_free_gib"] = round(free / 2 ** 30, 2)
@@ -158,8 +162,30 @@ def choose_device(job) -> str:
     return device
 
 
+def crs_records(path, safety) -> dict:
+    """What of the CRS of the file only QGIS can read (this process has
+    neither QGIS nor GDAL), for the caller to read and give back in the job:
+    "epsg_codes", the EPSG codes of a CRS named by GeoTIFF keys (projected
+    and vertical), whose units the caller reads (see resolve_units), and
+    "projection", the CRS records of a file in point formats 0 to 5, which
+    the caller writes as the WKT of the LAS 1.4 output (see output_cloud)."""
+    import laspy
+    units_module = load_module("alc_las_units", PLUGIN / "utils" / "las_units.py")
+    with laspy.open(str(path)) as reader:
+        header = reader.header
+        keys = units_module._header_geokeys(header)
+        found = {"epsg_codes": sorted({int(keys[key]) for key in (3072, 4096)
+                                       if keys.get(key) not in (None, 0, 32767)})}
+        if header.point_format.id < 6:
+            found["projection"] = safety.projection_payloads(header)
+    return found
+
+
 def resolve_units(las, job):
     units_module = load_module("alc_las_units", PLUGIN / "utils" / "las_units.py")
+    # The units of a CRS named by an EPSG code alone, read inside QGIS.
+    units_module.use_epsg_units(
+        {int(code): tuple(value) for code, value in (job.get("epsg_units") or {}).items()})
     try:
         units = units_module.resolve_units(las.header, job.get("units") or None)
     except ValueError as exc:
@@ -171,6 +197,15 @@ def resolve_units(las, job):
             "The point cloud is in geographic coordinates (degrees). The model needs "
             "distances: reproject the file to a projected CRS in metres or feet (Processing > "
             "Point cloud data management > Reproject), then run the tool again.")
+    if not units.detected:
+        las_info = load_module("alc_las_info", HERE / "las_info.py")
+        wkt, epsg = las_info.crs_of(las.header)
+        if wkt or epsg:
+            raise WorkerError(
+                "The file declares a CRS, but the units of its coordinates cannot be read "
+                "from it. Choose the units of the file in 'Units of the point cloud' (advanced "
+                "parameters), or write a complete CRS into the file (Processing > Point cloud "
+                "data management > Assign projection), then run again. Nothing was written.")
     if units.conflict:
         emit(warning=f"Units of the point cloud: {units.conflict}")
     if not units.detected:
@@ -250,9 +285,18 @@ def run(job) -> dict:
     emit(progress=0.0, stage="reading the point cloud")
     emit(info=f"Reading {source.name}...")
     try:
+        # A record after the points that is cut: the points are complete, the
+        # run goes on and says so (the same choice as the Forest inventory).
+        cut = safety.validate_metadata_layout(source, after_points="report")
         with laspy.open(str(source)) as reader:
             safety.validate_waveform_storage(reader.header)
             las = safety.read_complete(reader, source.name)
+        for reason in cut:
+            emit(warning=(
+                f"{source.name}: {reason}. The file was cut short after its points (a copy or a "
+                "download that did not finish?). Every point is read and classified; the cut "
+                "record is copied into the output as it was read. Get a complete copy of the "
+                "file if that record matters."))
     except safety.TruncatedFileError as exc:
         raise WorkerError(str(exc)) from exc
     except ValueError as exc:
@@ -269,6 +313,13 @@ def run(job) -> dict:
     if cancel():
         raise InterruptedError()
     units = resolve_units(las, job)
+    if las.header.point_format.id < 6:
+        # The CRS of the LAS 1.4 output as WKT, converted by the caller in QGIS.
+        reason = safety.use_promoted_wkt(job.get("promoted_crs"))
+        try:
+            safety.promoted_crs_wkt(las.header)
+        except safety.CrsConversionError as exc:
+            emit(warning=safety.crs_not_rewritten_message(source.name, reason or exc))
     xyz = units.apply(np.column_stack([las.x, las.y, las.z]))
 
     emit(progress=0.04, stage="voxels")
@@ -330,31 +381,31 @@ def run(job) -> dict:
     def check():
         if cancel():
             raise InterruptedError()
-        with laspy.open(str(written[0])) as reader:
-            count = int(reader.header.point_count)
-        if count != points:
+        if result["points_written"] != points:
             raise WorkerError(
-                f"The output holds {count:,} points for {points:,} in the input. Nothing was "
-                "published: report it on the issue tracker of the plugin.")
+                f"The output holds {result['points_written']:,} points for {points:,} in the "
+                "input. Nothing was published: report it on the issue tracker of the plugin.")
 
-    written = []
     with safety.atomic_output_path(output, before_publish=check) as temporary:
-        written.append(temporary)
         las.write(str(temporary))
-    with laspy.open(str(output)) as reader:
-        out_points = int(reader.header.point_count)
-        version = str(reader.header.version)
-        extra = [d.name for d in reader.header.point_format.extra_dimensions]
-        point_format = int(reader.header.point_format.id)
-    return {
-        "points": points, "points_written": out_points,
-        "ground": int(totals[0]), "wood": int(totals[1]), "leaf": int(totals[2]),
-        "spacing_m": round(spacing, 4), "coarse": spacing > config.COARSE_SPACING_M,
-        "device": device, "tiles": record["tiles"], "split_tiles": record["split_tiles"],
-        "input_class_field": field, "version": version, "point_format": point_format,
-        "extra_dimensions": extra, "model_seconds": round(model_seconds, 1),
-        "seconds": round(time.perf_counter() - started, 1),
-    }
+        # Inspect the completed temporary file and prepare the response before
+        # replacing an existing output. A late process/reporting failure can
+        # still occur after replacement; publication is not a parent-acknowledged transaction.
+        with laspy.open(str(temporary)) as reader:
+            out_points = int(reader.header.point_count)
+            version = str(reader.header.version)
+            extra = [d.name for d in reader.header.point_format.extra_dimensions]
+            point_format = int(reader.header.point_format.id)
+        result = {
+            "points": points, "points_written": out_points,
+            "ground": int(totals[0]), "wood": int(totals[1]), "leaf": int(totals[2]),
+            "spacing_m": round(spacing, 4), "coarse": spacing > config.COARSE_SPACING_M,
+            "device": device, "tiles": record["tiles"], "split_tiles": record["split_tiles"],
+            "input_class_field": field, "version": version, "point_format": point_format,
+            "extra_dimensions": extra, "model_seconds": round(model_seconds, 1),
+            "seconds": round(time.perf_counter() - started, 1),
+        }
+    return result
 
 
 def main(argv=None) -> int:
@@ -383,7 +434,7 @@ def main(argv=None) -> int:
         return 1
     except MemoryError:
         emit(error=("The computer ran out of memory during the run. Close other programs, "
-                    "or split the point cloud into smaller files. No output was written."))
+                    "or split the point cloud into smaller files."))
         return 1
     except Exception as exc:
         sys.stderr.write(traceback.format_exc())
@@ -391,7 +442,7 @@ def main(argv=None) -> int:
         if "out of memory" in f"{type(exc).__name__} {exc}".lower():
             emit(error=("The GPU ran out of memory, even with smaller tiles. Close other "
                         "programs that use the GPU, or choose 'Processor (CPU)' as the "
-                        "device, and run again. No output was written."))
+                        "device, and run again."))
         else:
             emit(error=f"The wood and leaf separation stopped: {type(exc).__name__}: {exc}")
         return 1

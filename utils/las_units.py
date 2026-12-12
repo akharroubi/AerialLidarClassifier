@@ -440,8 +440,33 @@ def units_from_wkt(wkt: str) -> Optional[LinearUnits]:
 # GeoTIFF keys (LAS 1.0 to 1.3, and LAS 1.4 files without a WKT record)
 # ---------------------------------------------------------------------------
 
+# EPSG code -> (metres per unit or None, vertical axis points down), read
+# inside QGIS by the caller of a worker process (which has no QGIS) and
+# given to it with use_epsg_units: the worker then reads a file whose CRS is
+# an EPSG code alone exactly as QGIS does.
+_GIVEN_EPSG = {}
+
+
+def epsg_units(code: int):
+    """(metres per unit or None, vertical axis points down) of EPSG ``code``,
+    as this process reads them (inside QGIS: from QGIS's definition)."""
+    return _epsg_crs_unit_factor(code), _epsg_vertical_down(code)
+
+
+def use_epsg_units(table) -> None:
+    """Use the units of these EPSG codes, {code: (metres per unit, down)},
+    read inside QGIS by epsg_units."""
+    _GIVEN_EPSG.clear()
+    for code, (factor, down) in dict(table or {}).items():
+        _GIVEN_EPSG[int(code)] = (float(factor) if factor else None, bool(down))
+
+
 def _epsg_crs_unit_factor(code: int) -> Optional[float]:
-    """Length of the CRS unit in metres via QGIS, or None outside QGIS."""
+    """Length of the CRS unit in metres via QGIS (or as given by
+    use_epsg_units), or None when neither knows the code."""
+    given = _GIVEN_EPSG.get(int(code)) if str(code).strip().lstrip("-").isdigit() else None
+    if given is not None and given[0]:
+        return given[0]
     try:
         from qgis.core import Qgis, QgsCoordinateReferenceSystem, QgsUnitTypes
     except Exception:
@@ -486,7 +511,11 @@ def _epsg_vertical_down(code: int) -> bool:
     read (_epsg_crs_unit_factor): from the definition QGIS (PROJ) gives for
     the code, read with the WKT reader of this module; outside QGIS (the
     unit tests, the tools), as pyproj reads it (axis_info direction). False
-    when the code is not known."""
+    when the code is not known. A code given by use_epsg_units is read from
+    there."""
+    given = _GIVEN_EPSG.get(int(code)) if str(code).strip().lstrip("-").isdigit() else None
+    if given is not None:
+        return given[1]
     try:
         from qgis.core import QgsCoordinateReferenceSystem
     except Exception:

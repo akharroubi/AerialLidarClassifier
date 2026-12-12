@@ -62,8 +62,8 @@ from ..config import PLUGIN_NAME, PLUGIN_VERSION
 from ..core import forest_config
 from ..utils.compat import scoped_enum
 from .tool_common import (
-    POINT_CLOUD_FILTER, force_layer_name, las_header_crs, point_cloud_file,
-    register_point_cloud_output,
+    POINT_CLOUD_FILTER, force_layer_name, geopackage_layers as _layer_names, las_header_crs,
+    place_in_group, point_cloud_file, register_point_cloud_output,
 )
 
 _LOG = logging.getLogger(__name__)
@@ -114,6 +114,23 @@ LICENCE_MISSING = (
     "Read the licence of the forest engine in the description of the tool (the ? button), "
     "then tick 'I accept the licence of the forest engine'. It is asked once on this "
     "computer. Nothing was downloaded or run.")
+NOTHING_TICKED = (
+    "No result is ticked: tick at least one of the results to write (point cloud, trees "
+    "and stems, crowns, canopy height, terrain and surface, stand figures and report). "
+    "Nothing was run.")
+# (parameter, product key of core/forest_config.PRODUCTS, label)
+WRITE_PARAMETERS = (
+    ("WRITE_POINT_CLOUD", "cloud", "Write the point cloud with tree numbers (_trees.laz)"),
+    ("WRITE_TREES", "trees",
+     "Write the trees and stems: position, DBH, height (_trees.gpkg layers trees and "
+     "stem_circles, _trees.csv)"),
+    ("WRITE_CROWNS", "crowns",
+     "Write the crowns with their area and volume (_trees.gpkg layer crowns)"),
+    ("WRITE_CHM", "chm", "Write the canopy height raster (_chm.tif)"),
+    ("WRITE_TERRAIN", "terrain", "Write the terrain and surface rasters (_dtm.tif, _dsm.tif)"),
+    ("WRITE_REPORT", "report", "Write the stand figures and the report (_stand.csv, "
+                               "_report.html)"),
+)
 
 
 def product_names(name: str) -> dict:
@@ -553,8 +570,8 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
             "yet: the tool stops and says so</td></tr>"
             "<tr><td>ALS dense: airborne</td><td>coming</td></tr>"
             "<tr><td>ALS standard: airborne</td><td>coming</td></tr></table>"
-            "<p><b>Points.</b> Every point of the file is used and written back; the tool "
-            "never thins the point cloud. Above "
+            "<p><b>Points.</b> Every point of the file is written back to the result point "
+            "cloud; the tool never thins it. Above "
             f"{forest_config.ENGINE_GRID_POINTS / 1e6:.0f} million points the tree model works "
             "on a working grid (one point per small cell, and every point takes the tree of "
             "its cell): the run says so, and trees can differ slightly from a run at full "
@@ -586,8 +603,16 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
             "written back: those outside get the tree number 0. The rasters cover the "
             "whole file. Trees are cut at the boundary: a crown that reaches over it is "
             "measured on the part inside.</p>"
-            "<p><b>Results</b>, in the output folder, named after the input file:</p><ul>"
-            "<li><code>_trees.laz</code>: every input point and field, plus three fields "
+            "<p><b>Results.</b> Tick the results to write; they go to the output folder, "
+            "named after the input file. By default all are ticked except the terrain and "
+            "surface rasters. The tool computes every result in any case: the ticks choose "
+            "which ones are written and loaded, so unticking saves disk space and layers, not "
+            "time. The record of the run (<code>_run.json</code>) is always written, and a "
+            "run with nothing ticked is refused. Files of an earlier run whose results are "
+            "not ticked stay in the folder, and the run says that they do not match it. The "
+            "layers loaded go into one group named after the file.</p><ul>"
+            "<li><i>Point cloud with tree numbers</i>, <code>_trees.laz</code>: every input "
+            "point and field, plus three fields "
             "stored with each point: <code>treeID</code> (the number of its tree, a whole "
             "number; 0 = no tree), <code>tree_score</code> (how sure the tree is, 0 to 1) "
             "and <code>hag</code> (height above ground). A field of the input with one of "
@@ -595,16 +620,20 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
             "tree number is the column <code>tree_id</code> of the tables and layers, so "
             "a tree can be followed from its points to its row. A stem measured in "
             "points that belong to no tree has a negative number there.</li>"
-            "<li><code>_trees.gpkg</code>: layers <i>trees</i> (points at the stems, all "
-            "attributes), <i>crowns</i> (polygons) and <i>stem_circles</i> (the stem "
-            "diameters at breast height; <code>dbh_status</code> says whether each one is "
-            "measured, extrapolated or predicted).</li>"
-            "<li><code>_trees.csv</code> and <code>_stand.csv</code>: the trees as a table, "
-            "and the stand figures with diameter and height classes.</li>"
-            "<li><code>_dtm.tif</code>, <code>_dsm.tif</code>, <code>_chm.tif</code>: terrain, "
-            "surface and canopy height rasters.</li>"
-            "<li><code>_report.html</code> and <code>_run.json</code>: a one-page report and "
-            "the record of the run (inputs, units, settings, versions, timings).</li></ul>"
+            "<li><i>Trees and stems</i>: the layers <i>trees</i> (points at the stems, all "
+            "attributes) and <i>stem_circles</i> (the stem diameters at breast height; "
+            "<code>dbh_status</code> says whether each one is measured, extrapolated or "
+            "predicted) of <code>_trees.gpkg</code>, and the same trees as a table, "
+            "<code>_trees.csv</code> (not loaded: the layer trees has its columns).</li>"
+            "<li><i>Crowns</i>: the layer <i>crowns</i> of <code>_trees.gpkg</code> (crown "
+            "outlines with their area and volume).</li>"
+            "<li><i>Canopy height</i>, <code>_chm.tif</code>, and <i>terrain and surface</i>, "
+            "<code>_dtm.tif</code> and <code>_dsm.tif</code>: rasters.</li>"
+            "<li><i>Stand figures and report</i>: <code>_stand.csv</code> (the stand figures "
+            "with diameter and height classes) and <code>_report.html</code> (a one-page "
+            "report, opened at the end of the run when asked).</li>"
+            "<li><code>_run.json</code>: the record of the run (inputs, units, settings, "
+            "versions, timings, results written).</li></ul>"
             "<p><b>How to read the figures.</b> The stand figures (stems per hectare, basal "
             "area, mean and dominant height) are computed on one population: the "
             "<i>counted stems</i>, which have a diameter and are not doubtful. Trees "
@@ -616,12 +645,14 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
             "are listed apart, and the totals with them are given next to the main "
             "figures. The report states the population and the area behind each figure, "
             "and the column <code>flags</code> says what to review.</p>"
-            "<p><b>Cancel and rerun.</b> The results of a run appear together at its end. "
-            "A cancelled or failed run puts the output folder back as it was, with the "
-            "results of a previous run. If a previous result cannot be put back because a "
-            "program holds its file, it is kept in a folder whose name starts with "
-            "<code>.previous_</code>, and the run says so. A Cancel that arrives once the "
-            "results are complete keeps them. Before a rerun into the same "
+            "<p><b>Cancel and rerun.</b> The results of a run appear together at its end, "
+            "after they were checked. A run cancelled or failed before that point puts the "
+            "output folder back as it was, with the results of a previous run. If a "
+            "previous result cannot be put back because a program holds its file, it is "
+            "kept in a folder whose name starts with <code>.previous_</code>, and the run "
+            "says so. Once the new results are in place they are kept: a Cancel or a "
+            "failure after that point says so, and the files in the folder are the new ones. "
+            "Before a rerun into the same "
             "folder, the layers of the previous results are taken out of the project so "
             "that their files can be replaced; they come back with their style and their "
             "place in the layer list when the run does not finish (a layer whose style "
@@ -631,9 +662,10 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
             "window, waits.</p>"
             "<p><b>What it needs.</b> The AI environment of the classifiers (their Setup "
             "installs it) and the forest engine, downloaded at the first run "
-            f"({megabytes:.0f} MB, once). The tree model needs a library (spconv) that the "
-            "Setup installs on computers with an NVIDIA GPU: without such a GPU the tool "
-            "cannot run, and it says so at once. About 0.15 GB of GPU memory per million "
+            f"({megabytes:.0f} MB, once). The tree model needs the sparse convolution "
+            "library spconv, also for a run on the processor (CPU). The Setup installs it on "
+            "computers with an NVIDIA GPU; where it is missing, the tool says so at once and "
+            "runs nothing. About 0.15 GB of GPU memory per million "
             "points; memory of the computer: about 0.3 GB per million points. These are "
             "estimates: wide extents and many extra fields need more.</p>"
             + LICENCE_SUMMARY_HTML
@@ -666,6 +698,10 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
             type=_NUMBER_DOUBLE, optional=True, minValue=0.0001, maxValue=1000000.0)
         area.setMetadata({"widget_wrapper": {"decimals": 4}})
         self.addParameter(area)
+        defaults = {key: default for key, _f, _l, default in forest_config.PRODUCTS}
+        for name, key, text in WRITE_PARAMETERS:
+            self.addParameter(QgsProcessingParameterBoolean(name, text,
+                                                            defaultValue=defaults[key]))
         self.addParameter(QgsProcessingParameterFolderDestination(
             self.OUTPUT, "Output folder"))
         self.addParameter(QgsProcessingParameterBoolean(
@@ -712,10 +748,17 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
             index = 0
         return forest_config.PLATFORMS[index]
 
+    def _products(self, parameters, context) -> list:
+        """The product keys ticked, in the order of the panel."""
+        return [key for name, key, _text in WRITE_PARAMETERS
+                if self.parameterAsBoolean(parameters, name, context)]
+
     def checkParameterValues(self, parameters, context):  # noqa: N802
         ok, message = super().checkParameterValues(parameters, context)
         if not ok:
             return ok, message
+        if not self._products(parameters, context):
+            return False, NOTHING_TICKED
         key, label, handled = self._platform(parameters, context)
         if not key:
             return False, PLATFORM_MISSING
@@ -770,9 +813,10 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
         if self._layers is None:
             return
         paths = list(files.values())
-        # The copies QGIS made to display the previous point cloud.
-        paths.append(output_folder / f"{name}_trees.copc.laz")
-        paths.extend(output_folder.glob(f"{name}_trees.*.qgis-view.copc.laz"))
+        if "laz" in files:
+            # The copies QGIS made to display the previous point cloud.
+            paths.append(output_folder / f"{name}_trees.copc.laz")
+            paths.extend(output_folder.glob(f"{name}_trees.*.qgis-view.copc.laz"))
         count = self._layers.release(paths)
         if count:
             # The window deletes the removed layers at its next turn.
@@ -966,7 +1010,8 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
         forest_engine.drop_bytecode()
         try:
             code = run_tool([python, "-B", str(WORKER), mode, str(job_path)], on_line,
-                            cancelled or feedback.isCanceled, env=env, cwd=str(work))
+                            cancelled or feedback.isCanceled, env=env, cwd=str(work),
+                            warn=feedback.pushWarning)
         except FileNotFoundError as exc:
             raise QgsProcessingException(
                 f"The AI environment of the plugin could not be started ({exc}). Run the "
@@ -1000,6 +1045,9 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
         from ..utils.window_lock import LockWaitCancelled, lock_name
         from ..utils.venv_manager import get_venv_python_path, get_venv_status
 
+        products = self._products(parameters, context)
+        if not products:
+            raise QgsProcessingException(NOTHING_TICKED)
         key, label, handled = self._platform(parameters, context)
         if not key:
             raise QgsProcessingException(PLATFORM_MISSING)
@@ -1008,9 +1056,11 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
         source_path, _layer = point_cloud_file(self, parameters, self.INPUT, context)
         output_folder = Path(self.parameterAsString(parameters, self.OUTPUT, context))
         name = file_stem(source_path)
-        files = {k: output_folder / v for k, v in product_names(name).items()}
+        # The files this run writes: those of the ticked products and the record.
+        delivered = forest_config.product_files(products)
+        files = {k: output_folder / v for k, v in product_names(name).items() if k in delivered}
         if source_path.parent.resolve() == output_folder.resolve() and \
-                source_path.name.lower() == files["laz"].name.lower():
+                source_path.name.lower() == product_names(name)["laz"].lower():
             raise QgsProcessingException(
                 "The output point cloud would replace the input file. Choose another "
                 "output folder.")
@@ -1164,6 +1214,7 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
             device=device,
             epsg=epsg, wkt=wkt, units=units_value, units_label=units_label,
             area_ha=area, boundary=boundary, inside_only=bool(inside_only),
+            products=self._products(parameters, context),
             dbh_height=(forest_config.DBH_HEIGHT_FT_RULE_M
                         if self.parameterAsBoolean(parameters, self.DBH_FEET_RULE, context)
                         else forest_config.DBH_HEIGHT_M),
@@ -1171,6 +1222,8 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
             software=f"{PLUGIN_NAME} {PLUGIN_VERSION}, forest engine "
                      f"{forest_config.ENGINE_VERSION}")
         feedback.pushInfo(f"Platform: {platform_label}.")
+        written = sorted(path.name for path in files.values())
+        feedback.pushInfo("Results written: " + ", ".join(written) + ".")
 
         # ---- the run -------------------------------------------------------
         run = {"phase": "start", "asked": None, "warnings": 0}
@@ -1339,9 +1392,19 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
         if result.get("crs_record_lost") and cloud_layer_crs is None:
             # The worker said it: the CRS was in a record the engine does not copy.
             cloud_layer_crs = self._cloud
-        feedback.pushInfo(f"Results in {files['laz'].parent}")
-        stale = files["laz"].with_name(f"{name}_trees.copc.laz")
-        if stale.is_file():
+        folder = files["run"].parent
+        feedback.pushInfo(f"Results in {folder}")
+        # Files of products not ticked, left by an earlier run of this name:
+        # they are not replaced, and they do not match this run.
+        earlier = sorted(file_name for key, file_name in product_names(name).items()
+                         if key not in files and (folder / file_name).is_file())
+        if earlier:
+            feedback.pushWarning(
+                f"These files in the output folder come from an earlier run and were not "
+                f"replaced, since their results are not ticked: {', '.join(earlier)}. They do "
+                "not match this run: remove them, or tick their results and run again.")
+        stale = folder / f"{name}_trees.copc.laz"
+        if "laz" in files and stale.is_file():
             # The display index QGIS made for the previous point cloud.
             try:
                 stale.unlink()
@@ -1353,50 +1416,60 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
         if self.parameterAsBoolean(parameters, self.LOAD, context):
             self._load(context, feedback, files, name, probe, fields, cloud_layer_crs)
         self._report = (str(files["report"])
-                        if self.parameterAsBoolean(parameters, self.OPEN_REPORT, context) else "")
-        return {
-            self.OUTPUT: str(files["laz"].parent), self.POINT_CLOUD: str(files["laz"]),
-            self.TREES_FILE: str(files["gpkg"]), self.TREES_TABLE: str(files["csv"]),
-            self.STAND_TABLE: str(files["stand"]), self.DTM: str(files["dtm"]),
-            self.DSM: str(files["dsm"]), self.CHM: str(files["chm"]),
-            self.REPORT: str(files["report"]), self.RUN_RECORD: str(files["run"]),
-            self.POINTS: points, self.TREES: trees, self.STEMS: stems,
-        }
+                        if "report" in files
+                        and self.parameterAsBoolean(parameters, self.OPEN_REPORT, context) else "")
+        # The outputs of the results not ticked are not returned (a model
+        # that reads one of them gets no value).
+        outputs = {self.OUTPUT: str(folder), self.POINTS: points, self.TREES: trees,
+                   self.STEMS: stems}
+        for key, output in (("laz", self.POINT_CLOUD), ("gpkg", self.TREES_FILE),
+                            ("csv", self.TREES_TABLE), ("stand", self.STAND_TABLE),
+                            ("dtm", self.DTM), ("dsm", self.DSM), ("chm", self.CHM),
+                            ("report", self.REPORT), ("run", self.RUN_RECORD)):
+            if key in files:
+                outputs[output] = str(files[key])
+        return outputs
 
     def _load(self, context, feedback, files, name, probe, fields, cloud_layer_crs=None):
         project = context.project()
         if project is None:
             feedback.pushInfo("No project in this context: the results are not loaded as layers.")
             return
-        # From the bottom of the layer list to its top.
-        entries = (
-            (str(files["dtm"]), f"{name}: terrain (DTM)", self.DTM, 1),
-            (str(files["dsm"]), f"{name}: surface (DSM)", self.DSM, 2),
-            (str(files["chm"]), f"{name}: canopy height (CHM)", self.CHM, 3),
-            (f"{files['gpkg']}|layername=crowns", f"{name}: crowns", self.TREES_FILE, 5),
-            (f"{files['gpkg']}|layername=stem_circles", f"{name}: stem circles",
-             self.TREES_FILE, 6),
-            (f"{files['gpkg']}|layername=trees", f"{name}: trees", self.TREES_FILE, 7),
-            (str(files["csv"]), f"{name}: trees (table)", self.TREES_TABLE, 8),
-            (str(files["stand"]), f"{name}: stand figures (table)", self.STAND_TABLE, 9),
-        )
+        group = f"{name}: forest inventory"
+        layers = set()
+        if "gpkg" in files:
+            layers = set(_layer_names(files["gpkg"]))
+        # From the bottom of the group to its top. The tables are not loaded:
+        # the layer trees has the columns of the trees table, and the stand
+        # figures are in the report.
+        entries = []
+        if "dtm" in files:
+            entries += [(str(files["dtm"]), f"{name}: terrain (DTM)", self.DTM, 1),
+                        (str(files["dsm"]), f"{name}: surface (DSM)", self.DSM, 2)]
+        if "chm" in files:
+            entries.append((str(files["chm"]), f"{name}: canopy height (CHM)", self.CHM, 3))
+        for layer, title, order in (("crowns", "crowns", 5), ("stem_circles", "stem circles", 6),
+                                    ("trees", "trees", 7)):
+            if layer in layers:
+                entries.append((f"{files['gpkg']}|layername={layer}", f"{name}: {title}",
+                                self.TREES_FILE, order))
         for source, title, output, order in entries:
             details = QgsProcessingContext.LayerDetails(title, project, output)
             force_layer_name(details)
-            try:
-                details.layerSortKey = order
-            except AttributeError:
-                _LOG.debug("Ignored non-fatal error", exc_info=True)
-            if self._relabel and order < 8:
+            place_in_group(details, group, order)
+            if self._relabel:
                 # Rasters and GeoPackage layers: the CRS of the coordinates.
                 post = _SetCrs(horizontal_part(self._cloud))
                 self._post_processors.append(post)
                 details.setPostProcessor(post)
             context.addLayerToLoadOnCompletion(source, details)
+        if "laz" not in files:
+            return
         info = dict(probe["file"])
         info["extra_dimensions"] = list(info.get("extra_dimensions") or []) + list(fields.values())
         register_point_cloud_output(self, files["laz"], self.POINT_CLOUD, context, feedback,
-                                    info, layer_name=f"{name}: trees (point cloud)")
+                                    info, layer_name=f"{name}: trees (point cloud)",
+                                    group=group, order=0)
         if cloud_layer_crs is not None and cloud_layer_crs.isValid():
             post = _SetCrs(cloud_layer_crs, getattr(self, "_post_processor", None))
             self._post_processors.append(post)

@@ -343,7 +343,7 @@ class ResultLoadedWithoutLogNoise(unittest.TestCase):
                 memory, str(self.delivery), QgsCoordinateTransformContext(), options)
             self.assertEqual(result[0], QgsVectorFileWriter.WriterError.NoError, result)
 
-    def report_and_load(self):
+    def report_and_load(self, parameters=None):
         """The end of a run, as processAlgorithm and then QGIS do it: the
         report, then every layer registered for loading is opened and added
         to the project. Returns the log of the run and the layers loaded."""
@@ -352,18 +352,71 @@ class ResultLoadedWithoutLogNoise(unittest.TestCase):
         context.setProject(QgsProject.instance())
         feedback = QgsProcessingFeedback()
         result = algorithm._report(self.delivery, "tile", {"n_buildings": 1, "ground_supported": True},
-                                   self.folder, {"LOAD_AS_LAYER": True}, context, feedback)
+                                   self.folder, parameters or {"LOAD_AS_LAYER": True}, context,
+                                   feedback)
         self.assertEqual(result[algorithm.GEOPACKAGE], str(self.delivery))
+        # The outputs of 1.4.2, whatever is loaded.
+        self.assertEqual(sorted(result), sorted(
+            ["WALL", "ROOF", "GEOPACKAGE", "OUTPUT", "BUILDINGS", "TO_REVIEW"]))
         loaded = {}
+        self.groups = set()
         for uri, details in context.layersToLoadOnCompletion().items():
             layer = QgsProcessingUtils.mapLayerFromString(uri, context)
             self.assertIsNotNone(layer, uri)
             self.assertTrue(layer.isValid(), uri)
             loaded[uri.split("|layername=")[1]] = (details.name, layer.featureCount())
+            self.groups.add(getattr(details, "groupName", None))
             QgsProject.instance().addMapLayer(context.takeResultLayer(layer.id()))
         for _ in range(20):
             app.processEvents()
         return feedback.textLog(), loaded
+
+    def test_the_load_ticks_choose_the_layers_and_one_group_holds_them(self):
+        present = ["roof_outline", "wall_footprint", "review_queue", "rejected_groups"]
+        self.write(present)
+        # 1.4.2's parameters alone: the four layers, as in 1.4.2.
+        _log, loaded = self.report_and_load({"LOAD_AS_LAYER": True})
+        self.assertEqual(sorted(loaded), sorted(present))
+        if hasattr(QgsProcessingContext.LayerDetails("x", QgsProject.instance(), "x"),
+                   "groupName"):
+            self.assertEqual(self.groups, {"tile: building footprints"})
+        QgsProject.instance().clear()
+        _log, loaded = self.report_and_load({"LOAD_AS_LAYER": True, "LOAD_ROOF": False,
+                                             "LOAD_REVIEW": False})
+        self.assertEqual(sorted(loaded), ["wall_footprint"])
+        QgsProject.instance().clear()
+        _log, loaded = self.report_and_load({"LOAD_AS_LAYER": True, "LOAD_WALL": False,
+                                             "LOAD_ROOF": False})
+        self.assertEqual(sorted(loaded), ["rejected_groups", "review_queue"])
+
+    def test_the_footprint_parameters_of_142_are_unchanged(self):
+        """Names, types and defaults of 1.4.2 (only SHAPEFILES left Advanced);
+        the new parameters load what 1.4.2 loaded and write no other file."""
+        algorithm = QgsApplication.processingRegistry().algorithmById(ALG)
+        of_142 = {"INPUT": ("file", None), "TILES": ("multilayer", None),
+                  "CLASSIFICATION": ("enum", 0), "OUTPUT": ("folderDestination", None),
+                  "AUDIT": ("boolean", True), "LOAD_AS_LAYER": ("boolean", True),
+                  "WORKERS": ("number", 0), "CORE": ("extent", None), "CRS": ("crs", None),
+                  "CRS_OVERRIDE": ("boolean", False), "PARAMS": ("file", None),
+                  "SHAPEFILES": ("boolean", False)}
+        for name, (kind, default) in of_142.items():
+            definition = algorithm.parameterDefinition(name)
+            self.assertIsNotNone(definition, name)
+            self.assertEqual(definition.type(), kind, name)
+            if default is not None:
+                self.assertEqual(definition.defaultValue(), default, name)
+        advanced = algorithm_module._FLAG_ADVANCED
+        self.assertFalse(algorithm.parameterDefinition("SHAPEFILES").flags() & advanced)
+        for name in ("WORKERS", "CORE", "CRS", "CRS_OVERRIDE", "PARAMS"):
+            self.assertTrue(algorithm.parameterDefinition(name).flags() & advanced, name)
+        for name, default in (("LOAD_WALL", True), ("LOAD_ROOF", True), ("LOAD_REVIEW", True),
+                              ("LOAD_CLASSIFIED", False)):
+            definition = algorithm.parameterDefinition(name)
+            self.assertEqual((definition.type(), definition.defaultValue()),
+                             ("boolean", default), name)
+        self.assertEqual(sorted(output.name() for output in algorithm.outputDefinitions()),
+                         sorted(["WALL", "ROOF", "GEOPACKAGE", "BUILDINGS", "TO_REVIEW",
+                                 "OUTPUT"]))
 
     def from_ogr(self):
         return [entry for entry in self.logged if entry[0] == "OGR"]

@@ -28,8 +28,8 @@ from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from qgis.core import (  # noqa: E402
-    QgsApplication, QgsProcessingContext, QgsProcessingException, QgsProcessingFeedback,
-    QgsProject,
+    QgsApplication, QgsCoordinateReferenceSystem, QgsProcessingContext, QgsProcessingException,
+    QgsProcessingFeedback, QgsProject,
 )
 
 app = QgsApplication([], True)
@@ -358,6 +358,36 @@ class WoodLeafChecks(unittest.TestCase):
         agreement = json.loads(in_venv(LABELS, gpu, cpu))["agreement"]
         print(f"CPU vs GPU agreement {agreement * 100:.4f} %, CPU run {seconds:.0f} s")
         self.assertGreater(agreement, 0.999)
+
+    @needs_model
+    def test_15_an_older_file_named_by_its_epsg_code_alone_is_read_in_its_units(self):
+        """LAS 1.2, US survey feet, the CRS given by the code EPSG:2263 alone
+        (no unit key): QGIS reads the units of the code for the worker, which
+        has no QGIS, and writes the CRS as WKT in the LAS 1.4 output."""
+        source = WORK / "dense_epsg_only.las"
+        make_scene(source, feet=True, geotiff_epsg=2263)
+        metric, output = WORK / "epsg_twin_m.laz", WORK / "epsg_only_wood_leaf.laz"
+        run({"INPUT": str(self.dense), "OUTPUT": str(metric)})
+        _results, feedback = run({"INPUT": str(source), "OUTPUT": str(output)})
+        self.assertTrue(any("EPSG:2263" in text and "US survey foot" in text
+                            for text in feedback.infos), feedback.infos)
+        self.assertFalse([w for w in feedback.warnings if "metres assumed" in w
+                          or "could not be rewritten" in w], feedback.warnings)
+        agreement = json.loads(in_venv(LABELS, metric, output))["agreement"]
+        print(f"EPSG-only feet twin agreement {agreement * 100:.3f} %")
+        self.assertGreater(agreement, 0.995)
+        crs = json.loads(in_venv(
+            "import json, sys, laspy\n"
+            "h = laspy.open(sys.argv[1]).header\n"
+            "wkt = [v.string for v in h.vlrs if type(v).__name__ == 'WktCoordinateSystemVlr']\n"
+            "keys = [v for v in h.vlrs if type(v).__name__ == 'GeoKeyDirectoryVlr']\n"
+            "print(json.dumps({'bit': bool(h.global_encoding.wkt), 'wkt': wkt[0] if wkt else '',"
+            " 'geotiff': len(keys)}))\n", output))
+        self.assertTrue(crs["bit"] and crs["geotiff"] == 0, crs)
+        self.assertIn("2263", crs["wkt"])
+        layer_crs = QgsCoordinateReferenceSystem.fromWkt(crs["wkt"])
+        self.assertTrue(layer_crs.isValid())
+        self.assertEqual(layer_crs.authid(), "EPSG:2263")
 
     @needs_model
     def test_20_cancel_leaves_the_previous_output_byte_for_byte(self):

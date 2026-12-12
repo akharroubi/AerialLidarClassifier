@@ -12,6 +12,7 @@ import logging
 import os
 import signal
 import sys
+import time
 from typing import Callable, Dict, List, Optional, Sequence
 
 from qgis.PyQt.QtCore import QProcess
@@ -124,6 +125,12 @@ def kill_tree(process: QProcess) -> None:
     proc._stop(process)
 
 
+NOT_TIED = (
+    "The tool's process could not be tied to QGIS: if QGIS closes abruptly while the tool "
+    "runs, its processes can keep running. End them in the Task Manager in that case.")
+GATE_WAIT_S = 120.0
+
+
 def run_tool(
     cmd: Sequence[str],
     on_line: Callable[[str], None],
@@ -131,6 +138,7 @@ def run_tool(
     env: Optional[Dict[str, str]] = None,
     cwd: Optional[str] = None,
     poll_ms: int = 200,
+    warn: Optional[Callable[[str], None]] = None,
 ) -> int:
     """Run ``cmd`` to its end and return its exit code.
 
@@ -140,15 +148,23 @@ def run_tool(
     children are ended and ``ToolCancelled`` is raised. Raises
     FileNotFoundError when the program cannot be started. Safe to call
     from a worker thread (Processing): the QProcess lives in this call.
+
+    On Windows the program and every process it starts end with QGIS, even
+    when QGIS crashes (utils/process_job.py). A Python program starts only
+    once its process is in the job (the gate); when it cannot be put there,
+    ``warn`` (else ``on_line``) gets NOT_TIED and the program runs as before.
     """
+    from .process_job import GATE_MARK, end_with_this_process, gated
+
     cancelled = cancelled or (lambda: False)
-    process = proc._prepare(cmd, env if env is not None else tool_environment(), cwd)
+    warn = warn or on_line
+    through_gate = gated(cmd)
+    started = through_gate or list(cmd)
+    process = proc._prepare(started, env if env is not None else tool_environment(), cwd)
     process.setProcessChannelMode(_MERGED)
     proc._start(process, cmd)
-    # The process and those it starts end with QGIS, even when QGIS crashes
-    # (Windows; elsewhere the Forest worker watches its parent itself).
-    from .process_job import end_with_this_process
-    job = end_with_this_process(int(process.processId()))
+    first = int(process.processId())
+    job = end_with_this_process(first)
     pending = b""
 
     def drain():
@@ -158,7 +174,43 @@ def run_tool(
             line, pending = pending.split(b"\n", 1)
             on_line(line.decode("utf-8", errors="replace").rstrip("\r"))
 
+    def open_gate():
+        """Wait for the gate to say its process id, put that process in the
+        job too, then let the program start."""
+        nonlocal pending
+        deadline = time.monotonic() + GATE_WAIT_S
+        gate = None
+        while gate is None:
+            if cancelled():
+                kill_tree(process)
+                raise ToolCancelled()
+            process.waitForReadyRead(poll_ms)
+            pending += bytes(process.readAllStandardOutput())
+            while gate is None and b"\n" in pending:
+                line, pending = pending.split(b"\n", 1)
+                text = line.decode("utf-8", errors="replace").rstrip("\r")
+                if text.startswith(GATE_MARK) and text[len(GATE_MARK):].strip().isdigit():
+                    gate = int(text[len(GATE_MARK):].strip())
+                else:
+                    on_line(text)
+            if gate is None and not proc._running(process):
+                return              # the interpreter stopped: its exit code says why
+            if gate is None and time.monotonic() > deadline:
+                kill_tree(process)
+                raise FileNotFoundError(
+                    f"{cmd[0]} started but did not answer within {GATE_WAIT_S:.0f} s")
+        tied = job.active and (gate == first or job.add(gate))
+        if not tied:
+            warn(NOT_TIED)
+        process.write(b"go\n")
+        process.waitForBytesWritten(5000)
+        process.closeWriteChannel()
+
     try:
+        if through_gate:
+            open_gate()
+        elif sys.platform == "win32" and not job.active:
+            warn(NOT_TIED)
         while True:
             if cancelled():
                 kill_tree(process)

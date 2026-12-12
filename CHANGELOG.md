@@ -17,7 +17,13 @@ and the project follows [Semantic Versioning](https://semver.org/).
   message bar, when the points are more than about 10 cm apart (sparse
   airborne data). On leaf-off scans the fine branches come out as leaf. GPU
   or CPU. The model (32 MB) is downloaded once, at the first run, from the
-  release v1.5 of the repository, with its checksum verified.
+  release v1.5 of the repository, with its checksum verified. A file whose
+  CRS is an EPSG code alone has its units read by QGIS; the CRS of an older
+  file is written as WKT in its LAS 1.4 output. A file cut inside its header
+  or the records before its points is refused; a record cut after the points
+  is said, and the points are classified. The output replaces an existing file in one
+  step, only once its points are counted, and a run that stops says whether
+  that step had happened.
 - **Forest inventory**, a fourth tool (toolbar button, panel and Processing
   algorithm `aeriallidar:forestinventory`). It finds the individual trees of
   a forest point cloud scanned from a tripod (TLS) or a mobile or handheld
@@ -33,6 +39,13 @@ and the project follows [Semantic Versioning](https://semver.org/).
     dominant height, diameter and height classes) as a CSV table;
   - terrain, surface and canopy height rasters, a one-page report and a
     record of the run.
+- **One tick per result** of the Forest inventory: point cloud with tree
+  numbers, trees and stems, crowns, canopy height, terrain and surface, stand
+  figures and report. All are ticked except the terrain and surface rasters.
+  Only the ticked results are written and loaded, into one layer group named
+  after the file; the record of the run is always written, and a run with
+  nothing ticked is refused before any work. The CSV tables are no longer
+  loaded as layers (the layer of the trees has their columns).
 - The platform is a mandatory choice with no default. Drone (ULS) and
   airborne (ALS) point clouds are coming: they are greyed out in the panel,
   and in Processing the tool says so and runs nothing. The help has a table
@@ -55,8 +68,9 @@ and the project follows [Semantic Versioning](https://semver.org/).
   QGIS windows: the second waits. Two windows do not install the forest engine
   at the same time either.
 - **Cancel puts the folder back.** The results of a run appear together at
-  its end. A cancelled or failed run puts the output folder back as it was,
-  with the results of a previous run. If a previous result cannot be put
+  its end, after they were checked. A run cancelled or failed before that
+  point puts the output folder back as it was, with the results of a previous
+  run. If a previous result cannot be put
   back because a program holds its file, it is kept in a `.previous_` folder
   and the run says so. A Cancel that arrives once the results are complete
   keeps them, and a run that stops after its results were written says that
@@ -90,6 +104,16 @@ and the project follows [Semantic Versioning](https://semver.org/).
   NVIDIA GPU. On a computer without it the tool says so before it reads the
   file.
 
+### Changed
+- **Building footprints**: *Also write the wall footprints and roof outlines
+  as Shapefiles* moved from the advanced parameters to the main ones (same
+  parameter `SHAPEFILES`, same default). New ticks choose the layers loaded:
+  wall footprints, roof outlines, review layers (all on, as before) and the
+  classified point cloud when the tool classified the file first (off). The
+  layers of a run are loaded into one group named after the file. No file,
+  Processing id, parameter or output of 1.4.2 changed: scripts, `qgis_process`
+  calls and saved models written for 1.4.2 run unchanged.
+
 ### Fixed
 - **3D buildings**: two runs that delivered the same result into the same
   folder at the same moment could leave the CityJSON of one with the
@@ -112,8 +136,10 @@ and the project follows [Semantic Versioning](https://semver.org/).
   (about 2 mm per km off), because these QGIS versions report that unit so.
   The unit is now read from the definition of the CRS.
 - **Tools**: on Windows the process of a tool, and the processes it started,
-  now end when QGIS ends, even after a crash of QGIS. On Linux and macOS the
-  Forest inventory worker stops when QGIS is gone.
+  now end when QGIS ends, even after a crash of QGIS. A tool that runs in
+  Python starts its work only once its process is tied to QGIS, so nothing it
+  starts escapes; where Windows refuses the tie, the run warns. On Linux and
+  macOS the Forest inventory and Wood and leaf workers stop when QGIS is gone.
 - About window: the licence of the plugin code reads GPL-3.0-or-later, as in
   the metadata and the README.
 
@@ -121,7 +147,8 @@ and the project follows [Semantic Versioning](https://semver.org/).
 - The settings of the classifiers and of the three other tools, saved class
   codes, downloaded weights and licence keys. The AI environment is not
   changed: nothing to reinstall. Processing ids and parameters of the
-  existing algorithms are the same. Results change only where a fix above
+  existing algorithms are the same (Building footprints gains parameters with
+  defaults that keep its 1.4.2 behaviour, see Changed). Results change only where a fix above
   says so.
 
 ## [1.4.2] - 2026-12-08

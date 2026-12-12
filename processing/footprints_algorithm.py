@@ -73,7 +73,8 @@ from ..core import footprints_config as fp_config
 from ..utils.compat import scoped_enum
 from .tool_common import (
     POINT_CLOUD_FILTER, TOOLS_DIR, force_layer_name, las_header_crs, las_info,
-    point_cloud_file, prepare_tools, primary_of_view,
+    place_in_group, point_cloud_file, prepare_tools, primary_of_view,
+    register_point_cloud_output,
 )
 from ..utils.pointcloud_view import is_view_file
 
@@ -650,6 +651,10 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
     PARAMS = "PARAMS"
     SHAPEFILES = "SHAPEFILES"
     LOAD_AS_LAYER = "LOAD_AS_LAYER"
+    LOAD_WALL = "LOAD_WALL"
+    LOAD_ROOF = "LOAD_ROOF"
+    LOAD_REVIEW = "LOAD_REVIEW"
+    LOAD_CLASSIFIED = "LOAD_CLASSIFIED"
     WALL = "WALL"
     ROOF = "ROOF"
     GEOPACKAGE = "GEOPACKAGE"
@@ -661,6 +666,7 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
         self._post_processors = []      # Processing keeps weak references only
         self._last_lines = []
         self._lock = None               # the lock of the output folder, while a run holds it
+        self._classified = []           # the point clouds the run classified first
 
     def createInstance(self):  # noqa: N802
         return type(self)()
@@ -710,6 +716,14 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
             "reason;</li>"
             "<li><b>review_queue</b>: one row per task, in the order to review them.</li>"
             "</ul>"
+            "<p><b>Files and layers.</b> The delivery is <code>&lt;name&gt;_delivery.gpkg</code> "
+            "in the output folder. <i>Also write ... as Shapefiles</i> adds a Shapefile copy "
+            "of wall_footprint and roof_outline, for programs that do not read GeoPackage. "
+            "The <i>Load</i> ticks choose which layers are added to the project, in one group "
+            "named after the file; they change no file. The review layers are the review "
+            "worklist and the building points without a building. When the tool classified "
+            "the file first, the classified point cloud is in the folder "
+            "<code>classified</code> and can be loaded too.</p>"
             "<p><b>Reading the result.</b> Objects with <code>review = 1</code> are drawn "
             "in orange; <code>review_why</code> and <code>review_hint</code> say why and "
             "what to check. The other objects have <b>no automatic flag; they are not "
@@ -804,11 +818,29 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
             defaultValue=CLASSIFICATION_AUTO))
         self.addParameter(QgsProcessingParameterFolderDestination(
             self.OUTPUT, "Output folder"))
+        # Name, type and default as in 1.4.2; only its place moved (it was
+        # an advanced parameter).
+        self.addParameter(QgsProcessingParameterBoolean(
+            self.SHAPEFILES,
+            "Also write the wall footprints and roof outlines as Shapefiles (.shp)",
+            defaultValue=False))
         self.addParameter(QgsProcessingParameterBoolean(
             self.AUDIT, "Audit: find building points left without output",
             defaultValue=True))
         self.addParameter(QgsProcessingParameterBoolean(
             self.LOAD_AS_LAYER, "Load the result in QGIS when finished", defaultValue=True))
+        # Added in 1.5.0. Their defaults load what 1.4.2 loaded; they choose
+        # layers only and change no file.
+        for name, text, default in (
+                (self.LOAD_WALL, "Load: wall footprints (the main result)", True),
+                (self.LOAD_ROOF, "Load: roof outlines", True),
+                (self.LOAD_REVIEW,
+                 "Load: review layers (review worklist, building points without a building)",
+                 True),
+                (self.LOAD_CLASSIFIED,
+                 "Load: the classified point cloud, when the tool classified the file first",
+                 False)):
+            self.addParameter(QgsProcessingParameterBoolean(name, text, defaultValue=default))
         advanced = [
             QgsProcessingParameterNumber(
                 self.WORKERS, "Worker processes (0 = automatic)",
@@ -824,9 +856,6 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
             QgsProcessingParameterFile(
                 self.PARAMS, "Extraction parameters (JSON file)", behavior=_FILE,
                 optional=True, fileFilter="JSON (*.json)"),
-            QgsProcessingParameterBoolean(
-                self.SHAPEFILES, "Also write the two building layers as Shapefiles",
-                defaultValue=False),
         ]
         for parameter in advanced:
             parameter.setFlags(parameter.flags() | _FLAG_ADVANCED)
@@ -862,7 +891,8 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
                 feedback.pushConsoleInfo(line)
 
         try:
-            code = run_tool(cmd, on_line, feedback.isCanceled, env=env, cwd=str(cwd))
+            code = run_tool(cmd, on_line, feedback.isCanceled, env=env, cwd=str(cwd),
+                            warn=feedback.pushWarning)
         except ToolCancelled:
             raise QgsProcessingException(
                 f"Cancelled: {what[:1].lower()}{what[1:]} was stopped, with its worker "
@@ -922,6 +952,7 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
         if not classified.is_file():
             raise QgsProcessingException(
                 "The Airborne classifier returned no file; the footprints were not extracted.")
+        self._classified.append(classified)
         return classified
 
     # ------------------------------------------------------------------
@@ -996,6 +1027,7 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
         "extent' empty.")
 
     def processAlgorithm(self, parameters, context, feedback):  # noqa: N802
+        self._classified = []
         sources = self.point_clouds(parameters, context, feedback)
         if len(sources) > 1 and parameters.get(self.CORE):
             raise QgsProcessingException(self._CORE_WITH_TILES)
@@ -1305,7 +1337,7 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
         feedback.pushInfo(f"Delivery: {final}")
 
         if self.parameterAsBoolean(parameters, self.LOAD_AS_LAYER, context):
-            self._load(final, name, context)
+            self._load(final, name, context, parameters, feedback)
         feedback.setProgress(100)
         return {self.WALL: wall_uri, self.ROOF: roof_uri, self.GEOPACKAGE: str(final),
                 self.OUTPUT: str(output_folder), self.BUILDINGS: buildings,
@@ -1905,26 +1937,50 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
         self._say_retired(feedback, output_folder, retire, changed)
         return output_folder / final_name
 
-    def _load(self, geopackage, name, context):
+    def _load(self, geopackage, name, context, parameters=None, feedback=None):
+        """The layers ticked, in one group named after the file: from the top, wall
+        footprints, roof outlines, review worklist, building points without a building,
+        then the point clouds the run classified first."""
         project = context.project()
         if project is None:
             return
+        parameters = parameters or {}
         present = _layer_names(geopackage)
+        group = f"{name}: building footprints"
 
-        def add(layer, title, output, post):
+        def ticked(parameter):
+            return self.parameterAsBoolean(parameters, parameter, context)
+
+        def add(layer, title, output, post, order):
             self._post_processors.append(post)
             details = QgsProcessingContext.LayerDetails(title, project, output)
             details.setPostProcessor(post)
             force_layer_name(details)
+            place_in_group(details, group, order)
             context.addLayerToLoadOnCompletion(f"{geopackage}|layername={layer}", details)
 
-        if "rejected_groups" in present:
-            add("rejected_groups", f"{name}: no building here (check)", "REJECTED",
-                _OutlineStyle("215,48,31,255"))
-        if "review_queue" in present:
-            add("review_queue", f"{name}: review worklist", "QUEUE",
-                _OutlineStyle("123,50,148,255"))
-        if "roof_outline" in present:
-            add("roof_outline", f"{name}: roof outline", self.ROOF, _BuildingStyle("roof"))
-        if "wall_footprint" in present:
-            add("wall_footprint", f"{name}: wall footprint", self.WALL, _BuildingStyle("wall"))
+        if ticked(self.LOAD_REVIEW):
+            if "rejected_groups" in present:
+                add("rejected_groups", f"{name}: no building here (check)", "REJECTED",
+                    _OutlineStyle("215,48,31,255"), 2)
+            if "review_queue" in present:
+                add("review_queue", f"{name}: review worklist", "QUEUE",
+                    _OutlineStyle("123,50,148,255"), 3)
+        if ticked(self.LOAD_ROOF) and "roof_outline" in present:
+            add("roof_outline", f"{name}: roof outline", self.ROOF, _BuildingStyle("roof"), 4)
+        if ticked(self.LOAD_WALL) and "wall_footprint" in present:
+            add("wall_footprint", f"{name}: wall footprint", self.WALL, _BuildingStyle("wall"),
+                5)
+        if not ticked(self.LOAD_CLASSIFIED) or feedback is None:
+            return
+        for number, cloud in enumerate(self._classified, start=1):
+            if not Path(cloud).is_file():
+                continue
+            try:
+                info = las_info(Path(cloud), feedback)
+            except Exception:
+                info = None
+            register_point_cloud_output(
+                self, cloud, f"CLASSIFIED_{number}", context, feedback, info,
+                layer_name=f"{name}: classified point cloud ({Path(cloud).name})",
+                group=group, order=1)

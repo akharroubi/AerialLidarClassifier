@@ -196,7 +196,10 @@ CODELESS_WKT = ('PROJCS["NAD_1983_UTM_Zone_10N",GEOGCS["GCS_North_American_1983"
 def run_and_load(feedback=None, **parameters):
     """Run the tool and load its results into the project, as the Toolbox
     does. Returns (results, feedback, {layer name: layer})."""
-    values = {"PLATFORM": PLATFORM_TLS, "LOAD_RESULTS": True, "OPEN_REPORT": False}
+    # Every result ticked (the terrain and surface rasters are not by
+    # default): the checks below follow all nine files.
+    values = {"PLATFORM": PLATFORM_TLS, "LOAD_RESULTS": True, "OPEN_REPORT": False,
+              "WRITE_TERRAIN": True}
     values.update(parameters)
     feedback = feedback or Feedback()
     project = QgsProject.instance()
@@ -209,7 +212,8 @@ def run_and_load(feedback=None, **parameters):
 
 
 def run_tool(feedback=None, context=None, **parameters):
-    values = {"PLATFORM": PLATFORM_TLS, "LOAD_RESULTS": False, "OPEN_REPORT": False}
+    values = {"PLATFORM": PLATFORM_TLS, "LOAD_RESULTS": False, "OPEN_REPORT": False,
+              "WRITE_TERRAIN": True}
     values.update(parameters)
     feedback = feedback or Feedback()
     let_go_of_layers()
@@ -347,6 +351,15 @@ class ForestChecks(unittest.TestCase):
                      "DBH_FEET_RULE"):
             self.assertIn(name, names)
         self.assertFalse(algorithm.parameterDefinition("INSIDE_ONLY").defaultValue())
+        # One tick per result, all on but the terrain and surface rasters, in
+        # the main parameters (not under Advanced).
+        ticks = {"WRITE_POINT_CLOUD": True, "WRITE_TREES": True, "WRITE_CROWNS": True,
+                 "WRITE_CHM": True, "WRITE_TERRAIN": False, "WRITE_REPORT": True}
+        for name, default in ticks.items():
+            definition = algorithm.parameterDefinition(name)
+            self.assertIsNotNone(definition, name)
+            self.assertEqual(bool(definition.defaultValue()), default, name)
+            self.assertFalse(definition.flags() & forest_algorithm._FLAG_ADVANCED, name)
         options = algorithm.parameterDefinition("PLATFORM").options()
         self.assertEqual(len(options), 6)
         self.assertTrue(options[0].startswith("Choose"))
@@ -542,9 +555,14 @@ class ForestChecks(unittest.TestCase):
         waiting = context.layersToLoadOnCompletion()
         sources = " ".join(str(key) for key in waiting.keys())
         for part in ("layername=trees", "layername=crowns", "layername=stem_circles",
-                     "plot_dtm.tif", "plot_dsm.tif", "plot_chm.tif", "plot_trees.csv",
-                     "plot_stand.csv", "plot_trees"):
+                     "plot_dtm.tif", "plot_dsm.tif", "plot_chm.tif", "plot_trees"):
             self.assertIn(part, sources)
+        # The tables are not loaded: the layer trees has their columns.
+        self.assertNotIn(".csv", sources)
+        # Every layer of the run goes into one group named after the file.
+        if hasattr(QgsProcessingContext.LayerDetails("x", project, "x"), "groupName"):
+            self.assertEqual({details.groupName for details in waiting.values()},
+                             {"plot: forest inventory"})
         self.assertEqual([layer.name() for layer in project.mapLayers().values()
                           if layer.name().startswith("old")], [])
         project.clear()
@@ -667,6 +685,56 @@ class ForestChecks(unittest.TestCase):
             self.assertEqual(listing(output), [], said)
 
     # ---- units, ground, area ----------------------------------------------
+    @needs_engine
+    def test_26_only_the_ticked_results_are_written_and_returned(self):
+        output = WORK / "ticked"
+        shutil.rmtree(output, ignore_errors=True)
+        none = {name: False for name, _key, _text in forest_algorithm.WRITE_PARAMETERS}
+        results, feedback = run_tool(INPUT=str(self.scene), OUTPUT=str(output),
+                                     **dict(none, WRITE_CROWNS=True))
+        self.assertEqual(listing(output), ["plot_run.json", "plot_trees.gpkg"])
+        layers = sorted(entry.split("!!::!!")[1] for entry in QgsVectorLayer(
+            str(output / "plot_trees.gpkg"), "probe", "ogr").dataProvider().subLayers())
+        self.assertEqual(layers, ["crowns"])
+        crowns = QgsVectorLayer(f"{output / 'plot_trees.gpkg'}|layername=crowns", "c", "ogr")
+        self.assertIn("crown_volume_m3", crowns.fields().names())
+        self.assertGreater(crowns.featureCount(), 0)
+        del crowns
+        self.assertEqual(results["TREES"], 4)
+        for key in ("POINT_CLOUD", "TREES_TABLE", "STAND_TABLE", "DTM", "DSM", "CHM", "REPORT"):
+            self.assertNotIn(key, results, key)
+        self.assertEqual(Path(results["TREES_FILE"]).name, "plot_trees.gpkg")
+        record = json.loads((output / "plot_run.json").read_text(encoding="utf-8"))
+        self.assertEqual(record["products"], ["crowns"])
+        self.assertEqual(sorted(record["files"]), ["gpkg", "run"])
+        self.assertEqual(sorted(record["products_not_written"]),
+                         ["chm", "cloud", "report", "terrain", "trees"])
+        self.assertFalse([name for name in os.listdir(output) if name.startswith(".")])
+        # A second run with another tick: the GeoPackage of the first stays,
+        # and the run says it does not match.
+        results, feedback = run_tool(INPUT=str(self.scene), OUTPUT=str(output),
+                                     **dict(none, WRITE_CHM=True))
+        self.assertEqual(listing(output), ["plot_chm.tif", "plot_run.json", "plot_trees.gpkg"])
+        self.assertTrue(feedback.warned("come from an earlier run and were not replaced"),
+                        feedback.warnings)
+        self.assertTrue(feedback.warned("plot_trees.gpkg"))
+
+    def test_27_a_run_with_nothing_ticked_is_refused_before_any_work(self):
+        output = WORK / "nothing_ticked"
+        shutil.rmtree(output, ignore_errors=True)
+        none = {name: False for name, _key, _text in forest_algorithm.WRITE_PARAMETERS}
+        algorithm = QgsApplication.processingRegistry().algorithmById(ALGORITHM)
+        context = QgsProcessingContext()
+        ok, message = algorithm.checkParameterValues(
+            dict(none, INPUT=str(self.scene), OUTPUT=str(output), PLATFORM=PLATFORM_TLS,
+                 ACCEPT_LICENCE=True), context)
+        self.assertFalse(ok)
+        self.assertIn("No result is ticked", message)
+        self.assertIn("Nothing was run", message)
+        text = refusal(INPUT=str(self.scene), OUTPUT=str(output), ACCEPT_LICENCE=True, **none)
+        self.assertIn("No result is ticked", text)
+        self.assertFalse(output.exists())
+
     @needs_engine
     def test_30_the_same_forest_in_us_survey_feet_gives_the_same_trees(self):
         metres = WORK / "first" / "plot_trees.gpkg"
@@ -1262,17 +1330,27 @@ class ForestPanel(unittest.TestCase):
         self.assertTrue((output / "plot_trees.laz").is_file(), listing(output))
         names = sorted(layer.name() for layer in QgsProject.instance().mapLayers().values())
         print("LAYERS loaded by the panel:", names)
-        for name in ("plot: trees", "plot: crowns", "plot: stem circles", "plot: terrain (DTM)",
-                     "plot: surface (DSM)", "plot: canopy height (CHM)", "plot: trees (table)",
-                     "plot: stand figures (table)", "plot: trees (point cloud)"):
-            self.assertIn(name, names)
+        # The default results: no terrain and surface rasters, and the
+        # tables are not loaded.
+        self.assertEqual(names, sorted(["plot: trees", "plot: crowns", "plot: stem circles",
+                                        "plot: canopy height (CHM)",
+                                        "plot: trees (point cloud)"]))
+        # (QGIS may add the display index of the point cloud, .copc.laz.)
+        written = [name for name in listing(output) if not name.endswith(".copc.laz")]
+        self.assertEqual(written, sorted(
+            f"plot{suffix}" for suffix in ("_trees.laz", "_trees.gpkg", "_trees.csv",
+                                           "_chm.tif", "_stand.csv", "_report.html",
+                                           "_run.json")))
+        group = QgsProject.instance().layerTreeRoot().findGroup("plot: forest inventory")
+        self.assertIsNotNone(group, "the layers are not in one group named after the file")
+        self.assertEqual(sorted(node.layer().name() for node in group.findLayers()), names)
+        del group
         for layer in QgsProject.instance().mapLayers().values():
             self.assertTrue(layer.isValid(), layer.name())
         # A second run into the same folder, with the results loaded: their
         # layers are released from the task's thread, the files are replaced,
         # and the layers of the new results are loaded.
-        before = {name: (output / name).stat().st_mtime_ns
-                  for name in forest_algorithm.product_names("plot").values()}
+        before = {name: (output / name).stat().st_mtime_ns for name in written}
         time.sleep(1.1)
         self.dock.set_value("ACCEPT_LICENCE", False)
         self.assertTrue(self._run())
@@ -1282,9 +1360,13 @@ class ForestPanel(unittest.TestCase):
         for name, stamp in before.items():
             self.assertGreater((output / name).stat().st_mtime_ns, stamp, name)
         names = sorted(layer.name() for layer in QgsProject.instance().mapLayers().values())
-        for name in ("plot: trees", "plot: crowns", "plot: stand figures (table)",
-                     "plot: trees (point cloud)"):
+        for name in ("plot: trees", "plot: crowns", "plot: trees (point cloud)"):
             self.assertEqual(names.count(name), 1, names)
+        # The second run loads into the same group.
+        root = QgsProject.instance().layerTreeRoot()
+        self.assertEqual([child.name() for child in root.children()
+                          if child.name() == "plot: forest inventory"],
+                         ["plot: forest inventory"])
 
     @needs_engine
     def test_62_cancel_from_the_panel_ends_the_worker_and_leaves_nothing(self):

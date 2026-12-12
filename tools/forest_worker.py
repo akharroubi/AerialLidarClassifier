@@ -35,9 +35,11 @@ takes too long (see the algorithm for when that is safe).
 import importlib.util
 import json
 import os
+import shutil
 import sys
 import time
 import traceback
+import uuid
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -355,6 +357,17 @@ def run(job) -> dict:
     import numpy as np
     from tree_dbh import Settings
 
+    config = load_module("alc_forest_config", PLUGIN / "core" / "forest_config.py")
+    products = job.get("products")
+    products = list(config.PRODUCT_KEYS) if products is None else [str(key) for key in products]
+    unknown = sorted(set(products) - set(config.PRODUCT_KEYS))
+    if unknown:
+        raise WorkerError(f"Unknown product(s) asked for: {', '.join(unknown)}.")
+    if not products:
+        raise WorkerError("No product is ticked: there is nothing to write.")
+    delivered = config.product_files(products)
+    layers = config.product_layers(products)
+
     platform = str(job["platform"])
     source = Path(job["input"])
     emit(progress=0.0, stage="reading the point cloud")
@@ -466,36 +479,67 @@ def run(job) -> dict:
     emit(phase="products")
 
     def products_progress(fraction, stage):
-        emit(progress=round(0.75 + 0.25 * float(fraction), 4), stage=str(stage))
+        emit(progress=round(0.75 + 0.24 * float(fraction), 4), stage=str(stage))
 
-    result = forest_tools.write_products(
-        job["output_folder"], job["name"], las, xyz, tree_id, score, rows, ground_model, meta,
-        epsg=job.get("epsg"), crs_wkt=job.get("wkt") or "", units=job.get("units"),
-        area_ha=job.get("area_ha"), boundary=boundary, progress=products_progress,
-        cancel=cancel, log=say, record=record)
-    files = {key: str(path) for key, path in result["files"].items()}
-    if cancel():
-        raise InterruptedError()
-    add_crown_volume(np, files, result["rows"], xyz, ground_model.hag(xyz))
-    emit(phase="written")
-    with laspy.open(files["laz"]) as written:
-        written_points = int(written.header.point_count)
-    if written_points != points:
-        raise WorkerError(
-            f"The output point cloud holds {written_points:,} points for {points:,} in the "
-            "input. This must never happen: do not use the result, and report it on the "
-            "issue tracker of the plugin.")
-    run_record = {}
+    # The engine writes every product, in one call, into a folder of its
+    # own next to the results (its name starts with .staging_, the name the
+    # algorithm clears after a run it had to end). The ticked products are
+    # checked there and only then moved into the output folder together.
+    folder = Path(job["output_folder"])
+    folder.mkdir(parents=True, exist_ok=True)
+    private = folder / f".staging_{job['name']}_{uuid.uuid4().hex[:8]}"
+    private.mkdir()
     try:
-        run_record = json.loads(Path(files["run"]).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        result = forest_tools.write_products(
+            private, job["name"], las, xyz, tree_id, score, rows, ground_model, meta,
+            epsg=job.get("epsg"), crs_wkt=job.get("wkt") or "", units=job.get("units"),
+            area_ha=job.get("area_ha"), boundary=boundary, progress=products_progress,
+            cancel=cancel, log=say, record=record)
+        built = {key: Path(path) for key, path in result["files"].items()}
+        if cancel():
+            raise InterruptedError()
+        if layers:
+            # Only the GeoPackage layers and the table carry the crown volume.
+            add_crown_volume(np, {key: str(path) for key, path in built.items()},
+                             result["rows"], xyz, ground_model.hag(xyz))
+        if "gpkg" in delivered:
+            keep_layers(built["gpkg"], layers)
+        # Checked before anything replaces a previous result.
+        with laspy.open(str(built["laz"])) as written:
+            written_points = int(written.header.point_count)
+        if written_points != points:
+            raise WorkerError(
+                f"The output point cloud holds {written_points:,} points for {points:,} in the "
+                "input. This must never happen: nothing was written into the output folder. "
+                "Report it on the issue tracker of the plugin.")
         run_record = {}
+        try:
+            run_record = json.loads(built["run"].read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            run_record = {}
+        names = {key: built[key].name for key in sorted(delivered)}
+        not_written = sorted(key for key in config.PRODUCT_KEYS if key not in products)
+        if isinstance(run_record, dict) and run_record:
+            run_record["products"] = list(products)
+            run_record["products_not_written"] = not_written
+            run_record["files"] = {key: str(folder / name) for key, name in names.items()}
+            part = built["run"].with_name(built["run"].name + ".part")
+            part.write_text(json.dumps(run_record, indent=2, default=str), encoding="utf-8")
+            os.replace(part, built["run"])
+        if cancel():
+            raise InterruptedError()
+        publish(private, folder, sorted(names.values()))
+    finally:
+        shutil.rmtree(private, ignore_errors=True)
+    emit(phase="written")
+    files = {key: str(folder / name) for key, name in names.items()}
     if run_record.get("warning"):
         emit(warning=str(run_record["warning"]))
     summary = {key: value for key, value in result["summary"].items()
                if not isinstance(value, (list, dict))}
     return {
-        "files": files, "summary": summary, "points": points, "points_written": written_points,
+        "files": files, "products": list(products),
+        "summary": summary, "points": points, "points_written": written_points,
         "points_processed": processed, "crs_record_lost": bool(lost.get("crs")),
         "trees": int(len(np.unique(tree_id[tree_id > 0]))), "rows": len(result["rows"]),
         "device": device, "ground": ground_record,
@@ -607,6 +651,68 @@ def add_crown_volume(np, files, rows, xyz, hag) -> None:
         writer.writeheader()
         writer.writerows(table)
     os.replace(part, path)
+
+
+# Fixed statements (no names put together at run time).
+_DROP_LAYER = {
+    "trees": 'DROP TABLE "trees"',
+    "stem_circles": 'DROP TABLE "stem_circles"',
+    "crowns": 'DROP TABLE "crowns"',
+}
+
+
+def keep_layers(path, layers) -> None:
+    """Remove from the GeoPackage the engine wrote (its own tables only, no
+    spatial index or extension) the layers that are not in ``layers``."""
+    import sqlite3
+
+    connection = sqlite3.connect(str(path))
+    try:
+        present = {name for (name,) in connection.execute(
+            "SELECT table_name FROM gpkg_contents")}
+        gone = [name for name in _DROP_LAYER if name in present and name not in layers]
+        if not gone:
+            return
+        for name in gone:
+            connection.execute("DELETE FROM gpkg_geometry_columns WHERE table_name = ?", (name,))
+            connection.execute("DELETE FROM gpkg_contents WHERE table_name = ?", (name,))
+            connection.execute(_DROP_LAYER[name])
+        connection.commit()
+        connection.execute("VACUUM")
+    finally:
+        connection.close()
+
+
+def publish(stage: Path, folder: Path, names) -> None:
+    """Move the files ``names`` from ``stage`` into ``folder`` together, as
+    the engine does: the previous files of these names are first moved into a
+    folder .previous_..., and if one of them cannot be moved (open in QGIS or
+    another program) everything is put back and PermissionError is raised.
+    Files of the folder with other names are left as they are."""
+    backup = folder / f".previous_{uuid.uuid4().hex[:8]}"
+    backup.mkdir()
+    moved, placed = [], []
+    try:
+        for name in names:
+            if (folder / name).exists():
+                os.replace(folder / name, backup / name)
+                moved.append(name)
+        for name in names:
+            os.replace(stage / name, folder / name)
+            placed.append(name)
+    except OSError as exc:
+        for name in placed:
+            try:
+                os.replace(folder / name, stage / name)
+            except OSError:
+                pass
+        for name in moved:
+            os.replace(backup / name, folder / name)
+        shutil.rmtree(backup, ignore_errors=True)
+        raise PermissionError(
+            f"cannot replace {getattr(exc, 'filename', '') or exc}: close it in QGIS or other "
+            "programs and run again") from exc
+    shutil.rmtree(backup, ignore_errors=True)
 
 
 def out_of_gpu_memory(error) -> bool:

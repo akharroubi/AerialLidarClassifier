@@ -255,6 +255,81 @@ def truncated_message(name, declared, read):
             f"{_TRUNCATED_ADVICE}")
 
 
+def validate_metadata_layout(path, after_points="raise"):
+    """Check raw LAS/LAZ metadata bounds before a reader can accept short payloads.
+
+    Reads only the public header and VLR/EVLR headers, not point records or
+    metadata payloads. Extra header bytes and padding are allowed. This checks
+    completeness of the declared layout, not the meaning of arbitrary metadata.
+
+    A header, or a record before the points, that does not fit raises
+    TruncatedFileError. So does a record after the points (EVLR) unless
+    ``after_points`` is "report": the points are complete then, and the
+    reasons are returned (a list, empty when the layout is complete) for the
+    caller to say.
+    """
+    path = Path(path)
+    reported = []
+
+    def damaged(reason):
+        raise TruncatedFileError(f"{path.name}: {reason}; {_TRUNCATED_ADVICE}")
+
+    def damaged_after_points(reason):
+        if after_points != "report":
+            damaged(reason)
+        reported.append(reason)
+
+    with path.open("rb") as stream:
+        size = os.fstat(stream.fileno()).st_size
+        header = stream.read(227)
+        if len(header) < 227 or header[:4] != b"LASF":
+            damaged("the LAS header is incomplete or invalid")
+        major, minor = header[24], header[25]
+        if major != 1 or minor > 5:
+            raise ValueError(f"LAS version {major}.{minor} is not supported by this reader.")
+        required = 393 if minor == 5 else (375 if minor == 4 else (235 if minor == 3 else 227))
+        if required > len(header):
+            header += stream.read(required - len(header))
+        header_size = int.from_bytes(header[94:96], "little")
+        point_offset = int.from_bytes(header[96:100], "little")
+        if len(header) < required or not required <= header_size <= point_offset <= size:
+            damaged("the declared header or point-data offset extends outside the file")
+        vlr_count = int.from_bytes(header[100:104], "little")
+        position = header_size
+        if vlr_count > (point_offset - position) // 54:
+            damaged("the declared VLR headers do not fit before the point data")
+        for _ in range(vlr_count):
+            stream.seek(position)
+            record = stream.read(54)
+            if len(record) != 54:
+                damaged("a VLR header is incomplete")
+            position += 54 + int.from_bytes(record[20:22], "little")
+            if position > point_offset:
+                damaged("a VLR payload extends beyond the declared metadata area")
+        if minor >= 4:
+            evlr_offset = int.from_bytes(header[235:243], "little")
+            evlr_count = int.from_bytes(header[243:247], "little")
+            if evlr_count:
+                if not point_offset <= evlr_offset <= size:
+                    damaged_after_points("the EVLR offset extends outside the file")
+                    return reported
+                position = evlr_offset
+                if evlr_count > (size - position) // 60:
+                    damaged_after_points("the declared EVLR headers do not fit in the file")
+                    return reported
+                for _ in range(evlr_count):
+                    stream.seek(position)
+                    record = stream.read(60)
+                    if len(record) != 60:
+                        damaged_after_points("an EVLR header is incomplete")
+                        return reported
+                    position += 60 + int.from_bytes(record[20:28], "little")
+                    if position > size:
+                        damaged_after_points("an EVLR payload is incomplete")
+                        return reported
+    return reported
+
+
 def read_complete(reader, name=None):
     """Every point of an open laspy reader; TruncatedFileError, naming
     ``name`` (the file's base name) with both counts, when the file holds
@@ -650,9 +725,73 @@ def promoted_crs_wkt(header):
     record when it is set; the other one is used when that one is missing.
     """
     records = _projection_records(header)
+    wkt_first = bool(getattr(header.global_encoding, "wkt", False))
+    given = _GIVEN_WKT.get(_records_key(records, wkt_first))
+    if given is not None:
+        return given or None
+    return _promoted_from_records(records, wkt_first)
+
+
+# The WKT of legacy CRS records converted by a caller that has QGIS (or
+# GDAL), for a worker process that has neither: {key of the records: wkt,
+# "" when they declare no CRS}. See projection_payloads.
+_GIVEN_WKT = {}
+
+
+def _records_key(records, wkt_first) -> str:
+    import hashlib
+    digest = hashlib.sha256(b"wkt-first" if wkt_first else b"geotiff-first")
+    for record_id in sorted(records):
+        payload = bytes(records[record_id])
+        digest.update(int(record_id).to_bytes(4, "little"))
+        digest.update(len(payload).to_bytes(8, "little"))
+        digest.update(payload)
+    return digest.hexdigest()
+
+
+def projection_payloads(header) -> dict:
+    """The CRS records of ``header`` as JSON can carry them, for a caller
+    that converts them (promoted_wkt_of_payloads) on behalf of this process."""
+    import base64
+    return {"wkt_first": bool(getattr(header.global_encoding, "wkt", False)),
+            "records": {str(record_id): base64.b64encode(payload).decode("ascii")
+                        for record_id, payload in _projection_records(header).items()}}
+
+
+def _payload_records(payloads) -> dict:
+    import base64
+    return {int(record_id): base64.b64decode(text)
+            for record_id, text in (payloads.get("records") or {}).items()}
+
+
+def promoted_wkt_of_payloads(payloads) -> dict:
+    """In the process that has QGIS: {"key", "wkt"} (the WKT the promoted
+    output carries, "" for no CRS) or {"key", "error"} (why it cannot be
+    written as WKT), for use_promoted_wkt in the worker."""
+    records = _payload_records(payloads)
+    wkt_first = bool(payloads.get("wkt_first"))
+    key = _records_key(records, wkt_first)
+    try:
+        return {"key": key, "wkt": _promoted_from_records(records, wkt_first) or ""}
+    except CrsConversionError as exc:
+        return {"key": key, "error": str(exc)}
+
+
+def use_promoted_wkt(answer) -> str:
+    """In the worker: use the WKT converted by the caller (see
+    promoted_wkt_of_payloads). Returns the caller's reason when it could not
+    convert them, else ""."""
+    if not answer or not answer.get("key"):
+        return ""
+    if "wkt" in answer:
+        _GIVEN_WKT[str(answer["key"])] = str(answer["wkt"] or "")
+        return ""
+    return str(answer.get("error") or "")
+
+
+def _promoted_from_records(records, wkt_first):
     wkt = records.get(WKT_RECORD_ID, b"").decode("utf-8", errors="replace").strip("\x00 \t\r\n")
     directory = records.get(GEOTIFF_RECORD_IDS[0], b"")
-    wkt_first = bool(getattr(header.global_encoding, "wkt", False))
     if wkt and (wkt_first or not directory):
         return wkt
     if directory:

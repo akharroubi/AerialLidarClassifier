@@ -34,8 +34,8 @@ about=Classifies airborne and mobile mapping LiDAR point clouds
     and fetched at the first run, and reads the whole point cloud into
     memory. A fifth tool, Wood and leaf separation, gives every point of a
     dense forest point cloud (tripod, mobile, handheld or dense drone
-    scans) the class ground, wood or leaf; its model is installed at the
-    first run once its weights are published. Both forest tools use the AI
+    scans) the class ground, wood or leaf; its model is downloaded and
+    verified at the first run. Both forest tools use the AI
     environment of the classifiers as set up on a computer with an NVIDIA
     GPU. Each classifier and each tool has its own toolbar button.
     External dependencies: PyTorch, laspy, lazrs, timm, scipy and, on
@@ -77,16 +77,20 @@ changelog=
           with a tree number on every point, a GeoPackage with trees,
           crowns and stem circles, the trees and the stand figures as CSV
           tables, terrain, surface and canopy rasters, a report and a
-          record of the run. Drone (ULS) and airborne (ALS) point clouds
-          are coming: greyed out in the panel, refused in Processing.
+          record of the run. One tick per result chooses what is written
+          and loaded, into one layer group. Drone (ULS) and airborne (ALS)
+          point clouds are coming: greyed out in the panel, refused in
+          Processing.
         - The tool runs the forest engine, a separate package with its own
           licence (non-commercial use). It is not part of the plugin: the
           tool asks to accept its terms, downloads it once (about 114 MB)
           and checks every file against its SHA-256.
         - The engine runs in a worker process: progress, stages, and a
-          Cancel that ends it. A cancelled or failed run puts the output
-          folder back as it was; a previous result that cannot be put
-          back is kept, and the run says where. One model run at a time
+          Cancel that ends it. Before the checked results are put in
+          place, a cancelled or failed run restores earlier results where
+          possible; files that cannot be restored are kept, and the run
+          says where. Once the new results are in place they are kept,
+          and a later Cancel or failure says so. One model run at a time
           in a QGIS window, one writer at a time in an output folder.
         - Ground from class 2 when the file has at least three such
           points, else from the plugin's ground filter, with a warning.
@@ -105,12 +109,18 @@ changelog=
           mobile, handheld or dense drone scans; the run warns when the
           points are too far apart (sparse airborne data). GPU or CPU.
           The model (32 MB) is downloaded once, at the first run.
+        - Building footprints: the Shapefile option is now a main
+          parameter, and ticks choose the layers loaded (wall footprints,
+          roof outlines, review layers, the classified point cloud), in
+          one layer group. Same files, ids and parameters as 1.4.2:
+          scripts and saved models run unchanged.
         - Fixed in the other tools: two 3D buildings runs or two Class
           from polygons runs on the same output no longer mix or remove
           each other's files; footprints without any roof point no
           longer stop 3D buildings. On QGIS before 3.40 the classifiers
           read US survey feet exactly. On Windows the process of a tool
-          ends when QGIS ends, even after a crash.
+          ends when QGIS ends, even after a crash; where Windows refuses
+          that, the run warns.
         - Kept for existing installations: the settings, saved class
           codes, downloaded weights and licence keys; nothing to
           reinstall. Results change only where CHANGELOG.md lists a fix.

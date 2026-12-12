@@ -18,6 +18,7 @@ session (core/run_lock.py).
 """
 import json
 import logging
+import os
 import shutil
 import tempfile
 import time
@@ -68,6 +69,16 @@ SUITABLE_DATA = (
 LEAF_OFF = (
     "Leaf-off (winter) scans: the stems and the main branches come out as wood, and the fine "
     "branches and twigs as leaf.")
+
+
+def _stamp(path):
+    """(size, modification time, file id) of ``path``, None when it does not
+    exist: a file replaced by another one gets another stamp."""
+    try:
+        status = os.stat(path)
+    except OSError:
+        return None
+    return status.st_size, status.st_mtime_ns, status.st_ino
 
 
 class WoodLeafSeparationAlgorithm(QgsProcessingAlgorithm):
@@ -131,8 +142,10 @@ class WoodLeafSeparationAlgorithm(QgsProcessingAlgorithm):
             "point format, every field kept. The result is loaded with one colour per "
             "class.</p>"
             "<p><b>Units.</b> The model works in metres. The units are read from the CRS of "
-            "the file; metres, international feet and US survey feet are handled. Set "
-            "<i>Units of the point cloud</i> only for a file without a CRS. Geographic "
+            "the file, also when the file names it by an EPSG code alone; metres, "
+            "international feet and US survey feet are handled. Set <i>Units of the point "
+            "cloud</i> for a file without a CRS, or when the CRS of the file gives no units "
+            "(the run then stops and says so). Geographic "
             "coordinates (degrees) cannot be used: reproject the file first.</p>"
             "<p><b>How it works.</b> The points are grouped in small cells; the model runs "
             "on square tiles with an overlap and every point takes the class of its cell. "
@@ -145,8 +158,11 @@ class WoodLeafSeparationAlgorithm(QgsProcessingAlgorithm):
             "estimate. The model (32 MB) is downloaded once, at the first run, and its "
             "checksum is verified. It is by its authors (see About): non-commercial use "
             "only.</p>"
-            "<p><b>Cancel.</b> A cancelled or failed run writes nothing and leaves an "
-            "existing output file as it was.</p>"
+            "<p><b>Cancel.</b> The output is first written to a temporary file and its "
+            "points are counted; it then replaces the output file in one step. A run "
+            "cancelled or failed before that step leaves an existing output file as it was. "
+            "After it, the output file holds the complete new result, and a Cancel or "
+            "failure that comes later says so.</p>"
         )
 
     def initAlgorithm(self, config=None):  # noqa: N802
@@ -218,7 +234,8 @@ class WoodLeafSeparationAlgorithm(QgsProcessingAlgorithm):
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         try:
             code = run_tool([python, "-B", str(WORKER), mode, str(job_path)], on_line,
-                            cancelled or feedback.isCanceled, env=env, cwd=str(work))
+                            cancelled or feedback.isCanceled, env=env, cwd=str(work),
+                            warn=feedback.pushWarning)
         except FileNotFoundError as exc:
             raise QgsProcessingException(
                 f"The AI environment of the plugin could not be started ({exc}). Run the "
@@ -307,6 +324,15 @@ class WoodLeafSeparationAlgorithm(QgsProcessingAlgorithm):
         units_value, _units_label = UNITS[self.parameterAsEnum(parameters, self.UNITS, context)]
         job = dict(base, output=str(output), weights=str(weights), device=device,
                    units=units_value, cancel_file=str(work / "cancel"))
+        # What of the CRS only QGIS reads, for the worker: the units of a CRS
+        # named by an EPSG code alone, and the CRS of a file in point formats
+        # 0 to 5 written as WKT for its LAS 1.4 output.
+        from ..utils import las_units, output_safety
+        job["epsg_units"] = {str(code): list(las_units.epsg_units(int(code)))
+                             for code in probe.get("epsg_codes") or []}
+        if probe.get("projection"):
+            job["promoted_crs"] = output_safety.promoted_wkt_of_payloads(probe["projection"])
+        before = _stamp(output)
         run = {"phase": "start", "stage": ""}
 
         def ask_to_stop():
@@ -345,6 +371,18 @@ class WoodLeafSeparationAlgorithm(QgsProcessingAlgorithm):
                 return True
             return False
 
+        def outcome():
+            """What became of the output file: the worker replaces it in one
+            step, with a complete file whose points it has counted, so it is
+            either as before the run or the complete new result."""
+            if _stamp(output) == before:
+                return ("No output was written; " + ("the existing output file is unchanged"
+                                                     if before is not None else
+                                                     "there is no output file")
+                        + ". The input file is unchanged.")
+            return (f"The complete result had already replaced {output.name} (its points "
+                    "were counted before) when the run stopped. The input file is unchanged.")
+
         started = time.monotonic()
         try:
             with exclusive_run(feedback.isCanceled, feedback.pushInfo):
@@ -353,21 +391,17 @@ class WoodLeafSeparationAlgorithm(QgsProcessingAlgorithm):
                                                on_message, cancelled)
                 except ToolCancelled:
                     self._remove_partial(output)
-                    raise QgsProcessingException(
-                        "Cancelled: no output was written; an existing output file is "
-                        "unchanged.") from None
+                    raise QgsProcessingException(f"Cancelled. {outcome()}") from None
         except InterruptedError:
             raise QgsProcessingException("Cancelled: nothing was run.") from None
         result = state["result"]
         if state["cancelled"] or (feedback.isCanceled() and not isinstance(result, dict)):
             self._remove_partial(output)
-            raise QgsProcessingException(
-                "Cancelled: no output was written; an existing output file is unchanged.")
+            raise QgsProcessingException(f"Cancelled. {outcome()}")
         if code != 0 or not isinstance(result, dict):
             self._remove_partial(output)
             reason = state["error"] or f"the worker stopped with code {code}"
-            raise QgsProcessingException(
-                f"{reason}\nNo output was written; the input file is unchanged.")
+            raise QgsProcessingException(f"{reason}\n{outcome()}")
         return self._finish(parameters, context, feedback, result, output, started)
 
     def _finish(self, parameters, context, feedback, result, output, started):

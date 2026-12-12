@@ -2145,7 +2145,8 @@ class Buildings3DAlgorithm(QgsProcessingAlgorithm):
 
         try:
             code = run_tool([python, str(ENGINE), mode, str(job_file)], on_line,
-                            feedback.isCanceled, env=tool_environment(), cwd=str(folder))
+                            feedback.isCanceled, env=tool_environment(), cwd=str(folder),
+                            warn=feedback.pushWarning)
         except ToolCancelled:
             raise QgsProcessingException("Cancelled.") from None
         except FileNotFoundError as exc:
@@ -2206,7 +2207,8 @@ class Buildings3DAlgorithm(QgsProcessingAlgorithm):
 
         started = time.monotonic()
         try:
-            code = run_tool(cmd, on_line, feedback.isCanceled, env=env, cwd=str(raw))
+            code = run_tool(cmd, on_line, feedback.isCanceled, env=env, cwd=str(raw),
+                            warn=feedback.pushWarning)
         except ToolCancelled:
             raise QgsProcessingException("Cancelled: roofer was stopped.") from None
         except FileNotFoundError as exc:

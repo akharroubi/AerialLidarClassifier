@@ -430,8 +430,11 @@ Building footprints runs the Airborne classifier first on a file that is not
 classified. Forest inventory and Wood and leaf separation run deep-learning
 models: they use the AI environment of the classifiers and, when there is one,
 the NVIDIA GPU. On Windows the process of a tool, and any process it started,
-ends when QGIS ends, even after a crash of QGIS. On Linux and macOS the
-Forest inventory worker stops when QGIS is gone.
+ends when QGIS ends, even after a crash of QGIS: a tool that runs in Python
+starts its work only once its process is tied to QGIS. Where Windows refuses
+that tie, the tool runs and the log warns that its processes may outlive an
+abrupt end of QGIS. On Linux and macOS the Forest inventory and Wood and leaf
+workers stop when QGIS is gone.
 
 ### Class from polygons
 
@@ -510,9 +513,17 @@ not verified**.
 | `TILES` | Since 1.4: more tiles of the same survey (loaded point cloud layers or files). All the tiles are processed as one mosaic and give one delivery. |
 | `CLASSIFICATION` | *Automatic* uses the classes of the file and classifies it first with the Airborne classifier only when it has none (every point in class 0 or 1). *Use the classes of the file* never classifies. *Classify first* always does: choose it for a file with partial classes (ground only, for example). |
 | `OUTPUT` | The output folder. The panel proposes `<name>_footprints` next to the input. |
+| `SHAPEFILES` | Also writes `wall_footprint` and `roof_outline` as Shapefiles, for programs that do not read GeoPackage (off by default). An advanced parameter before 1.5.0, with the same name and default. |
 | `AUDIT` | Checks that no building points were left without output and adds what it finds to the worklist as possible misses (on by default). |
+| `LOAD_AS_LAYER` | Loads the result in QGIS when finished (on by default), in one layer group named `<name>: building footprints`. |
+| `LOAD_WALL`, `LOAD_ROOF`, `LOAD_REVIEW` | Since 1.5.0: which layers are loaded, the wall footprints, the roof outlines and the two review layers (review worklist, building points without a building). All on by default, as before 1.5.0. They change no file. |
+| `LOAD_CLASSIFIED` | Since 1.5.0: also loads the classified point cloud, when the tool classified the file first (off by default). |
 | `WORKERS` | Worker processes. 0 (default) chooses from the free memory: one per 5 GB, at most 8. The result does not depend on it. |
-| `CORE`, `CRS`, `CRS_OVERRIDE`, `PARAMS`, `SHAPEFILES` | Advanced: the core extent of a mosaic tile (in any CRS; it is brought into the CRS of the point cloud), the CRS of a file that has none, parameter overrides of the extraction, and Shapefile copies of the two building layers. |
+| `CORE`, `CRS`, `CRS_OVERRIDE`, `PARAMS` | Advanced: the core extent of a mosaic tile (in any CRS; it is brought into the CRS of the point cloud), the CRS of a file that has none, and parameter overrides of the extraction. |
+
+A script, a `qgis_process` call or a saved model written for 1.4.2 runs
+unchanged: no parameter or output of 1.4.2 was renamed or removed, and the
+new parameters have defaults that write the same files as before.
 
 Things to know before relying on the result:
 
@@ -797,7 +808,29 @@ Processing log, among them:
   GeoPackage are written without the right CRS; the layers loaded in QGIS get
   it.
 
-**Results**, in the output folder:
+**Results.** One tick per result says which ones are written into the output
+folder and loaded, all ticked by default except the terrain and surface
+rasters:
+
+| Tick (parameter) | Files | Layers loaded |
+|---|---|---|
+| Point cloud with tree numbers (`WRITE_POINT_CLOUD`) | `<name>_trees.laz` | the point cloud |
+| Trees and stems (`WRITE_TREES`) | layers `trees` and `stem_circles` of `<name>_trees.gpkg`, `<name>_trees.csv` | trees, stem circles |
+| Crowns (`WRITE_CROWNS`) | layer `crowns` of `<name>_trees.gpkg` | crowns |
+| Canopy height (`WRITE_CHM`) | `<name>_chm.tif` | canopy height |
+| Terrain and surface (`WRITE_TERRAIN`, off by default) | `<name>_dtm.tif`, `<name>_dsm.tif` | terrain, surface |
+| Stand figures and report (`WRITE_REPORT`) | `<name>_stand.csv`, `<name>_report.html` | none: the report opens at the end when *Open the report* is ticked |
+
+The record of the run, `<name>_run.json`, is always written; it lists the
+results written and those not ticked. A run with nothing ticked is refused
+before any work. The tool computes every result in any case (the forest
+engine writes them in one step), so the ticks save disk space and layers, not
+time. The layers go into one group named `<name>: forest inventory`; the CSV
+tables are not loaded, since the layer `trees` has the columns of the trees
+table. Files of an earlier run whose results are not ticked are left in the
+folder, and the run warns that they do not match it. In Processing, the
+outputs of the results not ticked are not returned, so a model that reads one
+of them gets no value.
 
 | File | Content |
 |---|---|
@@ -807,9 +840,10 @@ Processing log, among them:
 | `<name>_dtm.tif`, `_dsm.tif`, `_chm.tif` | Terrain, surface and canopy height rasters. |
 | `<name>_report.html`, `<name>_run.json` | A one-page report, and the record of the run (inputs, units, ground, settings, versions, timings). |
 
-The results of a run appear together at its end. **Cancel** stops the worker
-process and puts the output folder back as it was, with the results of a
-previous run. A previous result that cannot be put back is kept (see *What it
+The results of a run appear together at its end, after they were checked
+(the number of points of the point cloud above all). **Cancel** before that
+point stops the worker process and puts the output folder back as it was,
+with the results of a previous run. A previous result that cannot be put back is kept (see *What it
 needs*). A Cancel that arrives once the results are complete keeps them, and
 a run that stops while its written results are being checked says that the
 files in the folder are the new ones. Before a rerun into the same folder,
@@ -898,15 +932,19 @@ the other models of the plugin.
 | Output point cloud | The LAS / LAZ file to write. It cannot be the input file. |
 | Load the result in QGIS when finished | On by default; the result is loaded with one colour per class. |
 | Device (advanced) | Automatic, NVIDIA GPU or processor. The processor works too, much slower, and a few points can get another class than on the GPU. |
-| Units of the point cloud (advanced) | Read from the CRS by default. Set them by hand for a file without a CRS; the run warns when they contradict the CRS. |
+| Units of the point cloud (advanced) | Read from the CRS by default, also when the file names its CRS by an EPSG code alone (QGIS reads the units of the code). Set them by hand when the file has no CRS; a file whose CRS gives no readable units is refused with that advice. The run warns when units set by hand contradict the CRS. |
 
 **The result** is a copy of the input with every point, in the same order,
 and every field. The classes are written in the classification field, and
 the classification of the input is kept in the field `input_class` (a field
 of the input with that name is kept, and the new one gets a suffix). Classes
 above 31 need LAS 1.4: an input in an older format is written as LAS 1.4 with
-the matching point format, every field kept. A cancelled or failed run
-writes nothing and leaves an existing output file as it was.
+the matching point format, every field kept, and its CRS written as WKT (as
+LAS 1.4 requires; when it cannot be, the run says so). The output is first
+written to a temporary file and its points are counted; it then replaces the
+output file in one step. A run cancelled or failed before that step leaves an
+existing output file as it was. After it, the output file holds the complete
+new result, and a Cancel or failure that comes later says so.
 
 **What data.** The model needs dense point clouds in which the stems are
 visible: scans from a tripod, a mobile or handheld scanner, or a dense drone.
