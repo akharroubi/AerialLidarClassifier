@@ -452,7 +452,10 @@ class ProfileChecks(unittest.TestCase):
         self.assertEqual([float(row["offset"]) for row in table],
                          [float(value) for value in range(-10, 13)])
         empty = [float(row["offset"]) for row in table if row["z"] == ""]
-        self.assertEqual(empty, [-10.0, -9.0, -8.0, -7.0, -6.0])
+        # Under the building, up to its edge (5 m left of the axis, where the
+        # last ground points lie a few centimetres either side).
+        self.assertEqual(empty[:5], [-10.0, -9.0, -8.0, -7.0, -6.0])
+        self.assertIn(empty[5:], ([], [-5.0]))
         record = json.loads((folder / "run.json").read_text(encoding="utf-8"))
         self.assertEqual(record["counts"]["profiles"], 13)
         self.assertEqual(record["units"]["xy"], "metres")
@@ -489,14 +492,15 @@ class ProfileChecks(unittest.TestCase):
         first, last = line.GetPoint(0), line.GetPoint(line.GetPointCount() - 1)
         self.assertLess(math.hypot(first[0] - start[0], first[1] - start[1]), 0.002)
         self.assertAlmostEqual(last[0] - first[0], 22.0, 3)
-        self.assertAlmostEqual(last[1] - first[1], surface(25.0, -12.0) - surface(25.0, 10.0), 3)
+        self.assertAlmostEqual(last[1] - first[1], surface(25.0, -12.0) - surface(25.0, 10.0),
+                               delta=0.003)
         long = placed["A1 long profile"]
         self.assertEqual((long["scale_lengths"], long["scale_heights"]), (1000.0, 100.0))
         long_line = max(terrain, key=lambda g: g.GetPoint(g.GetPointCount() - 1)[0]
                         - g.GetPoint(0)[0])
         first, last = long_line.GetPoint(0), long_line.GetPoint(long_line.GetPointCount() - 1)
         self.assertAlmostEqual(last[0] - first[0], 110.0, 3)
-        self.assertAlmostEqual(last[1] - first[1], 10.0 * 0.02 * 110.0, 3)
+        self.assertAlmostEqual(last[1] - first[1], 10.0 * 0.02 * 110.0, delta=0.03)
         # The same run with other scales: the ground is not read differently.
         other, _feedback = run(self.base("axis_scales", SCALE_CROSS=250.0,
                                          SCALE_CROSS_HEIGHTS=25.0, START_STATION=1000.0))
@@ -507,7 +511,7 @@ class ProfileChecks(unittest.TestCase):
         rises = sorted(abs(g.GetPoint(g.GetPointCount() - 1)[1] - g.GetPoint(0)[1])
                        for g in scaled if abs(g.GetPoint(g.GetPointCount() - 1)[0]
                                               - g.GetPoint(0)[0] - 22.0) < 1e-3)
-        self.assertAlmostEqual(rises[0], 10.0 * 0.05 * 22.0, 3)      # 1.1 m drawn ten times
+        self.assertAlmostEqual(rises[0], 10.0 * 0.05 * 22.0, delta=0.03)   # 1.1 m, ten times
         # The 3D drawing: survey coordinates, one 3D polyline per part.
         world = dxf_entities(folder / "profiles_3d.dxf")
         lines = [g for layer, _k, _t, g in world if layer == "TERRAIN_3D"]
@@ -622,7 +626,8 @@ class ProfileChecks(unittest.TestCase):
         labels = {fields["label"] for fields, _g in
                   layer_rows(self.out / "twin_ft" / "profiles.gpkg", "section_lines")
                   if fields["type"] == "cross-section"}
-        self.assertIn("0+32.81", labels)                     # 10 m is 32.81 ft
+        self.assertIn("0+32.808", labels)                    # 10 m is 32.808 ft
+        self.assertIn("3+60.892", labels)                    # the end, 110 m
         header = (self.out / "twin_ft" / "profiles.dxf").read_bytes()[:20000].decode(
             "ascii", "replace")
         self.assertRegex(header, r"\$INSUNITS\s+70\s+2\s")

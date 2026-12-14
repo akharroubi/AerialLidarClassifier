@@ -660,9 +660,12 @@ class ProfilesAlgorithm(QgsProcessingAlgorithm):
         layers, self._layers = self._layers, None
         if layers is not None:
             if self.parameterAsBoolean(parameters, self.LOAD, context):
-                layers.forget()
-            else:
-                layers.restore()
+                # The layers of the GeoPackage are loaded anew. A table or a
+                # drawing the user had loaded comes back, on the new file.
+                layers.removed = [state for state in layers.removed
+                                  if not str(state.get("source") or "").split("|")[0]
+                                  .lower().endswith(".gpkg")]
+            layers.restore()
         return results
 
     def _engine(self, python, mode, job, work, feedback, share=(0.0, 100.0)):
