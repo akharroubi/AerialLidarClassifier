@@ -222,6 +222,10 @@ viewing copy when loading the result.
 - **Wood and leaf separation.** Ground, wood (stems and branches) or leaf for
   every point of a dense forest point cloud, every point and field kept. See
   [Tools](#wood-and-leaf-separation).
+- **Profiles and cross-sections.** The ground along an axis and at
+  cross-sections every few metres, from a classified point cloud: terrain
+  lines as vector layers, a table of points and CAD drawings (DXF), with the
+  places without ground marked. See [Tools](#profiles-and-cross-sections).
 - **Your class codes for mobile mapping (and railway).** Each class gets the
   code you choose (0 to 255), saved per classifier, or merged with another
   class by giving both the same code. The editor shows the ASPRS meaning of
@@ -425,7 +429,8 @@ Since 1.3.5 the toolbar has tools next to the classifiers (three since 1.4.0,
 five since 1.5.0). Each opens a
 panel, and each is also a Processing algorithm (Toolbox, Graphical Modeler,
 batch mode, `qgis_process`) with the same parameters, because the panel is
-built from the algorithm. The first three tools need neither PyTorch nor a GPU;
+built from the algorithm. The first three tools and Profiles and cross-sections
+need neither PyTorch nor a GPU;
 Building footprints runs the Airborne classifier first on a file that is not
 classified. Forest inventory and Wood and leaf separation run deep-learning
 models: they use the AI environment of the classifiers and, when there is one,
@@ -976,6 +981,71 @@ twigs as leaf.
 - The model (32 MB) is downloaded once, at the first run of the tool, from
   the release `v1.5` of the plugin's repository, and its checksum is
   verified. It is by its authors (see Credits): non-commercial use only.
+
+### Profiles and cross-sections
+
+`aeriallidar:profiles` draws the ground of a classified point cloud along
+lines: a long profile along each axis and cross-sections at a regular
+interval, or one profile along each line of a layer as it is drawn. It needs
+a ground class in the file (the classifiers of the plugin give class 2 to the
+ground), runs on the processor, and never modifies the point cloud.
+
+1. Choose the point cloud (and the other tiles of the survey, if any).
+2. Choose the line layer, or click **Draw on the map** in the panel and click
+   the points of the axis; right-click ends the line. Lines in another CRS
+   are reprojected to the point cloud.
+3. Set the interval between cross-sections and the widths to the left and to
+   the right of the axis, then Run.
+
+**Stations and sides.** Stations are distances along the axis, in plan, from
+its first vertex. A cross-section is cut at station 0, at every interval and
+at the end of the axis, at a right angle to it (at a corner, to the bisector
+of the two directions; curves are followed exactly). Looking towards
+increasing stations, the left side has negative offsets and the right side
+positive ones, and a cross-section is drawn and listed from left to right.
+Reverse the line to swap the sides.
+
+**Distances** (interval, widths, tolerance) are in the units of the point
+cloud: metres for a file in metres, feet for a file in feet. Stations are then
+written the way of the unit: `1+050` in metres, `10+50` in feet. A point cloud
+in degrees is refused: reproject it first.
+
+**The terrain line** is the exact cut of the surface made by joining the
+ground points into triangles: it follows the measured points and keeps sharp
+breaks such as kerbs and ditch edges. Where the ground points are farther
+apart than the longest triangle side (2 m unless changed), under a building or
+on water, the line stops. A gap is never bridged: it is counted in a warning,
+marked in the section lines and drawn in the gaps layer. The delivered line
+keeps the fewest points such that it stays within the vertical tolerance
+(0.03 by default) of the full line; 0 keeps every point.
+
+**Very dense ground.** With hundreds of ground points per square metre (mobile
+mapping, a close drone flight) the line also follows the noise of single
+points. *Thin dense ground* (advanced) keeps one ground point per cell of the
+size given, the one of median height. The run says when the ground is that
+dense.
+
+**Results**, in the output folder (a new run replaces them):
+
+| File | What it holds |
+|---|---|
+| `profiles.gpkg` | `section_lines`: one line per profile asked for, with its status (complete, partial, empty), the share of its length that has ground, its longest gap and its number of points. `terrain_lines`: the delivered lines in 3D. `gaps`: the stretches without ground, when there are some |
+| `profile_points.csv` | The points of the delivered lines: profile, station, distance, offset, X, Y, Z. With a table step: `profile_table.csv`, the height at regular distances, empty where there is no ground |
+| `profiles.dxf` | The profiles drawn for CAD, each with its reference level and its heights and offsets or stations. One drawing unit is one unit of the survey along the profile; heights are enlarged by the ratio of the two scales |
+| `profiles_3d.dxf` | When ticked: the terrain lines as 3D polylines in the coordinates of the survey |
+| `run.json` | Settings, units, counts and the place of every profile in the drawing |
+
+QGIS loads three layers in one group: section lines, terrain lines and, when
+there are some, gaps. *Only make the section lines* writes
+`profiles_preview.gpkg` alone, in seconds, to check where the sections fall.
+
+**Checking a section.** Open the Elevation Profile of QGIS (View menu) and pick
+a section line with *Capture curve from feature*: the points of the cloud
+appear behind the terrain line.
+
+**What it does not do.** It does not classify. It draws one height per place,
+so not the ground under a bridge deck or an overhang. It computes no volumes,
+slopes or design lines, and writes DXF, not DWG.
 
 ### The tools' own Python environment
 

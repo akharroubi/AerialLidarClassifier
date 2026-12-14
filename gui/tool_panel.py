@@ -295,6 +295,7 @@ DEFAULT_OUTPUTS = {
     "aeriallidar:buildings3d": {"OUTPUT": ("INPUT", "{stem}_buildings3d")},
     "aeriallidar:forestinventory": {"OUTPUT": ("INPUT", "{stem}_forest")},
     "aeriallidar:woodleafseparation": {"OUTPUT": ("INPUT", "{stem}_wood_leaf.laz")},
+    "aeriallidar:profiles": {"OUTPUT": ("INPUT", "{stem}_profiles")},
 }
 
 
@@ -382,6 +383,8 @@ class ToolDock(QDockWidget):
         self._proposed = {}
         self._started = 0.0
         self._output_folder = ""
+        self._draw_tool = None          # map tool of a "Draw on the map" button
+        self._draw_buttons = {}
         self._build(summary, icon)
 
     # ------------------------------------------------------------------
@@ -417,6 +420,74 @@ class ToolDock(QDockWidget):
 
         combo.currentIndexChanged.connect(show)
         show(combo.currentIndex())
+
+    # ---- a line parameter that can be drawn on the map ------------------
+    def _add_draw_button(self, name, options, layout) -> None:
+        """Under a line parameter whose metadata asks for it: a button that
+        draws one line on the map and makes it the value of the parameter."""
+        button = QToolButton()
+        button.setText("Draw on the map")
+        button.setCheckable(True)
+        button.setToolTip(
+            "Draw the line on the map: click its points, right-click (or Enter) to finish, "
+            "Backspace takes the last point back, Esc gives up. The line replaces the one "
+            "drawn before. Its direction sets the left and right sides.")
+        hint = QLabel("Click the points of the line on the map. Right-click to finish, "
+                      "Esc to give up.")
+        hint.setWordWrap(True)
+        self._secondary(hint)
+        hint.setVisible(False)
+        button.toggled.connect(
+            lambda checked, n=name, o=dict(options): self._toggle_drawing(n, o, checked))
+        layout.addWidget(button)
+        layout.addWidget(hint)
+        self._draw_buttons[name] = (button, hint)
+
+    def _toggle_drawing(self, name, options, checked) -> None:
+        canvas = self.iface.mapCanvas()
+        if not checked:
+            tool, self._draw_tool = self._draw_tool, None
+            if tool is not None:
+                tool.dispose()
+                if canvas.mapTool() is tool:
+                    canvas.unsetMapTool(tool)
+            self._draw_buttons[name][1].setVisible(False)
+            return
+        from .line_draw_tool import LineDrawTool
+        tool = LineDrawTool(canvas)
+        tool.drawn.connect(lambda geometry, n=name, o=options: self.line_drawn(n, o, geometry))
+        tool.stopped.connect(lambda n=name: self._drawing_stopped(n))
+        self._draw_tool = tool
+        self._draw_buttons[name][1].setVisible(True)
+        canvas.setMapTool(tool)
+
+    def _drawing_stopped(self, name) -> None:
+        """The map has another tool (the user picked one, or the line is done)."""
+        try:
+            button = self._draw_buttons[name][0]
+            if button.isChecked():
+                button.setChecked(False)
+        except RuntimeError:
+            _LOG.debug("The panel no longer exists", exc_info=True)
+
+    def line_drawn(self, name, options, geometry) -> None:
+        """Keep the drawn line in its layer and make it the value of ``name``."""
+        from .line_draw_tool import store_drawn_line
+        canvas = self.iface.mapCanvas()
+        crs = canvas.mapSettings().destinationCrs()
+        layer = store_drawn_line(QgsProject.instance(), geometry, crs,
+                                 str(options.get("layer") or "Drawn line"))
+        try:
+            self.set_value(name, layer.id())
+        except Exception:
+            _LOG.debug("Ignored non-fatal error", exc_info=True)
+        button = self._draw_buttons[name][0]
+        if button.isChecked():
+            button.setChecked(False)
+        if self._task is None:
+            self._set_status(f"Line drawn ({geometry.length():,.1f} map units long, "
+                             f"{len(geometry.asPolyline())} points). It is the layer "
+                             f"'{layer.name()}'.")
 
     def _build(self, summary, icon):
         from .main_panel import _qgis_icon
@@ -529,6 +600,9 @@ class ToolDock(QDockWidget):
                 options = (definition.metadata() or {}).get("alc_options")
                 if options:
                     self._shape_options(widget, options, layout)
+                draw = (definition.metadata() or {}).get("alc_draw_line")
+                if draw:
+                    self._add_draw_button(definition.name(), draw, layout)
             self.wrappers[definition.name()] = wrapper
         every = list(self.wrappers.values())
         for wrapper in every:
@@ -934,6 +1008,11 @@ class ToolDock(QDockWidget):
     # ------------------------------------------------------------------
     def shutdown(self):
         """Stop a running task (the plugin is being unloaded)."""
+        for button, _hint in self._draw_buttons.values():
+            try:
+                button.setChecked(False)        # gives the map its tool back
+            except RuntimeError:
+                _LOG.debug("Ignored non-fatal error", exc_info=True)
         # The form no longer follows the project. QGIS deletes the panel a
         # little later but the Processing provider at once (plugin.unload):
         # a layer removed in between would make a field that depends on a

@@ -4,6 +4,30 @@ All notable changes to **LiDAR AI Classifier** will be documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- **Profiles and cross-sections**, a tool for the ground along lines (toolbar
+  button, panel and Processing algorithm `aeriallidar:profiles`). From a
+  classified point cloud (one file or the tiles of a survey) and a line layer,
+  it makes a long profile along each axis and cross-sections at a regular
+  interval with a width to the left and to the right, or one profile along
+  each line as it is drawn. The terrain line is the exact cut of the surface
+  of the ground points; where the ground is missing it stops, and the gap is
+  counted in a warning, marked in the section lines and drawn in its own
+  layer. The delivered line keeps the fewest points within a vertical
+  tolerance (0.03 by default). Results: `profiles.gpkg` (section lines,
+  terrain lines in 3D, gaps), `profile_points.csv`, `profiles.dxf` (the
+  profiles drawn for CAD with two scales) and, when ticked, `profiles_3d.dxf`
+  and a table at a regular step. Distances are in the units of the point
+  cloud, feet included; a point cloud in degrees is refused. Runs on the
+  processor; the packages it needs are those of the tools environment plus
+  SciPy.
+- The panel of a tool can offer **Draw on the map** for a line parameter: the
+  line is drawn with a few clicks and becomes the value of the parameter. Only
+  Profiles and cross-sections uses it; the panels of the other tools are
+  unchanged.
+
 ## [1.5.2] - 2026-12-17
 
 One fix for the tools on Windows. It includes every change of 1.5.1, which
