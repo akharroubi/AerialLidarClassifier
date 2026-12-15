@@ -19,10 +19,11 @@ from __future__ import annotations
 
 import os
 import shutil
+import sqlite3
 import sys
 import tempfile
 import warnings
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -208,7 +209,19 @@ def _read_exact(path: Path, layer: str):
         except TypeError:
             continue
         if t.kind in ("i", "u") and df[f].dtype.kind == "f":
-            df[f] = df[f].astype(("UInt" if t.kind == "u" else "Int") + str(8 * t.itemsize))
+            # GDAL's nullable integer array uses float64, which cannot retain every int64.
+            # Fetch the stored SQLite integers by feature id before reconstructing the dtype.
+            def quote(name):
+                return '"' + str(name).replace('"', '""') + '"'
+            sql = f"SELECT {quote(fid)}, {quote(f)} FROM {quote(layer)}"
+            uri = Path(path).resolve().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True)) as con:
+                exact = dict(con.execute(sql))
+            values = [exact[int(i)] for i in df.index]
+            if any(v is not None and not isinstance(v, int) for v in values):
+                raise BundleError(f"{path} [{layer}]: field {f} is not stored as integers")
+            dtype = ("UInt" if t.kind == "u" else "Int") + str(8 * t.itemsize)
+            df[f] = pd.array(values, dtype=dtype)
         elif t.kind == "b" and df[f].dtype != bool:
             df[f] = df[f].astype("boolean")
     if fid not in df.columns:

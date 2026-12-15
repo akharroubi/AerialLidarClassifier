@@ -194,3 +194,33 @@ def test_layers_without_crs_are_measured_as_metres_and_it_is_said():
                           buffer_search=False)
     assert result["pairs"]["hd95"]["median"] == pytest.approx(0.4, abs=1e-6)
     assert any("taken as metres" in str(w.message) for w in said)
+
+# ------------------------------------------------- Building footprints: copies
+def test_a_copied_layer_keeps_whole_numbers_too_large_for_a_float(tmp_path):
+    """A layer of the delivery that the post-processing copies as it is, with
+    a 64-bit whole-number column that has an empty value: read as floats, the
+    numbers above 2**53 were rounded, and the check of the copy read them the
+    same way and accepted it."""
+    import sqlite3
+
+    import pandas as pd
+    import _bundle as bundle
+
+    source, copy = tmp_path / "source_delivery.gpkg", tmp_path / "copy.gpkg"
+    numbers = [9007199254740993, None, 9007199254740995, 123]
+    for layer in ("roof_outline", "wall_footprint"):
+        gpd.GeoDataFrame({"n_pts_roof": [10]}, geometry=[box(0, 0, 1, 1)],
+                         crs="EPSG:28992").to_file(source, layer=layer, driver="GPKG")
+    gpd.GeoDataFrame({"parcel_id": pd.array(numbers, dtype="Int64")},
+                     geometry=[box(i, 0, i + 1, 1) for i in range(4)],
+                     crs="EPSG:28992").to_file(source, layer="my_notes", driver="GPKG")
+    copied = bundle.copy_other_layers(source, copy, ())
+    assert "my_notes" in copied
+    connection = sqlite3.connect(copy)
+    try:
+        stored = [row[0] for row in connection.execute(
+            "select parcel_id from my_notes order by fid")]
+    finally:
+        connection.close()
+    assert stored == numbers
+    bundle.verify_bundle(source, copy, {}, copied=["my_notes"])

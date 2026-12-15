@@ -36,7 +36,8 @@ polygon are respected: points in a hole are outside.
 Messages go to standard output, one JSON object per line: {"progress": p},
 {"info": text}, {"warning": text}, {"error": text} and, last, {"result":
 {...}}. Exit code 0: output written; 2: input refused, nothing written;
-1: failure, nothing written.
+1: failure (the caller compares the output file before and after the run
+to say whether the complete result had already replaced it).
 """
 import copy
 import json
@@ -778,6 +779,12 @@ def classify(job, report=None, cancelled=None):
                     "The output does not carry the metadata records of the input "
                     f"({', '.join(missing[:4]) or 'records differ'}); they can hold the "
                     "coordinate reference system. No output is written; report this with the log.")
+            # The last report and the last look at Cancel come before the
+            # output replaces anything: after the replacement nothing that
+            # can fail is left in this function.
+            report("progress", 100.0)
+            if cancelled():
+                raise RuntimeError("Cancelled")
 
         with safety.atomic_output_path(destination, before_publish) as temporary:
             with laspy.open(str(temporary), mode="w", header=out_header) as writer:
@@ -820,16 +827,8 @@ def classify(job, report=None, cancelled=None):
                 if evlrs:
                     writer.write_evlrs(evlrs)
 
-    # Check the published file the way a user would: its header must
-    # declare the points of the input.
-    with laspy.open(str(destination)) as check:
-        written = int(check.header.point_count)
-    if written != declared:
-        destination.unlink(missing_ok=True)
-        raise RuntimeError(f"The output declares {written:,} points for {declared:,} in the "
-                           "input; it was removed. Report this with the log.")
-
-    report("progress", 100.0)
+    # The file that replaced the output is the one whose points and records
+    # were checked in before_publish (same folder, one rename).
     return {
         "input": str(source),
         "output": str(destination),

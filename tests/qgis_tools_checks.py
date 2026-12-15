@@ -3044,6 +3044,10 @@ class ToolChecks(unittest.TestCase):
         environment = dict(os.environ, ALC_GUI_CHECK_JOB=str(job),
                            QGIS_CUSTOM_CONFIG_PATH=str(base / "profile"))
         environment.pop("QT_QPA_PLATFORM", None)     # the GUI executable crashes offscreen
+        # The release run turns Python's crash reports on for its suites
+        # (PYTHONFAULTHANDLER); the GUI executable, started without any
+        # plugin, does not start with it and writes no report.
+        environment.pop("PYTHONFAULTHANDLER", None)
         import subprocess
         script = Path(__file__).resolve().parent / "qgis_gui_buildings3d_check.py"
         try:
@@ -3164,6 +3168,10 @@ if __name__ == "__main__":
     code = 0 if outcome.wasSuccessful() and outcome.testsRun > 0 else 1
     sys.stdout.flush()
     sys.stderr.flush()
-    # Not app.exitQgis(): tearing QGIS down after Processing ran crashes
-    # some builds at exit, which would turn a passed run into a failure.
+    # Leave QGIS as QGIS itself does before ending the process: without
+    # exitQgis(), QGIS 4 offscreen crashes in os._exit (also with 1.4.2),
+    # and the crash would hide behind exit code 0.
+    from qgis.core import QgsApplication as _Application
+    if _Application.instance() is not None:
+        _Application.exitQgis()
     os._exit(code)

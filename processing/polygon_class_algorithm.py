@@ -13,6 +13,7 @@ guarantees on the output file.
 """
 import json
 import logging
+import os
 import tempfile
 from pathlib import Path
 
@@ -334,6 +335,37 @@ class ClassFromPolygonsAlgorithm(QgsProcessingAlgorithm):
         with tool_output_lock(output, "Class from polygons", "this output file", feedback):
             return self._process(parameters, context, feedback)
 
+    @staticmethod
+    def _stamp(path):
+        """(size, modification time, file id) of ``path``; None when there is
+        no such file, "unreadable" when the system does not say."""
+        try:
+            status = os.stat(path)
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return "unreadable"
+        return status.st_size, status.st_mtime_ns, status.st_ino
+
+    @staticmethod
+    def _outcome(name, before, after) -> str:
+        """What became of the output file ``name``: the engine replaces it in
+        one step with a complete file whose points it has checked, so it is
+        either as before the run or the complete new result."""
+        if "unreadable" in (before, after):
+            return (f"The state of the output file {name} could not be read. It is either as "
+                    "it was before the run or the complete new result: check it before you "
+                    "use it. The input file is unchanged.")
+        if after == before:
+            return ("No output was written; " + ("the existing output file is unchanged"
+                                                 if before is not None else
+                                                 "there is no output file")
+                    + ". The input file is unchanged.")
+        if after is None:
+            return f"The output file {name} is no longer in its folder. The input file is unchanged."
+        return (f"The complete result had already replaced {name} (its points were checked "
+                "before) when the run stopped. The input file is unchanged.")
+
     def _process(self, parameters, context, feedback):
         from ..utils.tool_process import ToolCancelled, run_tool
 
@@ -423,6 +455,7 @@ class ClassFromPolygonsAlgorithm(QgsProcessingAlgorithm):
             elif "result" in message:
                 state["result"] = message["result"]
 
+        before = self._stamp(output)
         with tempfile.TemporaryDirectory(prefix="alc_polygons_") as work:
             job_path = Path(work) / "job.json"
             job_path.write_text(json.dumps(job), encoding="utf-8")
@@ -433,7 +466,9 @@ class ClassFromPolygonsAlgorithm(QgsProcessingAlgorithm):
             except ToolCancelled:
                 if state["result"] is None:
                     self._remove_partial(output)
-                    raise QgsProcessingException("Cancelled: no output was written.") from None
+                    raise QgsProcessingException(
+                        "Cancelled. " + self._outcome(output.name, before,
+                                                      self._stamp(output))) from None
                 # The engine had already finished and published its output
                 # when Cancel arrived: report what exists.
                 code = 0
@@ -444,8 +479,8 @@ class ClassFromPolygonsAlgorithm(QgsProcessingAlgorithm):
         if code != 0 or state["result"] is None:
             self._remove_partial(output)
             reason = state["error"] or f"the engine stopped with code {code}"
-            raise QgsProcessingException(f"{reason}\nNo output was written; the input "
-                                         "file is unchanged.")
+            raise QgsProcessingException(
+                f"{reason}\n" + self._outcome(output.name, before, self._stamp(output)))
 
         result = state["result"]
         points, changed = int(result["points"]), int(result["changed"])

@@ -740,3 +740,56 @@ def test_las_info_reports_classes_extra_fields_and_crs(tmp_path):
                     for code, number in enumerate(np.bincount(classes, minlength=256)) if number}
         assert info["classes"] == expected
         assert "classes" not in las_info.describe(cloud)
+
+
+# ---------------------------------------------------------------------------
+# After the output replaced the previous one, nothing can fail any more
+# ---------------------------------------------------------------------------
+
+def _previous_output(tmp_path):
+    cloud = write_cloud(tmp_path / "in.las", [1.0, 2.0, 9.0], [1.0, 2.0, 9.0])
+    run(tmp_path, cloud, [item(box(0, 0, 5, 5), 6)])
+    out = tmp_path / "out.laz"
+    return cloud, out, out.read_bytes()
+
+
+def test_a_last_report_that_fails_keeps_the_previous_output(tmp_path):
+    cloud, out, previous = _previous_output(tmp_path)
+
+    def report(kind, value):
+        if kind == "progress" and value >= 100.0:
+            raise BrokenPipeError(32, "the caller stopped reading")
+
+    job = {"input": str(cloud), "output": str(out), "polygons": [item(box(0, 0, 5, 5), 9)]}
+    with pytest.raises(BrokenPipeError):
+        tool.classify(job, report)
+    assert out.read_bytes() == previous
+    assert not list(tmp_path.glob(".out.partial-*"))
+
+
+def test_a_cancel_seen_at_the_last_report_keeps_the_previous_output(tmp_path):
+    cloud, out, previous = _previous_output(tmp_path)
+    asked = {"cancel": False}
+
+    def report(kind, value):
+        if kind == "progress" and value >= 100.0:
+            asked["cancel"] = True            # Cancel clicked at the very end
+
+    job = {"input": str(cloud), "output": str(out), "polygons": [item(box(0, 0, 5, 5), 9)]}
+    with pytest.raises(RuntimeError, match="Cancelled"):
+        tool.classify(job, report, lambda: asked["cancel"])
+    assert out.read_bytes() == previous
+
+
+def test_the_last_report_is_sent_before_the_output_is_replaced(tmp_path):
+    cloud, out, previous = _previous_output(tmp_path)
+    seen = {}
+
+    def report(kind, value):
+        if kind == "progress" and value >= 100.0:
+            seen["output"] = out.read_bytes()
+
+    job = {"input": str(cloud), "output": str(out), "polygons": [item(box(0, 0, 5, 5), 9)]}
+    tool.classify(job, report)
+    assert seen["output"] == previous                       # still the previous file then
+    assert list(laspy.read(str(out)).classification) == [9, 9, 1]

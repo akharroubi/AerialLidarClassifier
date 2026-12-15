@@ -134,6 +134,14 @@ and the project follows [Semantic Versioning](https://semver.org/).
 - **Class from polygons**: the cleanup of a cancelled run could remove the
   temporary file of another run writing the same output file. One run at a
   time now writes an output file.
+- **Class from polygons**: a Cancel or an error at the very end of a run could
+  say that no output was written when the complete new file had already
+  replaced the previous one. The last report and the last Cancel check now come
+  before the replacement, and a stopped run says which file is there.
+- **Building footprints**: a layer of the delivery copied as it is kept
+  whole numbers above 2^53 only approximately when the column had an empty
+  value; they are now copied exactly. No field the tool writes itself reaches
+  such values.
 - **Classifiers, streaming**: a failure while the temporary tile folders were
   made left an empty work folder next to the output.
 - **Footprint tools run by hand** (not reachable from QGIS): the coverage
