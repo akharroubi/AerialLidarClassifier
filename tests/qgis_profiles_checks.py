@@ -946,6 +946,27 @@ class ProfilePanel(unittest.TestCase):
         self.assertEqual(self.dock.status.text(), "Cancelled.")
         self.assertFalse(output.exists())
 
+    def test_64_a_panel_that_was_shut_down_no_longer_follows_the_project(self):
+        """When the plugin unloads, QGIS deletes the panel a little later and
+        the Processing provider at once. A layer removed in between must not
+        make the field that depends on the lines read its parameter."""
+        first, second = axis_layer(), axis_layer()
+        wrapper = self.dock.wrappers["LINES"]
+        seen = []
+        wrapper.widgetValueHasChanged.connect(lambda *_args: seen.append(1))
+        self.dock.set_value("LINES", first.id())
+        self.dock.set_value("LINES", second.id())
+        QCoreApplication.processEvents()
+        self.assertTrue(seen, "the form follows the chosen layer while the panel lives")
+        self.dock.shutdown()
+        del seen[:]
+        # One layer is left: the list of layers moves to it and says so.
+        QgsProject.instance().removeMapLayer(second.id())
+        QCoreApplication.processEvents()
+        self.assertEqual(seen, [])
+        self.assertEqual(QgsProject.instance().mapLayers().get(first.id()), first)
+        self.assertTrue(all(w.signalsBlocked() for w in self.dock.wrappers.values()))
+
 
 def _selected(suite, prefixes):
     picked = unittest.TestSuite()
