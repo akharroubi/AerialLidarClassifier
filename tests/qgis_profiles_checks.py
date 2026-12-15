@@ -71,6 +71,8 @@ icons = module("gui.icons")
 plugin_module = module("plugin")
 profile_plan = module("utils.profile_plan")
 
+import qgis_layers  # noqa: E402
+
 ALGORITHM = "aeriallidar:profiles"
 _WORK = sys.argv[1] if len(sys.argv) > 1 else ""
 if not _WORK:
@@ -243,7 +245,7 @@ class ProfileChecks(unittest.TestCase):
         cls.before = METRES.read_bytes()
 
     def setUp(self):
-        QgsProject.instance().clear()
+        qgis_layers.clear_project()
 
     def tearDown(self):
         self.assertEqual(METRES.read_bytes(), self.before, "the input file changed")
@@ -805,7 +807,7 @@ class ProfilePanel(unittest.TestCase):
         cls.out.mkdir()
 
     def setUp(self):
-        QgsProject.instance().clear()
+        qgis_layers.clear_project()
         QgsProject.instance().setCrs(QgsCoordinateReferenceSystem("EPSG:32631"))
         self.iface = Interface()
         self.iface.canvas.setDestinationCrs(QgsCoordinateReferenceSystem("EPSG:32631"))
@@ -818,7 +820,7 @@ class ProfilePanel(unittest.TestCase):
     def tearDown(self):
         self.dock.shutdown()
         self.iface.window.close()
-        QgsProject.instance().clear()
+        qgis_layers.clear_project()
 
     def test_60_the_panel_has_the_form_and_proposes_the_output_folder(self):
         self.assertEqual(self.dock.windowTitle(), "Profiles and cross-sections")
@@ -985,13 +987,10 @@ if __name__ == "__main__":
         suite = _selected(suite, wanted)
         if suite.countTestCases() == 0:
             print(f"ALC_PROFILES_TESTS={wanted} matches no check", file=sys.stderr)
-            sys.stdout.flush()
-            sys.stderr.flush()
-            os._exit(2)
+            import qgis_exit
+            qgis_exit.leave(2)
     outcome = unittest.TextTestRunner(verbosity=2).run(suite)
-    code = 0 if outcome.wasSuccessful() and outcome.testsRun > 0 else 1
-    sys.stdout.flush()
-    sys.stderr.flush()
-    # Not app.exitQgis(): tearing QGIS down after Processing ran crashes
-    # some builds at exit, which would turn a passed run into a failure.
-    os._exit(code)
+    QgsApplication.processingRegistry().removeProvider(PROVIDER)
+    # QGIS is closed before the process ends (qgis_exit.py: QGIS 4 crashes otherwise).
+    import qgis_exit
+    qgis_exit.leave(0 if outcome.wasSuccessful() and outcome.testsRun > 0 else 1)
