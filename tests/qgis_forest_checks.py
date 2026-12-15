@@ -46,6 +46,8 @@ import shutil  # noqa: E402
 import time  # noqa: E402
 import unittest  # noqa: E402
 
+import qgis_layers  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[1]
 # The plugin has a sub-package named "processing": started from the plugin
 # folder, Python would import it instead of QGIS's Processing plugin.
@@ -160,6 +162,32 @@ def let_go_of_layers():
     QCoreApplication.sendPostedEvents(None, forest_algorithm._DEFERRED_DELETE)
 
 
+def plain_las(path, count, seed) -> None:
+    """A LAS 1.2 file of ``count`` scattered points, large enough when
+    asked for QGIS to need seconds for its display index."""
+    import struct
+
+    import numpy as np
+    rng = np.random.default_rng(seed)
+    points = np.zeros(count, dtype=[("x", "<i4"), ("y", "<i4"), ("z", "<i4"), ("i", "<u2"),
+                                    ("r", "u1"), ("c", "u1"), ("a", "i1"), ("u", "u1"),
+                                    ("p", "<u2")])
+    for axis, size in (("x", 200_000), ("y", 200_000), ("z", 30_000)):
+        points[axis] = rng.integers(0, size, count)
+    points["r"], points["c"] = 0x11, 2
+    header = bytearray(227)
+    header[0:4] = b"LASF"
+    header[24:26] = bytes([1, 2])
+    struct.pack_into("<HHH", header, 90, 1, 2026, 227)
+    struct.pack_into("<IIBHI", header, 96, 227, 0, 0, 20, count)
+    struct.pack_into("<5I", header, 111, count, 0, 0, 0, 0)
+    struct.pack_into("<6d", header, 131, 0.001, 0.001, 0.001, 500000.0, 5000000.0, 100.0)
+    struct.pack_into("<6d", header, 179, 500200.0, 500000.0, 5000200.0, 5000000.0, 130.0, 100.0)
+    with open(path, "wb") as out:
+        out.write(header)
+        out.write(points.tobytes())
+
+
 def wait_for(condition, seconds) -> bool:
     """Turn the event loop until ``condition()`` is true (False after ``seconds``)."""
     end = time.monotonic() + seconds
@@ -203,7 +231,7 @@ def run_and_load(feedback=None, **parameters):
     values.update(parameters)
     feedback = feedback or Feedback()
     project = QgsProject.instance()
-    project.clear()
+    qgis_layers.clear_project()
     let_go_of_layers()
     context = QgsProcessingContext()
     context.setProject(project)
@@ -540,7 +568,7 @@ class ForestChecks(unittest.TestCase):
         output = WORK / "first"
         self.assertTrue((output / "plot_trees.gpkg").is_file(), "test_20 must run first")
         project = QgsProject.instance()
-        project.clear()
+        qgis_layers.clear_project()
         held = QgsVectorLayer(f"{output / 'plot_trees.gpkg'}|layername=trees", "old trees", "ogr")
         raster = QgsRasterLayer(str(output / "plot_chm.tif"), "old chm")
         self.assertTrue(held.isValid() and raster.isValid())
@@ -565,7 +593,7 @@ class ForestChecks(unittest.TestCase):
                              {"plot: forest inventory"})
         self.assertEqual([layer.name() for layer in project.mapLayers().values()
                           if layer.name().startswith("old")], [])
-        project.clear()
+        qgis_layers.clear_project()
 
     @needs_engine
     def test_23_a_cancelled_rerun_gives_the_layers_back_as_they_were(self):
@@ -574,7 +602,7 @@ class ForestChecks(unittest.TestCase):
         output = WORK / "first"
         self.assertTrue((output / "plot_trees.gpkg").is_file(), "test_20 must run first")
         project = QgsProject.instance()
-        project.clear()
+        qgis_layers.clear_project()
         trees = QgsVectorLayer(f"{output / 'plot_trees.gpkg'}|layername=trees", "my trees", "ogr")
         raster = QgsRasterLayer(str(output / "plot_chm.tif"), "my chm")
         other = QgsVectorLayer("Point?crs=EPSG:32631", "not a result", "memory")
@@ -615,7 +643,7 @@ class ForestChecks(unittest.TestCase):
         self.assertTrue(project.layerTreeRoot().findLayer(ids[1]).itemVisibilityChecked())
         self.assertEqual(len(project.mapLayers()), 3)
         del back, group
-        project.clear()
+        qgis_layers.clear_project()
         let_go_of_layers()
 
     @needs_engine
@@ -623,7 +651,7 @@ class ForestChecks(unittest.TestCase):
         output = WORK / "first"
         self.assertTrue((output / "plot_trees.gpkg").is_file(), "test_20 must run first")
         project = QgsProject.instance()
-        project.clear()
+        qgis_layers.clear_project()
         trees = QgsVectorLayer(f"{output / 'plot_trees.gpkg'}|layername=trees", "edited", "ogr")
         self.assertTrue(trees.isValid())
         project.addMapLayer(trees)
@@ -639,7 +667,7 @@ class ForestChecks(unittest.TestCase):
         finally:
             trees.rollBack()
             del trees
-            project.clear()
+            qgis_layers.clear_project()
             let_go_of_layers()
         self.assertEqual(self._run_again_in(output), 4)
 
@@ -898,12 +926,13 @@ class ForestChecks(unittest.TestCase):
         on_disk = QgsPointCloudLayer(results["POINT_CLOUD"], "on disk", "pdal")
         self.assertTrue(on_disk.isValid())
         self.assertEqual(on_disk.crs().authid(), "EPSG:32631")
+        qgis_layers.settle(on_disk)
         del on_disk
         let_go_of_layers()
         self.assertEqual(layers["plot_nocrs: trees (point cloud)"].crs().authid(), "EPSG:32631")
         self.assertEqual(layers["plot_nocrs: trees"].crs().authid(), "EPSG:32631")
         self.assertEqual(layers["plot_nocrs: canopy height (CHM)"].crs().authid(), "EPSG:32631")
-        QgsProject.instance().clear()
+        qgis_layers.clear_project()
 
     @needs_engine
     def test_39_results_the_engine_labels_with_another_crs_are_said_and_loaded_right(self):
@@ -935,7 +964,7 @@ class ForestChecks(unittest.TestCase):
                           f"plot_{name}: canopy height (CHM)"):
                 self.assertEqual(layers[title].crs().authid(), "EPSG:26910", title)
             self.assertEqual(results["TREES"], 4)
-            QgsProject.instance().clear()
+            qgis_layers.clear_project()
 
     @needs_engine
     def test_37_the_processor_runs_the_engine_too_and_says_it_is_slower(self):
@@ -1310,6 +1339,85 @@ class ForestChecks(unittest.TestCase):
         self.assertFalse(feedback.said("writing into this output folder"))
         self.assertEqual(results["TREES"], 4)
 
+    def _clouds(self, name):
+        """A point cloud whose display index takes QGIS seconds, in the
+        project, and a small one that stands for a previous result."""
+        folder = WORK / name
+        shutil.rmtree(folder, ignore_errors=True)
+        folder.mkdir(parents=True)
+        big, small = folder / "big.las", folder / "plot_trees.las"
+        plain_las(big, 3_000_000, 1)
+        plain_las(small, 20_000, 2)
+        qgis_layers.clear_project()
+        let_go_of_layers()
+        self.assertTrue(wait_for(lambda: not QgsApplication.taskManager().activeTasks(), 300))
+        return big, small
+
+    def test_55_a_result_cloud_that_waits_for_its_index_is_released_without_a_crash(self):
+        """QGIS builds one display index at a time, and crashes when a
+        point cloud layer that was deleted while it waited comes to its
+        turn. The next run takes such a layer of the previous results out
+        of the project all the same: its file is free at once, and QGIS
+        still runs when the index before it has ended."""
+        big, small = self._clouds("index_waiting")
+        project = QgsProject.instance()
+        first = QgsPointCloudLayer(str(big), "another point cloud", "pdal")
+        waiting = QgsPointCloudLayer(str(small), "plot: trees (point cloud)", "pdal")
+        self.assertTrue(first.isValid() and waiting.isValid())
+        project.addMapLayer(first)
+        project.addMapLayer(waiting)
+        self.assertEqual(qgis_layers.index_state(waiting), "waiting")
+        self.assertTrue(forest_algorithm.index_pending(waiting))
+        del waiting
+        layers = forest_algorithm._Layers(project)
+        self.assertEqual(layers.release([small]), 1)
+        self.assertEqual(qgis_layers.index_state(first), "indexing",
+                         "the first index ended before the layer was released: nothing checked")
+        self.assertEqual([layer.name() for layer in project.mapLayers().values()],
+                         ["another point cloud"])
+        # The file of the released layer can be replaced at once.
+        moved = small.with_name("moved.las")
+        os.replace(small, moved)
+        os.replace(moved, small)
+        # The index before it ends, and QGIS turns to the layer that waited.
+        self.assertTrue(wait_for(lambda: qgis_layers.index_state(first) == "indexed", 300))
+        self.assertTrue(
+            wait_for(lambda: not project.findChildren(forest_algorithm._KeptForQgis), 120),
+            "the layer kept for QGIS was not deleted after its turn")
+        wait_for(lambda: False, 1.0)
+        # A cancelled run brings the layer back, like any other.
+        layers.restore()
+        self.assertTrue(wait_for(lambda: len(project.mapLayers()) == 2, 30))
+        self.assertIn("plot: trees (point cloud)",
+                      [layer.name() for layer in project.mapLayers().values()])
+        qgis_layers.clear_project()
+        let_go_of_layers()
+
+    def test_56_a_result_cloud_released_while_its_index_is_built_does_not_stop_the_others(self):
+        """A layer deleted while QGIS builds its index stops QGIS's list:
+        the point clouds that wait behind it are never shown. The released
+        layer is kept until its index is built, and the next one follows."""
+        big, small = self._clouds("index_running")
+        project = QgsProject.instance()
+        running = QgsPointCloudLayer(str(big), "plot: trees (point cloud)", "pdal")
+        behind = QgsPointCloudLayer(str(small), "another point cloud", "pdal")
+        self.assertTrue(running.isValid() and behind.isValid())
+        project.addMapLayer(running)
+        project.addMapLayer(behind)
+        self.assertEqual(qgis_layers.index_state(running), "indexing")
+        self.assertEqual(qgis_layers.index_state(behind), "waiting")
+        del running
+        layers = forest_algorithm._Layers(project)
+        self.assertEqual(layers.release([big]), 1)
+        self.assertEqual(len(project.findChildren(forest_algorithm._KeptForQgis)), 1)
+        self.assertTrue(wait_for(lambda: qgis_layers.index_state(behind) == "indexed", 300),
+                        "the point cloud behind the released layer was never indexed")
+        self.assertTrue(
+            wait_for(lambda: not project.findChildren(forest_algorithm._KeptForQgis), 120))
+        layers.forget()
+        qgis_layers.clear_project()
+        let_go_of_layers()
+
 
 class ForestPanel(unittest.TestCase):
     """The panel of the tool, built from the algorithm, with real tasks."""
@@ -1324,7 +1432,7 @@ class ForestPanel(unittest.TestCase):
         scene_tool({"write": str(cls.large), "epsg": 32631, "copies": 6})
 
     def setUp(self):
-        QgsProject.instance().clear()
+        qgis_layers.clear_project()
         let_go_of_layers()
         self.iface = Interface()
         self.iface.window.resize(1600, 1000)
@@ -1341,7 +1449,7 @@ class ForestPanel(unittest.TestCase):
     def tearDown(self):
         self.dock.shutdown()
         self.iface.window.close()
-        QgsProject.instance().clear()
+        qgis_layers.clear_project()
         let_go_of_layers()
 
     def _run(self, seconds=300):

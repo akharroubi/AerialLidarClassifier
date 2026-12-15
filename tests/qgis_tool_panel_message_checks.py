@@ -41,6 +41,8 @@ import tempfile  # noqa: E402
 import threading  # noqa: E402
 import time  # noqa: E402
 import unittest  # noqa: E402
+
+import qgis_layers  # noqa: E402
 from unittest.mock import patch  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -302,6 +304,7 @@ class UnloadAndRefusedTask(unittest.TestCase):
             self.iface.window.removeDockWidget(dock)
             dock.deleteLater()
             QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+            qgis_layers.settle()
             QgsProject.instance().removeAllMapLayers()
 
     def test_a_task_qgis_does_not_take_leaves_the_panel_idle(self):
@@ -364,7 +367,7 @@ class ResultLoadedWithoutLogNoise(unittest.TestCase):
 
     def tearDown(self):
         self.signal.disconnect(self.listen)
-        QgsProject.instance().clear()
+        qgis_layers.clear_project()
 
     def write(self, layers):
         """A delivery with one building in each of ``layers``."""
@@ -421,11 +424,11 @@ class ResultLoadedWithoutLogNoise(unittest.TestCase):
         if hasattr(QgsProcessingContext.LayerDetails("x", QgsProject.instance(), "x"),
                    "groupName"):
             self.assertEqual(self.groups, {"tile: building footprints"})
-        QgsProject.instance().clear()
+        qgis_layers.clear_project()
         _log, loaded = self.report_and_load({"LOAD_AS_LAYER": True, "LOAD_ROOF": False,
                                              "LOAD_REVIEW": False})
         self.assertEqual(sorted(loaded), ["wall_footprint"])
-        QgsProject.instance().clear()
+        qgis_layers.clear_project()
         _log, loaded = self.report_and_load({"LOAD_AS_LAYER": True, "LOAD_WALL": False,
                                              "LOAD_ROOF": False})
         self.assertEqual(sorted(loaded), ["rejected_groups", "review_queue"])

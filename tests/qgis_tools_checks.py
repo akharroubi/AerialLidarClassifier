@@ -43,6 +43,8 @@ import shutil  # noqa: E402
 import time  # noqa: E402
 import unittest  # noqa: E402
 
+import qgis_layers  # noqa: E402
+
 from qgis.PyQt.QtCore import QVariant  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -801,6 +803,7 @@ class ToolChecks(unittest.TestCase):
         layer = QgsPointCloudLayer(str(self.out / "evlr_water.las"), "evlr", "pdal")
         self.assertTrue(layer.isValid())
         self.assertEqual(layer.crs().authid(), "EPSG:32631")
+        qgis_layers.settle(layer)
 
     def test_17_result_is_registered_for_loading_without_warning(self):
         """The loading step must not need laspy inside QGIS's own Python."""

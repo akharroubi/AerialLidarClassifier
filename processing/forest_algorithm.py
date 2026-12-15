@@ -36,6 +36,8 @@ from qgis.core import (
     QgsLayerTree,
     QgsLayerTreeLayer,
     QgsMessageLog,
+    QgsPointCloudDataProvider,
+    QgsPointCloudLayer,
     QgsProcessing,
     QgsProcessingAlgorithm,
     QgsProcessingContext,
@@ -82,6 +84,8 @@ _WARNING = scoped_enum(_Qgis, "MessageLevel", "Warning")
 _BLOCKING = scoped_enum(Qt, "ConnectionType", "BlockingQueuedConnection")
 _QUEUED = scoped_enum(Qt, "ConnectionType", "QueuedConnection")
 _DEFERRED_DELETE = scoped_enum(QEvent, "Type", "DeferredDelete")
+_INDEXED = scoped_enum(QgsPointCloudDataProvider, "PointCloudIndexGenerationState", "Indexed")
+_INDEXING = scoped_enum(QgsPointCloudDataProvider, "PointCloudIndexGenerationState", "Indexing")
 # QGIS lets go of the file of a removed layer when the layer is deleted,
 # which for some providers (the CSV tables) happens at the next turn of the
 # event loop: measured at once for GeoPackage and GeoTIFF layers and one
@@ -278,6 +282,49 @@ class _SetCrs(QgsProcessingLayerPostProcessorInterface):
             self.then.postProcessLayer(layer, context, feedback)
 
 
+def index_pending(layer) -> bool:
+    """True for a point cloud layer whose display index QGIS has still to
+    build or is building (LAS and LAZ files; a COPC file has its own)."""
+    try:
+        if not isinstance(layer, QgsPointCloudLayer) or layer.providerType() != "pdal":
+            return False
+        provider = layer.dataProvider()
+        return provider is not None and provider.indexingState() != _INDEXED
+    except Exception:
+        _LOG.debug("Ignored non-fatal error", exc_info=True)
+        return False
+
+
+class _KeptForQgis(QObject):
+    """A point cloud layer taken out of the project while QGIS has still
+    to build its display index.
+
+    QGIS builds one index at a time and keeps the layers that wait in a
+    list of its own. A layer deleted while it waits stays in that list, and
+    QGIS crashes when the index before it ends (seen on QGIS 3.44 and 4.2,
+    also when the layer is removed by hand). A layer deleted while its own
+    index is built stops the list: the layers behind it are never shown.
+
+    The layer is therefore kept here, out of the project and without a hold
+    on its file, until QGIS has finished with its index, and deleted then.
+    It belongs to the project object, which deletes it when QGIS closes."""
+
+    def __init__(self, layer, owner):
+        super().__init__(owner)
+        layer.setParent(self)
+        self._layer = layer
+        layer.dataProvider().indexGenerationStateChanged.connect(self._changed)
+
+    def _changed(self, *_args):
+        try:
+            if self._layer.dataProvider().indexingState() == _INDEXING:
+                return
+        except Exception:
+            _LOG.debug("Ignored non-fatal error", exc_info=True)
+        # After QGIS has finished what it is doing with the layer.
+        self.deleteLater()
+
+
 class _Layers(QObject):
     """The layers of a previous run, taken out of the project so that their
     files can be replaced, and put back when the run did not replace them.
@@ -373,7 +420,7 @@ class _Layers(QObject):
 
     def _release(self):
         wanted = set(self.files)
-        saved, gone = [], []
+        saved, gone, waiting = [], [], []
         self._refusal = ""
         try:
             context = self._xml_context()
@@ -392,6 +439,8 @@ class _Layers(QObject):
                     return
                 saved.append(self._state_of(layer, root, context))
                 gone.append(layer.id())
+                if index_pending(layer):
+                    waiting.append(layer)
             # QGIS drops a relation when one of its layers goes.
             try:
                 self._relations.extend(
@@ -402,6 +451,17 @@ class _Layers(QObject):
             except Exception:
                 _LOG.debug("Ignored non-fatal error", exc_info=True)
             self.removed.extend(saved)
+            for layer in waiting:
+                # Out of the project, and kept until QGIS has finished with
+                # its index: see _KeptForQgis.
+                layer_id = layer.id()
+                try:
+                    kept = self.project.takeMapLayer(layer)
+                    if kept is not None:
+                        _KeptForQgis(kept, self.project)
+                        gone.remove(layer_id)
+                except Exception:
+                    _LOG.debug("Ignored non-fatal error", exc_info=True)
             if gone:
                 self.project.removeMapLayers(gone)
         except Exception:

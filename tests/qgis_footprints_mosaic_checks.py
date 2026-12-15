@@ -34,6 +34,8 @@ import shutil  # noqa: E402
 import time  # noqa: E402
 import unittest  # noqa: E402
 
+import qgis_layers  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:] = [entry for entry in sys.path
                if entry not in ("", ".") and Path(entry).resolve() != ROOT]
@@ -186,6 +188,7 @@ def renameable(path) -> bool:
 
 
 def unlock(layer_ids):
+    qgis_layers.settle()
     QgsProject.instance().removeMapLayers(list(layer_ids))
     for _ in range(5):
         app.processEvents()

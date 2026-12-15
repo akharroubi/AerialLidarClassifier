@@ -144,7 +144,7 @@ MIN_EXECUTED = {
     "qgis_promotion_crs_checks.py": 12,
     "qgis_footprints_rerun_checks.py": 6,
     "qgis_footprints_units_checks.py": 8,
-    "qgis_forest_checks.py": 39,
+    "qgis_forest_checks.py": 41,
     "qgis_woodleaf_checks.py": 15,
 }
 
@@ -452,8 +452,9 @@ def recorded_crashes(since):
              f"TimeCreated[@SystemTime>='{stamp}']]]")
     tool = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "wevtutil.exe"
     try:
-        done = subprocess.run([str(tool), "qe", "Application", f"/q:{query}", "/f:xml",  # nosec B603
-                               "/e:Events"], capture_output=True, timeout=120, check=False)
+        command = [str(tool), "qe", "Application", f"/q:{query}", "/f:xml", "/e:Events"]
+        done = subprocess.run(command, capture_output=True, timeout=120,  # nosec B603
+                              check=False)
     except (OSError, subprocess.SubprocessError) as exc:
         return f"{type(exc).__name__}: {exc}"
     if done.returncode != 0:

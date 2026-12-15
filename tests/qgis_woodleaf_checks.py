@@ -43,6 +43,8 @@ import shutil  # noqa: E402
 import time  # noqa: E402
 import unittest  # noqa: E402
 
+import qgis_layers  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:] = [entry for entry in sys.path
                if entry not in ("", ".") and Path(entry).resolve() != ROOT]
@@ -465,7 +467,7 @@ class WoodLeafChecks(unittest.TestCase):
 class WoodLeafPanel(unittest.TestCase):
 
     def setUp(self):
-        QgsProject.instance().clear()
+        qgis_layers.clear_project()
         self.iface = Interface()
         self.iface.window.resize(1400, 900)
         self.iface.window.show()
@@ -478,7 +480,7 @@ class WoodLeafPanel(unittest.TestCase):
     def tearDown(self):
         self.dock.shutdown()
         self.iface.window.close()
-        QgsProject.instance().clear()
+        qgis_layers.clear_project()
 
     def test_30_the_panel_proposes_the_output_name(self):
         self.assertEqual(self.dock.windowTitle(), "Wood and leaf separation")
