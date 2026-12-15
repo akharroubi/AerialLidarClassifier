@@ -181,3 +181,6 @@ print(f"PASS real QGIS/CUDA classification: memory == streaming, source preserve
       f"0 of {n} points differ from direct inference, "
       f"{agreement:.4%} agreement with the reference predictions "
       f"(at least {REFERENCE_MINIMUM:.2%} required)", flush=True)
+# QGIS is closed before the process ends (qgis_exit.py: QGIS 4 crashes otherwise).
+import qgis_exit  # noqa: E402
+qgis_exit.leave(0)

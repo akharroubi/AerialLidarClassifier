@@ -261,3 +261,6 @@ try:
           f"direct inference, {reference_note}", flush=True)
 finally:
     relay.stop()
+# QGIS is closed before the process ends (qgis_exit.py: QGIS 4 crashes otherwise).
+import qgis_exit  # noqa: E402
+qgis_exit.leave(0)

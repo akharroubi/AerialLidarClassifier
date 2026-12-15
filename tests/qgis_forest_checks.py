@@ -1484,4 +1484,6 @@ if __name__ == "__main__":
             sys.exit(2)
     outcome = unittest.TextTestRunner(verbosity=2).run(suite)
     QgsApplication.processingRegistry().removeProvider(PROVIDER)
-    sys.exit(0 if outcome.wasSuccessful() else 1)
+    # QGIS is closed before the process ends (qgis_exit.py: QGIS 4 crashes otherwise).
+    import qgis_exit
+    qgis_exit.leave(0 if outcome.wasSuccessful() else 1)

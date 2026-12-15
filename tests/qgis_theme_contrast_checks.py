@@ -506,4 +506,6 @@ class ReadableUnderEveryTheme(unittest.TestCase):
 
 if __name__ == "__main__":
     print(f"pictures of the windows: {SHOTS}", flush=True)
-    unittest.main(verbosity=2)
+    # QGIS is closed before the process ends (qgis_exit.py: QGIS 4 crashes otherwise).
+    import qgis_exit
+    qgis_exit.leave(0 if unittest.main(verbosity=2, exit=False).result.wasSuccessful() else 1)

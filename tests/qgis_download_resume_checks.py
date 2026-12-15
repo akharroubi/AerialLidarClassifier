@@ -75,7 +75,8 @@ def child_download(job_file):
         ok, message = manager_class(spec).download_model()
     Path(job['result']).write_text(json.dumps({'ok': ok, 'message': message, 'asked': asked}),
                                    encoding='utf-8')
-    sys.stdout.flush()
+    import qgis_exit
+    qgis_exit.close_qgis()
     os._exit(0)
 
 
@@ -383,4 +384,6 @@ class DownloadResumeChecks(unittest.TestCase):
 if __name__ == '__main__':
     if len(sys.argv) > 2 and sys.argv[1] == '--child-download':
         child_download(sys.argv[2])
-    unittest.main(verbosity=2)
+    # QGIS is closed before the process ends (qgis_exit.py: QGIS 4 crashes otherwise).
+    import qgis_exit
+    qgis_exit.leave(0 if unittest.main(verbosity=2, exit=False).result.wasSuccessful() else 1)

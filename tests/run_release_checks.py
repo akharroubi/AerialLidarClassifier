@@ -14,6 +14,12 @@
 4. Unless --skip-gpu: the real GPU end-to-end checks (qgis_mls_gpu.py,
    qgis_rail_gpu.py, qgis_power_gpu.py) under each QGIS.
 
+5. On Windows, the application errors that Windows recorded during the run
+   for Python, QGIS or a program of the tools: a process that crashed while
+   it ended, after its tests said OK and with exit status 0, leaves no other
+   trace. Any such record fails the run. Run nothing else with QGIS or the
+   plugin's Python at the same time: their crashes count too.
+
 What counts as passed. A suite is PASS only when its process ended with
 status 0, it executed at least the number of tests listed for it in
 MIN_EXECUTED (and at least one), and none of its tests was skipped. A
@@ -68,6 +74,7 @@ import re
 import subprocess  # nosec B404 - developer tool, not shipped in the plugin ZIP
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 TESTS = Path(__file__).resolve().parent
@@ -407,6 +414,76 @@ def run(label, kind, name, command, log_dir, options=None, extra_env=None):
     return outcome, elapsed, log
 
 
+# Programs a release run starts: a crash of one of them is a failed run.
+CRASH_PROGRAMS = re.compile(r"^(?:python[\w.]*|qgis[\w.-]*|roofer|untwine|pdal)\.exe$",
+                            re.IGNORECASE)
+
+
+def _epoch(stamp):
+    """Seconds since 1970 of an event time ("2026-01-31T10:20:30.1234567Z")."""
+    return datetime.strptime(stamp[:19], "%Y-%m-%dT%H:%M:%S").replace(
+        tzinfo=timezone.utc).timestamp()
+
+
+def crash_events(xml):
+    """[(time, program, module, path)] of the application errors in the XML
+    that "wevtutil qe Application /f:xml" prints, for the programs of
+    CRASH_PROGRAMS. The time is in seconds since 1970."""
+    events = []
+    for block in re.findall(r"<Event[ >].*?</Event>", xml, re.DOTALL):
+        when = re.search(r"TimeCreated SystemTime=['\"]([^'\"]+)['\"]", block)
+        data = [value.strip() for value in
+                re.findall(r"<Data[^>]*?(?:/>|>(.*?)</Data>)", block, re.DOTALL)]
+        if when is None or len(data) < 4 or not CRASH_PROGRAMS.match(data[0]):
+            continue
+        events.append((_epoch(when.group(1)), data[0], data[3],
+                       data[10] if len(data) > 10 else ""))
+    return events
+
+
+def recorded_crashes(since):
+    """The application errors Windows recorded since ``since`` (seconds since
+    1970), as crash_events gives them; a text when the event log cannot be
+    read; None on another system."""
+    if os.name != "nt":
+        return None
+    stamp = datetime.fromtimestamp(since, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    query = ("*[System[Provider[@Name='Application Error'] and (EventID=1000) and "
+             f"TimeCreated[@SystemTime>='{stamp}']]]")
+    tool = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "wevtutil.exe"
+    try:
+        done = subprocess.run([str(tool), "qe", "Application", f"/q:{query}", "/f:xml",  # nosec B603
+                               "/e:Events"], capture_output=True, timeout=120, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"{type(exc).__name__}: {exc}"
+    if done.returncode != 0:
+        said = (done.stderr or done.stdout).decode("utf-8", "replace").strip()
+        return f"wevtutil ended with status {done.returncode}: {said[:160]}"
+    return crash_events(done.stdout.decode("utf-8", "replace"))
+
+
+def crash_outcome(found, windows):
+    """Outcome of the check of the Windows event log. ``found`` is what
+    recorded_crashes returned, ``windows`` the [(label, start, end)] of the
+    suites of the run (seconds since 1970)."""
+    if isinstance(found, str):
+        return Outcome("FAIL", f"the Windows event log could not be read: {found}")
+    if not found:
+        return Outcome("PASS", "Windows recorded no crash of Python, QGIS or a tool program "
+                               "during the run")
+    said = []
+    for when, program, module, _path in found:
+        # Windows writes the record a moment after the process ended.
+        ended = [(when - end, label) for label, _start, end in windows if 0 <= when - end <= 5]
+        during = [label for label, start, end in windows if start <= when <= end]
+        where = (f"at the end of {min(ended)[1]}" if ended
+                 else f"during {during[-1]}" if during else "outside the suites")
+        clock = time.strftime("%H:%M:%S", time.localtime(when))
+        said.append(f"{clock} {program} in {module} {where}")
+    return Outcome("FAIL", f"{len(found)} crash(es) recorded by Windows: " + "; ".join(said[:8])
+                   + ("; ..." if len(said) > 8 else ""))
+
+
 def _pytest_arguments(files):
     # -rs lists every skipped test with its reason: the rule on skips reads them.
     return [*[str(path) for path in files], "-q", "-rs", "--rootdir", str(TESTS),
@@ -493,9 +570,13 @@ def main(argv=None):
     options = {"allow_skips": args.allow_skips, "expect_reference": args.expect_reference}
 
     rows = []
+    windows = []
+    run_started = time.time()
 
     def add(label, kind, name, command, extra_env=None):
+        started = time.time()
         outcome, elapsed, _log = run(label, kind, name, command, log_dir, options, extra_env)
+        windows.append((label, started, time.time()))
         rows.append((label, outcome, elapsed))
         return outcome.status == "PASS" or (outcome.status == "SKIP" and args.allow_skips)
 
@@ -569,6 +650,15 @@ def main(argv=None):
             if args.fail_fast and not passed:
                 stopped = True
                 break
+
+    if os.name == "nt" and windows:
+        # A process that crashed while it ended (after OK, exit status 0)
+        # leaves no trace but the record Windows writes a moment later.
+        time.sleep(6)
+        label = "process crashes (Windows event log)"
+        outcome = crash_outcome(recorded_crashes(run_started), windows)
+        print(f"{outcome.status}  {label:45} {'':>8}  {outcome.summary}", flush=True)
+        rows.append((label, outcome, ""))
 
     print(f"\n{'check':45} {'result':6} {'time':>8}  {'tests':22} summary")
     for label, outcome, elapsed in rows:
