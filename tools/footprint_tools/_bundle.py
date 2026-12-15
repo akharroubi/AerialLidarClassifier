@@ -19,11 +19,10 @@ from __future__ import annotations
 
 import os
 import shutil
-import sqlite3
 import sys
 import tempfile
 import warnings
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -209,19 +208,21 @@ def _read_exact(path: Path, layer: str):
         except TypeError:
             continue
         if t.kind in ("i", "u") and df[f].dtype.kind == "f":
-            # GDAL's nullable integer array uses float64, which cannot retain every int64.
-            # Fetch the stored SQLite integers by feature id before reconstructing the dtype.
-            def quote(name):
-                return '"' + str(name).replace('"', '""') + '"'
-            sql = f"SELECT {quote(fid)}, {quote(f)} FROM {quote(layer)}"
-            uri = Path(path).resolve().as_uri() + "?mode=ro"
-            with closing(sqlite3.connect(uri, uri=True)) as con:
-                exact = dict(con.execute(sql))
-            values = [exact[int(i)] for i in df.index]
-            if any(v is not None and not isinstance(v, int) for v in values):
+            # With an empty value in the column the reader gives floats, which cannot hold
+            # every 64-bit whole number. The rows that have a value are read again on their
+            # own: they come back as whole numbers, with their feature ids.
+            quoted = '"' + str(f).replace('"', '""') + '"'
+            _meta, fids, _geometry, columns = pyogrio.raw.read(
+                path, layer=layer, columns=[f], read_geometry=False, return_fids=True,
+                where=quoted + " IS NOT NULL")
+            if columns[0].dtype.kind not in "iu":
                 raise BundleError(f"{path} [{layer}]: field {f} is not stored as integers")
+            exact = dict(zip((int(i) for i in fids), columns[0].tolist()))
+            filled = {int(i) for i, empty in zip(df.index, df[f].isna()) if not empty}
+            if set(exact) != filled:
+                raise BundleError(f"{path} [{layer}]: field {f} could not be read exactly")
             dtype = ("UInt" if t.kind == "u" else "Int") + str(8 * t.itemsize)
-            df[f] = pd.array(values, dtype=dtype)
+            df[f] = pd.array([exact.get(int(i)) for i in df.index], dtype=dtype)
         elif t.kind == "b" and df[f].dtype != bool:
             df[f] = df[f].astype("boolean")
     if fid not in df.columns:
