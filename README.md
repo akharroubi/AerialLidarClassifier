@@ -516,8 +516,8 @@ not verified**.
 | `SHAPEFILES` | Also writes `wall_footprint` and `roof_outline` as Shapefiles, for programs that do not read GeoPackage (off by default). An advanced parameter before 1.5.0, with the same name and default. |
 | `AUDIT` | Checks that no building points were left without output and adds what it finds to the worklist as possible misses (on by default). |
 | `LOAD_AS_LAYER` | Loads the result in QGIS when finished (on by default), in one layer group named `<name>: building footprints`. |
-| `LOAD_WALL`, `LOAD_ROOF`, `LOAD_REVIEW` | Since 1.5.0: which layers are loaded, the wall footprints, the roof outlines and the two review layers (review worklist, building points without a building). All on by default, as before 1.5.0. They change no file. |
-| `LOAD_CLASSIFIED` | Since 1.5.0: also loads the classified point cloud, when the tool classified the file first (off by default). |
+| `LOAD_WALL`, `LOAD_ROOF`, `LOAD_REVIEW` | Since 1.5.0: which layers are loaded, the wall footprints, the roof outlines and the two review layers (review worklist, building points without a building). All on by default, as before 1.5.0. They change no result. |
+| `LOAD_CLASSIFIED` | Since 1.5.0: also loads the classified point cloud, when the tool classified the file first (off by default). QGIS then writes an index file for its display next to the point cloud. |
 | `WORKERS` | Worker processes. 0 (default) chooses from the free memory: one per 5 GB, at most 8. The result does not depend on it. |
 | `CORE`, `CRS`, `CRS_OVERRIDE`, `PARAMS` | Advanced: the core extent of a mosaic tile (in any CRS; it is brought into the CRS of the point cloud), the CRS of a file that has none, and parameter overrides of the extraction. |
 
@@ -744,7 +744,7 @@ part of the plugin and has its own licence: its tree segmentation program and
 its tree model are for **non-commercial use only** (see [License](#license)).
 At the first run the tool asks you to accept these terms, then downloads the
 engine once (about 114 MB), checks every file against its SHA-256, and keeps
-it in the plugin's per-user folder (`forest/v1.5.0`). It runs as a separate
+it in the plugin's per-user folder (`forest/v1.5.1`). It runs as a separate
 process in the AI environment of the classifiers, so their Setup must have
 run once. The plugin pins this one version of the engine: a newer one arrives
 with a new version of the plugin.
@@ -792,16 +792,21 @@ Processing log, among them:
   from the plugin's ground filter instead;
 - the file is in feet (it is measured in metres; coordinates, rasters and the
   height above ground are written back in feet, and the tables give both
-  units), or has no CRS (its coordinates are taken as metres);
+  units), or has no CRS (its coordinates are taken as metres). The units are
+  read as for the classifiers: heights in another unit than the coordinates,
+  the Esri way of writing a vertical CRS and a CRS named by its EPSG code alone
+  are read exactly;
+- the vertical axis of the CRS points down (Z is a depth): the trees are
+  measured with heights pointing up, and the height above ground of the points
+  and the rasters follow the axis of the file (negative above the ground);
 - the units were set by hand against the CRS;
 - no plot boundary or area was given, so the area is an estimate;
 - the points on the stems are too far apart for reliable diameters;
 - the memory, GPU memory or disk space the run is estimated to need is more
   than the computer has free (an estimate: a run can still stop for lack of
   memory without this warning);
-- the file stores records after its points (extended records of LAS 1.4),
-  which the forest engine does not copy into the result point cloud; when the
-  CRS is one of them, the layer loaded in QGIS still gets the right CRS;
+- a record stored after the points of a LAS 1.4 file is cut (a copy that did
+  not finish): every point is read, and the record is copied as it was read;
 - the points refer to waveform data, which the result point cloud does not
   hold;
 - the CRS of the file has no EPSG code of its own, so the rasters and the
@@ -835,7 +840,7 @@ of them gets no value.
 | File | Content |
 |---|---|
 | `<name>_trees.laz` | Every input point and field, plus three fields stored with each point: `treeID` (the number of its tree, a whole number; 0 = no tree), `tree_score` (how sure the tree is, 0 to 1) and `hag` (height above ground, in the file's unit). A field of the input with one of these names is kept and the new one gets a suffix (`_1`). The same tree number is the column `tree_id` of the tables and layers; a stem measured in points that belong to no tree has a negative number there. |
-| `<name>_trees.gpkg` | Layers `trees` (points at the stems, all attributes), `crowns` (polygons) and `stem_circles` (the stem diameters at breast height; the field `dbh_status` says whether each one is measured, extrapolated or predicted). `trees`, `crowns` and the trees table also carry `crown_volume_m3` and `crown_volume_ft3`: over the 0.5 m cells of the canopy height raster inside the crown polygon, the canopy height above the crown base (from the ground when the tree has none) times the cell area. It is the volume under the top of the canopy, so a tree under the crown of another gets the canopy above it: read it for the trees of the upper canopy. The same as Zonal statistics (Sum, Count) on the CHM with the layer `crowns` in QGIS, then the expression `max(0, "chm_sum" - coalesce("crown_base_m", 0) * "chm_count") * 0.25`, apart from gaps below the crown base, which the column leaves out cell by cell. |
+| `<name>_trees.gpkg` | Layers `trees` (points at the stems, all attributes), `crowns` (polygons) and `stem_circles` (the stem diameters at breast height; the field `dbh_status` says whether each one is measured, extrapolated or predicted). `trees`, `crowns` and the trees table also carry `crown_volume_m3` and `crown_volume_ft3`: over the 0.5 m cells of the canopy height raster inside the crown polygon, the canopy height above the crown base (from the ground when the tree has none) times the cell area. It is the volume under the top of the canopy, so a tree under the crown of another gets the canopy above it: read it for the trees of the upper canopy. The heights are in metres whatever the unit of the file, and a cell below the crown base counts as zero. A check in QGIS, for a point cloud in metres: Zonal statistics (Sum, Count) on the CHM with the layer `crowns`, then `max(0, "chm_sum" - coalesce("crown_base_m", 0) * "chm_count") * 0.25`. It gives the same value when no cell of the crown is below the crown base. For a point cloud in feet, the CHM values are in feet: convert them to metres (international foot 0.3048 m, US survey foot 1200/3937 m) before such a check. |
 | `<name>_trees.csv`, `<name>_stand.csv` | The trees as a table; the stand figures with diameter and height classes. |
 | `<name>_dtm.tif`, `_dsm.tif`, `_chm.tif` | Terrain, surface and canopy height rasters. |
 | `<name>_report.html`, `<name>_run.json` | A one-page report, and the record of the run (inputs, units, ground, settings, versions, timings). |
@@ -958,7 +963,8 @@ twigs as leaf.
 **What it needs**
 
 - The AI environment of the classifiers, with its sparse convolution library
-  (spconv), also for the processor. The Setup of the classifiers installs it.
+  (spconv), also for the processor. The Setup of the classifiers installs it on
+  computers with an NVIDIA GPU; without one, this tool cannot run.
 - An NVIDIA GPU is much faster; the processor (CPU) works too. When a part of
   the point cloud does not fit in the GPU memory, it is run in smaller tiles
   and the run says so: classes near the edges of these tiles can differ

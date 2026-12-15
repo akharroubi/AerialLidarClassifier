@@ -71,14 +71,40 @@ LEAF_OFF = (
     "branches and twigs as leaf.")
 
 
+UNREADABLE = "unreadable"
+
+
 def _stamp(path):
-    """(size, modification time, file id) of ``path``, None when it does not
-    exist: a file replaced by another one gets another stamp."""
+    """(size, modification time, file id) of ``path``: a file replaced by
+    another one gets another stamp. None when there is no such file,
+    UNREADABLE when the system does not say (no access to the folder)."""
     try:
         status = os.stat(path)
-    except OSError:
+    except FileNotFoundError:
         return None
+    except OSError:
+        return UNREADABLE
     return status.st_size, status.st_mtime_ns, status.st_ino
+
+
+def outcome_text(name: str, before, after) -> str:
+    """What became of the output file ``name``, from its stamps before and
+    after the run. The worker replaces the file in one step with a complete
+    file whose points it has counted: the file is either as before the run or
+    the complete new result, and the stamps say which when they can be read."""
+    if UNREADABLE in (before, after):
+        return (f"The state of the output file {name} could not be read. It is either as it "
+                "was before the run or the complete new result: check it before you use it. "
+                "The input file is unchanged.")
+    if after == before:
+        return ("No output was written; " + ("the existing output file is unchanged"
+                                             if before is not None else "there is no output file")
+                + ". The input file is unchanged.")
+    if after is None:
+        return (f"The output file {name} is no longer in its folder. The input file is "
+                "unchanged.")
+    return (f"The complete result had already replaced {name} (its points were counted "
+            "before) when the run stopped. The input file is unchanged.")
 
 
 class WoodLeafSeparationAlgorithm(QgsProcessingAlgorithm):
@@ -305,9 +331,11 @@ class WoodLeafSeparationAlgorithm(QgsProcessingAlgorithm):
         if not probe.get("spconv"):
             raise QgsProcessingException(
                 "The plugin's AI environment has no sparse convolution library (spconv), "
-                "which the wood and leaf model needs, also on the processor. Run "
-                f"Plugins > {PLUGIN_NAME} > Repair dependencies, then run this tool again. "
-                "Nothing was run.")
+                "which the wood and leaf model needs, also on the processor. The Setup of "
+                "the plugin installs it on computers with an NVIDIA GPU. With such a GPU, run "
+                f"Plugins > {PLUGIN_NAME} > Repair dependencies, then run this tool again; "
+                "without one, the Wood and leaf tool cannot run on this computer. Nothing "
+                "was run.")
         if device == "cuda" and not probe.get("cuda"):
             raise QgsProcessingException(
                 "The NVIDIA GPU was asked for, but the plugin's AI environment cannot use one "
@@ -372,16 +400,7 @@ class WoodLeafSeparationAlgorithm(QgsProcessingAlgorithm):
             return False
 
         def outcome():
-            """What became of the output file: the worker replaces it in one
-            step, with a complete file whose points it has counted, so it is
-            either as before the run or the complete new result."""
-            if _stamp(output) == before:
-                return ("No output was written; " + ("the existing output file is unchanged"
-                                                     if before is not None else
-                                                     "there is no output file")
-                        + ". The input file is unchanged.")
-            return (f"The complete result had already replaced {output.name} (its points "
-                    "were counted before) when the run stopped. The input file is unchanged.")
+            return outcome_text(output.name, before, _stamp(output))
 
         started = time.monotonic()
         try:
@@ -402,7 +421,15 @@ class WoodLeafSeparationAlgorithm(QgsProcessingAlgorithm):
             self._remove_partial(output)
             reason = state["error"] or f"the worker stopped with code {code}"
             raise QgsProcessingException(f"{reason}\n{outcome()}")
-        return self._finish(parameters, context, feedback, result, output, started)
+        try:
+            return self._finish(parameters, context, feedback, result, output, started)
+        except QgsProcessingException:
+            raise
+        except Exception as exc:
+            # The worker had finished; reporting or loading the result failed.
+            raise QgsProcessingException(
+                f"The result could not be reported or loaded ({type(exc).__name__}: {exc}).\n"
+                f"{outcome()}") from exc
 
     def _finish(self, parameters, context, feedback, result, output, started):
         points = int(result["points"])

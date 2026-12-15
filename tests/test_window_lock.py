@@ -143,3 +143,36 @@ def test_one_result_has_one_lock_name_however_its_path_is_written(tmp_path, monk
     assert name.startswith("output_") and len(name) == len("output_") + 20
     if sys.platform == "win32":
         assert window_lock.lock_name("output", str(folder).upper(), "tile_1") == name
+
+
+def test_a_result_named_inside_a_folder_has_the_same_lock_from_any_working_folder(
+        tmp_path, monkeypatch):
+    # 3D buildings names its result (folder, tile name): the name is inside
+    # the folder, wherever QGIS was started.
+    folder = tmp_path / "Out"
+    for start in ("a", "b"):
+        (tmp_path / start).mkdir()
+    folder.mkdir()
+    names = set()
+    for start in ("a", "b"):
+        monkeypatch.chdir(tmp_path / start)
+        names.add(window_lock.lock_name("output", folder, "tile_1"))
+    assert len(names) == 1
+    assert names == {window_lock.lock_name("output", folder / "tile_1")}
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="junctions are a Windows feature")
+def test_a_folder_reached_through_a_junction_has_the_lock_of_the_folder(tmp_path):
+    folder = tmp_path / "Out"
+    folder.mkdir()
+    alias = tmp_path / "Alias"
+    made = subprocess.run(["cmd", "/c", "mklink", "/J", str(alias), str(folder)],
+                          capture_output=True)
+    assert made.returncode == 0, made.stderr
+    try:
+        assert window_lock.lock_name("output", alias, "tile_1") == \
+            window_lock.lock_name("output", folder, "tile_1")
+        assert window_lock.lock_name("output", alias / "plot.laz") == \
+            window_lock.lock_name("output", folder / "plot.laz")
+    finally:
+        alias.rmdir()   # removes the junction, never its target

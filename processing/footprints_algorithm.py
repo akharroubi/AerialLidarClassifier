@@ -720,10 +720,11 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
             "in the output folder. <i>Also write ... as Shapefiles</i> adds a Shapefile copy "
             "of wall_footprint and roof_outline, for programs that do not read GeoPackage. "
             "The <i>Load</i> ticks choose which layers are added to the project, in one group "
-            "named after the file; they change no file. The review layers are the review "
-            "worklist and the building points without a building. When the tool classified "
-            "the file first, the classified point cloud is in the folder "
-            "<code>classified</code> and can be loaded too.</p>"
+            "named after the file; they do not change the results. The review layers are the "
+            "review worklist and the building points without a building. When the tool "
+            "classified the file first, the classified point cloud is in the folder "
+            "<code>classified</code> and can be loaded too; QGIS then writes an index file "
+            "for its display next to it.</p>"
             "<p><b>Reading the result.</b> Objects with <code>review = 1</code> are drawn "
             "in orange; <code>review_why</code> and <code>review_hint</code> say why and "
             "what to check. The other objects have <b>no automatic flag; they are not "
@@ -830,7 +831,8 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
         self.addParameter(QgsProcessingParameterBoolean(
             self.LOAD_AS_LAYER, "Load the result in QGIS when finished", defaultValue=True))
         # Added in 1.5.0. Their defaults load what 1.4.2 loaded; they choose
-        # layers only and change no file.
+        # layers only and change no result (QGIS writes an index file next to
+        # a point cloud it loads, which is why LOAD_CLASSIFIED is off).
         for name, text, default in (
                 (self.LOAD_WALL, "Load: wall footprints (the main result)", True),
                 (self.LOAD_ROOF, "Load: roof outlines", True),

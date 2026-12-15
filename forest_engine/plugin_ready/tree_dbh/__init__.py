@@ -31,7 +31,7 @@ from .engine.ground import GroundModel
 
 __all__ = ["measure_cloud", "measure_trees", "measure_unassigned", "ground_from_class", "write_csv", "FIELDS",
            "Settings", "GroundModel", "STATUS"]
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 FIELDS = ["tree_id", "stem", "role", "counted", "x", "y", "dbh_cm", "dbh_status", "quality", "confidence", "doubtful",
           "dbh_height_m", "arc_coverage", "fit_rmse_cm", "dbh_slices", "tree_height_m", "height_source", "tree_points",
@@ -105,6 +105,12 @@ def _fix_forks(stems: List["S.Stem"], cfg: Settings) -> None:
         if dm <= 0 or np.median(np.abs(d - dm)) * 1.4826 / dm > 0.08 or abs(st.diameter - dm) / dm <= 0.25:
             continue
         st.dbh_axis, st.dbh_axis_n, st.dbh_source = dm, len(near), "sections"
+        # 0.2.1: the fit figures of the row are those of these sections, not of the replaced estimate.
+        # Quality, confidence and counting were decided before and do not change.
+        st.dbh_axis_rmse = float(np.mean([c.rmse for c in near]))
+        st.dbh_arc = float(np.mean([c.occupied for c in near])) / cfg.params().sectors
+        st.dbh_sd = float(np.median(np.abs(d - dm)) * 1.4826)
+        st.dbh_points = int(sum(c.n for c in near))
         st.x, st.y = float(np.median([c.x for c in near])), float(np.median([c.y for c in near]))
         st.hidden_base = False
         st.flags = [f for f in st.flags if "breast height" not in f and "base hidden" not in f] + [FORK_FLAG]

@@ -624,4 +624,10 @@ if __name__ == "__main__":
     # Not the usual end of Python: QGIS 3 sometimes crashes in it after
     # every check has passed (about one run in twelve), and a passed run
     # then ends with the exit code of a failure.
+    # Leave QGIS as QGIS itself does before ending the process: without
+    # exitQgis(), QGIS 4 offscreen crashes in os._exit (also with 1.4.2),
+    # and the crash would hide behind exit code 0.
+    from qgis.core import QgsApplication as _Application
+    if _Application.instance() is not None:
+        _Application.exitQgis()
     os._exit(0 if outcome.wasSuccessful() else 1)

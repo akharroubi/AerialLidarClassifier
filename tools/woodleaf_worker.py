@@ -408,8 +408,19 @@ def run(job) -> dict:
     return result
 
 
+def end_with_parent() -> None:
+    """Linux and macOS: stop when QGIS is gone, with the watcher of the
+    Forest inventory worker. On Windows QGIS holds a job object that ends
+    this process and its children (utils/process_job.py)."""
+    if sys.platform == "win32":
+        return
+    load_module("alc_forest_worker_watch", HERE / "forest_worker.py").end_with_parent()
+
+
 def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    if sys.argv[1:] == argv:
+        end_with_parent()
     for stream in (sys.stdout, sys.stderr):
         try:
             stream.reconfigure(encoding="utf-8", errors="replace")

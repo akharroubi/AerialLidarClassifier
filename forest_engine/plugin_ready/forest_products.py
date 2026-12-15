@@ -317,7 +317,20 @@ def _wkb_point(x, y):
     return struct.pack("<BIdd", 1, 1, x, y)
 
 
+def _closed(ring) -> np.ndarray:
+    """The ring with its last vertex exactly equal to the first (1.5.1): a polygon ring must close exactly. The
+    stem circles ended on sin(2 pi), which is not exactly 0, so some of them did not close."""
+    ring = np.array(ring, float)
+    if len(ring) and not np.array_equal(ring[0], ring[-1]):
+        if np.allclose(ring[0], ring[-1], rtol=0, atol=1e-9 * max(1.0, float(np.abs(ring).max()))):
+            ring[-1] = ring[0]
+        else:
+            ring = np.vstack([ring, ring[:1]])
+    return ring
+
+
 def _wkb_polygon(ring):
+    ring = _closed(ring)
     return struct.pack("<BII", 1, 3, 1) + struct.pack("<I", len(ring)) + np.asarray(ring, "<f8").tobytes()
 
 

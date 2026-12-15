@@ -16,7 +16,8 @@ and the project follows [Semantic Versioning](https://semver.org/).
   drone scans where the stems are visible; the run warns, in the log and the
   message bar, when the points are more than about 10 cm apart (sparse
   airborne data). On leaf-off scans the fine branches come out as leaf. GPU
-  or CPU. The model (32 MB) is downloaded once, at the first run, from the
+  or CPU, with the library the Setup installs on computers with an NVIDIA GPU
+  (without one the tool cannot run). The model (32 MB) is downloaded once, at the first run, from the
   release v1.5 of the repository, with its checksum verified. A file whose
   CRS is an EPSG code alone has its units read by QGIS; the CRS of an older
   file is written as WKT in its LAS 1.4 output. A file cut inside its header
@@ -55,11 +56,16 @@ and the project follows [Semantic Versioning](https://semver.org/).
   trees and the stems are looked for among the points inside the boundary
   alone; every point of the file is still written back, those outside with
   the tree number 0.
-- The work is done by the **forest engine**, a separate package with its own
+- The work is done by the **forest engine 1.5.1**, a separate package with its own
   licence (non-commercial use for its tree segmentation program and its tree
   model). It is not part of the plugin: the tool asks to accept its terms,
   then downloads it once (about 114 MB), checks every file against its
-  SHA-256, and checks the installed files again before every run.
+  SHA-256, and checks the installed files again before every run. Engine 1.5.1
+  copies every point field of the input byte for byte (64-bit values included)
+  and every record of the file, writes a CRS given for a file without one so that
+  QGIS reads it, closes every stem circle exactly, labels the area of a run with
+  both a boundary and an area right, and gives the fit figures of a forked stem
+  from the sections that measured it (`CHANGES_1.5.1.md` in the engine).
 - The engine runs in a **worker process** of its own, in the AI environment
   of the classifiers: QGIS stays responsive, the progress and the stage are
   shown, and Cancel ends the process. Within a QGIS window one model runs at
@@ -74,10 +80,15 @@ and the project follows [Semantic Versioning](https://semver.org/).
   back because a program holds its file, it is kept in a `.previous_` folder
   and the run says so. A Cancel that arrives once the results are complete
   keeps them, and a run that stops after its results were written says that
-  the files in the folder are the new ones.
+  the files in the folder are the new ones, also when the worker could not
+  report it (its last message was lost or its process ended just after).
 - **Ground**: class 2 of the file when it has at least three such points,
   else the plugin's ground filter, with a warning. **Units**: metres,
-  international feet and US survey feet, read from the CRS; the tool
+  international feet and US survey feet, read from the CRS by the plugin's own
+  reader of LAS headers, as for the classifiers: also heights in another unit
+  than the coordinates, the Esri way of writing a vertical CRS, a vertical axis
+  that points down (depth), and a projected CRS named by its EPSG code alone,
+  whose units QGIS reads. The tool
   measures in metres and writes
   coordinates, rasters and point heights in the units of the file, and the
   tables give diameters in cm and inches and heights in metres and feet.
@@ -90,10 +101,8 @@ and the project follows [Semantic Versioning](https://semver.org/).
   computed by the filter, units converted or set by hand against the CRS, no
   CRS, area estimated, stems scanned too sparsely, estimated memory, GPU
   memory or disk space above what is free (estimates: a run can still stop
-  for lack of memory), records of a LAS 1.4 file stored after its points (the
-  forest engine does not copy them into the result point cloud; every point
-  and every point field is copied), waveform data, a CRS without an EPSG
-  code of its own.
+  for lack of memory), a record of a LAS 1.4 file cut after its points (named;
+  every point is read), waveform data, a CRS without an EPSG code of its own.
 - Before a rerun into the same folder, the layers of the previous results
   are taken out of the project so that their files can be replaced; they
   come back with the new results, or as they were (style, name, place in the
@@ -140,6 +149,9 @@ and the project follows [Semantic Versioning](https://semver.org/).
   Python starts its work only once its process is tied to QGIS, so nothing it
   starts escapes; where Windows refuses the tie, the run warns. On Linux and
   macOS the Forest inventory and Wood and leaf workers stop when QGIS is gone.
+- **Tools**: one run at a time writes a result, across QGIS windows, also when
+  the output folder is reached through a junction or link, or QGIS was started
+  from another folder (3D buildings named its results relative to that folder).
 - About window: the licence of the plugin code reads GPL-3.0-or-later, as in
   the metadata and the README.
 

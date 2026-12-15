@@ -237,7 +237,8 @@ def write_crs(las, info: CrsInfo) -> str:
     if not info.epsg:
         raise CrsError("an EPSG code is needed to write GeoTIFF keys (pyproj is not installed)")
     vlr = GeoKeyDirectoryVlr()
-    entries = [(1024, 1), (1025, 1), (3072, int(info.epsg))]
+    vlr.geo_keys.clear()        # 1.5.1: laspy starts the directory with one empty entry, which QGIS cannot read
+    entries =[(1024, 1), (1025, 1), (3072, int(info.epsg))]
     for k, val in entries:
         e = GeoKeyEntryStruct()
         e.id, e.tiff_tag_location, e.count, e.value_offset = k, 0, 1, val

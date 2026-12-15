@@ -238,8 +238,9 @@ def engine_code_problem(code, crs) -> str:
     GeoPackage are written without a CRS) or "wrong" (a code that is not
     the one of the coordinates).
 
-    The forest engine 1.5.0 labels its rasters and its GeoPackage with an
-    EPSG code only, the last one written in the WKT of the file. A WKT
+    The forest engine (1.5.0 and 1.5.1) labels its rasters and its
+    GeoPackage with an EPSG code only, the last one written in the WKT of
+    the file. A WKT
     without codes gives none; a compound CRS without a code of its own
     gives the code of its vertical part."""
     if not crs.isValid():
@@ -694,7 +695,7 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
             self.INSIDE_ONLY, "Process only the points inside the plot boundary",
             defaultValue=False))
         area = QgsProcessingParameterNumber(
-            self.AREA_HA, "Plot area in hectares (optional, when there is no boundary)",
+            self.AREA_HA, "Plot area in hectares (optional; used instead of the boundary's area)",
             type=_NUMBER_DOUBLE, optional=True, minValue=0.0001, maxValue=1000000.0)
         area.setMetadata({"widget_wrapper": {"decimals": 4}})
         self.addParameter(area)
@@ -915,9 +916,8 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
                      f"rasters and the GeoPackage of the result EPSG:{code}, which is not the "
                      "CRS of the coordinates.")
         feedback.pushWarning(
-            f"{start} Every measure is right, and the layers loaded here get the right CRS "
-            f"({named}). When you open these files yourself or in another program, assign "
-            "them that CRS.")
+            f"{start} The layers loaded here are given the CRS of the point cloud ({named}). "
+            "When you open these files yourself or in another program, assign them that CRS.")
 
     def _cloud_crs(self, parameters, context, feedback, probe, source_path):
         """(CRS of the coordinates, EPSG and WKT to give the engine)."""
@@ -936,7 +936,10 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
                     "empty: it is only for a point cloud that has no CRS. If the file's CRS "
                     "is wrong, write the right one into the file first (Processing > Point "
                     "cloud data management > Assign projection).")
-            if "geographic" in error or (file_crs.isValid() and file_crs.isGeographic()):
+            # QGIS's reading of the CRS decides; the engine's own guess (by
+            # the range of the code, without a CRS database) only when QGIS
+            # cannot read it.
+            if (file_crs.isGeographic() if file_crs.isValid() else "geographic" in error):
                 raise QgsProcessingException(
                     f"'{source_path.name}' is in geographic coordinates (degrees). Stems and "
                     "heights cannot be measured in degrees: reproject the file to a projected "
@@ -1141,6 +1144,17 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
                    "folder." if kept else ""))
         return not different
 
+    @staticmethod
+    def _clear_leftovers(output_folder, before):
+        """After the new results were put in place by a worker that could not
+        finish: its staging folder and the previous results it had moved
+        aside, which it would have deleted itself, go. Only the folders this
+        run made (not in ``before``)."""
+        for entry in sorted(folder_listing(output_folder) - set(before)):
+            path = Path(output_folder) / entry
+            if entry.startswith((".staging_", ".previous_")) and path.is_dir():
+                shutil.rmtree(path, ignore_errors=True)
+
     def _run(self, parameters, context, feedback, python, installation, source_path,
              output_folder, name, files, platform, platform_label, work, exclusive_run,
              ToolCancelled, before, existed):
@@ -1209,6 +1223,7 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
                 "measured keeps an empty diameter.")
         self._preflight(feedback, probe, points, source_path, output_folder)
 
+        from ..utils import las_units
         job = dict(
             base_job, output_folder=str(output_folder), name=name, platform=platform,
             device=device,
@@ -1219,6 +1234,11 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
                         if self.parameterAsBoolean(parameters, self.DBH_FEET_RULE, context)
                         else forest_config.DBH_HEIGHT_M),
             cancel_file=str(work / "cancel"),
+            published_file=str(work / "published"),
+            # The units of EPSG codes named in the file, read in QGIS (the
+            # worker has no CRS database): metres per unit, axis down.
+            epsg_units={str(code): list(las_units.epsg_units(int(code)))
+                        for code in probe.get("epsg_codes") or []},
             software=f"{PLUGIN_NAME} {PLUGIN_VERSION}, forest engine "
                      f"{forest_config.ENGINE_VERSION}")
         feedback.pushInfo(f"Platform: {platform_label}.")
@@ -1263,8 +1283,21 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
                 return True
             return time.monotonic() - run["asked"] > PRODUCTS_GRACE_S
 
+        def written():
+            """The new results are in place. The worker says so in a message
+            and, before that, in a file of the work folder written once every
+            new file is in place: the file still tells when the message was
+            lost (a failed channel, a process ended just after)."""
+            if run["phase"] == "written":
+                return True
+            try:
+                return Path(job["published_file"]).is_file()
+            except OSError:
+                return False
+
         def written_note(reason):
             """The run stopped after the engine had put its results in place."""
+            self._clear_leftovers(output_folder, before)
             return (f"{reason}\nThe results of this run were already written when it stopped: "
                     f"the files in {output_folder} are the new ones, and their last check did "
                     "not finish. Run the tool again to be sure of them. The input file is "
@@ -1283,7 +1316,7 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
                     code, state = self._worker(python, "run", job, work, feedback,
                                                on_message, cancelled)
                 except ToolCancelled:
-                    if run["phase"] == "written":
+                    if written():
                         raise QgsProcessingException(
                             written_note("Cancelled while the written results were being "
                                          "checked.")) from None
@@ -1293,25 +1326,41 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
             raise QgsProcessingException("Cancelled: nothing was run.") from None
         except QgsProcessingException:
             raise
-        except BaseException:
+        except Exception as exc:
             # An error of the messages or of the process itself: the worker
-            # was ended, and what it had staged is cleared like after a Cancel.
-            if run["phase"] != "written":
+            # was ended. Its results are kept when they were in place;
+            # otherwise what it had staged is cleared like after a Cancel.
+            reason = f"The run stopped on an error ({type(exc).__name__}: {exc})."
+            if written():
+                raise QgsProcessingException(written_note(reason)) from exc
+            if recover():
+                raise QgsProcessingException(
+                    f"{reason}\nNo result was written; the output folder is as it was before "
+                    "the run and the input file is unchanged.") from exc
+            raise QgsProcessingException(
+                f"{reason}\nThe results of the previous run could not all be put back. Read "
+                "the warning above. The input file is unchanged.") from exc
+        except BaseException:
+            if not written():
                 recover()
             raise
         result = state["result"]
         if state["cancelled"] or (feedback.isCanceled() and not isinstance(result, dict)):
-            if run["phase"] == "written":
+            if written():
                 raise QgsProcessingException(
                     written_note("Cancelled while the written results were being checked."))
             raise QgsProcessingException(cancelled_text if recover() else not_restored)
         if code != 0 or not isinstance(result, dict):
             reason = state["error"] or f"the worker stopped with code {code}"
-            if run["phase"] == "written":
+            if written():
                 raise QgsProcessingException(written_note(reason))
-            recover()
+            if recover():
+                raise QgsProcessingException(
+                    f"{reason}\nNo result was written; the output folder is as it was before "
+                    "the run and the input file is unchanged.")
             raise QgsProcessingException(
-                f"{reason}\nNo result was written; the input file is unchanged.")
+                f"{reason}\nThe results of the previous run could not all be put back. Read "
+                "the warning above. The input file is unchanged.")
         if feedback.isCanceled():
             feedback.pushInfo("Cancel arrived after the results were complete: they are kept.")
         return self._finish(parameters, context, feedback, result, files, name, probe)
@@ -1378,19 +1427,8 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
                 "The input already has field(s) with the names of the results; they are "
                 "kept, and the new ones get a suffix: " + "; ".join(renamed) + ".")
         cloud_layer_crs = None
-        if result.get("laz_crs") == "CRS added (GeoTIFF keys)":
-            # The record the engine 1.5.0 writes holds an empty key, which
-            # QGIS's reader of point clouds refuses.
-            cloud_layer_crs = self._cloud
-            feedback.pushWarning(
-                "The CRS given for the point cloud was written into the result by the forest "
-                f"engine {forest_config.ENGINE_VERSION} as a record QGIS cannot read: the "
-                "point cloud of the result shows no CRS in QGIS. The layer loaded here gets "
-                "the CRS you gave. To put it into the file, use Processing > Point cloud data "
-                "management > Assign projection. The rasters, the GeoPackage and every "
-                "measure are right.")
-        if result.get("crs_record_lost") and cloud_layer_crs is None:
-            # The worker said it: the CRS was in a record the engine does not copy.
+        if result.get("crs_record_lost"):
+            # A CRS record of the file did not reach the result point cloud.
             cloud_layer_crs = self._cloud
         folder = files["run"].parent
         feedback.pushInfo(f"Results in {folder}")

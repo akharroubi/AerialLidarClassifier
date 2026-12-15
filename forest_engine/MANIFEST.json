@@ -1,21 +1,21 @@
 {
- "what": "Forest tools 1.5.0 as handed over on 8 December 2026: size and SHA-256 of every file, recorded when it was copied into this folder. The files must stay byte-identical.",
+ "what": "Forest tools 1.5.1: the 1.5.0 files as handed over on 8 December 2026 plus the corrections listed in CHANGES_1.5.1.md; size and SHA-256 of every file. The files change only with a new engine version.",
  "files": {
   "plugin_ready/crs_units.py": {
-   "bytes": 10874,
-   "sha256": "800e123ffc7918e98f3c36c0a11caa7228b2fc315bdfbeba6dd3299de1ee4db5"
+   "bytes": 10986,
+   "sha256": "d2377011037589cc198c82281f4beaff22309bb1dfdae1d9bf9c14189a978970"
   },
   "plugin_ready/forest_products.py": {
-   "bytes": 31301,
-   "sha256": "48984fa70ebae8e18afa6c818018601244f9ac05e3dd80e0e067ed389c8e533d"
+   "bytes": 31869,
+   "sha256": "be37c583e286433075ad96539d0a7c8862a5b18d1d9d41ab99cd82b048013f54"
   },
   "plugin_ready/forest_tools.py": {
-   "bytes": 20398,
-   "sha256": "847312e4f9029b79326d3ffd495bdaf923301683c784133a00ac7826a5054bad"
+   "bytes": 21434,
+   "sha256": "7a823c6e1bb20f8b69163838c073875034e580a0cfc4e3ec6abab42c5df15a22"
   },
   "plugin_ready/tree_dbh/__init__.py": {
-   "bytes": 21759,
-   "sha256": "80802f94cbe3ae0b7d5ecf704df7d0e1738d88503e64b7378a9fcfd75b6c2fbb"
+   "bytes": 22211,
+   "sha256": "a02f228b2bedce26e087e19118ba54a10fdf0ec7744a0fa7aec377bbe5ab4fc1"
   },
   "plugin_ready/tree_dbh/engine/__init__.py": {
    "bytes": 97,

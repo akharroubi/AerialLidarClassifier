@@ -470,4 +470,10 @@ if __name__ == "__main__":
     code = 0 if outcome.wasSuccessful() else 1
     sys.stdout.flush()
     sys.stderr.flush()
+    # Leave QGIS as QGIS itself does before ending the process: without
+    # exitQgis(), QGIS 4 offscreen crashes in os._exit (also with 1.4.2),
+    # and the crash would hide behind exit code 0.
+    from qgis.core import QgsApplication as _Application
+    if _Application.instance() is not None:
+        _Application.exitQgis()
     os._exit(code)

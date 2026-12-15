@@ -3,8 +3,9 @@
     python build_forest_engine.py [output.zip]
 
 The package is what the Forest inventory tool downloads at its first run:
-the forest tools as handed over, their licence texts, the engine's list of
-its model files and the notices. Dates are fixed and the files are stored
+the forest tools of the engine version (forest_engine/README.md), their
+licence texts, the engine's list of its model files, the notices and the
+list of changes. Dates are fixed and the files are stored
 as they are (no line-ending change: they must stay byte-identical to the
 copies recorded in forest_engine/MANIFEST.json) without compression, so the
 same source gives the same archive on every computer.
@@ -38,7 +39,8 @@ def engine_version() -> str:
 def package_files() -> list:
     """(name in the archive, path) of every file of the package, sorted."""
     manifest = json.loads((SOURCE / "MANIFEST.json").read_text(encoding="utf-8"))
-    names = sorted(manifest["files"]) + list(EXTRA)
+    # what changed in this engine version, next to the notices
+    names = sorted(manifest["files"]) + list(EXTRA) + [f"CHANGES_{engine_version()}.md"]
     files = []
     for name in sorted(names):
         path = SOURCE / name

@@ -257,7 +257,7 @@ class WoodLeafChecks(unittest.TestCase):
         texts += [p.description() for p in algorithm.parameterDefinitions()]
         for text in texts:
             self.assertIsNone(FORBIDDEN.search(text), text)
-            self.assertNotIn("—", text)
+            self.assertNotIn("â€”", text)
         help_text = algorithm.shortHelpString()
         for part in ("terrestrial", "handheld", "drone", "airborne", "not suitable",
                      "Leaf-off", "fine branches", "<code>67</code> wood",
@@ -401,6 +401,56 @@ class WoodLeafChecks(unittest.TestCase):
             self.assertIn("Cancelled", str(caught.exception))
             self.assertEqual(sha(output), before, stage)
             self.assertFalse(list(WORK.glob(".cancel_wood_leaf.partial-*")), stage)
+
+    @needs_model
+    def test_22_a_result_that_cannot_be_loaded_is_said_to_be_complete_and_in_place(self):
+        output = WORK / "finish_fails.laz"
+        output.unlink(missing_ok=True)
+
+        def fails(*_args, **_kwargs):
+            raise RuntimeError("the layer could not be added")
+
+        kept = algorithm_module.register_point_cloud_output
+        algorithm_module.register_point_cloud_output = fails
+        try:
+            with self.assertRaises(QgsProcessingException) as caught:
+                run({"INPUT": str(self.dense), "OUTPUT": str(output), "LOAD_RESULT": True})
+        finally:
+            algorithm_module.register_point_cloud_output = kept
+        text = str(caught.exception)
+        self.assertIn("could not be reported or loaded", text)
+        self.assertIn("the layer could not be added", text)
+        self.assertIn("The complete result had already replaced finish_fails.laz", text)
+        self.assertTrue(output.is_file())
+
+    def test_23_the_outcome_says_only_what_the_file_shows(self):
+        text = algorithm_module.outcome_text
+        stamp = (10, 1, 7)
+        self.assertIn("No output was written; the existing output file is unchanged",
+                      text("out.laz", stamp, stamp))
+        self.assertIn("there is no output file", text("out.laz", None, None))
+        self.assertIn("had already replaced out.laz", text("out.laz", stamp, (11, 2, 8)))
+        self.assertIn("had already replaced out.laz", text("out.laz", None, (11, 2, 8)))
+        gone = text("out.laz", stamp, None)
+        self.assertIn("no longer in its folder", gone)
+        self.assertNotIn("replaced", gone)
+        unreadable = algorithm_module.UNREADABLE
+        for before, after in ((unreadable, stamp), (stamp, unreadable), (None, unreadable)):
+            said = text("out.laz", before, after)
+            self.assertIn("could not be read", said)
+            self.assertNotIn("No output was written", said)
+        # A folder the system refuses to show is not a missing file.
+        real_stat = algorithm_module.os.stat
+
+        def refused(path, *args, **kwargs):
+            raise PermissionError(13, "Access is denied", str(path))
+
+        algorithm_module.os.stat = refused
+        try:
+            self.assertEqual(algorithm_module._stamp(WORK / "any.laz"), unreadable)
+        finally:
+            algorithm_module.os.stat = real_stat
+        self.assertIsNone(algorithm_module._stamp(WORK / "not_there.laz"))
 
     @needs_model
     def test_21_the_output_cannot_be_the_input(self):

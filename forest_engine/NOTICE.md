@@ -1,4 +1,4 @@
-# Forest engine 1.5.0: notices
+# Forest engine 1.5.1: notices
 
 The forest engine is a separate package. The LiDAR AI Classifier plugin
 downloads it at the first run of its Forest inventory tool, after the user
@@ -73,7 +73,8 @@ with it.
 - `plugin_ready/tree_dbh/engine/stems.py` and `ground.py` (stem detection
   engine), unchanged from the forest module of their author;
 - `plugin_ready/forest_tools.py`, `forest_products.py`, `crs_units.py` and
-  `plugin_ready/tree_dbh/__init__.py` (adapters, products and units).
+  `plugin_ready/tree_dbh/__init__.py` (adapters, products and units). The
+  changes of version 1.5.1 are listed in `CHANGES_1.5.1.md`.
 
 Copyright 2026 Abderrazzaq Kharroubi. All rights reserved. These files may
 be used, with this package, through the LiDAR AI Classifier plugin for

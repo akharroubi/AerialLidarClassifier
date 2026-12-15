@@ -934,6 +934,16 @@ class ToolDock(QDockWidget):
     # ------------------------------------------------------------------
     def shutdown(self):
         """Stop a running task (the plugin is being unloaded)."""
+        # The form no longer follows the project. QGIS deletes the panel a
+        # little later but the Processing provider at once (plugin.unload):
+        # a layer removed in between would make a field that depends on a
+        # layer (Class from polygons, 3D buildings) ask its algorithm for the
+        # id of that deleted provider, which ends QGIS.
+        for wrapper in self.wrappers.values():
+            try:
+                wrapper.blockSignals(True)
+            except RuntimeError:
+                _LOG.debug("Ignored non-fatal error", exc_info=True)
         self._cancel()
         # Messages and progress: a task that reports after this point (it
         # finishes the step under way first) no longer reaches the panel,

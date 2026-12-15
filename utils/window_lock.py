@@ -33,9 +33,16 @@ class LockBusy(Exception):
 
 
 def lock_name(prefix: str, *parts) -> str:
-    """A file name for the lock of what ``parts`` name (paths are compared
-    as the system compares them: case folded on Windows)."""
-    text = "\n".join(os.path.normcase(os.path.abspath(str(part))) for part in parts)
+    """A file name for the lock of the path that ``parts`` make together
+    (a folder, then names inside it). One file has one lock name however its
+    path is written: relative to any working folder, through a junction or
+    a link, in another case on Windows."""
+    path = os.path.join(*(str(part) for part in parts))
+    try:
+        path = os.path.realpath(path)
+    except (OSError, ValueError):
+        path = os.path.abspath(path)
+    text = os.path.normcase(path)
     return f"{prefix}_{hashlib.sha256(text.encode('utf-8')).hexdigest()[:20]}"
 
 

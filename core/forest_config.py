@@ -21,7 +21,7 @@ from __future__ import annotations
 
 from typing import NamedTuple, Tuple
 
-ENGINE_VERSION = "1.5.0"
+ENGINE_VERSION = "1.5.1"
 
 # The licence terms the user accepts once (utils/forest_engine.py keeps the
 # record). Another identifier here asks every user again.
@@ -46,8 +46,8 @@ class Asset(NamedTuple):
 
 
 ENGINE_ARCHIVE = Asset(
-    "engine", f"forest_engine_v{ENGINE_VERSION}.zip", 277967,
-    "d31246a94176fb3b52682a56a339b02471646b6d89cc7ec3abcf8d13b493ef47",  # noqa: E501  # pragma: allowlist secret
+    "engine", f"forest_engine_v{ENGINE_VERSION}.zip", 283409,
+    "f7e93d067e56dbb3d85c0be65e9100bd64d13758f7c9e047ade4e3a76ef5db54",  # noqa: E501  # pragma: allowlist secret
     "forest engine")
 
 # The two files of the tree model. Their SHA-256 are those of the engine's
@@ -69,7 +69,7 @@ DOWNLOAD_BYTES = sum(asset.size for asset in ASSETS)
 # unpacked engine, sorted by path: checked before each run, so an engine
 # changed after its installation is installed again, never run.
 ENGINE_TREE_SHA256 = (
-    "99160804d6bba65e89fff288f297a109369f12e24895836ef90c88ab89fa3ab2")  # noqa: E501  # pragma: allowlist secret
+    "b88ceb838f7971127a55dd800c57fcb3691a633f4d4e48aa024d2113b0731b7e")  # noqa: E501  # pragma: allowlist secret
 
 # Platforms, in the order of the tool's list. The first entry is no
 # platform: the choice is mandatory and has no default.

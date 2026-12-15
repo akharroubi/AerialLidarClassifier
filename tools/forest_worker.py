@@ -116,9 +116,49 @@ def gpu_state() -> dict:
 
 def unit_text(crs) -> str:
     name = crs.unit_name or "unit"
-    if abs(crs.h_to_m - crs.v_to_m) < 1e-12:
-        return f"{name} ({crs.h_to_m:.10g} m)"
-    return f"{name} (horizontal {crs.h_to_m:.10g} m, vertical {crs.v_to_m:.10g} m)"
+    vertical = abs(crs.v_to_m)
+    down = ", vertical axis pointing down" if crs.v_to_m < 0 else ""
+    if abs(crs.h_to_m - vertical) < 1e-12:
+        return f"{name} ({crs.h_to_m:.10g} m{down})"
+    return f"{name} (horizontal {crs.h_to_m:.10g} m, vertical {vertical:.10g} m{down})"
+
+
+class SimpleUnits:
+    """Unit name and factors, as unit_text reads them from a CRS."""
+
+    def __init__(self, unit_name, h_to_m, v_to_m):
+        self.unit_name, self.h_to_m, self.v_to_m = unit_name, h_to_m, v_to_m
+
+
+GEOGRAPHIC = (
+    "The point cloud is in geographic coordinates (degrees). Stems and heights cannot be "
+    "measured in degrees: reproject the file to a projected CRS in metres or feet (Processing "
+    "> Point cloud data management > Reproject), then run the tool again.")
+
+
+def plugin_units(las, wkt, job):
+    """The units of the point cloud as the plugin reads them (utils/las_units.py,
+    the reader of the classifiers and of the Wood and leaf tool): from the
+    header, else from the WKT given for a file without CRS, with the units of
+    EPSG codes that QGIS read (job "epsg_units"). It reads what the forest
+    engine's own reader misses: a third axis in another unit than XY, the
+    Esri spelling of a vertical CRS, a vertical axis pointing down (a negative
+    factor), a projected CRS named by its code alone. None when nothing tells
+    the units."""
+    units_module = load_module("alc_forest_las_units", PLUGIN / "utils" / "las_units.py")
+    units_module.use_epsg_units(
+        {int(code): tuple(value) for code, value in (job.get("epsg_units") or {}).items()})
+    try:
+        units = units_module.resolve_units(las.header, None)
+    except ValueError:
+        units = None
+    if (units is None or not units.detected) and wkt:
+        units = units_module.units_from_wkt(wkt)
+    if units is None or not (units.detected or units.angular):
+        return None
+    if units.angular:
+        raise WorkerError(GEOGRAPHIC)
+    return units, units_module.unit_label(units.xy_to_m)
 
 
 # ---------------------------------------------------------------------------
@@ -131,12 +171,18 @@ def probe(job) -> dict:
     crs_units, _tools = use_engine(job)
     import laspy
     result = {"file": info, "crs": None, "crs_error": "", "memory_free_gib": None}
+    units_module = load_module("alc_forest_las_units", PLUGIN / "utils" / "las_units.py")
     with laspy.open(str(job["input"])) as reader:
         try:
             crs = crs_units.resolve(reader, None, "", None)
             result["crs"] = dict(crs.record(), wkt=crs.wkt)
         except crs_units.CrsError as exc:
             result["crs_error"] = str(exc)
+        # The EPSG codes of a CRS named by GeoTIFF keys (projected and
+        # vertical): QGIS reads their units and gives them back in the job.
+        keys = units_module._header_geokeys(reader.header)
+        result["epsg_codes"] = sorted({int(keys[key]) for key in (3072, 4096)
+                                       if keys.get(key) not in (None, 0, 32767)})
     free = memory.available_memory_bytes()
     if free:
         result["memory_free_gib"] = round(free / 2 ** 30, 2)
@@ -150,33 +196,46 @@ def probe(job) -> dict:
 def resolve_crs(crs_units, las, job):
     """The CRS and the factors to metres, with what the user must know."""
     epsg, wkt, units = job.get("epsg"), job.get("wkt") or "", job.get("units")
+    # Units set by hand win; otherwise the plugin's reading of the CRS is
+    # given to the engine, which then uses the CRS only for its outputs.
+    read = None if units else plugin_units(las, wkt, job)
+    given = units if units else ((read[0].xy_to_m, read[0].z_to_m) if read else None)
     try:
-        crs = crs_units.resolve(las, epsg, wkt, units)
+        crs = crs_units.resolve(las, epsg, wkt, given)
     except crs_units.CrsError as exc:
         text = str(exc)
         if "geographic" in text:
-            raise WorkerError(
-                "The point cloud is in geographic coordinates (degrees). Stems and heights "
-                "cannot be measured in degrees: reproject the file to a projected CRS in "
-                "metres or feet (Processing > Point cloud data management > Reproject), then "
-                "run the tool again.") from exc
+            raise WorkerError(GEOGRAPHIC) from exc
         if "cannot tell the units" in text:
             raise WorkerError(
                 "The units of the point cloud's CRS could not be read. Choose the units of "
                 "the file in 'Units of the point cloud' (advanced parameters) and run "
                 "again.") from exc
         raise WorkerError(f"The CRS of the point cloud cannot be used: {text}") from exc
+    if read is not None:
+        found, label = read
+        crs.unit_name = label
+        crs.notes = tuple(note for note in crs.notes if not note.startswith("units given")) + (
+            f"units read by the plugin from {found.source}",)
+        if found.z_down:
+            emit(warning=(
+                "The vertical axis of the CRS of the point cloud points down (Z is a depth). "
+                "The trees are measured with heights pointing up: the heights and diameters of "
+                "the tables, the GeoPackage and the report are positive. The height above "
+                "ground stored with each point and the rasters (terrain, surface, canopy "
+                "height) follow the axis of the file: above the ground they are negative."))
     if units:
         # Forced units are used as given. Say so when the CRS tells otherwise.
         try:
-            told = crs_units.resolve(las, epsg, wkt, None)
-        except crs_units.CrsError:
+            told = plugin_units(las, wkt, job)
+        except WorkerError:
             told = None
-        if told is not None and told.source != "none" and (
-                abs(told.h_to_m - crs.h_to_m) > 1e-9 or abs(told.v_to_m - crs.v_to_m) > 1e-9):
+        if told is not None and (abs(told[0].xy_to_m - crs.h_to_m) > 1e-9
+                                 or abs(told[0].z_to_m - crs.v_to_m) > 1e-9):
+            stated = SimpleUnits(told[1], told[0].xy_to_m, told[0].z_to_m)
             emit(warning=(
                 f"The units were set by hand ({job.get('units_label') or units}), but the CRS "
-                f"of the point cloud says {unit_text(told)}. The units set by hand are used: "
+                f"of the point cloud says {unit_text(stated)}. The units set by hand are used: "
                 "every diameter, height and area is wrong if they are not the units of the "
                 "file. Set 'Units of the point cloud' back to 'From the CRS' unless the CRS "
                 "of the file is wrong."))
@@ -268,28 +327,16 @@ def points_inside(np, ring, x, y, block: int = 2_000_000):
 
 
 def records_not_copied(las) -> dict:
-    """What the forest engine 1.5.0 does not carry into the result point
-    cloud, said as warnings: the records stored after the points of a LAS 1.4
-    file (EVLR), and the waveform data some point formats refer to. Every
-    point and every point field is copied. Returns {"evlrs": count, "crs":
-    True when the CRS of the file is one of these records}."""
+    """What the forest engine does not carry into the result point cloud,
+    said as a warning: the waveform data some point formats refer to. Every
+    point, every point field and every record of the file (VLR and EVLR) is
+    copied since engine 1.5.1. Returns {"evlrs": count of records after the
+    points, "crs": False (no CRS record is lost)}."""
     found = {"evlrs": 0, "crs": False}
     try:
-        records = list(getattr(las, "evlrs", None) or [])
+        found["evlrs"] = len(list(getattr(las, "evlrs", None) or []))
     except Exception:
-        records = []
-    found["evlrs"] = len(records)
-    if records:
-        found["crs"] = any("Wkt" in type(record).__name__ or
-                           "GeoKey" in type(record).__name__ for record in records)
-        emit(warning=(
-            f"The file stores {len(records)} record(s) after its points (extended variable "
-            "length records). The forest engine does not copy these records into the result "
-            "point cloud; every point and every field of the points is copied."
-            + (" The CRS of the file is one of them: the result point cloud carries no CRS "
-               "record. The layer loaded here gets the CRS of the input; to put it into the "
-               "file, use Processing > Point cloud data management > Assign projection."
-               if found["crs"] else "")))
+        found["evlrs"] = 0
     try:
         names = set(las.point_format.dimension_names)
         waves = "wavepacket_index" in names and bool((las["wavepacket_index"] != 0).any())
@@ -372,6 +419,20 @@ def run(job) -> dict:
     source = Path(job["input"])
     emit(progress=0.0, stage="reading the point cloud")
     emit(info=f"Reading {source.name}...")
+    safety = load_module("alc_forest_output_safety", PLUGIN / "utils" / "output_safety.py")
+    try:
+        # A header or a record before the points that does not fit is
+        # refused; a record cut after the points (EVLR) is said by name: the
+        # points are complete, and the engine copies the record as it is read.
+        cut = safety.validate_metadata_layout(source, after_points="report")
+    except safety.TruncatedFileError as exc:
+        raise WorkerError(f"{exc} Nothing was written.") from exc
+    for reason in cut:
+        emit(warning=(
+            f"{source.name}: {reason}. The file was cut short after its points (a copy or a "
+            "download that did not finish?). Every point is read and processed; the cut "
+            "record is copied into the result point cloud as it was read. Get a complete copy "
+            "of the file if that record matters."))
     try:
         las = laspy.read(str(source))
     except MemoryError:
@@ -492,7 +553,10 @@ def run(job) -> dict:
     try:
         result = forest_tools.write_products(
             private, job["name"], las, xyz, tree_id, score, rows, ground_model, meta,
-            epsg=job.get("epsg"), crs_wkt=job.get("wkt") or "", units=job.get("units"),
+            # The units the run measured in (resolve_crs): the engine reads
+            # the CRS again for its outputs and must not read other units.
+            epsg=job.get("epsg"), crs_wkt=job.get("wkt") or "",
+            units=(crs.h_to_m, crs.v_to_m),
             area_ha=job.get("area_ha"), boundary=boundary, progress=products_progress,
             cancel=cancel, log=say, record=record)
         built = {key: Path(path) for key, path in result["files"].items()}
@@ -528,7 +592,7 @@ def run(job) -> dict:
             os.replace(part, built["run"])
         if cancel():
             raise InterruptedError()
-        publish(private, folder, sorted(names.values()))
+        publish(private, folder, sorted(names.values()), job.get("published_file"))
     finally:
         shutil.rmtree(private, ignore_errors=True)
     emit(phase="written")
@@ -683,12 +747,18 @@ def keep_layers(path, layers) -> None:
         connection.close()
 
 
-def publish(stage: Path, folder: Path, names) -> None:
+def publish(stage: Path, folder: Path, names, committed=None) -> None:
     """Move the files ``names`` from ``stage`` into ``folder`` together, as
     the engine does: the previous files of these names are first moved into a
     folder .previous_..., and if one of them cannot be moved (open in QGIS or
     another program) everything is put back and PermissionError is raised.
-    Files of the folder with other names are left as they are."""
+    Files of the folder with other names are left as they are.
+
+    ``committed`` (a path in the caller's private work folder) is written,
+    in one step, once every new file is in place and before the previous
+    files are deleted: it is how QGIS knows that the new results are in place
+    even when this process can no longer tell it. When it cannot be written
+    the previous files are put back, as for a file that cannot be replaced."""
     backup = folder / f".previous_{uuid.uuid4().hex[:8]}"
     backup.mkdir()
     moved, placed = [], []
@@ -700,6 +770,10 @@ def publish(stage: Path, folder: Path, names) -> None:
         for name in names:
             os.replace(stage / name, folder / name)
             placed.append(name)
+        if committed:
+            part = Path(str(committed) + ".part")
+            part.write_text("published", encoding="utf-8")
+            os.replace(part, committed)
     except OSError as exc:
         for name in placed:
             try:

@@ -126,7 +126,7 @@ MIN_EXECUTED = {
     "qgis_download_resume_checks.py": 13,
     "qgis_tools_checks.py": 47,
     "qgis_footprints_mosaic_checks.py": 13,
-    "qgis_tool_panel_message_checks.py": 8,
+    "qgis_tool_panel_message_checks.py": 11,
     "qgis_licence_checks.py": 74,
     "qgis_licence_process_checks.py": 7,
     "qgis_allocator_snapshot_checks.py": 9,
@@ -137,8 +137,17 @@ MIN_EXECUTED = {
     "qgis_promotion_crs_checks.py": 12,
     "qgis_footprints_rerun_checks.py": 6,
     "qgis_footprints_units_checks.py": 8,
-    "qgis_forest_checks.py": 35,
-    "qgis_woodleaf_checks.py": 12,
+    "qgis_forest_checks.py": 39,
+    "qgis_woodleaf_checks.py": 15,
+}
+
+# The figures of the three GPU checks with --expect-reference: (points that
+# differ from the reference, points), the same in 1.4.0, 1.4.1, 1.4.2 and
+# 1.5.0. Their own tolerance is for development; a release run wants these.
+REFERENCE_COUNTS = {
+    "qgis_mls_gpu.py": (615, 80031),
+    "qgis_rail_gpu.py": (6, 267004),
+    "qgis_power_gpu.py": (14, 608390),
 }
 
 # Skips that do not make a suite "not passed": text found in the line that
@@ -263,6 +272,13 @@ def assess(kind, name, code, text, allow_skips=False, expect_reference=False):
     ``kind`` is "pytest", "unittest" or "gpu"; ``name`` is the key of the
     suite in MIN_EXECUTED and ALLOWED_SKIPS; ``code`` its exit status.
     """
+    # A crash the interpreter reported (faulthandler), even after the tests
+    # said OK and even when the launcher returned 0: the process did not end
+    # cleanly, and that is not a pass.
+    fatal = re.search(r"^(?:Windows fatal exception|Fatal Python error):.*$", text, re.MULTILINE)
+    if fatal:
+        return Outcome("FAIL", f"the process crashed (exit status {code}): "
+                               f"{fatal.group(0).strip()[:120]}")
     if kind == "gpu":
         result = next((line.strip() for line in reversed(text.splitlines())
                        if line.startswith(("PASS real", "SKIPPED"))), "")
@@ -282,6 +298,15 @@ def assess(kind, name, code, text, allow_skips=False, expect_reference=False):
             if reference is None:
                 return Outcome("FAIL", "the reference comparison did not run "
                                        "(--expect-reference)")
+            # The release fixtures give these figures to the point: another
+            # figure means the classifier changed, whatever the tolerance.
+            expected = REFERENCE_COUNTS.get(name)
+            found = re.search(r": (\d+) of (\d+) points differ", reference.group(0))
+            if expected is not None and (
+                    found is None or (int(found.group(1)), int(found.group(2))) != expected
+                    or int(direct.group(2)) != expected[1]):
+                return Outcome("FAIL", f"the reference figures changed: {reference.group(0)[:100]}"
+                                       f" (expected {expected[0]} of {expected[1]})")
             return Outcome("PASS", f"{direct.group(0).strip()}; {reference.group(0).strip()}")
         return Outcome("PASS", result)
 
@@ -302,6 +327,19 @@ def assess(kind, name, code, text, allow_skips=False, expect_reference=False):
         failed = next((line.strip() for line in reversed(text.splitlines())
                        if line.startswith("FAILED") or " failed" in line or " error" in line), "")
         return Outcome("FAIL", failed or f"exit status {code}", executed, skipped)
+    # Exit status 0 is not enough: a launcher can lose the status of the
+    # process it started. The test framework must also say it passed.
+    if kind == "pytest":
+        summary = next((line for line in reversed(text.splitlines())
+                        if re.search(r"\b\d+ (passed|failed|skipped|errors?)\b", line)), "")
+        if re.search(r"\b[1-9]\d* (failed|errors?)\b", summary):
+            return Outcome("FAIL", f"exit status 0 but {summary.strip()}", executed, skipped)
+    else:
+        ran = list(re.finditer(r"^Ran \d+ tests? in .*$", text, re.MULTILINE))
+        after = [line.strip() for line in text[ran[-1].end():].splitlines() if line.strip()]
+        if not after or not re.fullmatch(r"OK(?: \(.*\))?", after[0]):
+            return Outcome("FAIL", "exit status 0 but no OK after the test result: "
+                                   f"{(after[0] if after else '')[:100]}", executed, skipped)
     minimum = MIN_EXECUTED.get(name, 1)
     unlisted = _unlisted_skips(name, skipped, lines)
     # In development (--allow-skips) a skipped test still shows that its part
@@ -349,6 +387,9 @@ def run(label, kind, name, command, log_dir, options=None, extra_env=None):
         # classifier would then be unlocked): they get a licence file that does not exist.
         env = dict(os.environ)
         env.setdefault("ALC_LICENCE_STATE", str(Path(log_dir) / "no_licence" / "licence.json"))
+        # A crash of the process (also after the tests said OK, also with
+        # exit code 0) is written into the log, where assess() sees it.
+        env["PYTHONFAULTHANDLER"] = "1"
         env.update(extra_env or {})
         try:
             code = subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT,  # nosec B603

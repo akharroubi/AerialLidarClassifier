@@ -41,7 +41,7 @@ import tree_dbh  # noqa: E402
 from tree_dbh import Settings, ground_from_class, measure_cloud, measure_trees, measure_unassigned  # noqa: E402
 
 DENSE = ("TLS", "MLS", "ULS")
-VERSION = f"forest_tools 1.5.0 (SCATR-ITS dense weights + tree_dbh {tree_dbh.__version__})"
+VERSION = f"forest_tools 1.5.1 (SCATR-ITS dense weights + tree_dbh {tree_dbh.__version__})"
 OUT_FIELDS = ("treeID", "tree_score", "hag")
 PRODUCTS = {
     "<name>_trees.laz": "every input point and field, plus treeID (0 = no tree), tree_score, hag (height above ground, "
@@ -149,33 +149,43 @@ def _free_name(las, name: str) -> str:
 
 def _write_laz(path: Path, las, fields, crs, progress, cancel, chunk: int = 5_000_000):
     """Writes the input points with our fields added and, when the file has no CRS but one was given, that CRS
-    (review finding F8), in chunks (cancel between chunks); ``las`` is left as it was."""
+    (review finding F8), in chunks (cancel between chunks); ``las`` is left as it was.
+
+    1.5.1: the output gets a copy of the header and every point record field is copied as stored (raw values),
+    chunk by chunk. Adding the fields to ``las`` itself, as 1.5.0 did, made laspy copy the points through their
+    scaled values: a scaled 64-bit extra field above 2**53 lost its last digits, in the output and in ``las``.
+    The records stored after the points of a LAS 1.4 file (EVLR, which can hold the CRS) are written too."""
     import laspy
-    names = {}
-    added = []
-    vlrs_before = list(las.header.vlrs)
-    wkt_before = bool(las.header.global_encoding.wkt)
-    try:
-        what = crs_units.write_crs(las, crs)
-        for base, arr, typ in fields:
-            name = _free_name(las, base)
-            las.add_extra_dim(laspy.ExtraBytesParams(name=name, type=typ))
-            added.append(name)
-            las[name] = np.asarray(arr).astype(typ)
-            names[base] = name
-        n = len(las.points)
-        with laspy.open(str(path), mode="w", header=las.header) as w:
-            for i in range(0, max(n, 1), chunk):
-                _check(cancel)
-                if n:
-                    w.write_points(las.points[i:i + chunk])
-                progress(min(1.0, (i + chunk) / max(n, 1)))
-    finally:
-        if added:
-            las.remove_extra_dims(added)
-        las.header.vlrs.clear()
-        las.header.vlrs.extend(vlrs_before)
-        las.header.global_encoding.wkt = wkt_before
+    from types import SimpleNamespace
+    header = las.header.copy()
+    target = SimpleNamespace(header=header, evlrs=header.evlrs, point_format=header.point_format)
+    what = crs_units.write_crs(target, crs)
+    n = len(las.points)
+    names, added = {}, []
+    for base, arr, typ in fields:
+        values = np.asarray(arr)
+        if values.shape != (n,):
+            raise ValueError(f"{base}: {values.shape} values for {n} points")
+        name = _free_name(target, base)
+        header.add_extra_dim(laspy.ExtraBytesParams(name=name, type=typ))
+        names[base] = name
+        added.append((name, values, typ))
+    stored = las.points.array
+    with laspy.open(str(path), mode="w", header=header) as w:
+        for i in range(0, max(n, 1), chunk):
+            _check(cancel)
+            stop = min(n, i + chunk)
+            if stop > i:
+                points = laspy.ScaleAwarePointRecord.zeros(stop - i, header=header)
+                for field in stored.dtype.names:
+                    points.array[field] = stored[field][i:stop]
+                for name, values, typ in added:
+                    points.array[name] = values[i:stop].astype(typ)
+                w.write_points(points)
+            progress(min(1.0, (i + chunk) / max(n, 1)))
+        if header.version.minor >= 4 and header.evlrs:
+            _check(cancel)
+            w.write_evlrs(header.evlrs)
     return names, what
 
 
@@ -252,10 +262,11 @@ def write_products(folder, name: str, las, xyz, tree_id, score, rows, gm, meta: 
         stand_rows, area_source = rows, "data coverage (occupied 1 m cells, gaps up to 2 m closed): an estimate"
         if boundary is not None:
             ring = np.asarray(boundary, float) * h
+            # 1.5.1: an area given with a boundary is the area of the figures; the boundary still selects the stems.
+            area_source = "plot boundary given" if area_ha is None else "area given; plot boundary selects stems"
             area_ha = P.polygon_area_ha(ring) if area_ha is None else area_ha
             keep = P.inside(ring, [r["x"] for r in rows], [r["y"] for r in rows]) if rows else np.zeros(0, bool)
             stand_rows = [r for r, k in zip(rows, keep) if k]
-            area_source = "plot boundary given"
         elif area_ha is not None:
             area_source = "area given"
         else:

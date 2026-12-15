@@ -110,6 +110,11 @@ for layer in names_a:
             if number(x) and number(y):
                 if np.isnan(x) and np.isnan(y):
                     continue
+                if np.isnan(x) != np.isnan(y):
+                    # A value that became empty, or the reverse: max() would
+                    # drop a NaN difference without a word.
+                    out["other"].append(f"{layer}.{c}: {x!r} != {y!r}")
+                    continue
                 d = abs(float(x) - float(y)) / max(1.0, abs(float(x)))
                 into = out["attributes_touched" if any(t in name for t in touched) else "attributes"]
                 into[f"{layer}.{c}"] = max(into.get(f"{layer}.{c}", 0.0), d)
@@ -541,4 +546,10 @@ if __name__ == "__main__":
     code = 0 if outcome.wasSuccessful() else 1
     sys.stdout.flush()
     sys.stderr.flush()
+    # Leave QGIS as QGIS itself does before ending the process: without
+    # exitQgis(), QGIS 4 offscreen crashes in os._exit (also with 1.4.2),
+    # and the crash would hide behind exit code 0.
+    from qgis.core import QgsApplication as _Application
+    if _Application.instance() is not None:
+        _Application.exitQgis()
     os._exit(code)

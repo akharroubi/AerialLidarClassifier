@@ -263,6 +263,47 @@ class UnloadAndRefusedTask(unittest.TestCase):
                 app.processEvents()
         self.assertEqual(self.errors, [])
 
+    def test_a_panel_that_was_shut_down_no_longer_follows_the_project(self):
+        """plugin.unload() shuts the panel down, deletes it later and removes the
+        Processing provider at once. A layer removed in between must not reach
+        the field that follows the polygon layer (Class from polygons): that
+        field would read its algorithm's deleted provider and end QGIS."""
+        layers = []
+        for name in ("result_a", "result_b"):
+            layer = QgsVectorLayer("Polygon?crs=EPSG:32631&field=cls:integer", name, "memory")
+            feature = QgsFeature(layer.fields())
+            feature.setGeometry(QgsGeometry.fromWkt("POLYGON((0 0,10 0,10 10,0 10,0 0))"))
+            feature.setAttributes([6])
+            layer.dataProvider().addFeatures([feature])
+            QgsProject.instance().addMapLayer(layer)
+            layers.append(layer)
+        first, second = layers
+        dock = panel_module.ToolDock(self.iface, "aeriallidar:classfrompolygons",
+                                     "Class from polygons", "Summary",
+                                     icons.tool_icon("polygon_class"), self.iface.window)
+        self.iface.window.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock)
+        dock.show()
+        try:
+            seen = []
+            dock.wrappers["POLYGONS"].widgetValueHasChanged.connect(
+                lambda *_args: seen.append(1))
+            dock.set_value("POLYGONS", second.id())
+            dock.set_value("POLYGONS", first.id())
+            app.processEvents()
+            self.assertTrue(seen, "the form follows the chosen layer while the panel lives")
+            dock.shutdown()
+            del seen[:]
+            QgsProject.instance().removeMapLayer(first.id())   # the list moves to result_b
+            app.processEvents()
+            self.assertEqual(seen, [])
+            self.assertTrue(all(w.signalsBlocked() for w in dock.wrappers.values()))
+            self.assertEqual(self.errors, [])
+        finally:
+            self.iface.window.removeDockWidget(dock)
+            dock.deleteLater()
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+            QgsProject.instance().removeAllMapLayers()
+
     def test_a_task_qgis_does_not_take_leaves_the_panel_idle(self):
         """The task manager refuses the task: nothing runs, so the panel is
         not left on 'Running...' with its Run button greyed out."""
@@ -459,6 +500,10 @@ if __name__ == "__main__":
     code = 0 if outcome.wasSuccessful() else 1
     sys.stdout.flush()
     sys.stderr.flush()
-    # Not app.exitQgis(): tearing QGIS down after Processing ran crashes
-    # some builds at exit, which would turn a passed run into a failure.
+    # Leave QGIS as QGIS itself does before ending the process: without
+    # exitQgis(), QGIS 4 offscreen crashes in os._exit (also with 1.4.2),
+    # and the crash would hide behind exit code 0.
+    from qgis.core import QgsApplication as _Application
+    if _Application.instance() is not None:
+        _Application.exitQgis()
     os._exit(code)

@@ -1,7 +1,7 @@
 """What the worker of the Forest inventory tool says about the input file
-before the engine is used (tools/forest_worker.py): records of the file
-that the forest engine does not carry into the result, and a file that
-cannot be read to its end. No engine, no model, no QGIS.
+before the engine is used (tools/forest_worker.py): what the forest engine
+does not carry into the result, a record cut after the points, and a file
+that cannot be read to its end. No engine, no model, no QGIS.
 """
 import importlib.util
 import json
@@ -42,33 +42,59 @@ def test_a_file_without_extra_records_gives_no_warning(capsys):
     assert _said(capsys) == []
 
 
-def test_records_after_the_points_are_said_not_to_be_copied(tmp_path, capsys):
-    data = _cloud()
-    data.evlrs = VLRList([laspy.VLR(user_id="example", record_id=7, description="notes",
-                                    record_data=b"twenty bytes of data")])
-    path = tmp_path / "with_record.las"
-    data.write(str(path))
-    found = worker.records_not_copied(laspy.read(str(path)))
-    assert found == {"evlrs": 1, "crs": False}
-    messages = _said(capsys)
-    assert len(messages) == 1
-    text = messages[0]["warning"]
-    assert "stores 1 record(s) after its points" in text
-    assert "every point and every field of the points is copied" in text
-    assert "CRS" not in text
-
-
-def test_a_crs_stored_after_the_points_is_said_to_be_missing_in_the_result(capsys):
+def test_records_after_the_points_are_copied_by_the_engine_and_not_warned(tmp_path, capsys):
+    # Since forest engine 1.5.1 every record of the file (VLR and EVLR) is
+    # copied into the result point cloud: nothing to warn, no CRS lost.
     from laspy.vlrs.known import WktCoordinateSystemVlr
 
     data = _cloud()
-    data.evlrs = VLRList([WktCoordinateSystemVlr('PROJCS["x",UNIT["metre",1]]')])
-    found = worker.records_not_copied(data)
-    assert found == {"evlrs": 1, "crs": True}
-    text = _said(capsys)[0]["warning"]
-    assert "The CRS of the file is one of them" in text
-    assert "Assign projection" in text
+    data.evlrs = VLRList([laspy.VLR(user_id="example", record_id=7, description="notes",
+                                    record_data=b"twenty bytes of data"),
+                          WktCoordinateSystemVlr('PROJCS["x",UNIT["metre",1]]')])
+    path = tmp_path / "with_records.las"
+    data.write(str(path))
+    found = worker.records_not_copied(laspy.read(str(path)))
+    assert found == {"evlrs": 2, "crs": False}
+    assert _said(capsys) == []
 
+
+def _run_without_engine(job_path):
+    original = worker.use_engine
+    worker.use_engine = lambda _job: (None, None)
+
+    class Settings:                            # the engine's own module, not needed here
+        pass
+
+    sys.modules.setdefault("tree_dbh", type(sys)("tree_dbh"))
+    had = getattr(sys.modules["tree_dbh"], "Settings", None)
+    sys.modules["tree_dbh"].Settings = Settings
+    try:
+        return worker.main(["run", str(job_path)])
+    finally:
+        worker.use_engine = original
+        if had is None:
+            del sys.modules["tree_dbh"]
+        else:
+            sys.modules["tree_dbh"].Settings = had
+
+
+def test_a_record_cut_after_the_points_is_named_and_the_points_are_read(tmp_path, capsys):
+    data = _cloud(points=60)
+    data.evlrs = VLRList([laspy.VLR(user_id="example", record_id=7, description="notes",
+                                    record_data=b"forty bytes of data in the last record.")])
+    whole = tmp_path / "whole.las"
+    data.write(str(whole))
+    cut = tmp_path / "cut_record.las"
+    cut.write_bytes(whole.read_bytes()[:-5])
+    job = tmp_path / "job.json"
+    job.write_text(json.dumps({"input": str(cut), "platform": "TLS", "engine": str(tmp_path),
+                               "weights": str(tmp_path)}), encoding="utf-8")
+    _run_without_engine(job)        # stops later, at the engine that is not there
+    warnings = [m["warning"] for m in _said(capsys) if "warning" in m]
+    cut_said = [text for text in warnings if "cut short after its points" in text]
+    assert len(cut_said) == 1, warnings
+    assert "cut_record.las: an EVLR payload is incomplete" in cut_said[0]
+    assert "Every point is read" in cut_said[0]
 
 def test_points_that_refer_to_waveforms_are_said(capsys):
     data = _cloud(point_format=9)
@@ -88,23 +114,7 @@ def test_a_file_cut_inside_a_point_is_a_damaged_file_not_an_engine_error(tmp_pat
     job = tmp_path / "job.json"
     job.write_text(json.dumps({"input": str(cut), "platform": "TLS", "engine": str(tmp_path),
                                "weights": str(tmp_path)}), encoding="utf-8")
-    original = worker.use_engine
-    worker.use_engine = lambda _job: (None, None)
-
-    class Settings:                            # the engine's own module, not needed here
-        pass
-
-    sys.modules.setdefault("tree_dbh", type(sys)("tree_dbh"))
-    had = getattr(sys.modules["tree_dbh"], "Settings", None)
-    sys.modules["tree_dbh"].Settings = Settings
-    try:
-        code = worker.main(["run", str(job)])
-    finally:
-        worker.use_engine = original
-        if had is None:
-            del sys.modules["tree_dbh"]
-        else:
-            sys.modules["tree_dbh"].Settings = had
+    code = _run_without_engine(job)
     assert code == 1
     messages = [m for m in _said(capsys) if "error" in m]
     assert len(messages) == 1

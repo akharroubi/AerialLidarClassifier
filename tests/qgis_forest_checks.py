@@ -33,7 +33,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from qgis.core import (  # noqa: E402
     QgsApplication, QgsCoordinateReferenceSystem, QgsFeature, QgsGeometry,
     QgsProcessingContext, QgsProcessingException, QgsProcessingFeedback, QgsProject,
-    QgsRasterLayer, QgsRectangle, QgsVectorLayer,
+    QgsPointCloudLayer, QgsRasterLayer, QgsRectangle, QgsVectorLayer,
 )
 
 app = QgsApplication([], True)
@@ -879,20 +879,27 @@ class ForestChecks(unittest.TestCase):
         self.assertIn([3072, 32631], read["geo_keys"])
 
     @needs_engine
-    def test_38_a_crs_record_qgis_cannot_read_is_said_and_the_layer_gets_the_crs(self):
-        """Forest engine 1.5.0, a LAS 1.2 file without CRS and a CRS given:
-        the record it writes into the point cloud holds an empty key."""
+    def test_38_a_crs_given_for_a_file_without_one_is_written_so_qgis_reads_it(self):
+        """A LAS 1.2 file without CRS and a CRS given: the forest engine
+        writes it as GeoTIFF keys (1.5.0 left an empty key that QGIS's
+        reader refused; 1.5.1 writes the three keys only)."""
         scene = WORK / "plot_nocrs.las"
         if not scene.is_file():
             scene_tool({"write": str(scene)})
         output = WORK / "nocrs_loaded"
         shutil.rmtree(output, ignore_errors=True)
         results, feedback, layers = run_and_load(
-            INPUT=str(scene), OUTPUT=str(output),
+            INPUT=str(scene), OUTPUT=str(output), ACCEPT_LICENCE=True,
             CRS=QgsCoordinateReferenceSystem.fromEpsgId(32631))
         read = scene_tool({"read": results["POINT_CLOUD"]})
-        if [0, 0] in read["geo_keys"]:
-            self.assertTrue(feedback.warned("as a record QGIS cannot read"))
+        self.assertNotIn([0, 0], read["geo_keys"])
+        self.assertFalse(feedback.warned("as a record QGIS cannot read"))
+        # The file alone, as another QGIS project would open it.
+        on_disk = QgsPointCloudLayer(results["POINT_CLOUD"], "on disk", "pdal")
+        self.assertTrue(on_disk.isValid())
+        self.assertEqual(on_disk.crs().authid(), "EPSG:32631")
+        del on_disk
+        let_go_of_layers()
         self.assertEqual(layers["plot_nocrs: trees (point cloud)"].crs().authid(), "EPSG:32631")
         self.assertEqual(layers["plot_nocrs: trees"].crs().authid(), "EPSG:32631")
         self.assertEqual(layers["plot_nocrs: canopy height (CHM)"].crs().authid(), "EPSG:32631")
@@ -911,7 +918,8 @@ class ForestChecks(unittest.TestCase):
             scene_tool({"write": str(scene), "wkt": wkt})
             output = WORK / name
             shutil.rmtree(output, ignore_errors=True)
-            results, feedback, layers = run_and_load(INPUT=str(scene), OUTPUT=str(output))
+            results, feedback, layers = run_and_load(INPUT=str(scene), OUTPUT=str(output),
+                                                     ACCEPT_LICENCE=True)
             on_disk = QgsRasterLayer(results["CHM"], "chm")
             written = on_disk.crs().authid()
             del on_disk
@@ -920,7 +928,8 @@ class ForestChecks(unittest.TestCase):
                               for title, layer in sorted(layers.items())))
             if written != "EPSG:26910":
                 self.assertTrue(feedback.warned(said), feedback.warnings)
-                self.assertTrue(feedback.warned("the layers loaded here get the right CRS"))
+                self.assertTrue(feedback.warned("The layers loaded here are given the CRS of "
+                                                "the point cloud"))
             for title in (f"plot_{name}: trees", f"plot_{name}: crowns",
                           f"plot_{name}: stem circles", f"plot_{name}: terrain (DTM)",
                           f"plot_{name}: canopy height (CHM)"):
@@ -1019,6 +1028,67 @@ class ForestChecks(unittest.TestCase):
         different = forest_algorithm.restore_folder(output, "plot", before)
         self.assertEqual(different, [])
         self.assertEqual(digest(output), kept)
+
+    @needs_engine
+    def test_45_results_in_place_are_said_when_the_message_after_them_is_lost(self):
+        """The worker puts the new results in place, then its 'written'
+        message fails. Before: the previous run wrote fewer results. The new
+        results stay, complete, and the error says so; nothing is put back
+        or deleted, and no folder of the run is left."""
+        output = WORK / "lost_message"
+        shutil.rmtree(output, ignore_errors=True)
+        run_tool(INPUT=str(self.scene), OUTPUT=str(output), ACCEPT_LICENCE=True, WRITE_CROWNS=False,
+                 WRITE_CHM=False, WRITE_TERRAIN=False, WRITE_REPORT=False)
+        first = digest(output)
+        names = forest_algorithm.product_names("plot")
+        self.assertNotIn(names["chm"], first)
+        algorithm_class = forest_algorithm.ForestInventoryAlgorithm
+        real_worker = algorithm_class._worker
+
+        def worker(algorithm, python, mode, job, work, feedback, on_message=None,
+                   cancelled=None):
+            if mode != "run":
+                return real_worker(algorithm, python, mode, job, work, feedback,
+                                   on_message, cancelled)
+
+            def failing(message):
+                if message.get("phase") == "written":
+                    raise OSError(32, "the message channel failed")
+                on_message(message)
+            return real_worker(algorithm, python, mode, job, work, feedback, failing,
+                               cancelled)
+
+        algorithm_class._worker = worker
+        try:
+            text = refusal(INPUT=str(self.scene), OUTPUT=str(output), ACCEPT_LICENCE=True)
+        finally:
+            algorithm_class._worker = real_worker
+        print(f"LOST MESSAGE: {text}")
+        self.assertIn("already written when it stopped", text)
+        self.assertNotIn("No result was written", text)
+        after = digest(output)
+        expected = {names[key] for key in ("laz", "gpkg", "csv", "chm", "stand", "report",
+                                           "run")}
+        self.assertTrue(expected <= set(after), sorted(after))
+        # The run record names the results of its run: the new one is in place.
+        record = json.loads((output / names["run"]).read_text(encoding="utf-8"))
+        self.assertIn("chm", record["products"])
+        self.assertFalse([entry for entry in listing(output)
+                          if entry.startswith((".staging_", ".previous_"))])
+
+    @needs_engine
+    def test_46_a_projected_crs_named_by_its_code_alone_runs(self):
+        """EPSG:4547 (CGCS2000 3-degree Gauss-Kruger, metres) in GeoTIFF keys
+        alone: the engine's own reader, without a CRS database, takes the
+        code for a geographic one by its range; QGIS knows it is projected."""
+        scene = WORK / "plot_4547.las"
+        scene_tool({"write": str(scene), "epsg": 4547})
+        output = WORK / "code_only"
+        shutil.rmtree(output, ignore_errors=True)
+        results, feedback = run_tool(INPUT=str(scene), OUTPUT=str(output),
+                                     ACCEPT_LICENCE=True)
+        self.assertEqual(results["TREES"], 4)
+        self.assertTrue(feedback.said("Units of the point cloud: metre"), feedback.infos)
 
     def test_44_previous_results_that_cannot_be_put_back_are_kept(self):
         """The engine was ended while it replaced the results, and the place

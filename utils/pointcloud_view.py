@@ -106,6 +106,46 @@ def _class_counts(path, laspy_module, cancel_callback):
     return counts
 
 
+# The name the converter (untwine, through PDAL) gives a field it knows as a
+# PDAL dimension.
+_CONVERTER_NAMES = {"hag": "HeightAboveGround"}
+
+
+def renamed_fields(before, after):
+    """{input field: [view fields]} for the extra fields of the input that the
+    view does not have under their own name, each matched to the new fields
+    of the view that carry it under the names the converter gives: a PDAL
+    dimension name ("hag" becomes "HeightAboveGround"), the same name in
+    other letter case ("flag" becomes "Flag"), one field per element of an
+    array ("triple" becomes "triple0" to "triple2"); same type, and a name
+    that was not already a field of the input. ``before`` and ``after`` map
+    field names to numpy dtypes. Raises ValueError naming a field that has
+    no such match: its values are not in the view."""
+    new = {name: dtype for name, dtype in after.items() if name not in before}
+    used, found = set(), {}
+    for name in sorted(set(before) - set(after)):
+        dtype = before[name]
+        base, shape = dtype.subdtype if dtype.subdtype else (dtype, ())
+        if shape:
+            count = 1
+            for size in shape:
+                count *= int(size)
+            choices = [[f"{name}{index}" for index in range(count)]]
+        else:
+            choices = ([[_CONVERTER_NAMES[name.lower()]]] if name.lower() in _CONVERTER_NAMES
+                       else [])
+            choices += [[other] for other in sorted(new) if other.lower() == name.lower()]
+        for names in choices:
+            if all(other in new and other not in used and new[other] == base
+                   for other in names):
+                found[name] = names
+                used.update(names)
+                break
+        else:
+            raise ValueError(f"COPC view is missing the input extra dimension {name}")
+    return found
+
+
 def prepare_qgis_view(source, *, laspy_module=None, cancel_callback=None,
                       info_callback=None, warning_callback=None,
                       timeout_seconds=None):
@@ -130,7 +170,8 @@ def prepare_qgis_view(source, *, laspy_module=None, cancel_callback=None,
             import laspy as laspy_module
         with laspy_module.open(str(source)) as reader:
             header = reader.header
-            extra_names = {dim.name for dim in header.point_format.extra_dimensions}
+            extra_types = {dim.name: dim.dtype for dim in header.point_format.extra_dimensions}
+            extra_names = set(extra_types)
             if (header.version.major, header.version.minor) < (1, 4) or not extra_names:
                 return source
             if any(getattr(v, "user_id", "") == "copc" and v.record_id == 1 for v in header.vlrs):
@@ -182,17 +223,16 @@ def prepare_qgis_view(source, *, laspy_module=None, cancel_callback=None,
                 view_header = reader.header
                 if int(view_header.point_count) != count:
                     raise ValueError("COPC view point count differs from the primary classified output")
-                view_names = {d.name for d in view_header.point_format.extra_dimensions}
-                absent, new = extra_names - view_names, view_names - extra_names
-                # The converter gives some fields its own name ("hag" becomes
-                # "HeightAboveGround"): a field under another name is not a
-                # lost field. A field is lost when fewer came out than went in.
-                if len(absent) > len(new):
-                    raise ValueError("COPC view is missing input extra dimensions")
-                if absent:
-                    renamed = (f"In the view QGIS shows, the field(s) {', '.join(sorted(absent))} "
-                               f"appear as {', '.join(sorted(new))} (the name the converter "
-                               "gives them). The file itself keeps its field names.")
+                view_types = {d.name: d.dtype for d in view_header.point_format.extra_dimensions}
+                # The converter gives some fields its own names: such a field
+                # is not lost when its values are in the view under them.
+                matched = renamed_fields(extra_types, view_types)
+                if matched:
+                    renamed = ("In the view QGIS shows, these fields appear as the converter "
+                               "names them: "
+                               + "; ".join(f"{name} as {', '.join(names)}"
+                                           for name, names in sorted(matched.items()))
+                               + ". The file itself keeps its field names.")
                 if not any(getattr(v, "user_id", "") == "copc" and v.record_id == 1
                            for v in view_header.vlrs):
                     raise ValueError("untwine did not produce a COPC index")

@@ -1,10 +1,10 @@
-"""The forest engine in the repository: unchanged code, pinned package, nothing of it in the ZIP.
+"""The forest engine in the repository: recorded code, pinned package, nothing of it in the ZIP.
 
-``forest_engine/`` holds the forest tools as they were handed over. They
-must stay byte-identical (a fix belongs in the forest tools project, then
-the files are copied again), the package built from them must be the one
-``core/forest_config.py`` pins, and the plugin ZIP must hold none of them:
-the engine is a separate download with its own licence.
+``forest_engine/`` holds the forest tools of the pinned engine version. They
+must stay byte-identical to ``MANIFEST.json`` (a change is a new engine
+version, with its CHANGES file, manifest and pins), the package built from
+them must be the one ``core/forest_config.py`` pins, and the plugin ZIP must
+hold none of them: the engine is a separate download with its own licence.
 """
 import hashlib
 import importlib.util
@@ -43,8 +43,8 @@ def test_every_copied_file_is_byte_identical_to_its_record():
         if path.stat().st_size != record["bytes"] or _sha256(path) != record["sha256"]:
             changed.append(name)
     assert changed == [], (
-        f"edited after they were copied: {changed}. The forest tools are not edited here: "
-        "fix them in their own project, copy them again and write MANIFEST.json again.")
+        f"edited after they were recorded: {changed}. A change of the forest tools is a new "
+        "engine version: CHANGES_<version>.md, MANIFEST.json and the pins of core/forest_config.py.")
 
 
 def test_no_file_was_added_to_the_copied_code():
@@ -52,7 +52,7 @@ def test_no_file_was_added_to_the_copied_code():
     found = sorted(path.relative_to(ENGINE).as_posix() for path in ENGINE.rglob("*")
                    if path.is_file() and "__pycache__" not in path.parts)
     extra = sorted(set(found) - set(manifest) - {
-        "MANIFEST.json", "NOTICE.md", "README.md",
+        "MANIFEST.json", "NOTICE.md", "README.md", f"CHANGES_{forest_config.ENGINE_VERSION}.md",
         "licenses/LICENSE-Apache-2.0-matrix-nms", "licenses/LICENSE-MIT-sparse-unet"})
     assert extra == []
 
@@ -97,7 +97,7 @@ def test_the_plugin_zip_holds_nothing_of_the_engine():
 def test_the_worker_imports_nothing_of_qgis_and_calls_the_engine_as_documented():
     text = (ROOT / "tools" / "forest_worker.py").read_text(encoding="utf-8")
     assert not re.search(r"^\s*(from|import)\s+qgis", text, re.MULTILINE)
-    resolve = text.index("crs_units.resolve(las, epsg, wkt, units)")
+    resolve = text.index("crs_units.resolve(las, epsg, wkt, given)")
     run_dense = text.index("ground_model = forest_tools.run_dense(")
     products = text.index("result = forest_tools.write_products(")
     assert resolve < run_dense < products

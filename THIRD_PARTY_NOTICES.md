@@ -106,7 +106,7 @@ their own licences.
 
 ## Forest engine (Forest inventory tool, since 1.5.0)
 
-The Forest inventory tool runs the forest engine 1.5.0. The forest engine is
+The Forest inventory tool runs the forest engine 1.5.1. The forest engine is
 not included in this plugin and is not covered by the plugin's licence. The
 plugin downloads it at the first run of the tool, once the user has accepted
 its terms, checks every file against the size and SHA-256 recorded in
@@ -114,7 +114,7 @@ its terms, checks every file against the size and SHA-256 recorded in
 environment of the classifiers. The engine carries its own notices
 (`NOTICE.md`) and licence texts (`port/forest_its/licenses/` and
 `licenses/`); they are
-installed with it in the plugin's per-user folder (`forest/v1.5.0`).
+installed with it in the plugin's per-user folder (`forest/v1.5.1`).
 
 Its tree segmentation program and its tree model are for non-commercial use
 only.
