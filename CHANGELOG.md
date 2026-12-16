@@ -4,7 +4,7 @@ All notable changes to **LiDAR AI Classifier** will be documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project follows [Semantic Versioning](https://semver.org/).
 
-## [1.5.0] - unreleased
+## [1.5.0] - 2026-12-16
 
 ### Added
 - **Wood and leaf separation**, a fifth tool (toolbar button, panel and
