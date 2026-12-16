@@ -3,7 +3,7 @@ name=LiDAR AI Classifier
 qgisMinimumVersion=3.34
 qgisMaximumVersion=4.99
 description=Classify airborne and mobile mapping LiDAR point clouds with deep learning, extract building footprints, set classes from polygons, inventory forest trees and separate wood from leaves; railway and power line models with a licence key.
-version=1.5.0
+version=1.5.1
 author=Abderrazzaq Kharroubi (GeoScITY Lab, University of Liege)
 email=akharroubi2@gmail.com
 license=GPL-3.0-or-later
@@ -69,6 +69,31 @@ hasProcessingProvider=yes
 server=False
 
 changelog=
+    1.5.1
+        - Fixes for 1.5.0. Nothing to reinstall: settings, weights,
+          licence keys and the accepted licence of the forest engine are
+          kept. At its next run the Forest inventory tool downloads the
+          forest engine 1.5.1 (283 KB); the tree model is not downloaded
+          again.
+        - Forest inventory: the engine copies every point field and
+          record of the input exactly, writes a given CRS so that QGIS
+          reads it, and closes every polygon. Units are read from the
+          CRS as for the classifiers (heights in another unit, a depth
+          axis, a CRS named by its EPSG code alone).
+        - Forest inventory: a run whose last message was lost says that
+          the new results are in place. A second run into the same
+          folder no longer crashes QGIS while QGIS still prepares the
+          display of the previous result.
+        - Wood and leaf separation: exact message after a stop; the
+          worker stops with QGIS on Linux and macOS; it needs the setup
+          of a computer with an NVIDIA GPU, also on the CPU.
+        - Point cloud layers: a file with two fields that QGIS merges
+          into one is loaded from the primary file again, as in 1.4.2.
+        - Class from polygons: exact message after a Cancel at the very
+          end. Building footprints: whole numbers above 2^53 copied
+          exactly. Tools: one run at a time writes a result, also
+          through a junction or a link. Unloading the plugin with a
+          tool panel open no longer crashes QGIS.
     1.5.0
         - New tool: Forest inventory (toolbar, panel and Processing
           algorithm aeriallidar:forestinventory). It finds the individual
@@ -84,8 +109,7 @@ changelog=
         - The tool runs the forest engine, a separate package with its own
           licence (non-commercial use). It is not part of the plugin: the
           tool asks to accept its terms, downloads it once (about 114 MB)
-          and checks every file against its SHA-256. Engine 1.5.1 copies
-          every point field and record of the input exactly.
+          and checks every file against its SHA-256.
         - The engine runs in a worker process: progress, stages, and a
           Cancel that ends it. Before the checked results are put in
           place, a cancelled or failed run restores earlier results where
@@ -95,9 +119,7 @@ changelog=
           in a QGIS window, one writer at a time in an output folder.
         - Ground from class 2 when the file has at least three such
           points, else from the plugin's ground filter, with a warning.
-          Metres, international feet and US survey feet are handled, read
-          from the CRS as for the classifiers (heights in another unit,
-          a depth axis, a CRS named by its EPSG code alone);
+          Metres, international feet and US survey feet are handled;
           coordinates and rasters come back in the units of the file,
           tables give cm and inches, metres and feet.
         - Optional plot boundary or area for the figures per hectare, and
@@ -110,8 +132,7 @@ changelog=
           wood (67) or leaf (68), keeps every point and field, and keeps
           the input classification in the field input_class. For tripod,
           mobile, handheld or dense drone scans; the run warns when the
-          points are too far apart (sparse airborne data). GPU or CPU,
-          with the setup of a computer with an NVIDIA GPU.
+          points are too far apart (sparse airborne data). GPU or CPU.
           The model (32 MB) is downloaded once, at the first run.
         - Building footprints: the Shapefile option is now a main
           parameter, and ticks choose the layers loaded (wall footprints,
@@ -124,8 +145,7 @@ changelog=
           longer stop 3D buildings. On QGIS before 3.40 the classifiers
           read US survey feet exactly. On Windows the process of a tool
           ends when QGIS ends, even after a crash; where Windows refuses
-          that, the run warns. One run at a time writes a result, also
-          through a junction or a link.
+          that, the run warns.
         - Kept for existing installations: the settings, saved class
           codes, downloaded weights and licence keys; nothing to
           reinstall. Results change only where CHANGELOG.md lists a fix.

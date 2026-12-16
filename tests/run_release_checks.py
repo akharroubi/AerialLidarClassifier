@@ -112,12 +112,12 @@ TOOLS_TESTS = ("test_polygon_classify.py", "test_footprints_mosaic.py",
                "test_footprints_synthetic.py", "test_tools_safety.py")
 
 # Fewest tests each suite must have executed (run and not skipped) to count
-# as passed: the numbers of release 1.4.2. Tests are added, not removed, so a
+# as passed: the numbers of release 1.5.1. Tests are added, not removed, so a
 # lower number means that part of the suite did not run (a module that was
 # not collected, a filter, a class-level skip). Raise a number when its suite
 # grows; a suite that is not listed must still execute at least one test.
 MIN_EXECUTED = {
-    "pytest": 390,
+    "pytest": 501,
     "tools tests": 119,
     "qgis_release_checks.py": 21,
     "qgis_mls_checks.py": 13,

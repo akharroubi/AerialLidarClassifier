@@ -1574,7 +1574,7 @@ And, optionally, the plugin itself:
                   railway and power line LiDAR point clouds},
   year         = {2026},
   url          = {https://github.com/akharroubi/AerialLidarClassifier},
-  version      = {1.5.0},
+  version      = {1.5.1},
   note         = {GPL-3.0-or-later}
 }
 ```

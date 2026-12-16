@@ -4,7 +4,79 @@ All notable changes to **LiDAR AI Classifier** will be documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project follows [Semantic Versioning](https://semver.org/).
 
-## [1.5.0] - 2026-12-16
+## [1.5.1] - 2026-12-16
+
+Fixes for 1.5.0, most of them in the two tools it added. Nothing to
+reinstall: the settings, saved class codes, downloaded weights, licence keys
+and the accepted licence of the forest engine are kept. At its next run the
+Forest inventory tool downloads the forest engine 1.5.1 (283 KB); the tree
+model (114 MB) is not downloaded again.
+
+### Changed
+- **Forest inventory** runs the **forest engine 1.5.1**. It copies every
+  point field of the input byte for byte (64-bit values included) and every
+  record of the file, also those stored after the points of a LAS 1.4 file;
+  writes a CRS given for a file without one so that QGIS reads it; closes
+  every polygon it writes exactly; labels the area of a run with both a
+  boundary and an area right; and gives the fit figures of a forked stem
+  from the sections that measured it (`CHANGES_1.5.1.md` in the engine).
+  The results of ordinary files are unchanged. The warnings about records
+  that were not copied and about a CRS record QGIS could not read are gone
+  with their cause.
+- **Forest inventory**: a computer that has the tree model already is told
+  that the engine alone is installed, with its real size, instead of "first
+  use".
+
+### Fixed
+- **Forest inventory, units**: the units are read from the CRS by the
+  plugin's own reader of LAS headers, as for the classifiers. 1.5.0 read
+  these cases wrong: heights in another unit than the coordinates, the Esri
+  way of writing a vertical CRS, and a projected CRS named by its EPSG code
+  alone (some were refused as geographic; QGIS now reads their units). With
+  a vertical axis that points down (depth) the trees are measured right, and
+  the run warns that the per-point height and the rasters are negative above
+  the ground.
+- **Forest inventory**: when the last message of a run was lost, or its
+  process ended just after the results were in place, the run said that the
+  previous results were kept and could leave a mix of old and new files. It
+  now says that the new results are there, and puts nothing back.
+- **Forest inventory**: a record of a LAS 1.4 file cut after its points is
+  named in a warning; every point is read.
+- **Forest inventory**: a second run into the same output folder could crash
+  QGIS when the point cloud of the previous result was still waiting for
+  QGIS to prepare its display, for example behind a large point cloud that
+  had just been opened (QGIS 3.44 and 4.2 crash when such a layer is
+  deleted). The tool now keeps that layer, out of the project and without a
+  hold on its file, until QGIS has finished with it.
+- **Wood and leaf separation**: after a stop or an error the message says
+  what the output file shows (unchanged, replaced, gone, unreadable), also
+  when loading the result failed. On Linux and macOS its worker stops when
+  QGIS is gone, as 1.5.0 said it did. The tool needs the library the Setup
+  installs on computers with an NVIDIA GPU, also for a run on the CPU:
+  without one the refusal now says so, instead of pointing to Repair.
+- **Point cloud layers**: for a file with two fields that the QGIS converter
+  merges into one (for example `hag` and `HeightAboveGround`), 1.5.0 showed a
+  viewing copy with one field missing and said that every field was there.
+  Such a file is loaded from the primary file again, as in 1.4.2.
+- **Class from polygons**: a Cancel or an error at the very end of a run could
+  say that no output was written when the complete new file had already
+  replaced the previous one. The last report and the last Cancel check now come
+  before the replacement, and a stopped run says which file is there.
+- **Building footprints**: a layer of the delivery copied as it is kept
+  whole numbers above 2^53 only approximately when the column had an empty
+  value; they are now copied exactly. No field the tool writes itself reaches
+  such values.
+- **Tools**: one run at a time writes a result, across QGIS windows, also when
+  the output folder is reached through a junction or link, or QGIS was started
+  from another folder (3D buildings named its results relative to that folder).
+- **Tool panels**: unloading the plugin while a tool panel was open, in the
+  same step as a layer change (a script or a plugin reloader does that),
+  crashed QGIS. The panels stop following the project when the plugin is
+  unloaded.
+- README: what the crown volume measures, and how to check it in QGIS, is
+  described exactly.
+
+## [1.5.0] - 2026-12-14
 
 ### Added
 - **Wood and leaf separation**, a fifth tool (toolbar button, panel and
@@ -16,8 +88,7 @@ and the project follows [Semantic Versioning](https://semver.org/).
   drone scans where the stems are visible; the run warns, in the log and the
   message bar, when the points are more than about 10 cm apart (sparse
   airborne data). On leaf-off scans the fine branches come out as leaf. GPU
-  or CPU, with the library the Setup installs on computers with an NVIDIA GPU
-  (without one the tool cannot run). The model (32 MB) is downloaded once, at the first run, from the
+  or CPU. The model (32 MB) is downloaded once, at the first run, from the
   release v1.5 of the repository, with its checksum verified. A file whose
   CRS is an EPSG code alone has its units read by QGIS; the CRS of an older
   file is written as WKT in its LAS 1.4 output. A file cut inside its header
@@ -56,16 +127,11 @@ and the project follows [Semantic Versioning](https://semver.org/).
   trees and the stems are looked for among the points inside the boundary
   alone; every point of the file is still written back, those outside with
   the tree number 0.
-- The work is done by the **forest engine 1.5.1**, a separate package with its own
+- The work is done by the **forest engine**, a separate package with its own
   licence (non-commercial use for its tree segmentation program and its tree
   model). It is not part of the plugin: the tool asks to accept its terms,
   then downloads it once (about 114 MB), checks every file against its
-  SHA-256, and checks the installed files again before every run. Engine 1.5.1
-  copies every point field of the input byte for byte (64-bit values included)
-  and every record of the file, writes a CRS given for a file without one so that
-  QGIS reads it, closes every stem circle exactly, labels the area of a run with
-  both a boundary and an area right, and gives the fit figures of a forked stem
-  from the sections that measured it (`CHANGES_1.5.1.md` in the engine).
+  SHA-256, and checks the installed files again before every run.
 - The engine runs in a **worker process** of its own, in the AI environment
   of the classifiers: QGIS stays responsive, the progress and the stage are
   shown, and Cancel ends the process. Within a QGIS window one model runs at
@@ -80,15 +146,10 @@ and the project follows [Semantic Versioning](https://semver.org/).
   back because a program holds its file, it is kept in a `.previous_` folder
   and the run says so. A Cancel that arrives once the results are complete
   keeps them, and a run that stops after its results were written says that
-  the files in the folder are the new ones, also when the worker could not
-  report it (its last message was lost or its process ended just after).
+  the files in the folder are the new ones.
 - **Ground**: class 2 of the file when it has at least three such points,
   else the plugin's ground filter, with a warning. **Units**: metres,
-  international feet and US survey feet, read from the CRS by the plugin's own
-  reader of LAS headers, as for the classifiers: also heights in another unit
-  than the coordinates, the Esri way of writing a vertical CRS, a vertical axis
-  that points down (depth), and a projected CRS named by its EPSG code alone,
-  whose units QGIS reads. The tool
+  international feet and US survey feet, read from the CRS; the tool
   measures in metres and writes
   coordinates, rasters and point heights in the units of the file, and the
   tables give diameters in cm and inches and heights in metres and feet.
@@ -101,8 +162,10 @@ and the project follows [Semantic Versioning](https://semver.org/).
   computed by the filter, units converted or set by hand against the CRS, no
   CRS, area estimated, stems scanned too sparsely, estimated memory, GPU
   memory or disk space above what is free (estimates: a run can still stop
-  for lack of memory), a record of a LAS 1.4 file cut after its points (named;
-  every point is read), waveform data, a CRS without an EPSG code of its own.
+  for lack of memory), records of a LAS 1.4 file stored after its points (the
+  forest engine does not copy them into the result point cloud; every point
+  and every point field is copied), waveform data, a CRS without an EPSG
+  code of its own.
 - Before a rerun into the same folder, the layers of the previous results
   are taken out of the project so that their files can be replaced; they
   come back with the new results, or as they were (style, name, place in the
@@ -134,14 +197,6 @@ and the project follows [Semantic Versioning](https://semver.org/).
 - **Class from polygons**: the cleanup of a cancelled run could remove the
   temporary file of another run writing the same output file. One run at a
   time now writes an output file.
-- **Class from polygons**: a Cancel or an error at the very end of a run could
-  say that no output was written when the complete new file had already
-  replaced the previous one. The last report and the last Cancel check now come
-  before the replacement, and a stopped run says which file is there.
-- **Building footprints**: a layer of the delivery copied as it is kept
-  whole numbers above 2^53 only approximately when the column had an empty
-  value; they are now copied exactly. No field the tool writes itself reaches
-  such values.
 - **Classifiers, streaming**: a failure while the temporary tile folders were
   made left an empty work folder next to the output.
 - **Footprint tools run by hand** (not reachable from QGIS): the coverage
@@ -157,9 +212,6 @@ and the project follows [Semantic Versioning](https://semver.org/).
   Python starts its work only once its process is tied to QGIS, so nothing it
   starts escapes; where Windows refuses the tie, the run warns. On Linux and
   macOS the Forest inventory and Wood and leaf workers stop when QGIS is gone.
-- **Tools**: one run at a time writes a result, across QGIS windows, also when
-  the output folder is reached through a junction or link, or QGIS was started
-  from another folder (3D buildings named its results relative to that folder).
 - About window: the licence of the plugin code reads GPL-3.0-or-later, as in
   the metadata and the README.
 

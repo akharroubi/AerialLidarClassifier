@@ -228,6 +228,20 @@ def is_installed() -> bool:
     return not missing_assets()
 
 
+def install_message(missing, root: Path) -> str:
+    """What the tool says before it fetches ``missing``. A computer that has
+    the tree model already (another version of the plugin installed it with
+    its own engine) fetches the engine alone: it is told so, with the real
+    size, and not that this is a first use."""
+    needed = sum(asset.size for asset in missing)
+    if missing and all(asset.key == "engine" for asset in missing):
+        return (f"Installing the forest engine {forest_config.ENGINE_VERSION} "
+                f"({max(1, round(needed / 1e3))} KB, once) into {root}. The tree model is "
+                "already on this computer and is kept.")
+    return (f"First use of the Forest inventory tool: installing the forest engine "
+            f"{forest_config.ENGINE_VERSION} ({needed / 1e6:.0f} MB, once) into {root}.")
+
+
 def sums_of_package(folder: Path) -> Dict[str, str]:
     """{file name: SHA-256} of the model files, from the engine's own list."""
     text = Path(folder).joinpath(*_SUMS).read_text(encoding="utf-8")
@@ -432,8 +446,7 @@ def _ensure_locked(report, cancelled, download) -> Installation:
             f"The disk of {root} has {free / 1e6:.0f} MB free; the forest engine needs "
             f"{2 * needed / 1e6:.0f} MB while it is installed. Free some space and run the "
             "tool again. Nothing was installed.")
-    report(f"First use of the Forest inventory tool: installing the forest engine "
-           f"{forest_config.ENGINE_VERSION} ({needed / 1e6:.0f} MB, once) into {root}.")
+    report(install_message(missing, root))
     token = uuid.uuid4().hex[:10]
     for asset in missing:
         part = root / f"{asset.file}.{token}.part"
