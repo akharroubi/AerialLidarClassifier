@@ -462,6 +462,7 @@ class ProfileChecks(unittest.TestCase):
         self.assertEqual(record["counts"]["profiles"], 13)
         self.assertEqual(record["units"]["xy"], "metres")
         self.assertEqual(record["settings"]["longest_triangle_side"], 2.0)
+        self.assertEqual(record["settings"]["largest_circle_radius_of_a_triangle"], 4.0)
         self.assertEqual(len(record["drawing"]["profiles"]), 13)
         self.assertNotIn(str(WORK), json.dumps(record))      # names, not paths
 
@@ -611,6 +612,8 @@ class ProfileChecks(unittest.TestCase):
         self.assertEqual(record["units"]["xy"], "US survey feet")
         self.assertAlmostEqual(record["units"]["xy_to_m"], FOOT, 12)
         self.assertAlmostEqual(record["settings"]["longest_triangle_side"], 2.0 / FOOT, 6)
+        self.assertAlmostEqual(record["settings"]["largest_circle_radius_of_a_triangle"],
+                               4.0 / FOOT, 6)
         feet_rows = csv_rows(self.out / "twin_ft" / "profile_points.csv")
         metre_rows = csv_rows(self.out / "twin_m" / "profile_points.csv")
         self.assertEqual(len(feet_rows), len(metre_rows))
@@ -650,6 +653,8 @@ class ProfileChecks(unittest.TestCase):
         _results, feedback = run(self.base("forced", INPUT=str(NO_CRS), LINES=layer, UNITS=2))
         record = json.loads((self.out / "forced" / "run.json").read_text(encoding="utf-8"))
         self.assertAlmostEqual(record["settings"]["longest_triangle_side"], 2.0 / 0.3048, 6)
+        self.assertAlmostEqual(record["settings"]["largest_circle_radius_of_a_triangle"],
+                               4.0 / 0.3048, 6)
         self.assertFalse(any("metres are assumed" in text for text in feedback.warnings))
 
     # ---- refusals, cancel, earlier results ---------------------------------
@@ -751,6 +756,35 @@ class ProfileChecks(unittest.TestCase):
                  layer_rows(self.out / "limit" / "profiles.gpkg", "section_lines")]
         self.assertTrue(all(note and "limit 2" in note for note in notes), notes)
         self.assertEqual(results["PROFILES"], 12)
+
+    def test_46_the_circle_of_a_triangle_is_a_setting_that_is_said_and_recorded(self):
+        """The second limit of a triangle next to its longest side: an
+        advanced parameter, said in the log and written in the record. One
+        too small for the longest side is run and warned about."""
+        algorithm = QgsApplication.processingRegistry().algorithmById(ALGORITHM)
+        definition = algorithm.parameterDefinition("MAX_CIRCLE")
+        self.assertIsNotNone(definition)
+        self.assertTrue(definition.flags() & algorithm_module._FLAG_ADVANCED)
+        self.assertEqual(definition.defaultValue(), 0.0)
+        self.assertTrue(definition.description().startswith("Thin triangles at the edge of a gap"))
+        _results, feedback = run(self.base("circle_default"))
+        self.assertTrue(any("Longest triangle side: 2.000. Largest circle of a triangle: "
+                            "radius 4.000." in text for text in feedback.infos), feedback.text())
+        self.assertFalse(any("circle" in text for text in feedback.warnings), feedback.warnings)
+        default_rows = csv_rows(self.out / "circle_default" / "profile_points.csv")
+        _results, feedback = run(self.base("circle_wide", MAX_CIRCLE=7.5))
+        record = json.loads((self.out / "circle_wide" / "run.json").read_text(encoding="utf-8"))
+        self.assertEqual(record["settings"]["largest_circle_radius_of_a_triangle"], 7.5)
+        self.assertTrue(any("radius 7.500" in text for text in feedback.infos), feedback.text())
+        # On this ground a wider circle adds nothing inside the lines: the
+        # same points but at the edge of the ground.
+        wide_rows = csv_rows(self.out / "circle_wide" / "profile_points.csv")
+        self.assertGreaterEqual(len(wide_rows), len(default_rows))
+        _results, feedback = run(self.base("circle_small", MAX_CIRCLE=0.9))
+        self.assertTrue(any("largest circle" in text and "more gaps" in text
+                            for text in feedback.warnings), feedback.warnings)
+        record = json.loads((self.out / "circle_small" / "run.json").read_text(encoding="utf-8"))
+        self.assertEqual(record["settings"]["largest_circle_radius_of_a_triangle"], 0.9)
 
     # ---- layers loaded ------------------------------------------------------
     def test_50_results_are_loaded_as_three_named_layers_in_one_group(self):

@@ -119,7 +119,7 @@ TOOLS_TESTS = ("test_polygon_classify.py", "test_footprints_mosaic.py",
 # grows; a suite that is not listed must still execute at least one test.
 MIN_EXECUTED = {
     "pytest": 506,
-    "tools tests": 152,
+    "tools tests": 160,
     "qgis_release_checks.py": 21,
     "qgis_mls_checks.py": 13,
     "qgis_rail_checks.py": 21,
@@ -147,7 +147,7 @@ MIN_EXECUTED = {
     "qgis_footprints_units_checks.py": 8,
     "qgis_forest_checks.py": 41,
     "qgis_woodleaf_checks.py": 15,
-    "qgis_profiles_checks.py": 24,
+    "qgis_profiles_checks.py": 25,
 }
 
 # The figures of the three GPU checks with --expect-reference: (points that

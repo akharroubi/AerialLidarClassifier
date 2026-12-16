@@ -356,6 +356,7 @@ class ProfilesAlgorithm(QgsProcessingAlgorithm):
     ID_FIELD = "ID_FIELD"
     MAX_POINTS = "MAX_POINTS"
     MAX_EDGE = "MAX_EDGE"
+    MAX_CIRCLE = "MAX_CIRCLE"
     GROUND_SPACING = "GROUND_SPACING"
     TABLE_STEP = "TABLE_STEP"
     SCALE_CROSS = "SCALE_CROSS"
@@ -428,6 +429,17 @@ class ProfilesAlgorithm(QgsProcessingAlgorithm):
             "side (2 m unless changed), under a building or on water for example, the line "
             "stops. Such a gap is never bridged: it is counted in a warning, marked in the "
             "section lines and drawn in the gaps layer.</p>"
+            "<p><b>Thin triangles at the edge of a gap.</b> At the rim of a wide gap three "
+            "ground points can lie almost on one line: a thin triangle with nothing "
+            "measured beside it. A triangle carries the line only when the circle through "
+            "its three points has a radius of at most twice the longest triangle side "
+            "(4 m unless changed), which leaves these out. Surface software for surveys "
+            "has a setting of this kind next to the longest side (a largest angle at the "
+            "edge of the surface): with the values as they are, a triangle whose longest "
+            "side is 2 m has no angle over about 165 degrees. With the two limits every "
+            "line cuts "
+            "exactly the same surface, whichever lines are run together and however the "
+            "survey is cut into tiles.</p>"
             "<p><b>Very dense ground</b> (mobile mapping, a close drone flight). With "
             "hundreds of ground points per square metre the line also follows the noise of "
             "single points. <i>Thin dense ground</i> keeps one ground point per cell of the "
@@ -539,6 +551,9 @@ class ProfilesAlgorithm(QgsProcessingAlgorithm):
             decimal(self.MAX_EDGE,
                     "Longest triangle side that carries the line (0 = 2 m, in the units of "
                     "the point cloud)", 0.0),
+            decimal(self.MAX_CIRCLE,
+                    "Thin triangles at the edge of a gap: largest circle through the three "
+                    "points of a triangle, as a radius (0 = twice the longest side)", 0.0),
             decimal(self.GROUND_SPACING,
                     "Thin dense ground: one ground point per cell of this size, the one of "
                     "median height (0 = every point)", 0.0, most=1000.0),
@@ -1130,11 +1145,13 @@ class ProfilesAlgorithm(QgsProcessingAlgorithm):
         tolerance = self.parameterAsDouble(parameters, self.TOLERANCE, context)
         max_points = self.parameterAsInt(parameters, self.MAX_POINTS, context)
         max_edge = self.parameterAsDouble(parameters, self.MAX_EDGE, context)
+        max_circle = self.parameterAsDouble(parameters, self.MAX_CIRCLE, context)
         table_step = self.parameterAsDouble(parameters, self.TABLE_STEP, context)
         spacing = self.parameterAsDouble(parameters, self.GROUND_SPACING, context)
         job = {
             "inputs": [str(path) for path in sources], "work": str(staging),
             "ground_classes": classes, "max_edge": max_edge if max_edge > 0 else None,
+            "max_circle": max_circle if max_circle > 0 else None,
             "ground_spacing": spacing,
             "tolerance": tolerance, "max_points": max_points, "table_step": table_step,
             "write_csv": write_csv, "units": units_value, "epsg_units": epsg_units,
@@ -1241,6 +1258,7 @@ class ProfilesAlgorithm(QgsProcessingAlgorithm):
                 "ground_classes": classes, "vertical_tolerance": tolerance,
                 "most_points_per_cross_section": max_points,
                 "longest_triangle_side": summary["max_edge"],
+                "largest_circle_radius_of_a_triangle": summary["max_circle"],
                 "ground_point_per_cell_of": spacing, "table_step": table_step},
             "sides": "left of the axis negative, right positive, looking to increasing stations",
             "units": units, "counts": {key: summary[key] for key in (
@@ -1250,8 +1268,6 @@ class ProfilesAlgorithm(QgsProcessingAlgorithm):
             "largest_distance_between_delivered_and_full_line": summary["largest_deviation"],
             "length_of_profiles": summary["profile_length"],
             "length_without_ground": summary["gap_length"],
-            "length_on_triangles_not_confirmed_at_the_edge_of_the_data":
-                summary["unproven_length"],
             "classes_of_the_points_along_the_profiles": summary["corridor_classes"],
             "files": written + [RECORD],
             "drawing": {
@@ -1285,7 +1301,8 @@ class ProfilesAlgorithm(QgsProcessingAlgorithm):
     def _say_units(feedback, units, summary) -> None:
         feedback.pushInfo(
             f"Units of the point cloud: lengths in {units['xy']}, heights in {units['z']} "
-            f"({units['source']}). Longest triangle side: {summary['max_edge']:.3f}.")
+            f"({units['source']}). Longest triangle side: {summary['max_edge']:.3f}. "
+            f"Largest circle of a triangle: radius {summary['max_circle']:.3f}.")
         if units.get("conflict"):
             feedback.pushWarning(f"Units of the point cloud: {units['conflict']}")
         if not units.get("detected"):
@@ -1323,9 +1340,10 @@ class ProfilesAlgorithm(QgsProcessingAlgorithm):
                     "or set 'Ground classes' to the class that holds the ground. Nothing was "
                     "written.")
         return (f"The points of class {wanted} along the profiles are too far apart to carry "
-                f"a line: no triangle has all its sides under {summary['max_edge']:.2f}. "
-                "Raise 'Longest triangle side' (advanced parameters) for sparse ground, or "
-                "check 'Ground classes'. Nothing was written.")
+                f"a line: no triangle has all its sides under {summary['max_edge']:.2f} and "
+                f"a circle of radius {summary['max_circle']:.2f} at most. Raise 'Longest "
+                "triangle side' (advanced parameters) for sparse ground, or check 'Ground "
+                "classes'. Nothing was written.")
 
     @staticmethod
     def _say_result(feedback, summary, tolerance, max_points) -> None:
@@ -1349,10 +1367,6 @@ class ProfilesAlgorithm(QgsProcessingAlgorithm):
                 f"stay within {tolerance:g} of the terrain. They keep all their points and "
                 "say so in the field note of the section lines. Raise the tolerance or the "
                 "limit to have fewer points.")
-        if summary["unproven_length"] > 0.001 * max(summary["profile_length"], 1e-9):
-            feedback.pushInfo(
-                f"{summary['unproven_length']:.2f} of line lie on triangles at the edge of "
-                "the data that could not be confirmed against points farther away.")
 
     def _load(self, context, geopackage, name, preview=False) -> None:
         project = context.project()

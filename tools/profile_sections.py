@@ -29,6 +29,9 @@ folder of the job. The job file is JSON:
                       of a long profile)}, ...]
     max_edge        longest side of a triangle that carries the line, in
                     the units of the files; null: 2 m
+    max_circle      largest radius of the circle through the three corners
+                    of a triangle that carries the line, in the units of
+                    the files; null: twice max_edge
     tolerance       vertical tolerance of the delivered line, in the units
                     of the heights; 0 keeps every vertex
     max_points      most vertices a cross-section or a line should have
@@ -47,15 +50,32 @@ folder of the job. The job file is JSON:
 
 How a line is made. The terrain surface is the Delaunay triangulation, in
 plan, of the points of the ground classes; a triangle carries the line
-only when none of its sides is longer than max_edge. The line is the exact
+only when none of its sides is longer than max_edge and the circle through
+its three corners has a radius of at most max_circle. The line is the exact
 section of that surface: one vertex where the path crosses a side of a
 triangle, straight in between. Where no such triangle lies under the path
-the line stops: a gap, never bridged. The triangulation is made from the
-points near each piece of a path only, and a triangle is taken as a
-triangle of the whole survey when its circumscribed circle lies inside the
-area whose points were loaded (an empty circle there is empty everywhere);
-the area is widened while a triangle is not proven, up to four times
-max_edge, and what stays unproven is counted in the result.
+the line stops: a gap, never bridged.
+
+Why two rules. The sides keep the line off ground that was not measured.
+The circle keeps it off the thin triangles at the rim of a wide gap (three
+points almost on one line, with nothing measured beside them): surface
+software for surveys has a second setting for these next to the longest
+side (a maximum angle at the edge of the surface, or a fixed removal of
+slivers). The circle is the form of that rule that can be decided from the
+points near a triangle alone, wherever the triangle lies.
+
+It is also what makes the result exact. The triangulation is made from the
+points near each piece of a path only, and a triangle of it is a triangle
+of the whole survey when its circle lies inside the area whose points were
+loaded (an empty circle there is empty everywhere). A triangle that
+crosses the path and has a circle of radius max_circle at most lies, with
+its circle, within twice max_circle of the path: the area is widened to
+that distance while a triangle is not proven, so every triangle that
+carries the line is proven. Two lines through one place, a run on tiles
+and a run on one file all cut the same surface. The sides and the radius
+of a triangle are computed from the coordinates of its corners in a fixed
+order, never in the frame of a piece, so that a triangle at the limit is
+judged the same way by every line that meets it.
 
 The delivered line keeps the fewest vertices of the full line such that no
 dropped vertex lies more than the tolerance above or below it (exact, by
@@ -86,10 +106,13 @@ HERE = Path(__file__).resolve().parent
 PLUGIN = HERE.parent
 
 DEFAULT_MAX_EDGE_M = 2.0
-# The area loaded around a piece of a path, in max_edge: first the distance
-# within which every corner of a triangle that carries the line must lie,
-# then wider while a triangle is not proven.
-HALOS = (1.0, 2.0, 4.0)
+# Largest circle through the corners of a triangle that carries the line, in
+# max_edge, when the job gives none. A triangle with its longest side at
+# max_edge then has no angle over 165.5 degrees.
+DEFAULT_CIRCLE_EDGES = 2.0
+# The loaded area is a hair wider than twice max_circle: a triangle exactly
+# at the limit is still proven whatever the rounding of the last digit.
+REACH_MARGIN = 1.0 + 1e-9
 # Longest piece of a path triangulated at once, in max_edge.
 PIECE_EDGES = 25.0
 # The exact simplification looks at every later vertex of a run.
@@ -359,24 +382,55 @@ def _triangles(along, across):
     return np.sort(simplices.astype(np.int64), axis=1)
 
 
-def piece_segments(along, across, z, length, max_edge, reach):
-    """Where the piece (the line across = 0, from along = 0 to ``length``)
-    crosses the triangles whose sides are all at most ``max_edge``.
+def triangle_sizes(x, y, tri):
+    """(longest side, radius of the circle through the corners, centre of
+    that circle as dx, dy from the first corner) of the triangles ``tri``
+    (corner indices, sorted in each triangle) of the points x, y, which are
+    sorted by x then y.
 
-    Returns (lo, z_lo, hi, z_hi, proven): one row per crossed triangle,
-    the distances where the piece enters and leaves it with the heights
-    there, and whether the triangle is proven to be a triangle of the
-    whole survey (its circumscribed circle lies within ``reach`` of the
-    piece, where every point was loaded)."""
+    Computed from the coordinates of the files, the corners always in the
+    same order and as differences from the first one: the same three points
+    give the same numbers to the last digit, whatever piece of whatever
+    path meets them, and a small thin triangle keeps all its digits. Three
+    points on one line have no circle: their radius is infinite."""
+    ax, ay = x[tri[:, 0]], y[tri[:, 0]]
+    bx, by = x[tri[:, 1]] - ax, y[tri[:, 1]] - ay
+    cx, cy = x[tri[:, 2]] - ax, y[tri[:, 2]] - ay
+    sides = np.maximum.reduce([np.hypot(bx, by), np.hypot(cx, cy), np.hypot(cx - bx, cy - by)])
+    with np.errstate(divide="ignore", invalid="ignore"):
+        twice = 2.0 * (bx * cy - by * cx)
+        sb, sc = bx * bx + by * by, cx * cx + cy * cy
+        centre_x, centre_y = (cy * sb - by * sc) / twice, (bx * sc - cx * sb) / twice
+        radius = np.hypot(centre_x, centre_y)
+    radius[~np.isfinite(radius)] = np.inf
+    return sides, radius, centre_x, centre_y
+
+
+def piece_segments(x, y, along, across, z, direction, length, max_edge, max_circle, reach):
+    """Where the piece (the line across = 0, from along = 0 to ``length``)
+    crosses the triangles that carry the line: no side over ``max_edge``,
+    circle through the corners of radius ``max_circle`` at most.
+
+    ``x``, ``y`` are the coordinates of the points in the files (sorted by
+    x then y), ``along`` and ``across`` the same points in the frame of the
+    piece, ``direction`` the unit vector of the piece in the coordinates of
+    the files. Returns (lo, z_lo, hi, z_hi, proven): one row per crossed
+    triangle, the distances where the piece enters and leaves it with the
+    heights there, and whether the triangle is proven to be a triangle of
+    the whole survey (its circle lies within ``reach`` of the piece, where
+    every point was loaded)."""
     empty = (np.empty(0),) * 4 + (np.empty(0, dtype=bool),)
     tri = _triangles(along, across)
     if not len(tri):
         return empty
     o, d, h = along[tri], across[tri], z[tri]
-    sides = np.maximum.reduce([
-        np.hypot(o[:, a] - o[:, b], d[:, a] - d[:, b]) for a, b in ((0, 1), (0, 2), (1, 2))])
-    crossed = ((sides <= max_edge) & (d.min(axis=1) <= 0.0) & (d.max(axis=1) >= 0.0)
+    crossed = ((d.min(axis=1) <= 0.0) & (d.max(axis=1) >= 0.0)
                & (o.max(axis=1) >= 0.0) & (o.min(axis=1) <= length))
+    if crossed.any():
+        sides, radius, centre_x, centre_y = triangle_sizes(x, y, tri[crossed])
+        carries = (sides <= max_edge) & (radius <= max_circle)
+        radius, centre_x, centre_y = radius[carries], centre_x[carries], centre_y[carries]
+        crossed[crossed] = carries
     if not crossed.any():
         return empty
     o, d, h = o[crossed], d[crossed], h[crossed]
@@ -403,17 +457,13 @@ def piece_segments(along, across, z, length, max_edge, reach):
     lo, z_lo = place[rows, first], height[rows, first]
     hi, z_hi = place[rows, last], height[rows, last]
     keep = np.isfinite(lo) & np.isfinite(hi) & (hi > lo)
-    # The circle through the three corners, in the frame of the piece.
-    ax, ay, bx, by, cx, cy = o[:, 0], d[:, 0], o[:, 1], d[:, 1], o[:, 2], d[:, 2]
-    with np.errstate(divide="ignore", invalid="ignore"):
-        twice = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by))
-        sa, sb, sc = ax * ax + ay * ay, bx * bx + by * by, cx * cx + cy * cy
-        ux = (sa * (by - cy) + sb * (cy - ay) + sc * (ay - by)) / twice
-        uy = (sa * (cx - bx) + sb * (ax - cx) + sc * (bx - ax)) / twice
-        radius = np.hypot(ax - ux, ay - uy)
-        beyond = np.maximum(np.maximum(-ux, ux - length), 0.0)
-        proven = np.hypot(beyond, uy) + radius <= reach
-    proven &= np.isfinite(radius)
+    # The centre of the circle of each triangle in the frame of the piece:
+    # its first corner there, plus the way from that corner to the centre
+    # turned into the frame.
+    ux = o[:, 0] + centre_x * direction[0] + centre_y * direction[1]
+    uy = d[:, 0] + centre_y * direction[0] - centre_x * direction[1]
+    beyond = np.maximum(np.maximum(-ux, ux - length), 0.0)
+    proven = np.hypot(beyond, uy) + radius <= reach
     # Only the part of each crossing that lies on the piece.
     with np.errstate(divide="ignore", invalid="ignore"):
         slope = (z_hi - z_lo) / (hi - lo)
@@ -459,36 +509,58 @@ def merge_segments(lo, z_lo, hi, z_hi, proven):
     return parts, unproven
 
 
-def section_of_piece(store, a, b, max_edge):
-    """([(distances from a, heights)], unproven length, points used) of the
-    piece a-b: the section of the triangulation of the ground points
-    around it, the loaded area widened while a triangle is not proven."""
+def full_reach(max_edge, max_circle):
+    """How far from a path points are loaded at most: every triangle that
+    carries the line lies, with its circle, within this distance."""
+    return 2.0 * max_circle * REACH_MARGIN
+
+
+def reaches(max_edge, max_circle):
+    """The areas loaded around a piece, one after the other: first the
+    distance within which every corner of a triangle that carries the line
+    must lie, then twice as wide while a triangle is not proven, last the
+    full reach, where every one is."""
+    last = full_reach(max_edge, max_circle)
+    found = []
+    reach = float(max_edge)
+    while reach < last:
+        found.append(reach)
+        reach *= 2.0
+    return found + [last]
+
+
+def section_of_piece(store, a, b, max_edge, max_circle):
+    """([(distances from a, heights)], points used) of the piece a-b: the
+    section of the triangulation of the ground points around it, the
+    loaded area widened until every triangle that carries the line is
+    proven to be a triangle of the whole survey."""
     length = math.hypot(b[0] - a[0], b[1] - a[1])
     ux, uy = (b[0] - a[0]) / length, (b[1] - a[1]) / length
-    result = ([], 0.0, 0)
-    for factor in HALOS:
-        reach = factor * max_edge
+    for reach in reaches(max_edge, max_circle):
         x, y, z = store.near_segment(a, b, reach)
         along = (x - a[0]) * ux + (y - a[1]) * uy
         across = (y - a[1]) * ux - (x - a[0]) * uy
-        segments = piece_segments(along, across, z, length, max_edge, reach)
+        segments = piece_segments(x, y, along, across, z, (ux, uy), length, max_edge,
+                                  max_circle, reach)
         parts, unproven = merge_segments(*segments)
-        result = (parts, unproven, int(x.size))
         if unproven <= 0.0:
-            break
-    return result
+            return parts, int(x.size)
+    # Cannot happen: at the full reach the circle of every triangle that
+    # carries the line lies inside the loaded area. A line that is not
+    # proven is not delivered.
+    raise RuntimeError(
+        f"Internal check failed: {unproven:g} of line near ({a[0]:.3f}, {a[1]:.3f}) lie on "
+        "triangles that could not be confirmed against the points around them. Nothing "
+        "was written. Please report this with the point cloud and the lines.")
 
 
-def section_of_path(store, path, cum, max_edge):
+def section_of_path(store, path, cum, max_edge, max_circle):
     """The full terrain line along a path: ([(distances, heights)] of its
-    supported parts, unproven length, largest number of points
-    triangulated at once)."""
+    supported parts, largest number of points triangulated at once)."""
     parts = []
-    unproven_total = 0.0
     most = 0
     for a, b, d0, d1 in path_pieces(path, cum, PIECE_EDGES * max_edge):
-        found, unproven, used = section_of_piece(store, a, b, max_edge)
-        unproven_total += unproven
+        found, used = section_of_piece(store, a, b, max_edge, max_circle)
         most = max(most, used)
         for index, (distances, heights) in enumerate(found):
             distances = distances + d0
@@ -501,7 +573,7 @@ def section_of_path(store, path, cum, max_edge):
                 parts[-1] = _joined(parts[-1], (distances, heights))
             else:
                 parts.append((distances, heights))
-    return parts, unproven_total, most
+    return parts, most
 
 
 def _joined(before, after):
@@ -623,12 +695,12 @@ def _decimals(scale):
     return int(min(6, max(2, math.ceil(-math.log10(scale) - 1e-9))))
 
 
-def profile_result(profile, store, max_edge, tolerance, max_points):
+def profile_result(profile, store, max_edge, max_circle, tolerance, max_points):
     """What the engine delivers for one profile (see the module text)."""
     path = profile["_path"]
     cum = profile["_cum"]
     length = float(cum[-1])
-    full, unproven, most = section_of_path(store, path, cum, max_edge)
+    full, most = section_of_path(store, path, cum, max_edge, max_circle)
     marks = [(float(place), str(role)) for place, role in profile.get("marks") or []]
     origin = float(profile.get("origin") or 0.0)
     kind = profile["kind"]
@@ -681,7 +753,7 @@ def profile_result(profile, store, max_edge, tolerance, max_points):
         "longest_gap": longest, "gaps": gaps,
         "vertices": vertices, "source_vertices": source_vertices,
         "over_limit": bool(max_points and kind != "long" and vertices > max_points),
-        "deviation": deviation, "unproven": unproven, "points_at_once": most,
+        "deviation": deviation, "points_at_once": most,
         "parts": parts, "lines": lines,
     }, full
 
@@ -952,7 +1024,22 @@ def run(job, report=None, cancelled=None):
             f"triangle side ({max_edge:g}): the points kept would be too far apart to carry a "
             "line.")
 
-    reach = HALOS[-1] * max_edge
+    max_circle = job.get("max_circle")
+    if max_circle in (None, 0, 0.0):
+        max_circle = DEFAULT_CIRCLE_EDGES * max_edge
+    max_circle = float(max_circle)
+    if not (max_circle > 0 and math.isfinite(max_circle)):
+        raise Refused("The largest circle of a triangle must be more than zero.")
+    if max_circle * math.sqrt(3.0) < max_edge:
+        # A triangle with three equal sides s has a circle of radius s / 1.732.
+        report("warning",
+               f"The largest circle of a triangle ({max_circle:g}) is small for the longest "
+               f"triangle side ({max_edge:g}): a triangle with three equal sides longer than "
+               f"{max_circle * math.sqrt(3.0):.3g} no longer carries the line, so the lines "
+               "have more gaps than the longest side alone would leave. Raise the circle, "
+               "or set it to 0 for twice the longest side.")
+
+    reach = full_reach(max_edge, max_circle)
     segments = np.concatenate([
         np.column_stack((profile["_path"][:-1], profile["_path"][1:])) for profile in profiles])
     mask = CorridorMask(segments, reach)
@@ -972,7 +1059,7 @@ def run(job, report=None, cancelled=None):
     z_decimals = _decimals(scales[2])
 
     counts = {"complete": 0, "partial": 0, "empty": 0}
-    totals = {"vertices": 0, "source_vertices": 0, "over_limit": 0, "unproven": 0.0,
+    totals = {"vertices": 0, "source_vertices": 0, "over_limit": 0,
               "deviation": 0.0, "gap_length": 0.0, "length": 0.0, "points_at_once": 0}
     write_csv = bool(job.get("write_csv"))
     points_file = table_file = None
@@ -990,13 +1077,13 @@ def run(job, report=None, cancelled=None):
         for position, profile in enumerate(profiles, start=1):
             if cancelled():
                 raise RuntimeError("Cancelled")
-            result, full = profile_result(profile, store, max_edge, tolerance, max_points)
+            result, full = profile_result(profile, store, max_edge, max_circle, tolerance,
+                                          max_points)
             sections.write(json.dumps(result) + "\n")
             counts[result["status"]] += 1
             totals["vertices"] += result["vertices"]
             totals["source_vertices"] += result["source_vertices"]
             totals["over_limit"] += int(result["over_limit"])
-            totals["unproven"] += result["unproven"]
             totals["deviation"] = max(totals["deviation"], result["deviation"])
             totals["gap_length"] += sum(end - start for start, end in result["gaps"])
             totals["length"] += result["length"]
@@ -1037,7 +1124,7 @@ def run(job, report=None, cancelled=None):
         "partial": counts["partial"], "empty": counts["empty"],
         "vertices": totals["vertices"], "source_vertices": totals["source_vertices"],
         "over_limit": totals["over_limit"], "largest_deviation": totals["deviation"],
-        "unproven_length": totals["unproven"], "gap_length": totals["gap_length"],
+        "gap_length": totals["gap_length"],
         "profile_length": totals["length"], "points_at_once": totals["points_at_once"],
         "ground_points": store.count, "ground_points_loaded": loaded,
         "ground_spacing": spacing, "ground_density_per_m2": density,
@@ -1046,7 +1133,8 @@ def run(job, report=None, cancelled=None):
         "files_read": ground["files_read"], "files_skipped": ground["files_skipped"],
         "corridor_classes": ground["corridor_classes"],
         "ground_classes": ground["ground_classes"],
-        "max_edge": max_edge, "tolerance": tolerance, "max_points": max_points,
+        "max_edge": max_edge, "max_circle": max_circle, "tolerance": tolerance,
+        "max_points": max_points,
         "table_step": table_step,
         "units": {"xy_to_m": units.xy_to_m, "z_to_m": units.z_to_m,
                   "detected": bool(units.detected), "source": units.source,

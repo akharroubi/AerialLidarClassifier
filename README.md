@@ -1015,7 +1015,15 @@ ground points into triangles: it follows the measured points and keeps sharp
 breaks such as kerbs and ditch edges. Where the ground points are farther
 apart than the longest triangle side (2 m unless changed), under a building or
 on water, the line stops. A gap is never bridged: it is counted in a warning,
-marked in the section lines and drawn in the gaps layer. The delivered line
+marked in the section lines and drawn in the gaps layer. A triangle also
+carries the line only when the circle through its three points has a radius of
+at most twice the longest side (4 m unless changed): this leaves out the thin
+triangles at the rim of a wide gap, where three ground points lie almost on one
+line with nothing measured beside them. Surface software for surveys has a
+setting of this kind next to the longest side (a largest angle at the edge of
+the surface). With the two limits every line cuts exactly the same surface,
+whichever lines are run together and however the survey is cut into tiles. The
+delivered line
 keeps the fewest points such that it stays within the vertical tolerance
 (0.03 by default) of the full line; 0 keeps every point.
 

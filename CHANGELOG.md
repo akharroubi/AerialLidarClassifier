@@ -15,7 +15,11 @@ and the project follows [Semantic Versioning](https://semver.org/).
   each line as it is drawn. The terrain line is the exact cut of the surface
   of the ground points; where the ground is missing it stops, and the gap is
   counted in a warning, marked in the section lines and drawn in its own
-  layer. The delivered line keeps the fewest points within a vertical
+  layer. A triangle carries the line when none of its sides is longer than
+  2 m and the circle through its three points has a radius of at most 4 m
+  (both can be changed): the second limit leaves out the thin triangles at
+  the rim of a wide gap, and with the two every line cuts exactly the same
+  surface. The delivered line keeps the fewest points within a vertical
   tolerance (0.03 by default). Results: `profiles.gpkg` (section lines,
   terrain lines in 3D, gaps), `profile_points.csv`, `profiles.dxf` (the
   profiles drawn for CAD with two scales) and, when ticked, `profiles_3d.dxf`

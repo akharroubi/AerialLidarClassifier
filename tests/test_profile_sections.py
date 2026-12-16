@@ -169,7 +169,6 @@ def test_every_vertex_of_the_full_line_lies_on_the_plane(tmp_path, plane_cloud):
     assert len(part["d"]) > 10                    # one vertex per side crossed
     assert np.all(np.diff(part["d"]) > 0)
     assert part["z"] == pytest.approx(plane(part["x"], part["y"]), abs=1e-3)
-    assert results[0]["unproven"] == 0.0
 
 
 def test_points_on_a_square_grid_cut_along_a_grid_line(tmp_path):
@@ -436,9 +435,13 @@ def test_simplified_part_keeps_marks_and_tolerance_on_a_long_line():
 # The section against an independent computation
 # ---------------------------------------------------------------------------
 
-def _reference(x, y, z, path, max_edge, step=0.01):
+def _reference(x, y, z, path, max_edge, step=0.01, max_circle=None):
     """Heights along a path from the triangulation of all the points at
-    once, by point location: (distances, heights, supported)."""
+    once, by point location: (distances, heights, supported). A triangle
+    supports the line when none of its sides is longer than ``max_edge``
+    and the circle through its corners has a radius of ``max_circle`` at
+    most (twice ``max_edge`` when not given)."""
+    max_circle = 2.0 * max_edge if max_circle is None else max_circle
     points = np.column_stack((x, y))
     mesh = Delaunay(points)
     path = np.asarray(path, dtype=float)
@@ -458,7 +461,13 @@ def _reference(x, y, z, path, max_edge, step=0.01):
     corner_xy = points[corners]
     sides = np.max([np.hypot(*(corner_xy[:, a] - corner_xy[:, b]).T)
                     for a, b in ((0, 1), (1, 2), (2, 0))], axis=0)
-    supported[inside] = sides <= max_edge
+    a, b, c = corner_xy[:, 0], corner_xy[:, 1], corner_xy[:, 2]
+    area = 0.5 * np.abs((b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1])
+                        - (b[:, 1] - a[:, 1]) * (c[:, 0] - a[:, 0]))
+    product = (np.hypot(*(a - b).T) * np.hypot(*(b - c).T) * np.hypot(*(c - a).T))
+    with np.errstate(divide="ignore"):
+        radius = product / (4.0 * area)          # R = abc / 4K, another formula than the tool's
+    supported[inside] = (sides <= max_edge) & (radius <= max_circle)
     return distances, heights, supported
 
 
@@ -483,8 +492,7 @@ def test_section_equals_the_triangulation_of_all_the_points(tmp_path, seed):
              "long": [(1.0, 1.0), (59.0, 39.0)]}
     profiles = [line(name, path) for name, path in paths.items()]
     summary, results, _work = run(tmp_path, [cloud], profiles, max_edge=max_edge)
-    # A sliver at the rim of a hole can stay unproven: millimetres at most here.
-    assert summary["unproven_length"] < 0.01
+    assert summary["max_circle"] == pytest.approx(2.0 * max_edge)
     for result in results:
         distances, heights, supported = _reference(x, y, z, paths[result["id"]], max_edge)
         mine = np.array([np.nan if (value := height_at(result, d)) is None else value
@@ -499,6 +507,179 @@ def test_section_equals_the_triangulation_of_all_the_points(tmp_path, seed):
         assert result["gaps"], "the scene has holes on every path"
         covered = sum(part["d"][-1] - part["d"][0] for part in result["parts"])
         assert covered == pytest.approx(supported.sum() * 0.01, abs=0.05)
+
+
+def _holed_ground(seed, count=9000):
+    """Rough ground with a building, a pond and a strip without points."""
+    rng = np.random.default_rng(seed)
+    x = np.round(rng.uniform(0.0, 60.0, count), 3)
+    y = np.round(rng.uniform(0.0, 40.0, count), 3)
+    z = np.round(20.0 + 0.5 * np.sin(x / 3.0) + 0.3 * np.cos(y / 2.0)
+                 + rng.normal(0.0, 0.02, count), 3)
+    hole = (((x > 20) & (x < 27) & (y > 10) & (y < 22)) | (np.hypot(x - 45, y - 25) < 4.0)
+            | ((y > 30) & (y < 31.6)))
+    return x[~hole], y[~hole], z[~hole]
+
+
+def _supported_at(x, y, max_edge, max_circle, places):
+    """Whether the triangulation of all the points has, at each place, a
+    triangle within the two limits (the radius by R = abc / 4K)."""
+    points = np.column_stack((x, y))
+    mesh = Delaunay(points)
+    simplex = mesh.find_simplex(np.asarray(places, dtype=float))
+    found = np.zeros(len(simplex), dtype=bool)
+    inside = np.flatnonzero(simplex >= 0)
+    a, b, c = (points[mesh.simplices[simplex[inside], k]] for k in range(3))
+    lengths = [np.hypot(*(p - q).T) for p, q in ((a, b), (b, c), (c, a))]
+    area = 0.5 * np.abs((b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1])
+                        - (b[:, 1] - a[:, 1]) * (c[:, 0] - a[:, 0]))
+    with np.errstate(divide="ignore"):
+        radius = lengths[0] * lengths[1] * lengths[2] / (4.0 * area)
+    found[inside] = (np.maximum.reduce(lengths) <= max_edge) & (radius <= max_circle)
+    return found
+
+
+@pytest.mark.parametrize("seed, max_circle", [(21, None), (22, None), (23, 30.0), (24, 0.9)])
+def test_every_part_ends_exactly_where_the_surface_of_all_the_points_ends(tmp_path, seed,
+                                                                          max_circle):
+    """The line is on the surface of the whole survey to its very ends: a
+    hair inside each end of a part there is a triangle within the two
+    limits, a hair outside there is none. With the default circle, with a
+    wide one (the points loaded reach 60 from the paths) and with a narrow
+    one."""
+    x, y, z = _holed_ground(seed)
+    cloud = write_cloud(tmp_path / "rough.las", x, y, z)
+    max_edge = 1.2
+    paths = {"straight": [(2.0, 16.0), (58.0, 17.5)],
+             "bent": [(5.0, 3.0), (30.0, 28.0), (55.0, 36.0)],
+             "rim": [(19.6, 2.0), (20.4, 38.0)],          # along the wall of the building
+             "long": [(1.0, 1.0), (59.0, 39.0)]}
+    profiles = [line(name, path) for name, path in paths.items()]
+    summary, results, _work = run(tmp_path, [cloud], profiles, max_edge=max_edge,
+                                  max_circle=max_circle)
+    radius = 2.0 * max_edge if max_circle is None else max_circle
+    assert summary["max_circle"] == pytest.approx(radius)
+    hair = 1e-6
+    ends = 0
+    for result in results:
+        path = np.asarray(paths[result["id"]], dtype=float)
+        cum = tool.path_distances(path)
+        inside, outside = [], []
+        for part in result["parts"]:
+            first, last = part["d"][0], part["d"][-1]
+            inside += [first + hair, last - hair]
+            if first > hair:
+                outside.append(first - hair)
+            if last < cum[-1] - hair:
+                outside.append(last + hair)
+        ends += len(outside)
+        for places, expected in ((inside, True), (outside, False)):
+            px, py = tool.points_on_path(path, cum, np.array(places))
+            found = _supported_at(x, y, max_edge, radius, np.column_stack((px, py)))
+            assert np.all(found == expected), (result["id"], expected, np.array(places)[
+                found != expected])
+    assert ends > 12
+
+
+def test_a_line_given_in_two_halves_is_the_line_given_whole(tmp_path):
+    """The pieces a path is cut into do not show in the result: one line,
+    and the same line given as two that meet at an odd place, deliver the
+    same points to the last digit of the coordinates of the files."""
+    x, y, z = _holed_ground(31)
+    cloud = write_cloud(tmp_path / "rough.las", x, y, z)
+    start, end = np.array([1.0, 3.0]), np.array([59.0, 37.0])
+    cut = start + (end - start) * 0.437
+    whole = line("whole", [start, end])
+    halves = [line("first", [start, cut]), line("second", [cut, end])]
+    _s, (one,), _w = run(tmp_path, [cloud], [whole], name="whole", max_edge=1.2)
+    _s, (first, second), _w = run(tmp_path, [cloud], halves, name="halves", max_edge=1.2)
+    offset = float(np.hypot(*(cut - start)))
+
+    def heights(result, shift=0.0):
+        return {round(d + shift, 6): h for part in result["parts"]
+                for d, h in zip(part["d"], part["z"])}
+
+    joined = {**heights(first), **heights(second, offset)}
+    alone = heights(one)
+    shared = sorted(set(alone) & set(joined))
+    assert len(shared) > 150
+    assert max(abs(alone[d] - joined[d]) for d in shared) < 1e-9
+    # But for the vertex the two halves put at their meeting place, the
+    # same vertices: the same triangles carried both.
+    extra = set(joined) - set(alone)
+    assert all(abs(d - offset) < 1e-5 for d in extra), sorted(extra)
+    assert not set(alone) - set(joined)
+
+
+def test_the_two_sizes_of_a_triangle():
+    """Longest side and radius of the circle, from the corners sorted by x
+    then y: a 3-4-5 triangle, a triangle with three equal sides, three
+    points on one line."""
+    x = np.array([0.0, 0.0, 3.0, 10.0, 10.5, 11.0, 20.0, 21.0, 22.0])
+    y = np.array([0.0, 4.0, 0.0, 0.0, np.sqrt(0.75), 0.0, 5.0, 6.0, 7.0])
+    tri = np.array([[0, 1, 2], [3, 4, 5], [6, 7, 8]])
+    sides, radius, centre_x, centre_y = tool.triangle_sizes(x, y, tri)
+    assert sides == pytest.approx([5.0, 1.0, 2.0 * np.sqrt(2.0)])
+    assert radius[:2] == pytest.approx([2.5, 1.0 / np.sqrt(3.0)])
+    assert np.isinf(radius[2])
+    # The centre, from the first corner: the middle of the long side of the 3-4-5.
+    assert (centre_x[0], centre_y[0]) == pytest.approx((1.5, 2.0))
+    # Far from the origin, as real coordinates are: the same numbers.
+    far_sides, far_radius, far_cx, far_cy = tool.triangle_sizes(x + 4_000_000.0,
+                                                                y + 600_000.0, tri)
+    assert far_sides == pytest.approx(sides, abs=1e-9)
+    assert far_radius[:2] == pytest.approx(radius[:2], abs=1e-9)
+    assert far_cx[:2] == pytest.approx(centre_x[:2], abs=1e-9)
+    assert far_cy[:2] == pytest.approx(centre_y[:2], abs=1e-9)
+
+
+def test_a_thin_triangle_at_the_rim_of_a_wide_gap_carries_no_line(tmp_path):
+    """Ground up to a rim with nothing beyond it. Three points of the rim
+    lie almost on one line, the middle one 5 cm inside: a triangle with
+    sides of 2, 1 and 1 that closes the rim, and no line is drawn on it. A
+    circle wide enough to hold it draws it."""
+    xs, ys = scattered(41, 0.0, 20.0, 0.0, 10.0)
+    keep = ys >= 0.2
+    x = np.concatenate((xs[keep], [9.0, 10.0, 11.0]))
+    y = np.concatenate((ys[keep], [0.0, 0.05, 0.0]))         # the rim, bowed by 5 cm
+    z = np.full(x.size, 10.0)
+    cloud = write_cloud(tmp_path / "rim.las", x, y, z)
+    section = line("across", [(10.2, 5.0), (10.2, -3.0)])
+    summary, (result,), _w = run(tmp_path, [cloud], [section], name="default")
+    assert summary["max_circle"] == pytest.approx(4.0)
+    end = result["parts"][-1]["d"][-1]
+    # It stops on the side from (10, 0.05) to (11, 0), at y = 0.04.
+    assert 5.0 - end == pytest.approx(0.04, abs=1e-9)
+    # The circle through (9, 0), (10, 0.05), (11, 0) has a radius of 10.025.
+    _s, (wide,), _w = run(tmp_path, [cloud], [section], name="wide", max_circle=10.1)
+    assert wide["parts"][-1]["d"][-1] == pytest.approx(5.0, abs=1e-9)     # the rim, y = 0
+    _s, (narrow,), _w = run(tmp_path, [cloud], [section], name="narrow", max_circle=9.9)
+    assert narrow["parts"][-1]["d"][-1] == pytest.approx(end, abs=1e-9)
+
+
+def test_a_circle_too_small_for_the_longest_side_is_said(tmp_path, plane_cloud):
+    """A circle that cannot hold a triangle with three sides of the longest
+    side is accepted and said: the lines will have more gaps."""
+    work = tmp_path / "work"
+    work.mkdir()
+    job = {"inputs": [str(plane_cloud)], "work": str(work), "ground_classes": [2],
+           "profiles": [cross("c", (10.0, 0.0), (1.0, 0.0), 3.0, 5.0)], "max_edge": 2.0,
+           "max_circle": 1.0, "tolerance": 0.0, "max_points": 0, "table_step": 0.0,
+           "write_csv": False}
+    said = []
+    summary = tool.run(job, lambda kind, value: said.append((kind, value)))
+    warnings = [text for kind, text in said if kind == "warning"]
+    assert summary["max_circle"] == 1.0
+    assert any("largest circle" in text and "more gaps" in text for text in warnings), warnings
+    said.clear()
+    (tmp_path / "second").mkdir()
+    tool.run(dict(job, work=str(tmp_path / "second"), max_circle=1.2), lambda kind, value:
+             said.append((kind, value)))
+    assert not [text for kind, text in said if kind == "warning" and "circle" in text]
+    for wrong in (-1.0, float("inf")):
+        (tmp_path / f"wrong{wrong}").mkdir()
+        with pytest.raises(tool.Refused, match="largest circle"):
+            tool.run(dict(job, work=str(tmp_path / f"wrong{wrong}"), max_circle=wrong))
 
 
 # ---------------------------------------------------------------------------
@@ -528,6 +709,8 @@ def test_the_same_ground_in_feet_and_in_metres(tmp_path):
     assert in_ft["units"]["xy"] == "international feet"
     assert in_ft["units"]["xy_to_m"] == pytest.approx(FOOT)
     assert in_ft["max_edge"] == pytest.approx(2.0 / FOOT)       # 2 m, in feet
+    assert in_m["max_circle"] == pytest.approx(4.0)             # twice the longest side
+    assert in_ft["max_circle"] == pytest.approx(4.0 / FOOT)
     for metric, imperial in zip(results_m, results_ft):
         assert imperial["status"] == metric["status"] == "complete"
         assert imperial["length"] * FOOT == pytest.approx(metric["length"], abs=1e-6)
