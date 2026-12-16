@@ -127,7 +127,7 @@ MIN_EXECUTED = {
     "qgis_numpy_host_checks.py": 13,
     "qgis_review_fix_checks.py": 23,
     "qgis_setup_env_checks.py": 35,
-    "qgis_dock_state_checks.py": 15,
+    "qgis_dock_state_checks.py": 18,
     "qgis_dock_lifecycle_checks.py": 35,
     "qgis_ground_checks.py": 10,
     "qgis_download_resume_checks.py": 13,

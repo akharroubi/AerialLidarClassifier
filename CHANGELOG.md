@@ -54,6 +54,15 @@ model (114 MB) is not downloaded again.
   QGIS is gone, as 1.5.0 said it did. The tool needs the library the Setup
   installs on computers with an NVIDIA GPU, also for a run on the CPU:
   without one the refusal now says so, instead of pointing to Repair.
+- **Classification panel, Linux** (GitHub issue 12): the buttons under the
+  list of input files took the first size of the desktop theme's file icon,
+  which can be 128 px or more, and Remove selected and Clear all went behind
+  an overflow button. They now take the size QGIS gives the toolbars of its
+  own docks, which follows Settings > Options > General > Icon size (16 px at
+  QGIS's default). On Windows they were 20 px in QGIS 3 and 24 px in QGIS 4,
+  and are 16 px now, as in the Layers and Browser panels. Checked on Windows
+  with a style that gives large file icons, as a Linux theme does; not run on
+  Linux. The same code was in every earlier version.
 - **Point cloud layers**: for a file with two fields that the QGIS converter
   merges into one (for example `hag` and `HeightAboveGround`), 1.5.0 showed a
   viewing copy with one field missing and said that every field was there.

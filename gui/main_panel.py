@@ -99,6 +99,26 @@ def _std_icon(style_enum) -> QIcon:
     return QgsApplication.style().standardIcon(style_enum)
 
 
+def docked_toolbar_icon_size(iface) -> QSize:
+    """The icon size QGIS gives the toolbars inside its docks (Layers,
+    Browser): 16 px with QGIS's default icon size of 24, 24 px at 32, and
+    16 px less than the icon size above 32 (Settings > Options > General >
+    Icon size). Asked from QGIS's window; without it (a test, another host)
+    the same rule is applied to the same setting."""
+    try:
+        size = iface.iconSize(True)
+        if size.isValid() and size.width() > 0:
+            return size
+    except Exception:
+        _LOG.debug("Ignored non-fatal error", exc_info=True)
+    try:
+        toolbar = int(QgsSettings().value("qgis/toolbarIconSize", 24))
+    except (TypeError, ValueError):
+        toolbar = 24
+    docked = toolbar - 16 if toolbar > 32 else 24 if toolbar == 32 else 16
+    return QSize(docked, docked)
+
+
 def _has_licence_window(classifier) -> bool:
     """A members' classifier (``access`` set) in a plugin that has the licence
     service: its panel offers the licence window (the "Licence key" button)."""
@@ -677,14 +697,13 @@ class ClassifierDockWidget(QDockWidget):
         )
         lay.addWidget(self.file_list)
 
-        # Toolbar (compact icon buttons)
+        # Toolbar (compact icon buttons), at the size QGIS gives the toolbars
+        # inside its own docks. Not a size of the style's file icon: on Linux
+        # that icon comes from the desktop icon theme, whose first size can be
+        # 128 px or more (GitHub issue 12).
         toolbar = QToolBar()
-        toolbar.setIconSize(QgsApplication.style().standardIcon(
-            QStyle.StandardPixmap.SP_FileIcon).availableSizes()[0]
-            if QgsApplication.style().standardIcon(
-                QStyle.StandardPixmap.SP_FileIcon).availableSizes()
-            else toolbar.iconSize()
-        )
+        toolbar.setIconSize(docked_toolbar_icon_size(self.iface))
+        self.file_toolbar = toolbar
 
         add_files_action = QAction(
             _qgis_icon(

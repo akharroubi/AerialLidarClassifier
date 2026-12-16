@@ -27,9 +27,10 @@ import tempfile  # noqa: E402
 import unittest  # noqa: E402
 from unittest.mock import patch  # noqa: E402
 
-from qgis.PyQt.QtCore import QObject, pyqtSignal  # noqa: E402
-from qgis.PyQt.QtGui import QColor, QPalette  # noqa: E402
-from qgis.PyQt.QtWidgets import QMainWindow, QToolBar  # noqa: E402
+from qgis.PyQt.QtCore import QObject, QSize, Qt, pyqtSignal  # noqa: E402
+from qgis.PyQt.QtGui import QColor, QIcon, QPalette, QPixmap  # noqa: E402
+from qgis.PyQt.QtWidgets import (  # noqa: E402
+    QMainWindow, QProxyStyle, QStyle, QStyleFactory, QToolBar, QToolButton)
 from qgis.gui import QgsMapCanvas, QgsMessageBar  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -352,8 +353,8 @@ class UpgradeKeepsTheAirborneField(unittest.TestCase):
         self.assertEqual(self.saved('airborne_field_name'), 'old_field')
 
 
-class RunState(unittest.TestCase):
-    """R2-006: the run's controls are frozen and the status names its engine."""
+class PanelCase(unittest.TestCase):
+    """A classification panel with stand-ins for QGIS, settings, task and GPU."""
 
     def setUp(self):
         FakeTask.made.clear()
@@ -395,6 +396,9 @@ class RunState(unittest.TestCase):
         panel._running = False
         panel.close()
         panel.deleteLater()
+
+class RunState(PanelCase):
+    """R2-006: the run's controls are frozen and the status names its engine."""
 
     @staticmethod
     def run_controls(panel):
@@ -543,9 +547,114 @@ class RunState(unittest.TestCase):
         self.assertIn('closed', panel.current_file_label.text())
 
 
+class LinuxThemeFileIcon(QProxyStyle):
+    """The style of a Linux desktop whose icon theme lists its large file
+    icons first: the first size of SP_FileIcon is 128 px."""
+
+    def standardIcon(self, which, option=None, widget=None):  # noqa: N802
+        if which == QStyle.StandardPixmap.SP_FileIcon:
+            icon = QIcon()
+            for size in (128, 64, 16):
+                pixmap = QPixmap(size, size)
+                pixmap.fill(QColor('#3a7bd5'))
+                icon.addPixmap(pixmap)
+            return icon
+        return super().standardIcon(which, option, widget)
+
+
+class DockedInterface(Interface):
+    """The stand-in interface, with the docked toolbar size QGIS reports."""
+
+    def __init__(self, docked=16):
+        super().__init__()
+        self.docked = docked
+
+    def iconSize(self, dockedToolbar=False):  # noqa: N802
+        return QSize(self.docked, self.docked) if dockedToolbar else QSize(24, 24)
+
+
+class FileToolbarSize(PanelCase):
+    """GitHub issue 12: on Linux the file toolbar of the classification panel
+    took the first size of the desktop theme's file icon (128 px and more),
+    and Remove selected and Clear all went behind the overflow button."""
+
+    def setUp(self):
+        super().setUp()
+        # The application deletes the style it replaces: keep its name only.
+        self.style_before = QgsApplication.style().objectName() or 'Fusion'
+        # setStyle takes the style over; a style of its own for each test.
+        app.setStyle(LinuxThemeFileIcon(QStyleFactory.create('Fusion')))
+        self.assertEqual(QgsApplication.style().standardIcon(
+            QStyle.StandardPixmap.SP_FileIcon).availableSizes()[0], QSize(128, 128))
+
+    def tearDown(self):
+        app.setStyle(QStyleFactory.create(self.style_before))
+        super().tearDown()
+
+    def shown_panel(self, iface):
+        self.iface = iface
+        panel = self.panel()
+        iface.window.resize(1200, 800)
+        iface.window.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, panel)
+        iface.window.show()
+        # The dock as narrow as its other rows allow: it must not grow to fit the toolbar.
+        narrowest = max(panel.minimumSizeHint().width(), 420)
+        panel.setMaximumWidth(narrowest)
+        iface.window.resizeDocks([panel], [narrowest], Qt.Orientation.Horizontal)
+        for _ in range(5):
+            app.processEvents()
+        self.addCleanup(iface.window.close)
+        return panel
+
+    @staticmethod
+    def file_toolbar(panel):
+        # Found by its actions, so that the same check runs on the code before the fix.
+        found = [bar for bar in panel.findChildren(QToolBar)
+                 if 'Clear all' in [action.text() for action in bar.actions()]]
+        assert len(found) == 1, found
+        return found[0]
+
+    def assert_every_action_is_shown(self, panel):
+        toolbar = self.file_toolbar(panel)
+        actions = [action for action in toolbar.actions() if not action.isSeparator()]
+        self.assertEqual([action.text() for action in actions],
+                         ['Add files...', 'Add folder...', 'Pick from loaded layers...',
+                          'Remove selected', 'Clear all'])
+        hidden = [action.text() for action in actions
+                  if not toolbar.widgetForAction(action).isVisible()]
+        self.assertEqual(hidden, [], f'behind the overflow button at {toolbar.iconSize()}')
+        overflow = toolbar.findChild(QToolButton, 'qt_toolbar_ext_button')
+        self.assertFalse(overflow is not None and overflow.isVisible())
+        right = toolbar.mapTo(panel, toolbar.rect().topRight()).x()
+        self.assertLessEqual(right, panel.width(), 'the toolbar runs past the dock')
+        self.assertLessEqual(toolbar.height(), 40)
+
+    def test_the_toolbar_takes_the_docked_size_qgis_reports(self):
+        panel = self.shown_panel(DockedInterface(16))
+        self.assert_every_action_is_shown(panel)
+        self.assertEqual(self.file_toolbar(panel).iconSize(), QSize(16, 16))
+
+    def test_a_larger_qgis_icon_size_is_followed(self):
+        panel = self.shown_panel(DockedInterface(24))
+        self.assertEqual(self.file_toolbar(panel).iconSize(), QSize(24, 24))
+        self.assert_every_action_is_shown(panel)
+
+    def test_without_the_window_of_qgis_its_rule_on_its_setting(self):
+        # The stand-in has no iconSize: QGIS's rule on qgis/toolbarIconSize.
+        self.assertEqual(panel_module.docked_toolbar_icon_size(Interface()), QSize(16, 16))
+        Settings.store['qgis/toolbarIconSize'] = 32
+        self.assertEqual(panel_module.docked_toolbar_icon_size(Interface()), QSize(24, 24))
+        Settings.store['qgis/toolbarIconSize'] = '48'
+        self.assertEqual(panel_module.docked_toolbar_icon_size(Interface()), QSize(32, 32))
+        Settings.store.clear()
+        panel = self.shown_panel(Interface())
+        self.assertEqual(self.file_toolbar(panel).iconSize(), QSize(16, 16))
+        self.assert_every_action_is_shown(panel)
+
+
 if __name__ == '__main__':
     suite = unittest.TestSuite()
-    for case in (IconsFollowTheTheme, UpgradeKeepsTheAirborneField, RunState):
+    for case in (IconsFollowTheTheme, UpgradeKeepsTheAirborneField, RunState, FileToolbarSize):
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(case))
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     app.exitQgis()

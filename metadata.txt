@@ -87,6 +87,10 @@ changelog=
         - Wood and leaf separation: exact message after a stop; the
           worker stops with QGIS on Linux and macOS; it needs the setup
           of a computer with an NVIDIA GPU, also on the CPU.
+        - Classification panel on Linux (GitHub issue 12): the buttons
+          under the file list took the size of the desktop theme's
+          file icon and pushed Remove and Clear out of view. They now
+          take the icon size of QGIS's own docks.
         - Point cloud layers: a file with two fields that QGIS merges
           into one is loaded from the primary file again, as in 1.4.2.
         - Class from polygons: exact message after a Cancel at the very
