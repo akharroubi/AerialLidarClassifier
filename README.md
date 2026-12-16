@@ -426,7 +426,7 @@ hidden from the Toolbox but still runs from saved models, Python and
 ## Tools
 
 Since 1.3.5 the toolbar has tools next to the classifiers (three since 1.4.0,
-five since 1.5.0). Each opens a
+five since 1.5.0, six with Profiles and cross-sections after 1.5.1). Each opens a
 panel, and each is also a Processing algorithm (Toolbox, Graphical Modeler,
 batch mode, `qgis_process`) with the same parameters, because the panel is
 built from the algorithm. The first three tools and Profiles and cross-sections
