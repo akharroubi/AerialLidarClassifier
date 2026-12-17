@@ -4,6 +4,27 @@ All notable changes to **LiDAR AI Classifier** will be documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project follows [Semantic Versioning](https://semver.org/).
 
+## [1.5.2] - 2026-12-17
+
+One fix for the tools on Windows. It includes every change of 1.5.1, which
+was not published on the QGIS plugin repository. Nothing to reinstall.
+
+### Fixed
+- **Tools on Windows** (Building footprints, Class from polygons,
+  3D buildings, Forest inventory, Wood and leaf separation): a tool's
+  process is tied to QGIS so that it ends, with every process it started,
+  when QGIS closes abruptly. On a busy computer that tie could fail: the run
+  went on and said "The tool's process could not be tied to QGIS", and a
+  crash of QGIS during that run left the tool running, holding the GPU, the
+  memory and its output files. The cause: the python.exe of the plugin's
+  Python environment starts the real interpreter as a second process, and
+  when it did so before QGIS had tied it, Windows refused the tie. The
+  tool's first process is now the environment's base interpreter, which
+  QGIS ties before anything else starts. Where that interpreter is not
+  found, a process that cannot join gets a tie of its own that also ends
+  with QGIS. Seen once or twice in each full test run of 1.5.0 and 1.5.1,
+  never since.
+
 ## [1.5.1] - 2026-12-16
 
 Fixes for 1.5.0, most of them in the two tools it added. Nothing to

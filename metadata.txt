@@ -3,7 +3,7 @@ name=LiDAR AI Classifier
 qgisMinimumVersion=3.34
 qgisMaximumVersion=4.99
 description=Classify airborne and mobile mapping LiDAR point clouds with deep learning, extract building footprints, set classes from polygons, inventory forest trees and separate wood from leaves; railway and power line models with a licence key.
-version=1.5.1
+version=1.5.2
 author=Abderrazzaq Kharroubi (GeoScITY Lab, University of Liege)
 email=akharroubi2@gmail.com
 license=GPL-3.0-or-later
@@ -69,6 +69,11 @@ hasProcessingProvider=yes
 server=False
 
 changelog=
+    1.5.2
+        - Tools on Windows: a tool's process is now always tied to
+          QGIS, so it ends when QGIS closes abruptly. On a busy
+          computer the tie could fail before, and the run said so.
+        - Includes every change of 1.5.1 below.
     1.5.1
         - Fixes for 1.5.0. Nothing to reinstall: settings, weights,
           licence keys and the accepted licence of the forest engine are
