@@ -49,7 +49,8 @@ def _wait_gone(pids, seconds=20.0) -> bool:
 
 def _start_gated(cmd):
     gated = job_module.gated(cmd)
-    assert gated is not None and gated[:2] == [cmd[0], "-I"]
+    assert gated is not None and gated[1] == "-I"
+    assert gated[0] in (cmd[0], job_module.base_interpreter(cmd[0]))
     process = subprocess.Popen(gated, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     job = job_module.end_with_this_process(process.pid)
     assert job.active
