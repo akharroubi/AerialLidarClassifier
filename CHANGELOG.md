@@ -4,7 +4,10 @@ All notable changes to **LiDAR AI Classifier** will be documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project follows [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.6.0] - 2026-12-18
+
+A new tool, Profiles and cross-sections. It includes every change of 1.5.2,
+which was not published on the QGIS plugin repository.
 
 ### Added
 - **Profiles and cross-sections**, a tool for the ground along lines (toolbar

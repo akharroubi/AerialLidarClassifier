@@ -2,8 +2,8 @@
 name=LiDAR AI Classifier
 qgisMinimumVersion=3.34
 qgisMaximumVersion=4.99
-description=Classify airborne and mobile mapping LiDAR point clouds with deep learning, extract building footprints, set classes from polygons, inventory forest trees and separate wood from leaves; railway and power line models with a licence key.
-version=1.5.2
+description=Classify airborne and mobile mapping LiDAR point clouds with deep learning, extract building footprints, set classes from polygons, inventory forest trees, separate wood from leaves and draw ground profiles; railway and power line models by licence key.
+version=1.6.0
 author=Abderrazzaq Kharroubi (GeoScITY Lab, University of Liege)
 email=akharroubi2@gmail.com
 license=GPL-3.0-or-later
@@ -37,7 +37,11 @@ about=Classifies airborne and mobile mapping LiDAR point clouds
     scans) the class ground, wood or leaf; its model is downloaded and
     verified at the first run. Both forest tools use the AI
     environment of the classifiers as set up on a computer with an NVIDIA
-    GPU. Each classifier and each tool has its own toolbar button.
+    GPU. A sixth tool, Profiles and cross-sections, draws the ground of
+    a classified point cloud along lines (a long profile along each axis
+    and cross-sections) as vector layers, a table of points and CAD
+    drawings (DXF); it runs on the processor. Each classifier and each
+    tool has its own toolbar button.
     External dependencies: PyTorch, laspy, lazrs, timm, scipy and, on
     NVIDIA GPUs, spconv. A one-click setup installs them into a separate
     per-user folder on first use (no admin rights, nothing to
@@ -69,6 +73,14 @@ hasProcessingProvider=yes
 server=False
 
 changelog=
+    1.6.0
+        - New tool, Profiles and cross-sections: from a classified
+          point cloud and a line layer, a long profile along each
+          axis and cross-sections at a regular interval, or a profile
+          along each line as it is drawn. Results as a GeoPackage, a
+          table of points and DXF drawings for CAD. Runs on the
+          processor. The line can be drawn on the map from the panel.
+        - Includes every change of 1.5.2 below.
     1.5.2
         - Tools on Windows: a tool's process is now always tied to
           QGIS, so it ends when QGIS closes abruptly. On a busy

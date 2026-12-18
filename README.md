@@ -426,7 +426,7 @@ hidden from the Toolbox but still runs from saved models, Python and
 ## Tools
 
 Since 1.3.5 the toolbar has tools next to the classifiers (three since 1.4.0,
-five since 1.5.0, six with Profiles and cross-sections after 1.5.2). Each opens a
+five since 1.5.0, six since 1.6.0). Each opens a
 panel, and each is also a Processing algorithm (Toolbox, Graphical Modeler,
 batch mode, `qgis_process`) with the same parameters, because the panel is
 built from the algorithm. The first three tools and Profiles and cross-sections
@@ -984,7 +984,7 @@ twigs as leaf.
 
 ### Profiles and cross-sections
 
-`aeriallidar:profiles` draws the ground of a classified point cloud along
+`aeriallidar:profiles`, since 1.6.0. Draws the ground of a classified point cloud along
 lines: a long profile along each axis and cross-sections at a regular
 interval, or one profile along each line of a layer as it is drawn. It needs
 a ground class in the file (the classifiers of the plugin give class 2 to the
@@ -1652,7 +1652,7 @@ And, optionally, the plugin itself:
                   railway and power line LiDAR point clouds},
   year         = {2026},
   url          = {https://github.com/akharroubi/AerialLidarClassifier},
-  version      = {1.5.2},
+  version      = {1.6.0},
   note         = {GPL-3.0-or-later}
 }
 ```
