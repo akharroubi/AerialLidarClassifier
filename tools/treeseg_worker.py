@@ -205,6 +205,7 @@ def run(job) -> dict:
     del xyz
     device = choose_device(job)
     emit(progress=0.06, stage="loading the model")
+    quiet_torch_notices()
     predictor = treeseg.Predictor(job["weights"], device)
     emit(progress=0.08, stage="trees")
 
@@ -286,6 +287,16 @@ def run(job) -> dict:
             "seconds": round(time.perf_counter() - started, 1),
         }
     return result_out
+
+
+def quiet_torch_notices():
+    """Two notices torch prints for its own developers (an API in beta, a note
+    on is_fx_tracing): they say nothing about the run, so the log of the tool
+    does not show them. Warnings about the data or the run are not touched."""
+    import logging
+    import warnings
+    warnings.filterwarnings("ignore", message=r"index_reduce\(\) is in beta")
+    logging.getLogger("torch.fx._symbolic_trace").setLevel(logging.ERROR)
 
 
 def main(argv=None) -> int:
