@@ -1,8 +1,8 @@
 """The tree model of the Tree segmentation tool.
 
 The tool separates the individual trees of a forest point cloud: every
-point gets the number of its tree (0 for the points of no tree, nearly all
-the ground) and one of three classes, ground, wood (stems and branches) or leaf
+point gets the number of its tree (0 for the points of no tree) and one of
+three classes, ground, wood (stems and branches) or leaf
 (foliage and fine twigs). The network is the LitePT v1m2 backbone of
 core/litept/model_v1m2.py with the tree instance head of core/treeseg.py,
 run on XYZ alone.
@@ -139,6 +139,9 @@ COARSE_SPACING_M = 0.30
 # The heights the model was made for: plots of a few hectares, cut to the
 # lowest point. Above this range of heights (steep ground) the run warns.
 HIGH_RELIEF_M = 60.0
+# A plot larger than this (in plan) is warned: the model was made for plots of
+# a few hectares, and the run looks at every cylinder of the area.
+LARGE_AREA_HA = 5.0
 
 # ---- Resources ----------------------------------------------------------------
 # Memory the worker asks of the computer per million points (points, votes,

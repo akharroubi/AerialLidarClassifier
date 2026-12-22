@@ -56,6 +56,46 @@ def atomic_output_path(destination, before_publish=None):
         temporary.unlink(missing_ok=True)
 
 
+def publish_together(pairs) -> None:
+    """Replace several result files together: ``pairs`` of (complete file
+    written next to its destination, destination). The files already at the
+    destinations are first moved aside; if one of them, or one new file,
+    cannot be moved (open in another program), every file is put back as it
+    was and the OSError is raised. Only once every new file is in place are
+    the previous ones deleted."""
+    import uuid
+    pairs = [(Path(staged), Path(destination)) for staged, destination in pairs]
+    tag = uuid.uuid4().hex[:8]
+    aside, placed = [], []
+    try:
+        for _staged, destination in pairs:
+            if destination.exists():
+                previous = destination.with_name(f".{destination.name}.previous-{tag}")
+                os.replace(str(destination), str(previous))
+                aside.append((previous, destination))
+        for staged, destination in pairs:
+            os.replace(str(staged), str(destination))
+            placed.append((staged, destination))
+    except OSError:
+        for staged, destination in reversed(placed):
+            try:
+                os.replace(str(destination), str(staged))
+            except OSError:
+                _LOG.warning("A new file could not be moved back: %s", destination)
+        for previous, destination in reversed(aside):
+            try:
+                os.replace(str(previous), str(destination))
+            except OSError:
+                _LOG.error("The previous file %s could not be put back: it is in %s",
+                           destination, previous)
+        raise
+    for previous, _destination in aside:
+        try:
+            previous.unlink()
+        except OSError:
+            _LOG.warning("The previous file %s could not be deleted", previous)
+
+
 def output_record_length(point_format, field_name, class_mapping) -> int:
     """Length of the new point records the output needs, 0 when the labels
     are written into the existing records (for the memory plan: old and new

@@ -8,8 +8,12 @@ ground, wood (stems and branches) or leaf, and writes:
   classification field, the classification of the input and the tree
   numbers in fields of their own (core/treeseg_config.py has the codes);
 * a GeoPackage next to it, ``<output name>_trees.gpkg``, with the top of
-  every tree (points: height, crown area and diameter, points, score) and
-  its crown outline in plan (polygons, same fields).
+  every tree (points: height, crown area and diameter, points of each
+  class, review note, score) and its crown outline in plan (polygons, same
+  fields). An existing GeoPackage of that name keeps its other layers.
+
+Both files are written under temporary names and replace the outputs
+together at the end (utils/output_safety.publish_together).
 
 This file is the QGIS side: it reads the parameters, installs the model's
 weights at the first run (utils/treeseg_model.py), starts the worker
@@ -74,10 +78,10 @@ except AttributeError:
 
 try:
     from qgis.PyQt.QtCore import QMetaType
-    _DOUBLE, _INT = QMetaType.Type.Double, QMetaType.Type.Int
+    _DOUBLE, _INT, _TEXT = QMetaType.Type.Double, QMetaType.Type.Int, QMetaType.Type.QString
 except (ImportError, AttributeError):
     from qgis.PyQt.QtCore import QVariant
-    _DOUBLE, _INT = QVariant.Double, QVariant.Int
+    _DOUBLE, _INT, _TEXT = QVariant.Double, QVariant.Int, QVariant.String
 
 WORKER = Path(__file__).resolve().parent.parent / "tools" / "treeseg_worker.py"
 
@@ -96,8 +100,10 @@ PLOT_SIZE = (
     "trees can be missed or merged, and the run warns. Cut a large survey into plots first.")
 
 TREE_FIELDS = (("tree_id", _INT), ("height_m", _DOUBLE), ("crown_area_m2", _DOUBLE),
-               ("crown_diameter_m", _DOUBLE), ("points", _INT), ("score", _DOUBLE),
-               ("z_top", _DOUBLE))
+               ("crown_diameter_m", _DOUBLE), ("points", _INT), ("ground_points", _INT),
+               ("wood_points", _INT), ("leaf_points", _INT), ("review", _TEXT),
+               ("score", _DOUBLE), ("z_top", _DOUBLE))
+TREE_LAYERS = ("tree_tops", "crowns")
 
 
 def trees_geopackage(output: Path) -> Path:
@@ -105,19 +111,60 @@ def trees_geopackage(output: Path) -> Path:
     return output.with_name(output.stem + "_trees.gpkg")
 
 
+def geopackage_tables(path: Path) -> list:
+    """The layers and tables of the existing GeoPackage ``path`` (its table of
+    contents), read without changing it. QgsProcessingException when the file
+    is not a GeoPackage: it is then never replaced."""
+    import sqlite3
+    try:
+        connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+        try:
+            return [name for (name,) in connection.execute(
+                "SELECT table_name FROM gpkg_contents")]
+        finally:
+            connection.close()
+    except (sqlite3.Error, OSError, ValueError) as exc:
+        raise QgsProcessingException(
+            f"{path.name} already exists and is not a GeoPackage this tool can update "
+            f"({exc}). Nothing was replaced: choose another output name, or move that file, "
+            "and run again.") from exc
+
+
+_COUNT_ROWS = {"tree_tops": 'SELECT COUNT(*) FROM "tree_tops"',
+               "crowns": 'SELECT COUNT(*) FROM "crowns"'}
+
+
+def _feature_counts(path: Path) -> dict:
+    """{layer: rows} of the two tree layers of the GeoPackage ``path``."""
+    import sqlite3
+    connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        counts = {}
+        for name, statement in _COUNT_ROWS.items():
+            try:
+                counts[name] = int(connection.execute(statement).fetchone()[0])
+            except sqlite3.Error:
+                counts[name] = -1
+        return counts
+    finally:
+        connection.close()
+
+
 def write_trees(path: Path, rows: list, crs: QgsCoordinateReferenceSystem) -> None:
     """Layers ``tree_tops`` (points) and ``crowns`` (polygons) of ``rows``
-    (core/treeseg.tree_table) into the GeoPackage ``path`` (replaced)."""
+    (core/treeseg.tree_table) into the GeoPackage ``path``: created, or, when
+    it exists, these two layers replaced and its other layers kept. Without
+    a valid ``crs`` the layers are written with an undefined spatial
+    reference (never a guessed one)."""
     fields = QgsFields()
     for name, kind in TREE_FIELDS:
         fields.append(QgsField(name, kind))
-    if path.exists():
-        path.unlink()
     for layer_name, geometry_type in (("tree_tops", "Point"), ("crowns", "Polygon")):
         uri = geometry_type + (f"?crs={crs.authid()}" if crs.isValid() and crs.authid() else "")
         layer = QgsVectorLayer(uri, layer_name, "memory")
-        if crs.isValid():
-            layer.setCrs(crs)
+        # A memory layer without a CRS takes the default one of QGIS (WGS 84):
+        # set the CRS, or an invalid one, explicitly.
+        layer.setCrs(crs if crs.isValid() else QgsCoordinateReferenceSystem())
         provider = layer.dataProvider()
         provider.addAttributes(fields)
         layer.updateFields()
@@ -131,9 +178,8 @@ def write_trees(path: Path, rows: list, crs: QgsCoordinateReferenceSystem) -> No
                 if len(ring) < 3:
                     continue
                 feature.setGeometry(QgsGeometry.fromPolygonXY([ring + [ring[0]]]))
-            feature.setAttributes([row["tree_id"], row["height_m"], row["crown_area_m2"],
-                                   row["crown_diameter_m"], row["points"], row["score"],
-                                   row["z_top"]])
+            feature.setAttributes([row.get(name, "" if kind == _TEXT else None)
+                                   for name, kind in TREE_FIELDS])
             features.append(feature)
         provider.addFeatures(features)
         options = QgsVectorFileWriter.SaveVectorOptions()
@@ -148,6 +194,46 @@ def write_trees(path: Path, rows: list, crs: QgsCoordinateReferenceSystem) -> No
         if error[0] != scoped_enum(QgsVectorFileWriter, "WriterError", "NoError"):
             raise QgsProcessingException(
                 f"The trees could not be written to {path.name}: {error[1]}")
+
+
+def stage_trees(destination: Path, rows: list, crs: QgsCoordinateReferenceSystem):
+    """The GeoPackage of the trees written to a temporary file next to
+    ``destination``, checked, ready to replace it: (temporary path, layers
+    of an existing ``destination`` that are kept). An existing GeoPackage is
+    copied first, so that its other layers are kept; only ``tree_tops`` and
+    ``crowns`` are written. The caller deletes the temporary file when it
+    does not publish it."""
+    import uuid
+    kept = []
+    staged = destination.with_name(
+        f".{destination.stem}.partial-{uuid.uuid4().hex[:8]}{destination.suffix}")
+    try:
+        if destination.exists():
+            kept = [name for name in geopackage_tables(destination) if name not in TREE_LAYERS]
+            shutil.copy2(str(destination), str(staged))
+        write_trees(staged, rows, crs)
+        expected = {"tree_tops": len(rows),
+                    "crowns": sum(1 for row in rows if len(row["hull"]) >= 3)}
+        # Read back with SQLite, closed at once: a layer opened by QGIS would
+        # keep the file open and stop it from being moved into place.
+        counted = _feature_counts(staged)
+        for name, count in expected.items():
+            if counted.get(name) != count:
+                raise QgsProcessingException(
+                    f"The trees could not be written to {destination.name}: the layer {name} "
+                    "could not be read back complete.")
+        missing = [name for name in kept if name not in geopackage_tables(staged)]
+        if missing:
+            raise QgsProcessingException(
+                f"The trees could not be written to {destination.name}: its layers "
+                f"{', '.join(missing)} would be lost.")
+    except BaseException:
+        try:
+            staged.unlink(missing_ok=True)
+        except OSError:
+            _LOG.debug("Ignored non-fatal error", exc_info=True)
+        raise
+    return staged, kept
 
 
 class _TreeStyle:
@@ -245,16 +331,25 @@ class TreeSegmentationAlgorithm(QgsProcessingAlgorithm):
             "(the codes of the Wood and leaf separation tool). The number of each point's tree "
             f"is in the field <code>{treeseg_config.TREE_FIELD}</code> (0 for the points of "
             "no tree, nearly all the ground), and the classification of the input in the field "
-            f"<code>{treeseg_config.INPUT_CLASS_FIELD}</code>. Next to it, a GeoPackage "
-            "<code>&lt;name&gt;_trees.gpkg</code> with the top of every tree (points) and its "
-            "crown outline in plan (polygons), with its height (top minus its lowest point), "
-            "crown area and diameter, number of points and score (how sure the model is, "
-            "0 to 1). Classes above 31 need LAS 1.4: an older file is written as LAS 1.4, "
-            "every field kept.</p>"
+            f"<code>{treeseg_config.INPUT_CLASS_FIELD}</code>. Next to it, a GeoPackage named "
+            "after the output point cloud, <code>&lt;output name&gt;_trees.gpkg</code>, with "
+            "the top of every tree (points) and its crown outline in plan (polygons): its "
+            "height (the vertical span of its points, in metres), crown area and diameter, "
+            "its points in all and of each class, a <code>review</code> note (\"mostly "
+            "ground\" when ground points outnumber the others, \"no wood\" when it has no "
+            "wood point: look at these trees before using them), the score the model gives "
+            "it (higher is surer; a ranking, not a probability, that can be a little above "
+            "1) and <code>z_top</code>, the Z of its top in the file's units. The "
+            "<code>tree_id</code> of the layers is the tree number of the point cloud (in a "
+            "field with a suffix when the input already had one of that name, as the log "
+            "says). "
+            "Classes above 31 need LAS 1.4: an older file is written as LAS 1.4, every "
+            "field kept.</p>"
             "<p><b>Distance between cylinders</b> (advanced). The model looks at the plot "
             "through overlapping vertical cylinders of 16 m radius. 4 m between them is the "
             "setting of the model's benchmark; 6 or 8 m run two to four times fewer cylinders, "
-            "with slightly less reliable trees.</p>"
+            "faster estimates that can change which trees are found and where they "
+            "end.</p>"
             "<p><b>Units.</b> The model works in metres. The units are read from the CRS of "
             "the file; metres, international feet and US survey feet are handled. Set "
             "<i>Units of the point cloud</i> for a file without a CRS. Geographic coordinates "
@@ -266,10 +361,13 @@ class TreeSegmentationAlgorithm(QgsProcessingAlgorithm):
             "estimate. The model (90 MB) is downloaded once from the site of its authors at "
             "the first run, and its checksum is verified. It is by its authors (see About): "
             "non-commercial use only.</p>"
-            "<p><b>Cancel.</b> The point cloud is first written to a temporary file and its "
-            "points are counted; it then replaces the output file in one step. A run "
-            "cancelled or failed before that step leaves an existing output file as it "
-            "was.</p>"
+            "<p><b>Existing files.</b> The point cloud and the GeoPackage are first written "
+            "to temporary files and checked (points counted, layers read back); they then "
+            "replace the output files together. A run cancelled or failed before that step "
+            "leaves both existing files as they were. An existing GeoPackage of that name "
+            "keeps its other layers: only <code>tree_tops</code> and <code>crowns</code> "
+            "are replaced. A file of that name that is not a GeoPackage is never "
+            "replaced.</p>"
         )
 
     def initAlgorithm(self, config=None):  # noqa: N802
@@ -309,7 +407,11 @@ class TreeSegmentationAlgorithm(QgsProcessingAlgorithm):
     def processAlgorithm(self, parameters, context, feedback):  # noqa: N802
         from .tool_common import tool_output_lock
         output = self._output(parameters, context)
-        with tool_output_lock(output, "Tree segmentation", "this output file", feedback):
+        # Both files of the result are reserved: the point clouds a.las and
+        # a.laz share the GeoPackage a_trees.gpkg.
+        with tool_output_lock(output, "Tree segmentation", "this output file", feedback), \
+                tool_output_lock(trees_geopackage(output), "Tree segmentation",
+                                 f"the GeoPackage {trees_geopackage(output).name}", feedback):
             return self._process(parameters, context, feedback, output)
 
     def _worker(self, python, mode, job, work, feedback, on_message=None, cancelled=None):
@@ -373,22 +475,24 @@ class TreeSegmentationAlgorithm(QgsProcessingAlgorithm):
                 f"toolbar opens it too) and click {setup_button_label()}. Then run this tool "
                 "again. Nothing was run.")
         python = get_venv_python_path()
-        try:
-            weights = treeseg_model.ensure(feedback.pushInfo, feedback.isCanceled)
-        except treeseg_model.TreeModelUnavailable as exc:
-            raise QgsProcessingException(str(exc)) from exc
-        if feedback.isCanceled():
-            raise QgsProcessingException("Cancelled: nothing was run.")
+        geopackage = trees_geopackage(output)
+        if geopackage.exists():
+            # Checked before any work: a file of that name that is not a
+            # GeoPackage is never replaced.
+            kept = [name for name in geopackage_tables(geopackage) if name not in TREE_LAYERS]
+            feedback.pushInfo(
+                f"{geopackage.name} exists: its layers tree_tops and crowns will be replaced"
+                + (f", its other layers ({', '.join(kept)}) kept." if kept else "."))
         feedback.pushInfo(SUITABLE_DATA)
 
         work = Path(tempfile.mkdtemp(prefix="alc_treeseg_"))
         try:
-            return self._run(parameters, context, feedback, python, weights, source_path,
+            return self._run(parameters, context, feedback, python, treeseg_model, source_path,
                              output, work, exclusive_run, ToolCancelled)
         finally:
             shutil.rmtree(work, ignore_errors=True)
 
-    def _run(self, parameters, context, feedback, python, weights, source_path, output,
+    def _run(self, parameters, context, feedback, python, treeseg_model, source_path, output,
              work, exclusive_run, ToolCancelled):
         feedback.pushInfo(f"Reading the header of {source_path.name}...")
         base = {"input": str(source_path)}
@@ -431,10 +535,23 @@ class TreeSegmentationAlgorithm(QgsProcessingAlgorithm):
                 f"The run needs about {need:.0f} GB of memory for {points / 1e6:.0f} million "
                 f"points; the computer has {float(free):.0f} GB free. It may stop for lack of "
                 "memory: close other programs, or cut the point cloud into smaller plots.")
+        # The model is downloaded only once the file and the environment are
+        # known to be usable.
+        try:
+            weights = treeseg_model.ensure(feedback.pushInfo, feedback.isCanceled)
+        except treeseg_model.TreeModelUnavailable as exc:
+            raise QgsProcessingException(str(exc)) from exc
+        if feedback.isCanceled():
+            raise QgsProcessingException("Cancelled: nothing was run.")
 
         units_value, _units_label = UNITS[self.parameterAsEnum(parameters, self.UNITS, context)]
         step = treeseg_config.STEP_CHOICES_M[self.parameterAsEnum(parameters, self.STEP, context)]
-        job = dict(base, output=str(output), weights=str(weights), device=device,
+        import uuid
+        # The worker writes the point cloud next to the output under a
+        # temporary name; it replaces the output together with the GeoPackage.
+        staged = output.with_name(
+            f".{output.stem}.partial-staged{uuid.uuid4().hex[:8]}{output.suffix}")
+        job = dict(base, output=str(staged), weights=str(weights), device=device,
                    units=units_value, step=step, cancel_file=str(work / "cancel"),
                    trees_json=str(work / "trees.json"))
         from ..utils import las_units, output_safety
@@ -481,6 +598,14 @@ class TreeSegmentationAlgorithm(QgsProcessingAlgorithm):
         def outcome():
             return outcome_text(output.name, before, _stamp(output))
 
+        def discard():
+            self._remove_partial(output)
+            self._remove_partial(staged)
+            try:
+                staged.unlink(missing_ok=True)
+            except OSError:
+                _LOG.debug("Ignored non-fatal error", exc_info=True)
+
         started = time.monotonic()
         try:
             with exclusive_run(feedback.isCanceled, feedback.pushInfo):
@@ -488,29 +613,32 @@ class TreeSegmentationAlgorithm(QgsProcessingAlgorithm):
                     code, state = self._worker(python, "run", job, work, feedback,
                                                on_message, cancelled)
                 except ToolCancelled:
-                    self._remove_partial(output)
+                    discard()
                     raise QgsProcessingException(f"Cancelled. {outcome()}") from None
         except InterruptedError:
             raise QgsProcessingException("Cancelled: nothing was run.") from None
         result = state["result"]
         if state["cancelled"] or (feedback.isCanceled() and not isinstance(result, dict)):
-            self._remove_partial(output)
+            discard()
             raise QgsProcessingException(f"Cancelled. {outcome()}")
         if code != 0 or not isinstance(result, dict):
-            self._remove_partial(output)
+            discard()
             reason = state["error"] or f"the worker stopped with code {code}"
             raise QgsProcessingException(f"{reason}\n{outcome()}")
         try:
-            return self._finish(parameters, context, feedback, result, output, work,
+            return self._finish(parameters, context, feedback, result, output, staged, work,
                                 probe, started)
         except QgsProcessingException:
+            discard()
             raise
         except Exception as exc:
+            discard()
             raise QgsProcessingException(
                 f"The result could not be reported or loaded ({type(exc).__name__}: {exc}).\n"
                 f"{outcome()}") from exc
 
-    def _finish(self, parameters, context, feedback, result, output, work, probe, started):
+    def _finish(self, parameters, context, feedback, result, output, staged, work, probe,
+                started):
         points = int(result["points"])
         written = int(result["points_written"])
         if written != points:
@@ -529,7 +657,6 @@ class TreeSegmentationAlgorithm(QgsProcessingAlgorithm):
             f"Device: {result.get('device')}; {result.get('cylinders')} cylinders every "
             f"{result.get('step_m'):g} m; model {result.get('model_seconds')} s; total "
             f"{time.monotonic() - started:.0f} s.")
-        feedback.pushInfo(f"Written: {output}")
         rows = json.loads((Path(work) / "trees.json").read_text(encoding="utf-8"))
         crs = las_header_crs({"wkt": result.get("wkt"), "epsg": result.get("epsg")})
         if not crs.isValid():
@@ -540,8 +667,28 @@ class TreeSegmentationAlgorithm(QgsProcessingAlgorithm):
                 "either. Set it on the layers (Layer properties > Source) to place them on a "
                 "map.")
         geopackage = trees_geopackage(output)
-        write_trees(geopackage, rows, crs)
-        feedback.pushInfo(f"Written: {geopackage} ({len(rows):,} trees)")
+        staged_trees, kept = stage_trees(geopackage, rows, crs)
+        try:
+            if feedback.isCanceled():
+                raise QgsProcessingException(
+                    "Cancelled before the results replaced the output files: nothing was "
+                    "replaced.")
+            from ..utils.output_safety import publish_together
+            try:
+                publish_together([(staged, output), (staged_trees, geopackage)])
+            except OSError as exc:
+                raise QgsProcessingException(
+                    f"The results could not replace {output.name} and {geopackage.name} "
+                    f"({exc}). Close them in QGIS or in other programs and run again. Nothing "
+                    "was replaced.") from exc
+        finally:
+            try:
+                staged_trees.unlink(missing_ok=True)
+            except OSError:
+                _LOG.debug("Ignored non-fatal error", exc_info=True)
+        feedback.pushInfo(f"Written: {output}")
+        feedback.pushInfo(f"Written: {geopackage} ({len(rows):,} trees"
+                          + (f"; its other layers kept: {', '.join(kept)})" if kept else ")"))
         if self.parameterAsBoolean(parameters, self.LOAD, context):
             info = {"version": result.get("version"),
                     "extra_dimensions": result.get("extra_dimensions") or []}

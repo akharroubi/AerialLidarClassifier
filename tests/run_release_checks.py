@@ -125,7 +125,7 @@ TOOLS_TESTS = ("test_polygon_classify.py", "test_footprints_mosaic.py",
 # not collected, a filter, a class-level skip). Raise a number when its suite
 # grows; a suite that is not listed must still execute at least one test.
 MIN_EXECUTED = {
-    "pytest": 591,
+    "pytest": 597,
     "tools tests": 160,
     "qgis_release_checks.py": 21,
     "qgis_mls_checks.py": 13,
@@ -155,7 +155,7 @@ MIN_EXECUTED = {
     "qgis_forest_checks.py": 41,
     "qgis_woodleaf_checks.py": 15,
     "qgis_profiles_checks.py": 25,
-    "qgis_treeseg_checks.py": 14,
+    "qgis_treeseg_checks.py": 21,
 }
 
 # The figures of the three GPU checks with --expect-reference: (points that

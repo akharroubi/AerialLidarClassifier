@@ -55,6 +55,12 @@ except ImportError:          # loaded by file, outside the plugin's package
         _spec.loader.exec_module(config)
 
 
+# Nearest-neighbour search of a crop above the model's point limit: blocks of
+# at most NEAREST_ROWS x NEAREST_COLS distances (256 MB in float32).
+NEAREST_ROWS = 2048
+NEAREST_COLS = 32768
+
+
 # ---------------------------------------------------------------------------
 # geometry without the network (numpy)
 # ---------------------------------------------------------------------------
@@ -509,9 +515,7 @@ class Predictor:
                     choice = torch.from_numpy(
                         rng.choice(len(pc2), cfg["max_points"], replace=False)).to(device)
                     pc3 = pc2[choice]
-                    pc2_to_pc3 = torch.cat([
-                        torch.cdist(pc2[s:s + cfg["chunk"]], pc3).argmin(1)
-                        for s in range(0, len(pc2), cfg["chunk"])])
+                    pc2_to_pc3 = nearest_index(pc2, pc3)
                     pc1_to_pc3 = pc2_to_pc3[pc1_to_pc2]
 
                 semantic, masks, scores = self.net.predict_crop(pc3)
@@ -580,13 +584,55 @@ class Predictor:
                     point_scores=point_score, cylinders=len(centers))
 
 
+def nearest_index(query, reference, rows: int = NEAREST_ROWS, cols: int = NEAREST_COLS):
+    """Index in ``reference`` of the nearest point of each ``query`` point,
+    the first one on a tie, as ``torch.cdist(query, reference).argmin(1)``
+    gives it, with at most ``rows`` x ``cols`` distances in memory at a time
+    (the full matrix of a crop above the model's point limit would need tens
+    of GB)."""
+    import torch
+    out = torch.empty(len(query), dtype=torch.long, device=query.device)
+    for s in range(0, len(query), rows):
+        part = query[s:s + rows]
+        best = torch.full((len(part),), float("inf"), dtype=part.dtype, device=part.device)
+        best_index = torch.zeros(len(part), dtype=torch.long, device=part.device)
+        for t in range(0, len(reference), cols):
+            distance = torch.cdist(part, reference[t:t + cols])
+            index = distance.argmin(1)
+            value = distance.gather(1, index[:, None])[:, 0]
+            # Strictly smaller: on a tie the earlier block (lower index) stays.
+            better = value < best
+            best = torch.where(better, value, best)
+            best_index = torch.where(better, index + t, best_index)
+            del distance
+        out[s:s + rows] = best_index
+    return out
+
+
+# Review notes of a tree (field "review" of the tree layers): the model's own
+# result is kept, these trees are marked for a look.
+MOSTLY_GROUND = "mostly ground"
+NO_WOOD = "no wood"
+
+
 def tree_table(xyz: np.ndarray, instance: np.ndarray, scores: np.ndarray,
-               to_metres: float = 1.0) -> list:
-    """One row per tree (number = instance + 1): its highest point, height
-    (top minus its lowest point), points, score, and its outline in plan
-    (convex hull, file coordinates), with crown area and diameter of the
-    circle of that area (metres). ``xyz`` in the file's coordinates,
-    ``to_metres`` the factor of its units."""
+               xy_to_m: float = 1.0, z_to_m: float = 1.0,
+               semantic: Optional[np.ndarray] = None) -> list:
+    """One row per tree (number = instance + 1): its top, height, points by
+    class, score, and its outline in plan (convex hull, file coordinates),
+    with crown area and diameter of the circle of that area (metres).
+
+    ``xyz`` is in the file's coordinates; ``xy_to_m`` and ``z_to_m`` turn
+    them into metres, ``z_to_m`` negative when the vertical axis of the CRS
+    points down (a depth): the top is then the point of smallest Z. The top
+    keeps the file's coordinates of that point (``z_top`` in the file's
+    units and direction); the height is the vertical span of all the points
+    of the tree, in metres, always positive. ``semantic`` (0 ground, 1 wood,
+    2 leaf, -1 unseen) gives the points of each class and the review note:
+    "mostly ground" when ground points outnumber wood and leaf together,
+    "no wood" when the tree has no wood point. ``score`` is the model's
+    ranking of the tree as it comes out of it (higher is surer; it is not a
+    probability and can be a little above 1)."""
     xyz = np.asarray(xyz, dtype=np.float64)
     order = np.argsort(instance, kind="stable")
     sorted_ids = instance[order]
@@ -598,16 +644,28 @@ def tree_table(xyz: np.ndarray, instance: np.ndarray, scores: np.ndarray,
         if not len(members):
             continue
         pts = xyz[members]
-        top = int(np.argmax(pts[:, 2]))
+        up = pts[:, 2] * z_to_m
+        top = int(np.argmax(up))
         hull = convex_hull(pts[:, :2])
-        area = polygon_area(hull) * to_metres ** 2
-        rows.append(dict(
+        area = polygon_area(hull) * xy_to_m ** 2
+        row = dict(
             tree_id=k + 1, x=float(pts[top, 0]), y=float(pts[top, 1]), z_top=float(pts[top, 2]),
-            height_m=float((pts[:, 2].max() - pts[:, 2].min()) * to_metres),
-            points=int(len(members)), score=round(float(scores[k]), 4),
+            height_m=round(float(up.max() - up.min()), 3),
+            points=int(len(members)), score=round(float(scores[k]), 6),
             crown_area_m2=round(float(area), 2),
             crown_diameter_m=round(float(2.0 * math.sqrt(area / math.pi)), 2) if area > 0 else 0.0,
-            hull=[(float(a), float(b)) for a, b in hull]))
+            hull=[(float(a), float(b)) for a, b in hull])
+        if semantic is not None:
+            counts = np.bincount(semantic[members][semantic[members] >= 0], minlength=3)
+            ground, wood, leaf = (int(value) for value in counts[:3])
+            notes = []
+            if ground > wood + leaf:
+                notes.append(MOSTLY_GROUND)
+            if wood == 0:
+                notes.append(NO_WOOD)
+            row.update(ground_points=ground, wood_points=wood, leaf_points=leaf,
+                       review=", ".join(notes))
+        rows.append(row)
     return rows
 
 

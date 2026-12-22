@@ -180,7 +180,8 @@ https://doi.org/10.5281/zenodo.8287792).
   2026 Photogrammetry and Remote Sensing Lab). The backbone of its ground,
   wood and leaf model (`forpt/models/litept/litept_v1m2_pretrain.py`) is
   ported in `core/litept/model_v1m2.py` for inference with PyTorch and
-  spconv alone; it reuses the LitePT port above. The inference steps of
+  spconv alone; it reuses the LitePT port above. The full text of the ForPT
+  licence is in `core/LICENSE.forpt`. The inference steps of
   `core/woodleaf.py` (5 cm voxels, 20 m tiles with a 5 m buffer, XYZ input)
   follow the test settings of its configuration
   `configs/01_forinstancev2_sem/semseg-forpt-ft-p100.py`.
@@ -204,6 +205,10 @@ https://doi.org/10.5281/zenodo.8287792).
   that code come from compiled packages (torch_scatter, torch_cluster): they
   are written in plain PyTorch with the same results; the farthest point
   sampling starts at the first point instead of a random one.
+  ForestFormer3D itself (https://github.com/SmartForest-no/ForestFormer3D,
+  Xiang et al., ICCV 2025) is published under CC BY-NC 4.0; the code ported
+  here is the ForPT adaptation, which its authors publish under the MIT
+  licence above.
 - **Tree segmentation weights.** The weights of that configuration, published
   by its authors on https://huggingface.co/prs-eth/ForPT
   (`02_forinstancev2_ins/insseg-litepts-scratch-p100/model/model_last.pth`),

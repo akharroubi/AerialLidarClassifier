@@ -13,12 +13,15 @@ not published on the QGIS plugin repository.
 - **Tree segmentation**, a tool for the individual trees of a forest plot
   (toolbar button, panel and Processing algorithm
   `aeriallidar:treesegmentation`). Every point of a LAS / LAZ file gets the
-  number of its tree (field `tree_id`, 0 for the points of no tree, nearly all
-  the ground) and the class ground (2), wood (67) or leaf (68), the codes of the
-  Wood and leaf separation tool; the classification of the input is kept in
-  the field `input_class`. A GeoPackage `<name>_trees.gpkg` holds the top of
+  number of its tree (field `tree_id`, 0 for the points of no tree) and the
+  class ground (2), wood (67) or leaf (68), the codes of the Wood and leaf
+  separation tool; the classification of the input is kept in the field
+  `input_class`. A GeoPackage `<output name>_trees.gpkg` holds the top of
   every tree and its crown outline in plan, with its height, crown area and
-  diameter, number of points and score. The model is the tree instance model
+  diameter, its points in all and of each class, a review note for the trees
+  that are mostly ground or have no wood, and the model's score. The point
+  cloud and the GeoPackage replace existing files together at the end of the
+  run; an existing GeoPackage keeps its other layers. The model is the tree instance model
   of ForPT (ETH Zurich, see Credits), the best of its published tree models
   on its benchmark; its weights are downloaded unchanged from the authors'
   page at the first run and verified, never redistributed by the plugin. Its
@@ -27,7 +30,12 @@ not published on the QGIS plugin repository.
 - Advanced parameters: the distance between the cylinders the model looks
   through (4 m, the benchmark setting; 6 or 8 m for faster runs), the device
   and the units of the point cloud. The run warns when the points are too far
-  apart for the model and when the area is large or steep.
+  apart for the model, when the area is large or steep, and when trees are
+  mostly ground or have no wood.
+
+### Changed
+- The tool panels: when a run ends with several warnings, the message bar
+  lists all of them under its "Show more" button, not only the first.
 
 ## [1.6.0] - 2026-12-18
 

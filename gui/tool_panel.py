@@ -299,6 +299,13 @@ DEFAULT_OUTPUTS = {
     "aeriallidar:treesegmentation": {"OUTPUT": ("INPUT", "{stem}_trees.laz")},
 }
 
+# Files a tool writes next to its output file, named after it: a proposed
+# output is free only when they are free too (Tree segmentation writes
+# <output name>_trees.gpkg).
+COMPANIONS = {
+    "aeriallidar:treesegmentation": {"OUTPUT": ("{name}_trees.gpkg",)},
+}
+
 
 class _Feedback(QgsProcessingFeedback):
     """Passes the algorithm's messages to the panel. The algorithm runs in
@@ -758,9 +765,16 @@ class ToolDock(QDockWidget):
                     break
             if ".qgis-view" in stem:
                 stem = stem.split(".")[0]
+            companions = COMPANIONS.get(self.algorithm_id, {}).get(name, ())
+
+            def files_of(path):
+                return [path] + [path.with_name(companion.format(name=path.stem))
+                                 for companion in companions]
+
             target = origin.parent / pattern.format(stem=stem)
             number = 2
-            while target.exists() and isinstance(definition, QgsProcessingParameterFileDestination):
+            while (isinstance(definition, QgsProcessingParameterFileDestination)
+                   and any(path.exists() for path in files_of(target))):
                 # Never replace a file the user did not name.
                 target = origin.parent / pattern.format(stem=f"{stem}_{number}")
                 number += 1
@@ -772,7 +786,9 @@ class ToolDock(QDockWidget):
                 self.set_value(name, str(target))
             except Exception:
                 _LOG.debug("Ignored non-fatal error", exc_info=True)
-            notes.append(f"Output not set: using {target}")
+            also = [path.name for path in files_of(target)[1:]]
+            notes.append(f"Output not set: using {target}"
+                         + (f" (and {', '.join(also)} next to it)" if also else ""))
         return notes
 
     def _prefill_outputs(self):
@@ -980,9 +996,17 @@ class ToolDock(QDockWidget):
             self._set_status(f"Finished in {seconds} s with {count} warning(s): read the "
                              f"log. {summary}".strip(), "#b26a00")
             self.log_button.setChecked(True)
-            self.iface.messageBar().pushMessage(
-                self.title, f"Finished with {count} warning(s). First: {self._warnings[0]}",
-                level=Qgis.MessageLevel.Warning, duration=0)
+            if count == 1:
+                self.iface.messageBar().pushMessage(
+                    self.title, f"Finished with 1 warning: {self._warnings[0]}",
+                    level=Qgis.MessageLevel.Warning, duration=0)
+            else:
+                # Every warning under the bar's "Show more" button, not only the first.
+                self.iface.messageBar().pushMessage(
+                    self.title, f"Finished with {count} warnings. First: {self._warnings[0]}",
+                    "\n\n".join(f"{number}. {text}" for number, text
+                                in enumerate(self._warnings, 1)),
+                    level=Qgis.MessageLevel.Warning, duration=0)
         else:
             self._set_status(f"Finished in {seconds} s. {summary}".strip(), "#2e7d32")
             self.iface.messageBar().pushMessage(

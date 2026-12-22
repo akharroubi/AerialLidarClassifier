@@ -193,6 +193,14 @@ def run(job) -> dict:
             f"{config.COARSE_SPACING_M * 100:.0f} cm or less (terrestrial, mobile, handheld or "
             "drone scans of forest). The result is written, but the trees are not reliable on "
             "this point cloud."))
+    area_ha = float(span[0] * span[1]) / 1e4
+    cylinders = (int(span[0] // step) + 1) * (int(span[1] // step) + 1)
+    if area_ha > config.LARGE_AREA_HA:
+        emit(warning=(
+            f"The point cloud covers about {area_ha:,.0f} ha ({span[0]:,.0f} m x "
+            f"{span[1]:,.0f} m): up to {cylinders:,} cylinders to look at, a long run. The "
+            f"model was made for forest plots of a few hectares. Cut the area into plots of "
+            "about one hectare for the most reliable result and a shorter run."))
     if relief > config.HIGH_RELIEF_M:
         emit(warning=(
             f"The heights of the point cloud span {relief:.0f} m. The model was made for forest "
@@ -237,12 +245,21 @@ def run(job) -> dict:
 
     emit(progress=0.9, stage="tree table")
     rows = treeseg.tree_table(xyz_file, instance, result["instance_scores"],
-                              to_metres=float(units.xy_to_m))
-    z_to_m = float(units.z_to_m)
-    if abs(z_to_m - float(units.xy_to_m)) > 1e-12:
-        for row in rows:
-            row["height_m"] = row["height_m"] / float(units.xy_to_m) * z_to_m
+                              xy_to_m=float(units.xy_to_m), z_to_m=float(units.z_to_m),
+                              semantic=semantic)
     del xyz_file
+    review = {note: sum(1 for row in rows if note in row["review"])
+              for note in (treeseg.MOSTLY_GROUND, treeseg.NO_WOOD)}
+    if any(review.values()):
+        parts = []
+        if review[treeseg.MOSTLY_GROUND]:
+            parts.append(f"{review[treeseg.MOSTLY_GROUND]:,} are mostly ground points")
+        if review[treeseg.NO_WOOD]:
+            parts.append(f"{review[treeseg.NO_WOOD]:,} have no wood point")
+        emit(warning=(
+            f"Of the {len(rows):,} trees, " + " and ".join(parts) + ". The model gives these "
+            "points to these trees; look at them before using their height or crown (field "
+            "'review' of the tree layers, with the points of each class)."))
     Path(job["trees_json"]).write_text(json.dumps(rows), encoding="utf-8")
 
     emit(phase="writing")

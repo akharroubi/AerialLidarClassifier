@@ -207,15 +207,91 @@ def test_the_tree_table_measures_each_tree():
     xyz = np.array([[0, 0, 100], [2, 0, 101], [2, 2, 112], [0, 2, 105], [1, 1, 100.5],
                     [10, 10, 100], [11, 10, 104], [10, 11, 103]], dtype=float)
     instance = np.array([0, 0, 0, 0, 0, 1, 1, 1])
-    rows = treeseg.tree_table(xyz, instance, np.array([0.9, 0.7]), to_metres=1.0)
+    rows = treeseg.tree_table(xyz, instance, np.array([0.9, 0.7]))
     first, second = rows
     assert first["tree_id"] == 1 and (first["x"], first["y"], first["z_top"]) == (2, 2, 112)
     assert first["height_m"] == 12.0 and first["points"] == 5
     assert first["crown_area_m2"] == 4.0
     assert math.isclose(first["crown_diameter_m"], round(2 * math.sqrt(4 / math.pi), 2))
     assert len(first["hull"]) == 4 and second["crown_area_m2"] == 0.5
-    feet = treeseg.tree_table(xyz, instance, np.array([0.9, 0.7]), to_metres=0.3048)
+    assert "review" not in first        # no classes given
+    feet = treeseg.tree_table(xyz, instance, np.array([0.9, 0.7]), xy_to_m=0.3048,
+                              z_to_m=0.3048)
     assert math.isclose(feet[0]["crown_area_m2"], round(4 * 0.3048 ** 2, 2))
+    assert math.isclose(feet[0]["height_m"], round(12 * 0.3048, 3))
+
+
+def test_a_depth_twin_has_the_same_top_and_a_positive_height():
+    """Z of a depth axis (pointing down): the top is the point of smallest Z,
+    the height the same positive span (GEO-10, review A03)."""
+    xyz = np.array([[0, 0, 100], [2, 0, 101], [2, 2, 112], [0, 2, 105], [1, 1, 100.5]],
+                   dtype=float)
+    instance = np.zeros(5, dtype=np.int64)
+    up = treeseg.tree_table(xyz, instance, np.array([0.9]))[0]
+    depth = xyz * [1, 1, -1]
+    down = treeseg.tree_table(depth, instance, np.array([0.9]), z_to_m=-1.0)[0]
+    assert (down["x"], down["y"]) == (up["x"], up["y"]) == (2, 2)
+    assert down["z_top"] == -112 and down["height_m"] == up["height_m"] == 12.0
+    # A depth in US survey feet: the height in metres, positive.
+    foot = 1200 / 3937
+    down_ft = treeseg.tree_table(depth / foot, instance, np.array([0.9]), xy_to_m=foot,
+                                 z_to_m=-foot)[0]
+    assert (down_ft["x"], down_ft["y"]) == (2 / foot, 2 / foot)
+    assert math.isclose(down_ft["height_m"], 12.0, abs_tol=1e-3)
+
+
+def test_the_tree_table_counts_the_classes_and_notes_trees_to_review():
+    xyz = np.column_stack([np.arange(12.0), np.zeros(12), np.arange(12.0)])
+    instance = np.array([0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, -1])
+    semantic = np.array([1, 2, 2, 0, 0, 0, 0, 2, 0, 2, -1, 0])
+    rows = treeseg.tree_table(xyz, instance, np.array([0.8, 1.0231, 0.5]), semantic=semantic)
+    counts = [(r["ground_points"], r["wood_points"], r["leaf_points"], r["review"])
+              for r in rows]
+    assert counts == [(1, 1, 2, ""), (3, 0, 1, "mostly ground, no wood"), (1, 0, 1, "no wood")]
+    # The score as the model gives it, also above 1 (a ranking, not a probability).
+    assert rows[1]["score"] == 1.0231
+
+
+@pytest.mark.parametrize("rows, cols", [(3, 5), (7, 1000), (2048, 32768)])
+def test_the_bounded_nearest_search_is_the_argmin_of_the_full_matrix(rows, cols):
+    gen = torch.Generator().manual_seed(5)
+    query = torch.rand(300, 3, generator=gen)
+    reference = torch.rand(170, 3, generator=gen)
+    # Ties: copies of reference points, the first copy must win as with argmin.
+    reference = torch.cat([reference, reference[:40]])
+    query = torch.cat([query, reference[:25]])
+    expected = torch.cdist(query, reference).argmin(1)
+    got = treeseg.nearest_index(query, reference, rows=rows, cols=cols)
+    assert torch.equal(got, expected)
+
+
+def test_results_replace_their_files_together_or_not_at_all(tmp_path, monkeypatch):
+    import os
+    safety = load_plugin_module("utils.output_safety")
+    cloud, trees = tmp_path / "a_trees.laz", tmp_path / "a_trees_trees.gpkg"
+    cloud.write_bytes(b"old cloud")
+    trees.write_bytes(b"old trees")
+    new_cloud, new_trees = tmp_path / ".a.partial-1.laz", tmp_path / ".b.partial-1.gpkg"
+    new_cloud.write_bytes(b"new cloud")
+    new_trees.write_bytes(b"new trees")
+    real = os.replace
+
+    def refuse_trees(source, target):
+        if str(source) == str(new_trees):
+            raise PermissionError(13, "in use", str(target))
+        return real(source, target)
+
+    monkeypatch.setattr(safety.os, "replace", refuse_trees)
+    with pytest.raises(PermissionError):
+        safety.publish_together([(new_cloud, cloud), (new_trees, trees)])
+    assert cloud.read_bytes() == b"old cloud" and trees.read_bytes() == b"old trees"
+    assert new_cloud.read_bytes() == b"new cloud" and new_trees.read_bytes() == b"new trees"
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted(
+        [cloud.name, trees.name, new_cloud.name, new_trees.name])
+    monkeypatch.setattr(safety.os, "replace", real)
+    safety.publish_together([(new_cloud, cloud), (new_trees, trees)])
+    assert cloud.read_bytes() == b"new cloud" and trees.read_bytes() == b"new trees"
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted([cloud.name, trees.name])
 
 
 # ---- weights -----------------------------------------------------------------

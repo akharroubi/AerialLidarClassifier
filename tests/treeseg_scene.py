@@ -10,7 +10,9 @@ synthetic forest would not do: the model is checked on real trees.
 JOB: {"write": path, "plot": folder, "feet": true for the same plot in US
 survey feet, "point_format": 3 or 6, "extra": name of an extra field to add,
 "tree_field": true to give the file a field named tree_id, "no_crs": true
-for a file without CRS, "keep": share of the points kept (sparse data)}.
+for a file without CRS, "keep": share of the points kept (sparse data),
+"depth": true for the same plot with Z as a depth (the vertical axis of its
+CRS points down, EPSG:5715 "MSL depth", Z negated)}.
 Prints one JSON line: the number of points and of reference trees.
 """
 import json
@@ -23,6 +25,13 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from woodleaf_scene import FEET_WKT, US_FOOT, UTM31_WKT  # noqa: E402
+
+# UTM 31N with the vertical CRS "MSL depth" (EPSG:5715), whose axis points
+# down: Z is a depth, heights are -Z.
+DEPTH_WKT = (
+    'COMPD_CS["WGS 84 / UTM zone 31N + MSL depth",' + UTM31_WKT + ','
+    'VERT_CS["MSL depth",VERT_DATUM["Mean Sea Level",2005,AUTHORITY["EPSG","5100"]],'
+    'UNIT["metre",1,AUTHORITY["EPSG","9001"]],AXIS["Depth",DOWN],AUTHORITY["EPSG","5715"]]]')
 
 
 def main():
@@ -41,6 +50,9 @@ def main():
     feet = bool(job.get("feet"))
     if feet:
         xyz = xyz / US_FOOT
+    depth = bool(job.get("depth"))
+    if depth:
+        xyz = xyz * [1.0, 1.0, -1.0]
     header = laspy.LasHeader(point_format=int(job.get("point_format", 3)), version="1.4")
     header.scales = [0.001, 0.001, 0.001]
     header.offsets = np.floor(xyz.min(0))
@@ -50,7 +62,7 @@ def main():
         header.add_extra_dim(laspy.ExtraBytesParams(name="tree_id", type="uint16"))
     if not job.get("no_crs"):
         header.vlrs.append(laspy.vlrs.known.WktCoordinateSystemVlr(
-            FEET_WKT if feet else UTM31_WKT))
+            FEET_WKT if feet else DEPTH_WKT if depth else UTM31_WKT))
         header.global_encoding.wkt = True
     las = laspy.LasData(header)
     las.x, las.y, las.z = xyz[:, 0], xyz[:, 1], xyz[:, 2]

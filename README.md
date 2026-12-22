@@ -1076,9 +1076,9 @@ The codes are those of the Wood and leaf separation tool.
 | Parameter | Meaning |
 |---|---|
 | Point cloud | A LAS / LAZ file. |
-| Output point cloud | The LAS / LAZ file to write. It cannot be the input file. The GeoPackage of the trees is written next to it. |
+| Output point cloud | The LAS / LAZ file to write. It cannot be the input file. The GeoPackage of the trees, `<output name>_trees.gpkg`, is written next to it; the panel proposes a name for which both files are free. |
 | Load the results in QGIS when finished | On by default: the point cloud with one colour per class, the crown outlines and the tree tops, in one layer group. |
-| Distance between cylinders (advanced) | The model looks at the plot through overlapping vertical cylinders of 16 m radius. 4 m between them is the setting of the model's benchmark; 6 or 8 m run two to four times fewer cylinders, with slightly less reliable trees. |
+| Distance between cylinders (advanced) | The model looks at the plot through overlapping vertical cylinders of 16 m radius. 4 m between them is the setting of the model's benchmark; 6 or 8 m run two to four times fewer cylinders: faster estimates that can change which trees are found and where they end. |
 | Device (advanced) | Automatic, NVIDIA GPU or processor. The processor works too, many times slower, and a few points can get another class or tree than on the GPU. |
 | Units of the point cloud (advanced) | Read from the CRS by default (metres, international feet, US survey feet). Set them by hand when the file has no CRS. |
 
@@ -1086,27 +1086,48 @@ The codes are those of the Wood and leaf separation tool.
 
 - A copy of the input with every point, in the same order, and every field.
   The classes are written in the classification field; the number of each
-  point's tree in the field `tree_id` (0 for the points of no tree, nearly
-  all the ground: a few ground points at the foot of a stem belong to its
-  tree, as in the model's own results); the classification of the input in the field `input_class` (a field
-  of the input with one of these names is kept, and the new one gets a
-  suffix). An input older than LAS 1.4 is written as LAS 1.4, every field
-  kept. The output is written to a temporary file first, its points counted,
-  then put in place in one step, as for the other tools.
+  point's tree in the field `tree_id` (0 for the points of no tree); the
+  classification of the input in the field `input_class` (a field of the
+  input with one of these names is kept, and the new one gets a suffix,
+  `tree_id_1` for example). The model gives some ground points to the trees
+  they surround, mostly at the foot of the stems, as in its authors' own
+  results: on the 29 benchmark plots 14,011 of 70 million points, on a
+  terrestrial plot of 48 million points 5 % of its ground points. The
+  plugin keeps the model's result; the classification field tells these
+  points apart. An input older than LAS 1.4 is written as LAS 1.4, every
+  field kept.
 - `<output name>_trees.gpkg`, with two layers: `tree_tops` (a point at the
   highest point of each tree) and `crowns` (the outline of the tree in plan,
-  its convex hull). Both carry `tree_id`, `height_m` (the highest minus the
-  lowest point of the tree), `crown_area_m2` and `crown_diameter_m` (the
-  diameter of the circle of that area), `points` and `score` (how sure the
-  model is of the tree, 0 to 1), in metres also for a file in feet.
+  its convex hull). Both carry `tree_id`; `height_m`, the vertical span of
+  all the points of the tree, ground points included, in metres also for a
+  file in feet; `crown_area_m2` and `crown_diameter_m` (the diameter of the
+  circle of that area); `points` and the points of each class,
+  `ground_points`, `wood_points`, `leaf_points`; `review`, "mostly ground"
+  when the ground points of the tree outnumber its wood and leaf points and
+  "no wood" when it has no wood point (look at these trees before using
+  their height or crown: the log and the message bar say how many there
+  are); `score`, the model's ranking of the tree (higher is surer; it is not
+  a probability and can be a little above 1); and `z_top`, the Z of the top
+  in the file's units. Without a CRS in the point cloud, the layers have an
+  undefined one too.
+- Both files are written under temporary names, checked (points counted,
+  layers read back), then replace the output files together: a run
+  cancelled or failed before that step leaves both existing files as they
+  were. An existing GeoPackage of that name keeps its other layers: only
+  `tree_tops` and `crowns` are replaced. A file of that name that is not a
+  GeoPackage is never replaced. The model is downloaded at the first run
+  only once the file and the AI environment have been checked.
 
 **What data.** The model was made for forest plots scanned from the ground or
 from low height: terrestrial (tripod), mobile, handheld and drone scanners.
 Sparse airborne data, such as national surveys, is not suitable: the run
 warns, in the log and the message bar, when the points are more than about
 30 cm apart. Plots of up to a few hectares give the most reliable result; on
-large or steep areas (heights spread over more than 60 m) trees can be
-missed or merged, and the run warns. Cut a large survey into plots first.
+large areas (more than 5 ha in plan, with the number of cylinders to run) or
+steep ones (heights spread over more than 60 m) trees can be missed or
+merged, and the run warns. Cut a large survey into plots first. For stem
+diameters and stand figures use Forest inventory; for the three classes
+alone, Wood and leaf separation.
 
 **How it compares.** The model is the tree instance model of ForPT (see
 Credits), the best of the tree models its authors published on their

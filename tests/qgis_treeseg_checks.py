@@ -273,6 +273,53 @@ def layer_count(geopackage, name) -> int:
     return layer.featureCount() if layer.isValid() else -1
 
 
+def tops_of(geopackage) -> list:
+    layer = QgsVectorLayer(f"{geopackage}|layername=tree_tops", "tops", "ogr")
+    return [{name: feature[name] for name in ("tree_id", "height_m", "z_top", "review",
+                                              "ground_points", "wood_points", "leaf_points",
+                                              "points", "score")}
+            | {"x": feature.geometry().asPoint().x(), "y": feature.geometry().asPoint().y()}
+            for feature in layer.getFeatures()]
+
+
+def table_rows(geopackage, table) -> int:
+    """Rows of ``table``, read with SQLite (closed at once: a layer opened by
+    QGIS keeps its file open, which a rerun must be able to replace)."""
+    import sqlite3
+    connection = sqlite3.connect(str(geopackage))
+    try:
+        return int(connection.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0])
+    finally:
+        connection.close()
+
+
+def gpkg_srs(geopackage) -> dict:
+    import sqlite3
+    connection = sqlite3.connect(str(geopackage))
+    try:
+        return dict(connection.execute("SELECT table_name, srs_id FROM gpkg_contents"))
+    finally:
+        connection.close()
+
+
+def add_notes_table(geopackage) -> None:
+    """A table of the user's own in an existing GeoPackage (one row)."""
+    from qgis.core import QgsCoordinateTransformContext, QgsFeature, QgsVectorFileWriter
+    notes = QgsVectorLayer("None?field=note:string", "survey_notes", "memory")
+    feature = QgsFeature(notes.fields())
+    feature.setAttributes(["plot visited in June"])
+    notes.dataProvider().addFeatures([feature])
+    options = QgsVectorFileWriter.SaveVectorOptions()
+    options.driverName, options.layerName = "GPKG", "survey_notes"
+    scoped_enum = module("utils.compat").scoped_enum
+    if Path(geopackage).exists():
+        options.actionOnExistingFile = scoped_enum(
+            QgsVectorFileWriter, "ActionOnExistingFile", "CreateOrOverwriteLayer")
+    error = QgsVectorFileWriter.writeAsVectorFormatV3(
+        notes, str(geopackage), QgsCoordinateTransformContext(), options)
+    assert error[0] == scoped_enum(QgsVectorFileWriter, "WriterError", "NoError"), error
+
+
 class TreeSegmentationChecks(unittest.TestCase):
 
     @classmethod
@@ -290,6 +337,8 @@ class TreeSegmentationChecks(unittest.TestCase):
         make_scene(cls.las14, point_format=6, extra="returns_id", tree_field=True)
         cls.no_crs = WORK / "plot_no_crs.las"
         make_scene(cls.no_crs, no_crs=True)
+        cls.depth = WORK / "plot_depth.las"
+        make_scene(cls.depth, depth=True)
 
     def test_01_the_tool_is_registered_with_its_panel_and_icon(self):
         algorithm = QgsApplication.processingRegistry().algorithmById(ALGORITHM)
@@ -424,7 +473,16 @@ class TreeSegmentationChecks(unittest.TestCase):
         results, feedback = run({"INPUT": str(self.no_crs), "OUTPUT": str(output)})
         self.assertTrue(any("metres" in w for w in feedback.warnings), feedback.warnings)
         self.assertTrue(any("no coordinate reference system" in w for w in feedback.warnings))
-        self.assertEqual(layer_count(results["TREES_GEOPACKAGE"], "tree_tops"), results["TREES"])
+        geopackage = results["TREES_GEOPACKAGE"]
+        self.assertEqual(layer_count(geopackage, "tree_tops"), results["TREES"])
+        # Reopened, both layers have no CRS (never the default WGS 84 of QGIS).
+        srs = gpkg_srs(geopackage)
+        print("NO CRS srs_id", srs, flush=True)
+        for name in ("tree_tops", "crowns"):
+            self.assertNotIn(srs[name], (4326, 4979), srs)
+            layer = QgsVectorLayer(f"{geopackage}|layername={name}", name, "ogr")
+            self.assertTrue(layer.isValid())
+            self.assertFalse(layer.crs().isValid(), (name, layer.crs().authid()))
 
     @needs_model
     def test_15_a_wider_step_runs_fewer_cylinders_and_finds_about_the_same_trees(self):
@@ -435,6 +493,45 @@ class TreeSegmentationChecks(unittest.TestCase):
         score = json.loads(in_venv(SCORE, output, Path(PLOT) / "instance.npy"))
         print("STEP 8", score, flush=True)
         self.assertGreater(score["f1"], 0.6, score)
+
+    @needs_model
+    def test_17_a_depth_twin_gets_the_same_tops_and_positive_heights(self):
+        metric, depth = WORK / "twin_up.laz", WORK / "twin_depth.laz"
+        run({"INPUT": str(self.plot), "OUTPUT": str(metric), "STEP": 2})
+        results, feedback = run({"INPUT": str(self.depth), "OUTPUT": str(depth), "STEP": 2})
+        self.assertTrue(any("depth" in text.lower() for text in feedback.infos
+                            + feedback.warnings), feedback.infos)
+        up, down = tops_of(WORK / "twin_up_trees.gpkg"), tops_of(WORK / "twin_depth_trees.gpkg")
+        print("DEPTH twin", len(up), len(down), max(t["height_m"] for t in down), flush=True)
+        self.assertEqual(len(down), results["TREES"])
+        self.assertTrue(all(t["height_m"] > 0 for t in down), [t["height_m"] for t in down])
+        self.assertLessEqual(abs(len(up) - len(down)), 2)
+        # Same tops (plan position), Z of the top as a depth, same heights.
+        by_xy = {(round(t["x"], 3), round(t["y"], 3)): t for t in up}
+        matched = [(by_xy[(round(t["x"], 3), round(t["y"], 3))], t) for t in down
+                   if (round(t["x"], 3), round(t["y"], 3)) in by_xy]
+        self.assertGreater(len(matched), 0.9 * len(down), (len(matched), len(down)))
+        for a, b in matched:
+            self.assertAlmostEqual(b["z_top"], -a["z_top"], delta=0.002)
+        # Two GPU runs can put a few points of a tree's foot in another tree:
+        # nearly every height is the same, to the millimetre.
+        same = sum(1 for a, b in matched if abs(b["height_m"] - a["height_m"]) <= 0.002)
+        self.assertGreater(same, 0.85 * len(matched), (same, len(matched)))
+
+    @needs_model
+    def test_18_the_tree_layers_count_the_points_of_each_class(self):
+        geopackage = WORK / "plot_trees_trees.gpkg"
+        if not geopackage.exists():
+            run({"INPUT": str(self.plot), "OUTPUT": str(WORK / "plot_trees.laz")})
+        tops = tops_of(geopackage)
+        for top in tops:
+            self.assertEqual(top["ground_points"] + top["wood_points"] + top["leaf_points"],
+                             top["points"], top)
+            notes = [note for note in (top["review"] or "").split(", ") if note]
+            self.assertEqual("mostly ground" in notes,
+                             top["ground_points"] > top["wood_points"] + top["leaf_points"])
+            self.assertEqual("no wood" in notes, top["wood_points"] == 0)
+            self.assertGreater(top["score"], 0.0)
 
     @needs_model
     def test_16_the_processor_gives_the_trees_of_the_gpu(self):
@@ -454,14 +551,75 @@ class TreeSegmentationChecks(unittest.TestCase):
     def test_20_cancel_leaves_the_previous_output_byte_for_byte(self):
         output = WORK / "cancel_trees.laz"
         run({"INPUT": str(self.plot), "OUTPUT": str(output), "STEP": 2})
-        before = sha(output)
+        geopackage = WORK / "cancel_trees_trees.gpkg"
+        before, before_trees = sha(output), sha(geopackage)
         for stage in ("trees", "writing"):
             feedback = Feedback(stop_at=stage)
             with self.assertRaises(QgsProcessingException) as caught:
                 run({"INPUT": str(self.plot), "OUTPUT": str(output), "STEP": 2}, feedback)
             self.assertIn("Cancelled", str(caught.exception))
             self.assertEqual(sha(output), before, stage)
-            self.assertFalse(list(WORK.glob(".cancel_trees.partial-*")), stage)
+            self.assertEqual(sha(geopackage), before_trees, stage)
+            self.assertFalse(list(WORK.glob(".cancel_trees*partial-*")), stage)
+
+    @needs_model
+    def test_22_an_existing_geopackage_keeps_its_other_layers(self):
+        output = WORK / "keep_trees.laz"
+        geopackage = WORK / "keep_trees_trees.gpkg"
+        output.unlink(missing_ok=True)
+        geopackage.unlink(missing_ok=True)
+        add_notes_table(geopackage)
+        results, feedback = run({"INPUT": str(self.plot), "OUTPUT": str(output), "STEP": 2})
+        self.assertTrue(any("survey_notes" in text for text in feedback.infos), feedback.infos)
+        self.assertEqual(table_rows(geopackage, "survey_notes"), 1)
+        self.assertEqual(table_rows(geopackage, "tree_tops"), results["TREES"])
+        # A second run replaces the trees and still keeps the table.
+        results, _feedback = run({"INPUT": str(self.plot), "OUTPUT": str(output), "STEP": 2})
+        self.assertEqual(table_rows(geopackage, "survey_notes"), 1)
+        self.assertEqual(table_rows(geopackage, "tree_tops"), results["TREES"])
+        self.assertFalse(list(WORK.glob(".keep_trees*")))
+
+    @needs_model
+    def test_23_a_file_of_that_name_that_is_not_a_geopackage_is_never_replaced(self):
+        output = WORK / "junk_trees.laz"
+        geopackage = WORK / "junk_trees_trees.gpkg"
+        output.unlink(missing_ok=True)
+        geopackage.write_bytes(b"my own notes, not a GeoPackage\n")
+        before = sha(geopackage)
+        with self.assertRaises(QgsProcessingException) as caught:
+            run({"INPUT": str(self.plot), "OUTPUT": str(output), "STEP": 2})
+        self.assertIn("not a GeoPackage", str(caught.exception))
+        self.assertIn("Nothing was replaced", str(caught.exception))
+        self.assertEqual(sha(geopackage), before)
+        self.assertFalse(output.exists())
+
+    @needs_model
+    def test_24_two_point_clouds_that_share_a_geopackage_are_not_run_together(self):
+        tool_common = module("processing.tool_common")
+        with tool_common.tool_output_lock(WORK / "pair_trees_trees.gpkg", "Tree segmentation",
+                                          "the GeoPackage"):
+            with self.assertRaises(QgsProcessingException) as caught:
+                run({"INPUT": str(self.plot), "OUTPUT": str(WORK / "pair_trees.las"),
+                     "STEP": 2})
+        self.assertIn("Another Tree segmentation run", str(caught.exception))
+        self.assertFalse((WORK / "pair_trees.las").exists())
+
+    @needs_model
+    def test_25_a_geopackage_that_cannot_be_replaced_puts_both_files_back(self):
+        output = WORK / "held_trees.laz"
+        geopackage = WORK / "held_trees_trees.gpkg"
+        run({"INPUT": str(self.plot), "OUTPUT": str(output), "STEP": 2})
+        before, before_trees = sha(output), sha(geopackage)
+        # Held open by another program: Windows refuses to move it.
+        with open(geopackage, "rb"):
+            if sys.platform != "win32":
+                self.skipTest("only Windows refuses to move an open file")
+            with self.assertRaises(QgsProcessingException) as caught:
+                run({"INPUT": str(self.plot), "OUTPUT": str(output), "STEP": 2})
+        self.assertIn("Nothing was replaced", str(caught.exception))
+        self.assertEqual(sha(output), before)
+        self.assertEqual(sha(geopackage), before_trees)
+        self.assertFalse(list(WORK.glob(".held_trees*")))
 
     @needs_model
     def test_21_the_output_cannot_be_the_input(self):
@@ -500,6 +658,20 @@ class TreeSegmentationPanel(unittest.TestCase):
         self.assertEqual(proposed.parent, WORK)
         self.assertRegex(proposed.name, r"^plot(_\d+)?_trees\.laz$")
         self.assertFalse(proposed.exists())
+
+    def test_32_the_proposed_name_is_free_for_the_geopackage_too(self):
+        source = WORK / "duo.las"
+        source.write_bytes(b"")
+        (WORK / "duo_trees_trees.gpkg").write_bytes(b"")
+        self.dock.set_value("INPUT", str(source))
+        values = self.dock.parameter_values()
+        self.dock._propose_outputs(values)
+        self.assertEqual(Path(str(values["OUTPUT"])), WORK / "duo_2_trees.laz")
+        # The note of the run names both files (the output field emptied).
+        values["OUTPUT"] = ""
+        notes = self.dock._propose_outputs(values)
+        self.assertEqual(Path(str(values["OUTPUT"])), WORK / "duo_2_trees.laz")
+        self.assertTrue(any("duo_2_trees_trees.gpkg" in note for note in notes), notes)
 
     @needs_model
     def test_31_a_run_from_the_panel_loads_the_cloud_the_crowns_and_the_tops(self):
