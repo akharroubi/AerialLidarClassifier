@@ -1,8 +1,8 @@
 """The tree model of the Tree segmentation tool.
 
 The tool separates the individual trees of a forest point cloud: every
-point gets the number of its tree (0 for the ground and the points of no
-tree) and one of three classes, ground, wood (stems and branches) or leaf
+point gets the number of its tree (0 for the points of no tree, nearly all
+the ground) and one of three classes, ground, wood (stems and branches) or leaf
 (foliage and fine twigs). The network is the LitePT v1m2 backbone of
 core/litept/model_v1m2.py with the tree instance head of core/treeseg.py,
 run on XYZ alone.

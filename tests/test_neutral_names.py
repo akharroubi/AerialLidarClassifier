@@ -413,8 +413,8 @@ def test_store_text_names_the_works_in_one_credit_sentence():
         lines = _named_lines(general.get(key, ""))
         assert not lines, (key, lines)
     about = " ".join(general.get("about", "").split())
-    credit = ("Builds on LitePT (ETH Zurich) and TreeAIBox (Natural Resources Canada); "
-              "see About and the README credits.")
+    credit = ("Builds on LitePT and ForPT (ETH Zurich) and TreeAIBox (Natural Resources "
+              "Canada); see About and the README credits.")
     assert about.count(credit) == 1, about
     assert not FORBIDDEN.search(_strip(about.replace(credit, " "))), about
 

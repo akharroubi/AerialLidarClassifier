@@ -55,10 +55,9 @@ about=Classifies airborne and mobile mapping LiDAR point clouds
     streaming handle files larger than RAM. The weights of the free
     classifiers are CC BY-NC 4.0;
     a licence key of a members' model includes commercial use of that
-    model (licence of the members' models). Builds on LitePT (ETH Zurich)
-    ForPT (ETH Zurich) and TreeAIBox (Natural Resources Canada); see About
-    and the README
-    credits. Documentation:
+    model (licence of the members' models). Builds on LitePT and ForPT
+    (ETH Zurich) and TreeAIBox (Natural Resources Canada); see About and
+    the README credits. Documentation:
     https://github.com/akharroubi/AerialLidarClassifier
     Like the plugin? Help it grow: the author's live Cohort, LiDAR Point
     Clouds Processing in QGIS, funds the next models and releases:

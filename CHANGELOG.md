@@ -13,8 +13,8 @@ not published on the QGIS plugin repository.
 - **Tree segmentation**, a tool for the individual trees of a forest plot
   (toolbar button, panel and Processing algorithm
   `aeriallidar:treesegmentation`). Every point of a LAS / LAZ file gets the
-  number of its tree (field `tree_id`, 0 for the ground and the points of no
-  tree) and the class ground (2), wood (67) or leaf (68), the codes of the
+  number of its tree (field `tree_id`, 0 for the points of no tree, nearly all
+  the ground) and the class ground (2), wood (67) or leaf (68), the codes of the
   Wood and leaf separation tool; the classification of the input is kept in
   the field `input_class`. A GeoPackage `<name>_trees.gpkg` holds the top of
   every tree and its crown outline in plan, with its height, crown area and

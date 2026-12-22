@@ -1056,6 +1056,99 @@ appear behind the terrain line.
 so not the ground under a bridge deck or an overhang. It computes no volumes,
 slopes or design lines, and writes DXF, not DWG.
 
+### Tree segmentation
+
+`aeriallidar:treesegmentation`, since 1.7.0. Separates the individual trees
+of a forest point cloud: every point gets the number of its tree, and one of
+three classes, with a deep-learning model that reads the positions of the
+points only (X, Y, Z).
+
+| Class | Code |
+|---|---|
+| Ground | 2 |
+| Wood (stems and branches) | 67 |
+| Leaf (foliage and fine twigs) | 68 |
+
+The codes are those of the Wood and leaf separation tool.
+
+**Parameters**
+
+| Parameter | Meaning |
+|---|---|
+| Point cloud | A LAS / LAZ file. |
+| Output point cloud | The LAS / LAZ file to write. It cannot be the input file. The GeoPackage of the trees is written next to it. |
+| Load the results in QGIS when finished | On by default: the point cloud with one colour per class, the crown outlines and the tree tops, in one layer group. |
+| Distance between cylinders (advanced) | The model looks at the plot through overlapping vertical cylinders of 16 m radius. 4 m between them is the setting of the model's benchmark; 6 or 8 m run two to four times fewer cylinders, with slightly less reliable trees. |
+| Device (advanced) | Automatic, NVIDIA GPU or processor. The processor works too, many times slower, and a few points can get another class or tree than on the GPU. |
+| Units of the point cloud (advanced) | Read from the CRS by default (metres, international feet, US survey feet). Set them by hand when the file has no CRS. |
+
+**The results**
+
+- A copy of the input with every point, in the same order, and every field.
+  The classes are written in the classification field; the number of each
+  point's tree in the field `tree_id` (0 for the points of no tree, nearly
+  all the ground: a few ground points at the foot of a stem belong to its
+  tree, as in the model's own results); the classification of the input in the field `input_class` (a field
+  of the input with one of these names is kept, and the new one gets a
+  suffix). An input older than LAS 1.4 is written as LAS 1.4, every field
+  kept. The output is written to a temporary file first, its points counted,
+  then put in place in one step, as for the other tools.
+- `<output name>_trees.gpkg`, with two layers: `tree_tops` (a point at the
+  highest point of each tree) and `crowns` (the outline of the tree in plan,
+  its convex hull). Both carry `tree_id`, `height_m` (the highest minus the
+  lowest point of the tree), `crown_area_m2` and `crown_diameter_m` (the
+  diameter of the circle of that area), `points` and `score` (how sure the
+  model is of the tree, 0 to 1), in metres also for a file in feet.
+
+**What data.** The model was made for forest plots scanned from the ground or
+from low height: terrestrial (tripod), mobile, handheld and drone scanners.
+Sparse airborne data, such as national surveys, is not suitable: the run
+warns, in the log and the message bar, when the points are more than about
+30 cm apart. Plots of up to a few hectares give the most reliable result; on
+large or steep areas (heights spread over more than 60 m) trees can be
+missed or merged, and the run warns. Cut a large survey into plots first.
+
+**How it compares.** The model is the tree instance model of ForPT (see
+Credits), the best of the tree models its authors published on their
+benchmark (FOR-instanceV2, 29 test plots from six countries and four kinds
+of scanner). The plugin runs a port of it; on the same 29 plots it gives:
+
+| | F1 | Precision | Recall | Coverage | mAP50 | mAP | Ground IoU | Wood IoU | Leaf IoU | Time, 29 plots |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Tree segmentation (the plugin) | 85.2 | 90.7 | 80.3 | 81.8 | 78.5 | 62.0 | 98.4 | 71.9 | 94.6 | 57 min |
+| The authors' code, same computer | 85.1 | 90.8 | 80.2 | 81.8 | 78.5 | 62.1 | 98.4 | 71.9 | 94.6 | 52 min |
+| Published by the authors | 85.5 | n/a | n/a | 81.6 | 78.4 | 61.3 | 98.4 | 71.9 | 94.6 | n/a |
+| Forest inventory, its trees | 82.9 | 90.4 | 76.5 | 79.3 | 73.6 | 55.5 | n/a | n/a | n/a | 1.7 min |
+| Wood and leaf separation | n/a | n/a | n/a | n/a | n/a | n/a | 99.1 | 71.3 | 94.7 | 1.9 min |
+
+Scores in percent, measured on an RTX 3090 with the 29 test plots (70 million
+points). A tree counts as found when its overlap with a hand-labelled tree
+(intersection over union, IoU) is at least one half (F1, precision,
+recall); coverage is the mean overlap of each hand-labelled tree with its
+best match; mAP averages the precision over overlaps of 0.50 to 0.95
+(mAP50: at 0.50). The class scores are the IoU of each class with the
+hand-labelled one.
+
+The same plots with the Forest inventory tool's tree segmentation and with
+the Wood and leaf separation tool are in the table for comparison. Forest
+inventory measures stems and stands from its own segmentation, which it
+keeps; Tree segmentation is the tool for the trees themselves and their
+classes.
+
+**What it needs**
+
+- The AI environment of the classifiers, with its sparse convolution library
+  (spconv), also for the processor. The Setup of the classifiers installs it on
+  computers with an NVIDIA GPU; without one, this tool cannot run.
+- An NVIDIA GPU is strongly advised (the 29 plots of the benchmark, 70 million points, took 57 minutes on an RTX 3090; a plot of 2 million points, from 30 seconds to 2 minutes). The processor works but is many
+  times slower.
+- The whole file is read into memory: about 0.5 GB per million points, an
+  estimate. The run warns when the computer has less memory free.
+- The model (90 MB) is downloaded once, at the first run of the tool, from the
+  page of its authors on Hugging Face, and its checksum is verified. The
+  plugin does not redistribute it. It is by its authors (see Credits):
+  non-commercial use only.
+
 ### The tools' own Python environment
 
 Building footprints, Class from polygons and 3D buildings run in a small
@@ -1638,10 +1731,10 @@ For the Forest inventory tool:
 }
 ```
 
-For the Wood and leaf separation tool: ForPT, Photogrammetry and Remote
-Sensing Lab, ETH Zurich, preprint arXiv:2609.24787 (2026), and the
-FOR-instanceV2 data of ForestFormer3D (Xiang et al., ICCV 2025) its model was
-trained on.
+For the Wood and leaf separation and Tree segmentation tools: ForPT,
+Photogrammetry and Remote Sensing Lab, ETH Zurich, preprint arXiv:2609.24787
+(2026), and the FOR-instanceV2 data of ForestFormer3D (Xiang et al., ICCV
+2025) their models were trained on.
 
 And, optionally, the plugin itself:
 
@@ -1696,6 +1789,15 @@ And, optionally, the plugin itself:
   licence statement; the plugin does not include them, and all rights in the
   model stay with its authors. See
   [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+- **Tree model** (Tree segmentation tool, since 1.7.0): the ForPT code (MIT)
+  for the backbone and the tree instance head, ported to run with PyTorch and
+  spconv alone, and the tree instance weights its authors published, which
+  the tool downloads unchanged from their Hugging Face page at the first run.
+  They publish the weights without a licence statement, and the instance head
+  adapts ForestFormer3D, whose own code is under CC BY-NC 4.0: use the tool
+  for **non-commercial purposes only**. The plugin does not include the
+  weights, and all rights in the model stay with its authors. See
+  [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 - The Airborne standard engine uses the UrbanFiltering weights of TreeAIBox,
   distributed unchanged, whose authors permitted
   their use in this plugin. See
@@ -1748,8 +1850,12 @@ and Loic Landrieu).
 leaf model of the Wood and leaf separation tool is theirs: the ground, wood
 and leaf weights they published on Hugging Face (prs-eth/ForPT), converted to
 a file that holds tensors only (not retrained), run on a port of its backbone.
-The model was trained on FOR-instanceV2, the ForestFormer3D data (Xiang et
-al., ICCV 2025, [zenodo.org/records/16742708](https://zenodo.org/records/16742708)).
+The tree model of the Tree segmentation tool is theirs too: the tree instance
+weights they published on Hugging Face, downloaded unchanged from their page at
+the first run (the plugin does not redistribute them), run on a port of their
+code, whose instance head is their adaptation of ForestFormer3D. Both models
+were trained on FOR-instanceV2, the ForestFormer3D data (Xiang et al., ICCV
+2025, [zenodo.org/records/16742708](https://zenodo.org/records/16742708)).
 
 **Models.** The Airborne (NVIDIA GPU engine), Mobile mapping, Railway and
 Power lines weights are © 2026 Abderrazzaq Kharroubi.
