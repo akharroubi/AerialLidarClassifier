@@ -296,6 +296,7 @@ DEFAULT_OUTPUTS = {
     "aeriallidar:forestinventory": {"OUTPUT": ("INPUT", "{stem}_forest")},
     "aeriallidar:woodleafseparation": {"OUTPUT": ("INPUT", "{stem}_wood_leaf.laz")},
     "aeriallidar:profiles": {"OUTPUT": ("INPUT", "{stem}_profiles")},
+    "aeriallidar:treesegmentation": {"OUTPUT": ("INPUT", "{stem}_trees.laz")},
 }
 
 

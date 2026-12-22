@@ -194,6 +194,24 @@ https://doi.org/10.5281/zenodo.8287792).
   converted file at its first run from the release `v1.5` of the plugin's
   repository, where it is published with the authors' credits for
   non-commercial use only. All rights in the model stay with its authors.
-- **FOR-instanceV2**, the training data of the model: the ForestFormer3D data
+- **Tree segmentation model.** The tree instance model of ForPT
+  (`forpt/models/forestformer3d_forpt/`, MIT licence, the authors'
+  adaptation of the ForestFormer3D head to the LitePT backbone) is ported in
+  `core/treeseg.py` for inference with PyTorch and spconv alone: its query
+  decoder, its heads, its matrix NMS and its whole-plot inference with
+  overlapping cylinders, following the test settings of its configuration
+  `configs/02_forinstancev2_ins/insseg-litepts-scratch-p100.py`. Two parts of
+  that code come from compiled packages (torch_scatter, torch_cluster): they
+  are written in plain PyTorch with the same results; the farthest point
+  sampling starts at the first point instead of a random one.
+- **Tree segmentation weights.** The weights of that configuration, published
+  by its authors on https://huggingface.co/prs-eth/ForPT
+  (`02_forinstancev2_ins/insseg-litepts-scratch-p100/model/model_last.pth`),
+  pinned by size and SHA-256 in `core/treeseg_config.py`. The plugin does
+  not include or redistribute them: the tool downloads that file, unchanged,
+  from the authors' page at its first run. The authors publish them without
+  a licence statement; the plugin uses them for non-commercial use only. All
+  rights in the model stay with its authors.
+- **FOR-instanceV2**, the training data of both models: the ForestFormer3D data
   (Xiang et al., ICCV 2025), https://zenodo.org/records/16742708, published
   under GPL-3.0-or-later.

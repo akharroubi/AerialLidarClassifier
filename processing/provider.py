@@ -17,6 +17,7 @@ from .footprints_algorithm import BuildingFootprintsAlgorithm
 from .forest_algorithm import ForestInventoryAlgorithm
 from .polygon_class_algorithm import ClassFromPolygonsAlgorithm
 from .profiles_algorithm import ProfilesAlgorithm
+from .treeseg_algorithm import TreeSegmentationAlgorithm
 from .woodleaf_algorithm import WoodLeafSeparationAlgorithm
 
 
@@ -36,6 +37,7 @@ class AerialLidarProvider(QgsProcessingProvider):
         self.addAlgorithm(ForestInventoryAlgorithm())
         self.addAlgorithm(WoodLeafSeparationAlgorithm())
         self.addAlgorithm(ProfilesAlgorithm())
+        self.addAlgorithm(TreeSegmentationAlgorithm())
         # 1.0 to 1.2 interface (deprecated: hidden from the Toolbox, still runs).
         self.addAlgorithm(ClassifyLidarAlgorithm())
 

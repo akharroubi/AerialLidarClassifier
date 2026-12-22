@@ -7,7 +7,7 @@ The plugin contributes:
     which shows the classifier of the button last clicked,
   - one button per tool (``TOOLS``: building footprints, class from
     polygons, 3D buildings, forest inventory, wood and leaf separation, profiles and
-    cross-sections), each with its own
+    cross-sections, tree segmentation), each with its own
     panel stacked as a tab on the first,
   - a Processing provider registered with the QGIS Processing registry,
   - menu actions for opening the documentation, the About dialog and
@@ -65,6 +65,10 @@ TOOLS = (
     ("profiles", "Profiles and cross-sections", "profiles", "aeriallidar:profiles",
      "Draw the ground along an axis and at cross-sections from a classified point cloud: "
      "terrain lines as vector layers, a table of points and CAD drawings (DXF)."),
+    ("treeseg", "Tree segmentation", "treeseg", "aeriallidar:treesegmentation",
+     "Separate the individual trees of a forest point cloud (a number per tree) and give "
+     "every point the class ground, wood or leaf, with tree tops and crown outlines as "
+     "layers. For terrestrial, mobile, handheld or drone scans of forest plots."),
 )
 
 

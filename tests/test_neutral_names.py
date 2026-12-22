@@ -46,6 +46,8 @@ IDENTIFIERS = re.compile(
     r"\[NRCan/TreeAIBox release v[\d.]+\]"
     r"|https://github\.com/NRCan/TreeAIBox(?:/releases/(?:download|tag)/v[\d.]+/?)?(?![\w-])"
     r"|https://github\.com/prs-eth/LitePT(?![\w/-])"
+    r"|https://huggingface\.co/prs-eth/ForPT/resolve/main/02_forinstancev2_ins/"
+    r"insseg-litepts-scratch-p100/model/model_last\.pth(?![\w/-])"
     r"|urbanfiltering_als_esegformer3D_112_30cm_GPU3GB(?:\.pth)?"
     r"|\bsegformer3d_urbanfiltering\b"
     r"|\blitept_l_(?:dales_10cm(?:_ema)?|mls_5cm|rail_5cm|power_20cm)(?:_fp16)?(?:\.pth|\.json)?(?![\w])"
@@ -63,7 +65,7 @@ CODE_VALUE_MODULES = {
     "core/backends/__init__.py", "core/backends/litept.py", "core/backends/segformer.py",
     "core/memory.py", "core/registry.py", "gui/main_panel.py",
     "processing/classify_algorithm.py", "utils/backend_readiness.py",
-    "workers/deps_install_worker.py", "tools/woodleaf_worker.py",
+    "workers/deps_install_worker.py", "tools/woodleaf_worker.py", "tools/treeseg_worker.py",
 }
 
 # The one module that holds the credits.

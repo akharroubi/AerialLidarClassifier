@@ -52,12 +52,19 @@ CREDITS = (
     ),
     (
         "ForPT",
-        "Photogrammetry and Remote Sensing Lab, ETH Zurich, \"ForPT\", preprint "
-        "arXiv:2609.24787, 2026. The wood and leaf model is theirs: the ground, wood and "
-        "leaf weights they published (huggingface.co/prs-eth/ForPT), converted to a file "
-        "that holds tensors only, not retrained. Code under the MIT licence; its backbone is "
-        "ported to run with PyTorch and spconv alone. Trained on FOR-instanceV2 (Xiang et "
-        "al., the ForestFormer3D data, zenodo.org/records/16742708).",
+        "Yuanwen Yue, Stefano Puliti, Damien Robert, Atakan Topalo\u011flu, Binbin Xiang, "
+        "Maciej Wielgosz, Jan Dirk Wegner, Rasmus Astrup, Christian Rupprecht and Konrad "
+        "Schindler, Photogrammetry and Remote Sensing Lab, ETH Zurich, \"ForPT\" (Toward "
+        "a foundation model for forest point clouds), preprint arXiv:2609.24787, 2026. The "
+        "wood and leaf model and the tree segmentation model are theirs. Wood and leaf: the "
+        "ground, wood and leaf weights they published (huggingface.co/prs-eth/ForPT), "
+        "converted to a file that holds tensors only, not retrained. Tree segmentation: "
+        "their tree instance model, its weights downloaded unchanged from "
+        "huggingface.co/prs-eth/ForPT at first use (not redistributed by the plugin); its "
+        "instance head is their adaptation of ForestFormer3D. Code under the MIT licence; "
+        "the backbone and the instance head are ported to run with PyTorch and spconv "
+        "alone. Both trained on FOR-instanceV2 (Xiang et al., the ForestFormer3D data, "
+        "zenodo.org/records/16742708).",
         FORPT_URL,
     ),
 )

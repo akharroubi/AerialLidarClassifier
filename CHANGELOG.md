@@ -4,6 +4,31 @@ All notable changes to **LiDAR AI Classifier** will be documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project follows [Semantic Versioning](https://semver.org/).
 
+## [1.7.0] - 2026-12-22
+
+A new tool, Tree segmentation. It includes every change of 1.6.0, which was
+not published on the QGIS plugin repository.
+
+### Added
+- **Tree segmentation**, a tool for the individual trees of a forest plot
+  (toolbar button, panel and Processing algorithm
+  `aeriallidar:treesegmentation`). Every point of a LAS / LAZ file gets the
+  number of its tree (field `tree_id`, 0 for the ground and the points of no
+  tree) and the class ground (2), wood (67) or leaf (68), the codes of the
+  Wood and leaf separation tool; the classification of the input is kept in
+  the field `input_class`. A GeoPackage `<name>_trees.gpkg` holds the top of
+  every tree and its crown outline in plan, with its height, crown area and
+  diameter, number of points and score. The model is the tree instance model
+  of ForPT (ETH Zurich, see Credits), the best of its published tree models
+  on its benchmark; its weights are downloaded unchanged from the authors'
+  page at the first run and verified, never redistributed by the plugin. Its
+  inference is ported to run with PyTorch and spconv alone and reproduces the
+  authors' scores on their 29 test plots (README, Tree segmentation).
+- Advanced parameters: the distance between the cylinders the model looks
+  through (4 m, the benchmark setting; 6 or 8 m for faster runs), the device
+  and the units of the point cloud. The run warns when the points are too far
+  apart for the model and when the area is large or steep.
+
 ## [1.6.0] - 2026-12-18
 
 A new tool, Profiles and cross-sections. It includes every change of 1.5.2,

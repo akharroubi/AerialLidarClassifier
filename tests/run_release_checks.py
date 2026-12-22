@@ -54,6 +54,13 @@ install the wood and leaf model from the folder named by ALC_WOODLEAF_ASSETS,
 which holds its weights file (core/woodleaf_config.py names it). Without it
 the checks that run the model are skipped, which is not passed.
 
+The checks of the Tree segmentation tool (qgis_treeseg_checks.py) install
+the tree model from the folder named by ALC_TREESEG_ASSETS (its weights
+file, core/treeseg_config.py names it) and run it on the real forest plot
+of the folder named by ALC_TREESEG_PLOT (coord.npy and instance.npy).
+Without them the checks that run the model are skipped, which is not
+passed.
+
 Paths: the options, or the environment variables ALC_VENV_PYTHON,
 ALC_TOOLS_PYTHON, ALC_QGIS3_PYTHON and ALC_QGIS4_PYTHON. Without them the
 plugin's environments are looked up in the per-user folder of the plugin
@@ -113,12 +120,12 @@ TOOLS_TESTS = ("test_polygon_classify.py", "test_footprints_mosaic.py",
                "test_profile_sections.py")
 
 # Fewest tests each suite must have executed (run and not skipped) to count
-# as passed: the numbers of release 1.6.0. Tests are added, not removed, so a
+# as passed: the numbers of release 1.7.0. Tests are added, not removed, so a
 # lower number means that part of the suite did not run (a module that was
 # not collected, a filter, a class-level skip). Raise a number when its suite
 # grows; a suite that is not listed must still execute at least one test.
 MIN_EXECUTED = {
-    "pytest": 576,
+    "pytest": 591,
     "tools tests": 160,
     "qgis_release_checks.py": 21,
     "qgis_mls_checks.py": 13,
@@ -148,6 +155,7 @@ MIN_EXECUTED = {
     "qgis_forest_checks.py": 41,
     "qgis_woodleaf_checks.py": 15,
     "qgis_profiles_checks.py": 25,
+    "qgis_treeseg_checks.py": 14,
 }
 
 # The figures of the three GPU checks with --expect-reference: (points that

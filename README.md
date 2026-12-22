@@ -426,13 +426,14 @@ hidden from the Toolbox but still runs from saved models, Python and
 ## Tools
 
 Since 1.3.5 the toolbar has tools next to the classifiers (three since 1.4.0,
-five since 1.5.0, six since 1.6.0). Each opens a
+five since 1.5.0, six since 1.6.0, seven since 1.7.0). Each opens a
 panel, and each is also a Processing algorithm (Toolbox, Graphical Modeler,
 batch mode, `qgis_process`) with the same parameters, because the panel is
 built from the algorithm. The first three tools and Profiles and cross-sections
 need neither PyTorch nor a GPU;
 Building footprints runs the Airborne classifier first on a file that is not
-classified. Forest inventory and Wood and leaf separation run deep-learning
+classified. Forest inventory, Wood and leaf separation and Tree segmentation
+run deep-learning
 models: they use the AI environment of the classifiers and, when there is one,
 the NVIDIA GPU. On Windows the process of a tool, and any process it started,
 ends when QGIS ends, even after a crash of QGIS: a tool that runs in Python
@@ -1652,7 +1653,7 @@ And, optionally, the plugin itself:
                   railway and power line LiDAR point clouds},
   year         = {2026},
   url          = {https://github.com/akharroubi/AerialLidarClassifier},
-  version      = {1.6.0},
+  version      = {1.7.0},
   note         = {GPL-3.0-or-later}
 }
 ```

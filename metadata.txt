@@ -2,8 +2,8 @@
 name=LiDAR AI Classifier
 qgisMinimumVersion=3.34
 qgisMaximumVersion=4.99
-description=Classify airborne and mobile mapping LiDAR point clouds with deep learning, extract building footprints, set classes from polygons, inventory forest trees, separate wood from leaves and draw ground profiles; railway and power line models by licence key.
-version=1.6.0
+description=Classify airborne and mobile mapping LiDAR point clouds with deep learning, extract building footprints, segment and inventory trees, separate wood from leaves, draw profiles, set classes from polygons; railway and power line models by licence key.
+version=1.7.0
 author=Abderrazzaq Kharroubi (GeoScITY Lab, University of Liege)
 email=akharroubi2@gmail.com
 license=GPL-3.0-or-later
@@ -40,8 +40,13 @@ about=Classifies airborne and mobile mapping LiDAR point clouds
     GPU. A sixth tool, Profiles and cross-sections, draws the ground of
     a classified point cloud along lines (a long profile along each axis
     and cross-sections) as vector layers, a table of points and CAD
-    drawings (DXF); it runs on the processor. Each classifier and each
-    tool has its own toolbar button.
+    drawings (DXF); it runs on the processor. A seventh tool, Tree
+    segmentation, separates the individual trees of a forest plot
+    (terrestrial, mobile, handheld or drone scans): every point gets the
+    number of its tree and the class ground, wood or leaf, with tree tops
+    and crown outlines as layers; its model is downloaded from the site
+    of its authors and verified at the first run. Each classifier and
+    each tool has its own toolbar button.
     External dependencies: PyTorch, laspy, lazrs, timm, scipy and, on
     NVIDIA GPUs, spconv. A one-click setup installs them into a separate
     per-user folder on first use (no admin rights, nothing to
@@ -51,7 +56,8 @@ about=Classifies airborne and mobile mapping LiDAR point clouds
     classifiers are CC BY-NC 4.0;
     a licence key of a members' model includes commercial use of that
     model (licence of the members' models). Builds on LitePT (ETH Zurich)
-    and TreeAIBox (Natural Resources Canada); see About and the README
+    ForPT (ETH Zurich) and TreeAIBox (Natural Resources Canada); see About
+    and the README
     credits. Documentation:
     https://github.com/akharroubi/AerialLidarClassifier
     Like the plugin? Help it grow: the author's live Cohort, LiDAR Point
@@ -73,6 +79,15 @@ hasProcessingProvider=yes
 server=False
 
 changelog=
+    1.7.0
+        - New tool, Tree segmentation: separates the individual trees of
+          a forest point cloud. Every point gets the number of its tree
+          and the class ground, wood or leaf; tree tops and crown
+          outlines (height, crown area and diameter) are written as a
+          GeoPackage and loaded as layers. For terrestrial, mobile,
+          handheld and drone scans of forest plots. Its model is
+          downloaded from the site of its authors at the first run.
+        - Includes every change of 1.6.0 below.
     1.6.0
         - New tool, Profiles and cross-sections: from a classified
           point cloud and a line layer, a long profile along each
