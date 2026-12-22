@@ -34,6 +34,9 @@ not published on the QGIS plugin repository.
   mostly ground or have no wood.
 
 ### Changed
+- Wood and leaf separation and Tree segmentation credit the authors of their
+  model, their paper and the page where the weights are published, in the
+  tool's help, in its log at every run and at the first download.
 - The tool panels: when a run ends with several warnings, the message bar
   lists all of them under its "Show more" button, not only the first.
 

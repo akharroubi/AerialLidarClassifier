@@ -37,6 +37,7 @@ from qgis.core import (
 
 from ..config import PLUGIN_NAME, ClassInfo
 from ..core import woodleaf_config
+from ..core.credits import forpt_model_credit, forpt_model_credit_html
 from ..utils.compat import scoped_enum
 from .tool_common import POINT_CLOUD_FILTER, point_cloud_file, register_point_cloud_output
 
@@ -182,8 +183,9 @@ class WoodLeafSeparationAlgorithm(QgsProcessingAlgorithm):
             "whole file is read into memory: about "
             f"{woodleaf_config.HOST_GIB_PER_MILLION_POINTS:g} GB per million points, an "
             "estimate. The model (32 MB) is downloaded once, at the first run, and its "
-            "checksum is verified. It is by its authors (see About): non-commercial use "
-            "only.</p>"
+            "checksum is verified.</p>"
+            "<p><b>Credits.</b> "
+            f"{forpt_model_credit_html('Wood and leaf separation', converted=True)}</p>"
             "<p><b>Cancel.</b> The output is first written to a temporary file and its "
             "points are counted; it then replaces the output file in one step. A run "
             "cancelled or failed before that step leaves an existing output file as it was. "
@@ -297,6 +299,7 @@ class WoodLeafSeparationAlgorithm(QgsProcessingAlgorithm):
         if feedback.isCanceled():
             raise QgsProcessingException("Cancelled: nothing was run.")
         feedback.pushInfo(SUITABLE_DATA)
+        feedback.pushInfo(forpt_model_credit("Wood and leaf separation", converted=True))
 
         work = Path(tempfile.mkdtemp(prefix="alc_woodleaf_"))
         try:

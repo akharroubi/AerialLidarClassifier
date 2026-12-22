@@ -365,7 +365,20 @@ class TreeSegmentationChecks(unittest.TestCase):
     def test_02_what_users_read_names_no_model_and_says_what_data(self):
         algorithm = QgsApplication.processingRegistry().algorithmById(ALGORITHM)
         summary = next(tool[4] for tool in plugin_module.TOOLS if tool[0] == "treeseg")
-        texts = [algorithm.shortHelpString(), algorithm.shortDescription(),
+
+        # The help credits the model's authors, their paper and where the
+        # weights come from, in a paragraph of its own: the only place where
+        # the name of their work appears.
+        credits = module("core.credits")
+        credit = credits.forpt_model_credit_html('Tree segmentation')
+        help_full = algorithm.shortHelpString()
+        self.assertIn(f"<p><b>Credits.</b> {credit}</p>", help_full)
+        for part in ("Yuanwen Yue", "Konrad Schindler", "ETH Zurich", "arXiv:2609.24787",
+                     "Toward a foundation model for forest point clouds",
+                     "https://huggingface.co/prs-eth/ForPT", "non-commercial use only"):
+            self.assertIn(part, credit)
+        texts = [help_full.replace(f"<p><b>Credits.</b> {credit}</p>", ""),
+                 algorithm.shortDescription(),
                  algorithm.displayName(), summary, algorithm_module.SUITABLE_DATA,
                  algorithm_module.PLOT_SIZE]
         texts += [p.description() for p in algorithm.parameterDefinitions()]

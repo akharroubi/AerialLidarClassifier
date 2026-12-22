@@ -12,6 +12,41 @@ TREEAIBOX_URL = "https://github.com/NRCan/TreeAIBox"
 SCATR_ITS_URL = "https://doi.org/10.48550/arXiv.2611.26715"
 FORESTFORMER3D_URL = "https://github.com/SmartForest-no/ForestFormer3D"
 FORPT_URL = "https://github.com/prs-eth/ForPT"
+FORPT_PAPER_URL = "https://arxiv.org/abs/2609.24787"
+FORPT_MODELS_URL = "https://huggingface.co/prs-eth/ForPT"
+
+# The models of the Wood and leaf separation and Tree segmentation tools, as
+# their own help, log and first download credit them.
+FORPT_AUTHORS = (
+    "Yuanwen Yue, Stefano Puliti, Damien Robert, Atakan Topalo\u011flu, Binbin Xiang, "
+    "Maciej Wielgosz, Jan Dirk Wegner, Rasmus Astrup, Christian Rupprecht and Konrad "
+    "Schindler (ETH Zurich, University of Oxford, Norwegian Institute of Bioeconomy "
+    "Research NIBIO, University of Zurich)")
+FORPT_PAPER = ("\"Toward a foundation model for forest point clouds\" (ForPT), preprint "
+               "arXiv:2609.24787, 2026")
+
+
+def forpt_model_credit(tool: str, converted: bool = False) -> str:
+    """Plain text: who made the model of ``tool``, the paper and where its
+    weights come from."""
+    source = (f"The weights are those its authors published on {FORPT_MODELS_URL}, "
+              "converted to a file that holds tensors only (not retrained)"
+              if converted else
+              f"The weights are those its authors published on {FORPT_MODELS_URL}, "
+              "downloaded unchanged")
+    return (f"The model of the {tool} tool is by {FORPT_AUTHORS}, from their paper "
+            f"{FORPT_PAPER}, {FORPT_PAPER_URL}. {source}. Code: {FORPT_URL}. "
+            "For non-commercial use only; all rights in the model stay with its authors.")
+
+
+def forpt_model_credit_html(tool: str, converted: bool = False) -> str:
+    """The same credit for a help text, with links."""
+    import html
+    text = html.escape(forpt_model_credit(tool, converted))
+    for url in (FORPT_PAPER_URL, FORPT_MODELS_URL, FORPT_URL):
+        text = text.replace(url, f'<a href="{url}">{url}</a>')
+    return text
+
 
 # (title, credit, address)
 CREDITS = (

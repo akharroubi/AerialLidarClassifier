@@ -38,6 +38,12 @@ class TreeModelUnavailable(Exception):
     """The weights cannot be made available; the message says why and what to do."""
 
 
+def _credit() -> str:
+    """Who made the model, their paper and where its weights come from."""
+    from ..core.credits import forpt_model_credit
+    return forpt_model_credit("Tree segmentation", converted=False)
+
+
 def root_dir() -> Path:
     """Folder of the model, next to the plugin's environments."""
     from .venv_manager import CACHE_DIR
@@ -154,8 +160,8 @@ def _ensure_locked(report, cancelled) -> Path:
             "the tool again. Nothing was installed.")
     where = folder if source is not None else "the site of its authors (Hugging Face)"
     report(f"First use of the Tree segmentation tool: installing the {asset.label} "
-           f"({asset.size / 1e6:.0f} MB, once) from {where} into {root}. The model is by its "
-           "authors (see About): non-commercial use only.")
+           f"({asset.size / 1e6:.0f} MB, once) from {where} into {root}. "
+           + _credit())
     part = root / f"{asset.file}.{uuid.uuid4().hex[:10]}.part"
     try:
         if source is not None:

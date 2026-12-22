@@ -981,7 +981,19 @@ twigs as leaf.
   coordinates (degrees) are refused: reproject the file first.
 - The model (32 MB) is downloaded once, at the first run of the tool, from
   the release `v1.5` of the plugin's repository, and its checksum is
-  verified. It is by its authors (see Credits): non-commercial use only.
+  verified.
+
+**Model and credits.** The model of this tool is by Yuanwen Yue, Stefano Puliti, Damien Robert, Atakan Topaloğlu, Binbin Xiang,
+Maciej Wielgosz, Jan Dirk Wegner, Rasmus Astrup, Christian Rupprecht and
+Konrad Schindler (ETH Zurich, University of Oxford, Norwegian Institute of
+Bioeconomy Research NIBIO, University of Zurich), from their paper
+"Toward a foundation model for forest point clouds" (ForPT), preprint
+arXiv:2609.24787, 2026, https://arxiv.org/abs/2609.24787. Its weights are those its authors published on
+https://huggingface.co/prs-eth/ForPT (their ground, wood and leaf model; the
+file is named in Credits), converted to a file that holds
+tensors only, not retrained. Code: https://github.com/prs-eth/ForPT. For
+non-commercial use only; all rights in the model stay with its authors. The
+tool's help and its log say the same at every run.
 
 ### Profiles and cross-sections
 
@@ -1167,8 +1179,20 @@ classes.
   estimate. The run warns when the computer has less memory free.
 - The model (90 MB) is downloaded once, at the first run of the tool, from the
   page of its authors on Hugging Face, and its checksum is verified. The
-  plugin does not redistribute it. It is by its authors (see Credits):
-  non-commercial use only.
+  plugin does not redistribute it.
+
+**Model and credits.** The model of this tool is by Yuanwen Yue, Stefano Puliti, Damien Robert, Atakan Topaloğlu, Binbin Xiang,
+Maciej Wielgosz, Jan Dirk Wegner, Rasmus Astrup, Christian Rupprecht and
+Konrad Schindler (ETH Zurich, University of Oxford, Norwegian Institute of
+Bioeconomy Research NIBIO, University of Zurich), from their paper
+"Toward a foundation model for forest point clouds" (ForPT), preprint
+arXiv:2609.24787, 2026, https://arxiv.org/abs/2609.24787. Its weights are those its authors published on
+https://huggingface.co/prs-eth/ForPT (their tree instance model; the file
+is named in Credits), downloaded unchanged at
+the first run. Code: https://github.com/prs-eth/ForPT (the works it builds on
+are in Credits). For
+non-commercial use only; all rights in the model stay with its authors. The
+tool's help and its log say the same at every run.
 
 ### The tools' own Python environment
 

@@ -55,6 +55,7 @@ from qgis.core import (
 
 from ..config import PLUGIN_NAME, ClassInfo
 from ..core import treeseg_config
+from ..core.credits import forpt_model_credit, forpt_model_credit_html
 from ..utils.compat import scoped_enum
 from .tool_common import (
     POINT_CLOUD_FILTER,
@@ -358,9 +359,9 @@ class TreeSegmentationAlgorithm(QgsProcessingAlgorithm):
             "installs it). An NVIDIA GPU is strongly advised: the processor (CPU) works but is "
             "many times slower. The whole file is read into memory: about "
             f"{treeseg_config.HOST_GIB_PER_MILLION_POINTS:g} GB per million points, an "
-            "estimate. The model (90 MB) is downloaded once from the site of its authors at "
-            "the first run, and its checksum is verified. It is by its authors (see About): "
-            "non-commercial use only.</p>"
+            "estimate. The model (90 MB) is downloaded once from the page of its authors at "
+            "the first run, and its checksum is verified.</p>"
+            f"<p><b>Credits.</b> {forpt_model_credit_html('Tree segmentation')}</p>"
             "<p><b>Existing files.</b> The point cloud and the GeoPackage are first written "
             "to temporary files and checked (points counted, layers read back); they then "
             "replace the output files together. A run cancelled or failed before that step "
@@ -484,6 +485,7 @@ class TreeSegmentationAlgorithm(QgsProcessingAlgorithm):
                 f"{geopackage.name} exists: its layers tree_tops and crowns will be replaced"
                 + (f", its other layers ({', '.join(kept)}) kept." if kept else "."))
         feedback.pushInfo(SUITABLE_DATA)
+        feedback.pushInfo(forpt_model_credit("Tree segmentation"))
 
         work = Path(tempfile.mkdtemp(prefix="alc_treeseg_"))
         try:
