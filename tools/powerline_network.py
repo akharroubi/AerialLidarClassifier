@@ -349,6 +349,35 @@ def reach_supports(spans, pieces, supports):
     return drawn
 
 
+def without_ghosts(pieces, near=0.45, thin_share=0.2, shared=0.7):
+    """Leave out the curves made of stray points around a real cable: beside
+    a longer conductor along most of their length, with far fewer points per
+    metre than it has."""
+    if len(pieces) < 2:
+        return pieces
+    rate = np.array([piece.weight.sum() / max(piece.length, 1.0) for piece in pieces])
+    middle = np.array([piece.ends().mean(axis=0)[:2] for piece in pieces])
+    half = np.array([0.5 * piece.length for piece in pieces])
+    keep = []
+    for i, piece in enumerate(pieces):
+        ghost = False
+        path = piece.line.world(np.linspace(piece.curve.start, piece.curve.end, 15))
+        close = np.flatnonzero((np.hypot(*(middle - middle[i]).T) < half + half[i])
+                               & (rate * thin_share > rate[i]))
+        for j in close:
+            host = pieces[j]
+            if j == i or host.length < 0.8 * piece.length:
+                continue
+            u, off = host.line.aside(path)
+            beside = (u > host.curve.start - 1.0) & (u < host.curve.end + 1.0)
+            if beside.mean() >= shared and np.median(off[beside]) < near:
+                ghost = True
+                break
+        if not ghost:
+            keep.append(piece)
+    return keep
+
+
 def _turn(at, a, b):
     """Degrees by which a line turns at ``at``, coming from a and going to b."""
     u, v = np.subtract(at, a), np.subtract(b, at)
@@ -451,7 +480,7 @@ def build(pieces, pole_points):
     Returns (pieces, supports, ends, spans, loose): ``loose`` are the pieces
     in no span, with the reason ("jumper", "short")."""
     supports, p, owner = poles(pole_points)
-    pieces = split_at_poles(pieces, p, owner)
+    pieces = split_at_poles(without_ghosts(pieces), p, owner)
     for _ in range(2):                         # once more after the parts were joined
         ends = ends_of(pieces)
         pair_ends(ends)

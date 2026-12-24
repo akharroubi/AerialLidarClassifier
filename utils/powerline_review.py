@@ -38,7 +38,7 @@ class Frame:
     """Coordinates along and across a span."""
 
     def __init__(self, first, last):
-        d = np.subtract(last, first)[:2].astype(float)
+        d = np.asarray(last, dtype=float)[:2] - np.asarray(first, dtype=float)[:2]
         self.length = float(np.hypot(*d))
         self.origin = np.asarray(first, dtype=float)[:2]
         self.axis = d / self.length if self.length > 1e-9 else np.array([1.0, 0.0])

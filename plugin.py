@@ -228,6 +228,7 @@ class AerialLidarClassifierPlugin:
         self.classifier_actions = {}   # classifier id -> checkable QAction
         self.tool_actions = {}         # tool key -> checkable QAction
         self.tool_docks = {}           # tool key -> QDockWidget (first click)
+        self.line_review = None        # Check conductors, the review of a power line result
         self.provider = None
         # ("classifier", id or None): the classifier the user asked for
         # when Setup had to run first; opened when it succeeds.
@@ -457,6 +458,14 @@ class AerialLidarClassifierPlugin:
             except Exception:
                 _LOG.debug("Ignored non-fatal error", exc_info=True)
         self.tool_docks = {}
+        if self.line_review is not None:
+            try:
+                self.line_review.shutdown()
+                self.iface.removeDockWidget(self.line_review)
+                self.line_review.deleteLater()
+            except Exception:
+                _LOG.debug("Ignored non-fatal error", exc_info=True)
+            self.line_review = None
 
         # Tear down the main dock (it owns running tasks). removeDockWidget
         # sends no closeEvent: shutdown() saves the settings and cancels the
@@ -1095,7 +1104,41 @@ class AerialLidarClassifierPlugin:
         dock.visibilityChanged.connect(
             lambda visible, _key=key: self._on_tool_visibility_changed(_key, visible))
         self.tool_docks[key] = dock
+        if key == "powerlines":
+            dock.result_requested.connect(self.open_line_review)
+            dock.completed.connect(self._on_power_lines_measured)
         return dock
+
+    # ------------------------------------------------------------------
+    # Check conductors (the review of a power line result)
+    # ------------------------------------------------------------------
+    def open_line_review(self, folder: str) -> bool:
+        """Show the conductors of the result in ``folder``, span by span."""
+        from .processing.powerline_algorithm import result_unit
+        if self.line_review is None:
+            from .gui.line_review import LineReviewDock
+            self.line_review = LineReviewDock(self.iface, self.iface.mainWindow())
+            self.iface.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self.line_review)
+            self.line_review.update_requested.connect(self._update_power_lines)
+        self.line_review.show()
+        self.line_review.raise_()
+        return self.line_review.open_folder(folder, result_unit(folder))
+
+    def _update_power_lines(self, folder: str):
+        """Measure the result in ``folder`` again with its checked conductors."""
+        from .processing.powerline_algorithm import update_parameters
+        dock = self.tool_docks.get("powerlines") or self._create_tool_dock("powerlines")
+        dock.show()
+        dock.raise_()
+        dock.run_with(update_parameters(folder))
+
+    def _on_power_lines_measured(self, succeeded: bool, folder: str):
+        """The result that is open for review was replaced: show the new one."""
+        review = self.line_review
+        if review is None or not succeeded or review.review is None or not folder:
+            return
+        if os.path.normcase(os.path.abspath(folder)) == os.path.normcase(str(review.review.folder.resolve())):
+            self.open_line_review(folder)
 
     def _on_tool_visibility_changed(self, key: str, visible: bool):
         action = self.tool_actions.get(key)

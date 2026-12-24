@@ -308,6 +308,16 @@ COMPANIONS = {
 }
 
 
+# A button some tools have next to Run: (text, tooltip, the file that says
+# that a folder holds a result it can open). The plugin says what it does.
+RESULT_BUTTONS = {
+    "aeriallidar:powerlineclearance": (
+        "Check conductors",
+        "Open a result span by span, in profile and in cross-section: approve, correct or add "
+        "conductors, then measure again", "powerline_state.json"),
+}
+
+
 class _Feedback(QgsProcessingFeedback):
     """Passes the algorithm's messages to the panel. The algorithm runs in
     a worker thread; Qt delivers these signals in the panel's thread."""
@@ -366,6 +376,9 @@ def _strip_file(value) -> str:
 class ToolDock(QDockWidget):
     """Panel of the Processing algorithm ``algorithm_id``."""
 
+    result_requested = pyqtSignal(str)          # folder of a result to open (RESULT_BUTTONS)
+    completed = pyqtSignal(bool, str)           # a run ended: succeeded, its output folder
+
     def __init__(self, iface, algorithm_id, title, summary, icon, parent=None):
         super().__init__(title, parent or iface.mainWindow())
         self.iface = iface
@@ -392,6 +405,7 @@ class ToolDock(QDockWidget):
         self._proposed = {}
         self._started = 0.0
         self._output_folder = ""
+        self._once = {}                 # values of a single run (run_with)
         self._draw_tool = None          # map tool of a "Draw on the map" button
         self._draw_buttons = {}
         self._build(summary, icon)
@@ -673,6 +687,13 @@ class ToolDock(QDockWidget):
         self.folder_button.setEnabled(False)
         self.folder_button.clicked.connect(self._open_folder)
         row.addWidget(self.folder_button)
+        self.result_button = None
+        if self.algorithm_id in RESULT_BUTTONS:
+            text, tip, _marker = RESULT_BUTTONS[self.algorithm_id]
+            self.result_button = QPushButton(text)
+            self.result_button.setToolTip(tip)
+            self.result_button.clicked.connect(self._open_result)
+            row.addWidget(self.result_button)
         self.run_button = QPushButton(
             _qgis_icon("mActionStart.svg", QStyle.StandardPixmap.SP_MediaPlay), "Run")
         self.run_button.setDefault(True)
@@ -803,7 +824,11 @@ class ToolDock(QDockWidget):
         if self._task is not None:
             return
         values = self.parameter_values()
-        notes = self._propose_outputs(values)
+        if self._once:
+            values.update(self._once)
+            notes = []
+        else:
+            notes = self._propose_outputs(values)
         algorithm = self.algorithm.create()
         context = QgsProcessingContext()
         context.setProject(QgsProject.instance())
@@ -958,6 +983,10 @@ class ToolDock(QDockWidget):
             self._set_status(line if len(line) <= 140 else line[:137] + "...")
 
     def _on_executed(self, successful, results):
+        self._finish(successful, results)
+        self.completed.emit(bool(successful), self._output_folder)
+
+    def _finish(self, successful, results):
         algorithm, context, feedback = self._algorithm_run, self._context, self._feedback
         parameters = self._parameters
         self._task = None
@@ -1026,6 +1055,37 @@ class ToolDock(QDockWidget):
             bar.pushMessage(self.title, reason, level=level, duration=0)
         else:
             bar.pushMessage(self.title, _BAR_LONG_REFUSAL, reason, level=level, duration=0)
+
+    def _open_result(self):
+        """Hand a result folder to the plugin: the one of the last run, the
+        one of the form, or one the user picks."""
+        marker = RESULT_BUTTONS[self.algorithm_id][2]
+        candidates = [self._output_folder, str(self.parameter_values().get("OUTPUT") or "")]
+        for folder in candidates:
+            if folder and os.path.isfile(os.path.join(folder, marker)):
+                self.result_requested.emit(folder)
+                return
+        folder = QFileDialog.getExistingDirectory(self, "Folder of a result", candidates[1] or "")
+        if not folder:
+            return
+        if not os.path.isfile(os.path.join(folder, marker)):
+            self._set_status(f"{folder} holds no result of this tool. Run the tool first, or choose the output "
+                             "folder of an earlier run.", "#c62828")
+            return
+        self.result_requested.emit(folder)
+
+    def run_with(self, values: dict) -> bool:
+        """Run once with these values instead of those of the form, which
+        stays as it is. False when a run is already going on."""
+        if self._task is not None:
+            self._set_status("A run is going on: wait for it to finish.", "#c62828")
+            return False
+        self._once = dict(values)
+        try:
+            self._run()
+        finally:
+            self._once = {}
+        return self._task is not None
 
     def _open_folder(self):
         if self._output_folder and os.path.isdir(self._output_folder):

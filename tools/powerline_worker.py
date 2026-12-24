@@ -426,6 +426,7 @@ def run(job, report=None, cancelled=None):
     state["origin"] = [float(v) for v in survey.origin]
     state["xy_to_m"], state["z_to_m"] = survey.xy_m, survey.z_m
     state["version"] = STATE_VERSION
+    state.pop("review_pending", None)
     state["settings"] = dict(values, classes=classes, trees=bool(job.get("trees")))
     state["inputs"] = [str(entry["path"]) for entry in survey.files]
     (work / STATE).write_text(json.dumps(_clean(state), allow_nan=False), encoding="utf-8")

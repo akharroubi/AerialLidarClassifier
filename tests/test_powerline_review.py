@@ -1,0 +1,200 @@
+"""Tests of the corrections made in "Check conductors" (no QGIS needed)."""
+import importlib
+import json
+import sys
+import types
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+pytest.importorskip("scipy")
+pytest.importorskip("laspy")
+ROOT = Path(__file__).resolve().parent.parent
+for entry in (str(ROOT / "tools"), str(Path(__file__).resolve().parent)):
+    if entry not in sys.path:
+        sys.path.insert(0, entry)
+import powerline_worker as worker  # noqa: E402
+from test_powerline import job_of, results, survey  # noqa: E402
+
+# The plugin as a package without its __init__, which needs QGIS.
+package = types.ModuleType("alc_plugin")
+package.__path__ = [str(ROOT)]
+sys.modules.setdefault("alc_plugin", package)
+review_module = importlib.import_module("alc_plugin.utils.powerline_review")
+Review, ReviewError = review_module.Review, review_module.ReviewError
+
+
+@pytest.fixture(scope="module")
+def measured(tmp_path_factory):
+    folder = tmp_path_factory.mktemp("review")
+    scene, paths = survey(folder)
+    job, work = job_of(folder, paths, near_points=False)
+    worker.run(job)
+    return scene, paths, work, folder
+
+
+@pytest.fixture
+def review(measured, tmp_path):
+    import shutil
+    _scene, _paths, work, _folder = measured
+    copy = tmp_path / "result"
+    shutil.copytree(work, copy)
+    return Review(copy)
+
+
+def error_of(review, k, truth):
+    """Largest distance of the drawn conductor to a true cable (state metres)."""
+    path, _ = review.path(k, review.frame(review.conductors[k]["span"]))
+    path = review.frame(review.conductors[k]["span"]).world(path)
+    d = np.linalg.norm(path[:, None] - truth[None], axis=2).min(1)
+    return float(d.max())
+
+
+def truth_of(measured, review, k):
+    """The true cable a conductor belongs to, in the metres of the state."""
+    scene = measured[0]
+    origin = np.array(review.state["origin"]) - [500000.0, 4000000.0, 100.0]
+    line = review.line(k).world(np.linspace(*review.conductors[k]["drawn"], 9))
+    best = None
+    for _a, _b, t in scene.cables:
+        dense = np.column_stack([np.interp(np.linspace(0, 1, 4000), np.linspace(0, 1, len(t)), t[:, i])
+                                 for i in range(3)]) - origin
+        d = np.linalg.norm(line[:, None] - dense[None], axis=2).min(1).max()
+        if best is None or d < best[0]:
+            best = (d, dense)
+    return best[1]
+
+
+def test_frame_goes_there_and_back(review):
+    frame = review.frame(0)
+    assert frame.length == pytest.approx(180.0, abs=2.5) or frame.length == pytest.approx(170.0, abs=2.5)
+    p = np.array([[10.0, -3.0, 5.0], [100.0, 2.0, 7.0]])
+    assert np.allclose(frame.local(frame.world(p)), p)
+
+
+def test_points_of_a_span(review):
+    frame = review.frame(0)
+    points, codes = review.points_near(frame)
+    assert len(points) == len(codes) > 1000 and set(np.unique(codes)) <= {2, 5, 14, 15}
+    assert points[:, 0].min() >= -5 and points[:, 0].max() <= frame.length + 5
+    index, wire, owner = review.wire_near(frame)
+    assert set(np.unique(owner)) >= set(review.members(0))
+
+
+def test_status_undo_and_redo(review):
+    k = review.members(0)[0]
+    before = review.conductors[k]["status"]
+    review.set_status(k, "rejected")
+    assert review.conductors[k]["status"] == "rejected" and review.changed
+    assert review.undo() == "Reject" and review.conductors[k]["status"] == before
+    assert review.redo() == "Reject" and review.conductors[k]["status"] == "rejected"
+    assert review.redo() is None
+
+
+def test_leaving_points_out(measured, review):
+    """Points of another object that took part in the fit are left out."""
+    k = review.members(0)[1]
+    truth = truth_of(measured, review, k)
+    own = np.flatnonzero(review.owner == k)
+    u = review.line(k).local(review.wire[own])[0]
+    wrong = own[(u > np.percentile(u, 60)) & (u < np.percentile(u, 95))]
+    review.wire[wrong, 2] -= np.linspace(0, 1.2, len(wrong))            # a branch taken for the cable
+    review.fit_again(k)
+    spoiled = error_of(review, k, truth)
+    review.fit_again(k, leave_out=wrong)
+    assert error_of(review, k, truth) < 0.06
+    assert spoiled > error_of(review, k, truth)
+    assert review.conductors[k]["status"] == "approved"
+    assert not (review.owner[wrong] == k).any()
+
+
+def test_moving_an_attachment(review):
+    k = review.members(0)[0]
+    ends = review._ends(k)
+    place = ends[0] + [0, 0, 0.8]
+    review.move_end(k, 0, place)
+    after = review._ends(k)
+    near = min((after[0], after[1]), key=lambda e: np.linalg.norm(e[:2] - place[:2]))
+    assert near[2] == pytest.approx(place[2], abs=0.1)
+    far = max((after[0], after[1]), key=lambda e: np.linalg.norm(e[:2] - place[:2]))
+    assert np.linalg.norm(far - ends[1]) < 0.15
+
+
+def test_adding_a_missing_conductor(measured, review):
+    k = review.members(0)[1]
+    truth = truth_of(measured, review, k)
+    review._remember("remove")
+    review.conductors[k].update({"deleted": True, "status": "rejected"})
+    review.owner[review.owner == k] = -1
+    places = [truth[150] + [0, 0, .05], truth[2000], truth[3800] - [0, 0, .05]]
+    new = review.add(0, places)
+    assert error_of(review, new, truth) < 0.06
+    assert review.conductors[new]["fit"] == "drawn and fitted"
+    assert (review.owner == new).sum() > 100
+    # Without points around, the three places alone make it.
+    high = [p + [0, 0, 9.0] for p in places]
+    drawn = review.add(0, high)
+    assert review.conductors[drawn]["fit"] == "drawn"
+    path = review.line(drawn).world(np.array(review.conductors[drawn]["drawn"]))
+    assert np.allclose(sorted(path[:, 2]), sorted([high[0][2], high[2][2]]), atol=0.02)
+    with pytest.raises(ReviewError, match="Three places"):
+        review.add(0, places[:2])
+
+
+def test_divide_then_join(measured, review):
+    k = review.members(0)[1]
+    truth = truth_of(measured, review, k)
+    frame = review.frame(0)
+    count = len(review.members(0))
+    new = review.divide(k, frame.world(np.array([80.0, 0, 0])))
+    assert len(review.members(0)) == count + 1
+    a, b = (np.sort(frame.local(review._ends(n))[:, 0]) for n in (k, new))
+    assert max(min(a[1], b[1]) - 80.0, 80.0 - max(a[0], b[0])) < 0.5
+    review.join(k, new)
+    assert len(review.members(0)) == count and error_of(review, k, truth) < 0.06
+
+
+def test_two_cables_are_not_joined(review):
+    a, b = review.members(0)[:2]
+    before = json.dumps(review_module._plain(review.conductors))
+    with pytest.raises(ReviewError):
+        review.join(a, b)
+    assert json.dumps(review_module._plain(review.conductors)) == before and not review.changed
+
+
+def test_too_few_points_change_nothing(review):
+    k = review.members(0)[0]
+    with pytest.raises(ReviewError, match="at least"):
+        review.fit_again(k, only=np.flatnonzero(review.owner == k)[:3])
+    assert not review.changed and not review.undo_stack
+
+
+def test_saved_corrections_are_measured(measured, review):
+    """Save, then measure again: the layers follow the review."""
+    _scene, paths, _work, folder = measured
+    first = min(review.state["places"], key=lambda p: p["distance"])
+    k = first["conductor"]
+    review.set_status(k, "rejected")
+    divided = next(m for m in review.members(1))
+    frame = review.frame(1)
+    new = review.divide(divided, frame.world(np.array([70.0, 0, 0])))
+    review.join(divided, new)                                # leaves a deleted conductor behind
+    count = sum(not c.get("deleted") for c in review.conductors)
+    review.save()
+    assert not review.changed and len(review.conductors) == count
+    assert review.state["review_pending"] is True
+    assert all(p["conductor"] < count for p in review.state["places"])
+    again = Review(review.folder)
+    assert (again.owner == review.owner).all()
+    job, work = job_of(folder, paths, near_points=False, review=str(review.folder))
+    summary = worker.run(job)
+    state = results(work)
+    assert summary["conductors"] == 5 and not state.get("review_pending")
+    assert all(p["conductor"] != k for p in state["places"])
+    assert [c["status"] for c in state["conductors"]].count("rejected") == 1
+
+
+def test_folder_without_result(tmp_path):
+    with pytest.raises(ReviewError, match="could not be opened"):
+        Review(tmp_path)

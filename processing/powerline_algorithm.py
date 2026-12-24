@@ -98,6 +98,32 @@ _INK, _RED, _YELLOW, _BLUE, _GREY = "55,65,81,255", "200,30,30,255", "240,200,20
 _KEPT = []
 
 
+def update_parameters(folder) -> dict:
+    """The parameters that measure the result in ``folder`` again, with the
+    conductors checked there and the settings of its run."""
+    folder = Path(folder)
+    out = {}
+    try:
+        out = dict(json.loads((folder / RECORD).read_text(encoding="utf-8")).get("parameters") or {})
+    except (OSError, ValueError):
+        _LOG.debug("No record of the settings of this result", exc_info=True)
+    if not out.get(PowerLineClearanceAlgorithm.CRS):
+        out[PowerLineClearanceAlgorithm.CRS] = None
+    out.update({PowerLineClearanceAlgorithm.INPUT: None, PowerLineClearanceAlgorithm.TILES: [],
+                PowerLineClearanceAlgorithm.REVIEW: str(folder), PowerLineClearanceAlgorithm.OUTPUT: str(folder),
+                PowerLineClearanceAlgorithm.CLASSIFY: CLASSIFY_NEVER})
+    return out
+
+
+def result_unit(folder) -> str:
+    """"m" or "ft": the unit the tables of a result are in."""
+    try:
+        record = json.loads((Path(folder) / RECORD).read_text(encoding="utf-8"))
+        return "ft" if record.get("unit") == "feet" else "m"
+    except (OSError, ValueError):
+        return "m"
+
+
 class _Style(QgsProcessingLayerPostProcessorInterface):
     """The look of each result layer."""
 
@@ -658,6 +684,7 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
                 "spans", "spans_checked", "spans_to_check", "spans_not", "supports", "conductors", "loose",
                 "to_check", "wire_points", "wire_used", "places", "nearer", "trees", "own_returns", "kinds")},
             "length_of_conductors": places.length(summary["length"], 1), "units_of_the_point_cloud": summary["units"],
+            "parameters": self._parameters_to_repeat(parameters, context),
             "files": written + [RECORD], "seconds": round(time.monotonic() - started, 1)}
         (staging / RECORD).write_text(json.dumps(record, indent=1), encoding="utf-8")
         written.append(RECORD)
@@ -671,6 +698,22 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
                 self.SPANS: int(summary["spans"]), self.CONDUCTORS: int(summary["conductors"]),
                 self.PLACES: int(summary["places"]), self.NEARER: int(summary["nearer"]),
                 self.TO_CHECK: int(summary["to_check"])}
+
+    def _parameters_to_repeat(self, parameters, context) -> dict:
+        """The settings of this run as plain values, for "Update distances"."""
+        out = {}
+        for name in (self.NEAR, self.FAR, self.GROUND_LIMIT, self.SEARCH, self.TREE_MARGIN, self.EXTRA_SAG,
+                     self.SWING, self.PLACE_LENGTH):
+            out[name] = self.parameterAsDouble(parameters, name, context)
+        for name in (self.DISTANCE_UNIT, self.UNITS):
+            out[name] = self.parameterAsEnum(parameters, name, context)
+        for name in (self.TREES, self.WRITE_POINTS, self.WRITE_DXF):
+            out[name] = self.parameterAsBoolean(parameters, name, context)
+        for _key, name, _text, _default in self.CLASS_PARAMETERS:
+            out[name] = self.parameterAsString(parameters, name, context) or ""
+        crs = self.parameterAsCrs(parameters, self.CRS, context)
+        out[self.CRS] = self._wkt(crs) if crs is not None and crs.isValid() else ""
+        return out
 
     def _say(self, feedback, summary, job, unit, crs) -> None:
         """What the user must know, in the log and in the warning bar."""
