@@ -13,17 +13,10 @@ from qgis.PyQt.QtCore import QPointF, QRect, QRectF, Qt, pyqtSignal
 from qgis.PyQt.QtGui import QColor, QImage, QPainter, QPalette, QPen, QPolygonF
 from qgis.PyQt.QtWidgets import QSizePolicy, QWidget
 
+from ..utils.powerline_report import nice_step
+
 LEFT, RIGHT, TOP, BOTTOM = 46, 10, 22, 24          # margins of the drawing, in pixels
 LOOK, PICK, BOX = "look", "pick", "box"
-
-
-def nice_step(span, pixels, apart=70):
-    """A round distance between grid lines about ``apart`` pixels from each other."""
-    raw = span * apart / max(pixels, 1)
-    if raw <= 0 or not math.isfinite(raw):
-        return 1.0
-    base = 10.0 ** math.floor(math.log10(raw))
-    return next(base * factor for factor in (1, 2, 5, 10) if base * factor >= raw * 0.999)
 
 
 class Curve:

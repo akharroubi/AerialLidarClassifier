@@ -117,16 +117,16 @@ GPU_SCRIPTS = ("qgis_mls_gpu.py", "qgis_rail_gpu.py", "qgis_power_gpu.py")
 # plugin's environment (appended last, so the tools' own packages win).
 TOOLS_TESTS = ("test_polygon_classify.py", "test_footprints_mosaic.py",
                "test_footprints_synthetic.py", "test_tools_safety.py",
-               "test_profile_sections.py")
+               "test_profile_sections.py", "test_powerline.py", "test_powerline_review.py")
 
 # Fewest tests each suite must have executed (run and not skipped) to count
-# as passed: the numbers of release 1.7.0. Tests are added, not removed, so a
+# as passed: the numbers of release 1.8.0. Tests are added, not removed, so a
 # lower number means that part of the suite did not run (a module that was
 # not collected, a filter, a class-level skip). Raise a number when its suite
 # grows; a suite that is not listed must still execute at least one test.
 MIN_EXECUTED = {
     "pytest": 597,
-    "tools tests": 160,
+    "tools tests": 214,
     "qgis_release_checks.py": 21,
     "qgis_mls_checks.py": 13,
     "qgis_rail_checks.py": 21,
@@ -156,6 +156,7 @@ MIN_EXECUTED = {
     "qgis_woodleaf_checks.py": 15,
     "qgis_profiles_checks.py": 25,
     "qgis_treeseg_checks.py": 21,
+    "qgis_powerline_checks.py": 24,
 }
 
 # The figures of the three GPU checks with --expect-reference: (points that

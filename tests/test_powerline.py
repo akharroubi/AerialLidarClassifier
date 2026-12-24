@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 
 pytest.importorskip("scipy")
+pytest.importorskip("shapely", reason="the tools environment has it")
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -367,6 +368,41 @@ def test_feet_give_the_same_metres(tmp_path, units, factor):
         assert p["length"] == pytest.approx(q["length"], abs=0.05)
         assert p["closest_vegetation"] == pytest.approx(q["closest_vegetation"], abs=0.02)
     assert len(a["places"]) == len(b["places"])
+
+
+def test_heights_stored_as_depths(tmp_path):
+    """A vertical axis that points down: the same line, not one upside down."""
+    pytest.importorskip("laspy")
+    from woodleaf_scene import UTM31_WKT
+    vertical = ('VERT_CS["MSL depth",VERT_DATUM["Mean Sea Level",2005,AUTHORITY["EPSG","5100"]],'
+                'UNIT["metre",1,AUTHORITY["EPSG","9001"]],AXIS["Depth",DOWN],AUTHORITY["EPSG","5715"]]]')
+    down = 'COMPD_CS["WGS 84 / UTM zone 31N + MSL depth",' + UTM31_WKT + "," + vertical
+    states = []
+    for name, more in (("up", {"wkt": UTM31_WKT}), ("down", {"wkt": down, "down": True})):
+        _, paths = survey(tmp_path, name, **more)
+        job, work = job_of(tmp_path, paths, units=None, near_points=False)
+        worker.run(job)
+        states.append(results(work))
+    a, b = states
+    assert (a["z_to_m"], b["z_to_m"]) == (1.0, -1.0)
+    assert [s["status"] for s in b["spans"]] == ["measured", "measured"]
+    for p, q in zip(a["spans"], b["spans"]):
+        assert p["lowest"] == pytest.approx(q["lowest"], abs=0.02) and q["lowest"] > 5
+        assert p["closest_vegetation"] == pytest.approx(q["closest_vegetation"], abs=0.02)
+    assert len(a["trees"]) == len(b["trees"])
+
+
+def test_wire_points_that_make_no_line(tmp_path):
+    laspy = pytest.importorskip("laspy")
+    rng = np.random.default_rng(3)
+    las = laspy.LasData(laspy.LasHeader(point_format=6, version="1.4"))
+    cloud = rng.uniform(0, 60, (3000, 3)) * [1, 1, 0.3]
+    las.x, las.y, las.z = cloud.T
+    las.classification = np.where(np.arange(3000) < 300, 14, 5)
+    las.write(str(tmp_path / "blob.las"))
+    job, work = job_of(tmp_path, [str(tmp_path / "blob.las")])
+    with pytest.raises(worker.Refused, match="do not lie along lines"):
+        worker.run(job)
 
 
 def test_reviewed_conductors_are_used(tmp_path):

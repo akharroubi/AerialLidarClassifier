@@ -2,8 +2,8 @@
 name=LiDAR AI Classifier
 qgisMinimumVersion=3.34
 qgisMaximumVersion=4.99
-description=Classify airborne and mobile mapping LiDAR point clouds with deep learning, extract building footprints, segment and inventory trees, separate wood from leaves, draw profiles, set classes from polygons; railway and power line models by licence key.
-version=1.7.0
+description=Classify airborne and mobile mapping LiDAR point clouds with deep learning, extract building footprints, segment and inventory trees, separate wood from leaves, draw profiles, measure power line clearance; railway and power line models by licence key.
+version=1.8.0
 author=Abderrazzaq Kharroubi (GeoScITY Lab, University of Liege)
 email=akharroubi2@gmail.com
 license=GPL-3.0-or-later
@@ -45,7 +45,13 @@ about=Classifies airborne and mobile mapping LiDAR point clouds
     (terrestrial, mobile, handheld or drone scans): every point gets the
     number of its tree and the class ground, wood or leaf, with tree tops
     and crown outlines as layers; its model is downloaded from the site
-    of its authors and verified at the first run. Each classifier and
+    of its authors and verified at the first run. An eighth tool, Power
+    line clearance, turns the wire points of a classified point cloud into
+    conductors (one 3D line per cable and span), finds the supports and
+    spans, and lists the vegetation, buildings and ground closer to them
+    than the distances you set; each fit can be checked and corrected in
+    profile and in cross-section. It measures the line as it hung during the
+    survey, not at its largest sag. Each classifier and
     each tool has its own toolbar button.
     External dependencies: PyTorch, laspy, lazrs, timm, scipy and, on
     NVIDIA GPUs, spconv. A one-click setup installs them into a separate
@@ -78,6 +84,16 @@ hasProcessingProvider=yes
 server=False
 
 changelog=
+    1.8.0
+        - New tool, Power line clearance: from a classified point cloud,
+          one 3D line per conductor and span, the supports and spans, and
+          the vegetation, buildings and ground closer to the conductors
+          than the distances you set, with the lowest height above ground
+          and the trees that could reach the line by falling. Results as
+          a GeoPackage and tables. Runs on the processor.
+        - Check conductors: each span in profile and in cross-section, to
+          approve or correct a fit (leave points out, move an attachment,
+          add a conductor with three clicks) and measure again.
     1.7.0
         - New tool, Tree segmentation: separates the individual trees of
           a forest point cloud. Every point gets the number of its tree

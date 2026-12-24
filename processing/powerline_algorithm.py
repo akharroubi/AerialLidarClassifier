@@ -46,8 +46,10 @@ from qgis.core import (
 
 from ..config import PLUGIN_NAME, PLUGIN_VERSION
 from ..utils import powerline_outputs as outputs
+from ..utils import powerline_report
 from ..utils import profile_plan
 from ..utils.compat import scoped_enum
+from ..utils.powerline_review import Review, ReviewError
 from ..utils.profile_outputs import (
     INSUNITS_FEET, INSUNITS_METRES, INSUNITS_NONE, OutputError, geopackage_counts,
 )
@@ -71,12 +73,13 @@ PACKAGES = (("scipy", "scipy>=1.10"),)
 GEOPACKAGE = "powerlines.gpkg"
 SPANS_CSV = "spans.csv"
 PLACES_CSV = "close_places.csv"
+REPORT = "report.html"
 DRAWING = "powerlines_3d.dxf"
 NEAR_POINTS = "near_points.laz"
 STATE = "powerline_state.json"
 POINTS = "powerline_points.npz"
 RECORD = "run.json"
-DELIVERY = (GEOPACKAGE, SPANS_CSV, PLACES_CSV, DRAWING, NEAR_POINTS, STATE, POINTS, RECORD)
+DELIVERY = (GEOPACKAGE, REPORT, SPANS_CSV, PLACES_CSV, DRAWING, NEAR_POINTS, STATE, POINTS, RECORD)
 
 CLASSIFY_AUTO, CLASSIFY_NEVER, CLASSIFY_FIRST = range(3)
 CLASSIFY = ("Automatic: classify first with the Power lines classifier if the file has no wire class",
@@ -219,6 +222,8 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
     EXTRA_SAG = "EXTRA_SAG"
     SWING = "SWING"
     PLACE_LENGTH = "PLACE_LENGTH"
+    WRITE_REPORT = "WRITE_REPORT"
+    SURVEY_NOTE = "SURVEY_NOTE"
     WRITE_POINTS = "WRITE_POINTS"
     WRITE_DXF = "WRITE_DXF"
     REVIEW = "REVIEW"
@@ -332,6 +337,8 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
             "<i>close_places</i> (outlines of what is closer than your distances), "
             "<i>distance_lines</i> (from the closest point of each place to the conductor) and "
             "<i>tall_trees</i>;</li>"
+            f"<li><code>{REPORT}</code>: a page to read or print, with the table of the spans and the "
+            "profile of every span where something is close or that needs a look;</li>"
             f"<li><code>{SPANS_CSV}</code> and <code>{PLACES_CSV}</code>: the same tables for a "
             "spreadsheet;</li>"
             f"<li><code>{NEAR_POINTS}</code> (when ticked): the points near the lines with their "
@@ -368,6 +375,8 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
             options=[label for _key, label, _m in DISTANCE_UNITS], defaultValue=0))
         self.addParameter(QgsProcessingParameterBoolean(
             self.TREES, "Look for trees that could reach a conductor by falling", defaultValue=True))
+        self.addParameter(QgsProcessingParameterBoolean(
+            self.WRITE_REPORT, f"Write a report with the profile of the spans ({REPORT})", defaultValue=True))
         self.addParameter(QgsProcessingParameterFolderDestination(self.OUTPUT, "Output folder"))
         self.addParameter(QgsProcessingParameterBoolean(
             self.LOAD, "Load the results in QGIS when finished", defaultValue=True))
@@ -384,6 +393,8 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
             decimal(self.EXTRA_SAG, "Assumed extra sag at mid-span (0: as surveyed)", 0.0, most=100.0),
             decimal(self.SWING, "Assumed swing to both sides, in degrees (0: as surveyed)", 0.0, most=80.0,
                     decimals=1),
+            QgsProcessingParameterString(
+                self.SURVEY_NOTE, "Date and conditions of the survey, for the report (free text)", optional=True),
             decimal(self.PLACE_LENGTH, "Longest place along the line (longer ones are divided; 0: no limit)",
                     0.0, most=10000.0),
             QgsProcessingParameterBoolean(
@@ -668,10 +679,19 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
         if job["near_points"]:
             written.append(NEAR_POINTS)
         name = file_stem(sources[0]).split(".")[0]
+        note = (self.parameterAsString(parameters, self.SURVEY_NOTE, context) or "").strip()
+        if self.parameterAsBoolean(parameters, self.WRITE_REPORT, context):
+            try:
+                powerline_report.write_report(
+                    staging / REPORT, Review(staging), unit, f"{name}: power line clearance", AS_SURVEYED,
+                    self._facts(summary, job, places, sources, crs), note, feedback.isCanceled)
+            except ReviewError as exc:
+                raise OutputError(str(exc)) from exc
+            written.append(REPORT)
         record = {
             "tool": TOOL, "plugin": PLUGIN_NAME, "version": PLUGIN_VERSION,
             "inputs": [path.name for path in sources], "crs": crs.authid() or crs.description() or None,
-            "meaning": AS_SURVEYED, "unit": outputs.UNIT_NAMES[unit],
+            "meaning": AS_SURVEYED, "survey": note, "unit": outputs.UNIT_NAMES[unit],
             "settings": {
                 "closest_distance": places.length(job["near"], 3), "second_distance": places.length(job["far"], 3),
                 "lowest_height_above_ground": places.length(job["ground_limit"], 3),
@@ -699,6 +719,33 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
                 self.PLACES: int(summary["places"]), self.NEARER: int(summary["nearer"]),
                 self.TO_CHECK: int(summary["to_check"])}
 
+    @staticmethod
+    def _facts(summary, job, places, sources, crs) -> list:
+        """The first table of the report: (name, value)."""
+        unit = places.unit
+
+        def text(metres, digits=2):
+            return f"{places.length(metres, digits):g} {unit}"
+
+        facts = [("Point cloud", ", ".join(path.name for path in sources[:6]) + (", ..." if len(sources) > 6 else "")),
+                 ("CRS", crs.authid() or crs.description() or "none"),
+                 ("Distances set", f"{text(job['near'])} and {text(job['far'])}"
+                  + (", the starting values of the tool, not a rule" if abs(job["near"] - START_NEAR) < 1e-9
+                     and abs(job["far"] - START_FAR) < 1e-9 else "")),
+                 ("Found", f"{summary['conductors']} conductors ({text(summary['length'], 0)}) in {summary['spans']} "
+                           f"spans, {summary['supports']} supports"),
+                 ("Close places", f"{summary['places']}, of which {summary['nearer']} closer than {text(job['near'])}"),
+                 ("Spans", f"{summary['spans_checked']} measured, {summary['spans_to_check']} to check, "
+                           f"{summary['spans_not']} not assessed")]
+        if job["trees"]:
+            facts.append(("Trees that could reach a conductor by falling", str(summary["trees"])))
+        if job["ground_limit"]:
+            facts.append(("Lowest height above ground asked for", text(job["ground_limit"])))
+        if job["extra_sag"] or job["swing"]:
+            facts.append(("Assumed positions included", f"extra sag {text(job['extra_sag'])}, swing {job['swing']:g} "
+                                                        "degrees to both sides (typed in, not computed)"))
+        return facts
+
     def _parameters_to_repeat(self, parameters, context) -> dict:
         """The settings of this run as plain values, for "Update distances"."""
         out = {}
@@ -707,7 +754,8 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
             out[name] = self.parameterAsDouble(parameters, name, context)
         for name in (self.DISTANCE_UNIT, self.UNITS):
             out[name] = self.parameterAsEnum(parameters, name, context)
-        for name in (self.TREES, self.WRITE_POINTS, self.WRITE_DXF):
+        out[self.SURVEY_NOTE] = self.parameterAsString(parameters, self.SURVEY_NOTE, context) or ""
+        for name in (self.TREES, self.WRITE_POINTS, self.WRITE_DXF, self.WRITE_REPORT):
             out[name] = self.parameterAsBoolean(parameters, name, context)
         for _key, name, _text, _default in self.CLASS_PARAMETERS:
             out[name] = self.parameterAsString(parameters, name, context) or ""

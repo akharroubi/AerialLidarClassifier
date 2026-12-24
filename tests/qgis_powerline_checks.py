@@ -382,7 +382,20 @@ class Clearance(unittest.TestCase):
                 if layer.name().endswith(("spans", "conductors", "supports", "close to a conductor")):
                     self.assertEqual(layer.renderer().type(), "categorizedSymbol")
                 QgsProject.instance().addMapLayer(layer)
-        self.assertEqual(len([p for p in self.out.joinpath("loaded").iterdir()]), 6 + 0)
+        self.assertEqual({p.name for p in (self.out / "loaded").iterdir()},
+                         set(algorithm_module.DELIVERY) - {"near_points.laz", "powerlines_3d.dxf"})
+
+    def test_20_the_report(self):
+        result, _ = run(self.base("report", SURVEY_NOTE="12 May, 18 degrees <calm>"))
+        page = (Path(result["OUTPUT"]) / "report.html").read_text(encoding="utf-8")
+        for part in (algorithm_module.AS_SURVEYED, "12 May, 18 degrees &lt;calm&gt;", "L1 S1-S2", "<svg", "2 measured",
+                     "not a rule", "under the conductor"):
+            self.assertIn(part, page)
+        self.assertEqual(page.count("<svg"), 2)
+        for word in ("http", "<script", "\u2014", "nan"):
+            self.assertNotIn(word, page)
+        result, _ = run(self.base("no_report", WRITE_REPORT=False))
+        self.assertFalse((Path(result["OUTPUT"]) / "report.html").exists())
 
 
 class Panels(unittest.TestCase):
@@ -564,7 +577,6 @@ class Panels(unittest.TestCase):
 
     def test_45_divide_and_join(self):
         dock = self.dock
-        k = dock.selected
         dock.set_station(80.0)
         dock.divide_button.click()
         self.assertEqual(len(dock.profile.curves), 4)

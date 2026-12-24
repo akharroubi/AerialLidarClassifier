@@ -226,6 +226,11 @@ viewing copy when loading the result.
   cross-sections every few metres, from a classified point cloud: terrain
   lines as vector layers, a table of points and CAD drawings (DXF), with the
   places without ground marked. See [Tools](#profiles-and-cross-sections).
+- **Power line clearance.** The conductors of overhead lines as 3D lines, their
+  supports and spans, and what stands closer to them than your distances:
+  vegetation, buildings, ground, and trees that could reach the line by
+  falling. Every fit can be checked and corrected in profile and in
+  cross-section. See [Tools](#power-line-clearance).
 - **Your class codes for mobile mapping (and railway).** Each class gets the
   code you choose (0 to 255), saved per classifier, or merged with another
   class by giving both the same code. The editor shows the ASPRS meaning of
@@ -426,11 +431,11 @@ hidden from the Toolbox but still runs from saved models, Python and
 ## Tools
 
 Since 1.3.5 the toolbar has tools next to the classifiers (three since 1.4.0,
-five since 1.5.0, six since 1.6.0, seven since 1.7.0). Each opens a
+five since 1.5.0, six since 1.6.0, seven since 1.7.0, eight since 1.8.0). Each opens a
 panel, and each is also a Processing algorithm (Toolbox, Graphical Modeler,
 batch mode, `qgis_process`) with the same parameters, because the panel is
-built from the algorithm. The first three tools and Profiles and cross-sections
-need neither PyTorch nor a GPU;
+built from the algorithm. The first three tools, Profiles and cross-sections
+and Power line clearance need neither PyTorch nor a GPU;
 Building footprints runs the Airborne classifier first on a file that is not
 classified. Forest inventory, Wood and leaf separation and Tree segmentation
 run deep-learning
@@ -1194,9 +1199,123 @@ are in Credits). For
 non-commercial use only; all rights in the model stay with its authors. The
 tool's help and its log say the same at every run.
 
+### Power line clearance
+
+`aeriallidar:powerlineclearance`, since 1.8.0. Turns the wire points of a
+classified point cloud into conductors (one 3D line per cable and span), finds
+the supports and the spans, and measures how close the vegetation, the
+buildings and the ground are to each conductor. It runs on the processor and
+never modifies the point cloud.
+
+> **What the result means.** Distances are measured to the conductors as they
+> hung when the point cloud was recorded. Other temperatures, loads, ice and
+> wind are not modelled, and the real distances can be smaller. This is a
+> screening result, not evidence that a rule is met.
+
+1. Choose the point cloud, and the other tiles of the survey if there are any:
+   tiles are measured as one line, and a tile edge never cuts a span.
+2. Set the two distances to those of your operator. They start at 3 m and 5 m,
+   which is not a rule of anyone, and the run says so when they are left as
+   they are.
+3. Run, then open **Check conductors**.
+
+**Classes.** The file needs a wire class (14 unless changed). Pole (15),
+vegetation (3, 4, 5), building (6) and ground (2) classes make the result
+complete, and more classes can be measured as other objects. A file without
+wire points is classified first with the Power lines classifier, when it is
+unlocked on the computer; otherwise the run says what to do. A cloud
+classified by any other program works as well.
+
+**Parameters**
+
+| Parameter | Meaning |
+|---|---|
+| Closest distance, Second distance | The two levels of the result. The second one can hold the growth until the next cut |
+| Unit | Metres or feet, for the distances typed here and for the tables, whatever the unit of the point cloud |
+| Look for trees that could reach a conductor by falling | Takes every treetop with its foot on the ground below it: listed when its height, plus the margin (advanced), is at least the distance from its foot to the conductor |
+| Lowest height above ground (advanced) | 0 only reports the height; a value also lists the ground that is closer |
+| Assumed extra sag, assumed swing (advanced) | Other positions of the conductors that you assume. The distances are then the smallest over the surveyed and the assumed positions, and every result says so. The tool does not compute them: that takes the data of the cable, its load and the weather of the survey |
+| Longest place (advanced) | Divides long places, along the line, into pieces of at most this length |
+| Points near the lines, CAD drawing (advanced) | Two more files, see below |
+
+**Conductors.** A conductor is a catenary fitted to its points, in a plane that
+may lean with the wind. Nothing has to be drawn first: the cables are traced
+from the wire points themselves and cut where they are held. Stacked cables
+and the cables of a bundle are separated when the points show a gap between
+them. Each conductor carries the scatter of its points in height and
+sideways, the share of its length with points, its longest gap, the length
+drawn beyond its points and the uncertainty of its height. One that needs a
+look has the status *to check*, with the reason.
+
+**Supports** come from the pole class. Where no pole was classified, they are
+placed where the conductors change spans side by side. Supports are numbered
+along each line, and a span is named by its line and supports, for example
+`L1 S3-S4`. Where a line leaves the point cloud, the span is `open`.
+
+**Status of a span.** *Measured*: conductors and ground were seen. *To check*:
+a conductor needs a look, or the ground is missing under a part of the span.
+*Not assessed*: too little was seen. An empty result on such a span says
+nothing.
+
+**Check conductors** opens a result span by span, the ones to check first,
+with the profile along the span and the cross-section at any place of it. The
+points have the colour of their class, the parts of a curve without points
+are dashed, and the shown span and cross-section are marked on the map.
+
+| Button | What it does |
+|---|---|
+| Approve, Reject | A rejected conductor stays in the list and is not measured |
+| Leave points out, Fit on a box | Draw a box in one of the two views; the conductor is fitted again at once |
+| Move an attachment | Drag the square at the end of the curve |
+| Add conductor | Three clicks on a cable that has no curve; wire points around it are used when there are some |
+| Divide here, Join with... | Cut a conductor at the cross-section, or make one of two parts |
+| Update distances | Saves, then measures again with these conductors |
+
+Every change can be undone. The list *Close places* goes from place to place,
+the closest first.
+
+**The results**, in the output folder (a new run replaces them):
+
+| File | What it holds |
+|---|---|
+| `powerlines.gpkg` | `spans` (status, lowest height above ground, closest vegetation and building, number of places), `supports`, `conductors` (3D, with the quality of each fit), `close_places` (outlines of what is closer than your distances, with the 3D, horizontal and vertical distance and the position under, beside or above the conductor), `distance_lines` (from the closest point of each place to the conductor) and `tall_trees` |
+| `report.html` | A page to read or print: the settings, the table of the spans, and the drawn profile of every span where something is close or that needs a look |
+| `spans.csv`, `close_places.csv` | The same tables for a spreadsheet |
+| `near_points.laz` | When ticked: the points near the lines, with their distance as a field |
+| `powerlines_3d.dxf` | When ticked: conductors, supports and distances in 3D for CAD |
+| `powerline_state.json`, `powerline_points.npz` | What *Check conductors* opens |
+| `run.json` | Settings and counts |
+
+Distances are measured from each point to the curve of the conductor, not to
+the nearest wire point, so they are right also where the scanner got few
+returns from the cable. Points that lie on a cable but have another class are
+returns from the cable itself: they are not counted as objects, and the log
+says how many there are.
+
+**How well it works.** On 15 synthetic lines with known cables (long and steep
+spans, bundles, wind, gaps, sparse and noisy points, corners, crossings,
+branches, missing poles), every cable is found as one conductor in 14 of
+them, with a height error of 1 to 15 mm; in the last one, five cables stacked
+32 cm apart with 5 cm of scatter, 11 of 15 are found whole and 96 % of their
+length is followed. On five real surveys, from a distribution line and a town
+to transmission lines with spans of 390 m, about 99 % of the wire points or more
+lie on a conductor.
+
+**What it needs.** Cables that the scanner saw: two points per metre of cable
+are enough, national surveys with one or two points per square metre are
+usually not. Coordinates in metres or feet; a file in degrees must be
+reprojected first. A run takes about 1 to 2 minutes for 50 to 100 million
+points and little memory, because only the points near the lines are kept.
+
+**What it does not do.** It does not predict the sag of a hot, loaded or iced
+conductor, does not know the voltage or the type of a line, and does not tell
+phases, earth wires and telecom cables apart. A tall tree in the list is
+geometry only: it says nothing about its health or lean.
+
 ### The tools' own Python environment
 
-Building footprints, Class from polygons and 3D buildings run in a small
+Building footprints, Class from polygons, 3D buildings, Profiles and
+cross-sections and Power line clearance run in a small
 Python environment of their own, in the plugin's
 per-user folder next to the classifiers' one (`~/.qgis_aerial_lidar_classifier`,
 folder `tools_py<version>`). It is created by the first run of a tool, with the

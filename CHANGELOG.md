@@ -4,6 +4,32 @@ All notable changes to **LiDAR AI Classifier** will be documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project follows [Semantic Versioning](https://semver.org/).
 
+## [1.8.0] - unreleased
+
+A new tool, Power line clearance.
+
+### Added
+- **Power line clearance**, a tool for overhead lines (toolbar button, panel
+  and Processing algorithm `aeriallidar:powerlineclearance`). From a
+  classified point cloud, one file or the tiles of a survey, it makes one 3D
+  line per conductor and span, finds the supports and names the spans, and
+  measures the distance from the vegetation, the buildings and the ground to
+  the curve of each conductor. It delivers the places closer than two
+  distances set by the user, the lowest height above ground of each span and
+  the trees that could reach a conductor by falling, as layers, tables, a
+  report with the profile of the spans and, on request, a CAD drawing and a
+  point cloud with the distances. A file
+  without wire points is classified first with the Power lines classifier when
+  it is unlocked.
+- **Check conductors**, a panel that shows each span in profile and in
+  cross-section. A conductor is approved, rejected or corrected there: leave
+  points out, fit on chosen points, move an attachment, add a conductor with
+  three clicks, divide, join, undo. *Update distances* measures again with the
+  corrections.
+- Every conductor says how good its fit is (scatter, share seen, longest gap,
+  uncertainty of its height), and a span that was not seen well enough is
+  marked as not assessed.
+
 ## [1.7.0] - 2026-12-22
 
 A new tool, Tree segmentation. It includes every change of 1.6.0, which was

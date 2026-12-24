@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 
 pytest.importorskip("scipy")
+pytest.importorskip("shapely", reason="the tools environment has it")
 pytest.importorskip("laspy")
 ROOT = Path(__file__).resolve().parent.parent
 for entry in (str(ROOT / "tools"), str(Path(__file__).resolve().parent)):
