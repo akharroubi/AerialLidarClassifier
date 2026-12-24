@@ -193,9 +193,11 @@ class Review:
         return self._points[k]
 
     def free(self):
-        """Wire points that no conductor has, or only a rejected one."""
-        rejected = np.array([c["status"] == "rejected" or bool(c.get("deleted")) for c in self.conductors] + [True])
-        return rejected[self.owner]
+        """Wire points that no conductor has, or only a rejected one, or a
+        short piece that nobody decided about."""
+        free = np.array([c["status"] == "rejected" or bool(c.get("deleted")) or rules.is_piece(c)
+                         for c in self.conductors] + [True])
+        return free[self.owner]
 
     def crs(self) -> str:
         """The CRS of the result, as its run wrote it ("": unknown)."""
@@ -341,12 +343,12 @@ class Review:
         # The next measure gives every point to the curve it lies on, not to
         # the conductor it was fitted for.
         owner = self.owner.copy()
-        for k in changed:
-            owner[self.points_of(k)] = -1
         low, high = boxes[sorted(around)][:, :2].min(0), boxes[sorted(around)][:, 2:].max(0)
         there = [k for k, c in enumerate(self.conductors) if not c.get("deleted") and (
             c["span"] in around or (c["span"] < 0 and self._crosses(k, low, high)))]
         last = {k for k in there if self.conductors[k]["status"] == "rejected" or rules.is_piece(self.conductors[k])}
+        for k in changed.intersection(there) | last:
+            owner[self.points_of(k)] = -1
         for some in ([k for k in there if k not in last], sorted(last)):
             # To the nearest curve, where it is within reach; a rejected one and a short piece get what is left.
             index = np.flatnonzero((owner < 0) & (self.wire[:, :2] >= low).all(1) & (self.wire[:, :2] <= high).all(1))
@@ -592,6 +594,12 @@ class Review:
         self._give(on, k)
         return on
 
+    def _drop_pieces(self):
+        """Take the short pieces out of the list whose points a cable has now."""
+        for k, record in enumerate(self.conductors):
+            if rules.is_piece(record) and not record.get("deleted") and len(self.points_of(k)) < rules.PIECE_LEAST:
+                self._edit(k).update({"deleted": True, "status": "rejected", "measured": False})
+
     def fit_again(self, k, leave_out=(), only=None):
         """Fit conductor ``k`` on its points without ``leave_out``, or on
         ``only`` (indices of wire points)."""
@@ -616,6 +624,7 @@ class Review:
             # The points on the curve are its points, whichever made the fit.
             self._claim(k)
             self._put(k, line, fit, self._ends(k))
+        self._drop_pieces()
         self._settle(self.conductors[k]["span"])
         return line
 
@@ -703,6 +712,7 @@ class Review:
         self._put(k, line, fit, held, to_supports=True, status="approved")
         self._claim(k)
         self._put(k, line, fit, self._ends(k), status="approved")
+        self._drop_pieces()
         self._settle(span)
         return k
 
@@ -731,6 +741,10 @@ class Review:
             # (Started from a loose piece: it is a part of the cable now.)
             self._edit(k)["kind"] = "conductor"
         self._put(k, line, "joined", ends)
+        # (Short pieces in the gap are parts of the cable too.)
+        self._claim(k)
+        self._put(k, line, "joined", self._ends(k))
+        self._drop_pieces()
         self._edit(m).update({"deleted": True, "status": "rejected", "measured": False})
         # What was close to the part that is gone is close to the whole one.
         for table in ("places", "trees"):

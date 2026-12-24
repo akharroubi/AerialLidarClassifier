@@ -1312,7 +1312,8 @@ class LineReviewDock(QDockWidget):
             said.append("It follows your three places only: " + (
                 "no wire point lies on it." if not there else f"{there} wire points lie on it, too few to fit it."))
         elif record["reasons"]:
-            said.append(rules.in_unit(f"{'; '.join(record['reasons'])}.", self.unit).capitalize())
+            reasons = rules.in_unit(f"{'; '.join(record['reasons'])}.", self.unit)
+            said.append(reasons[:1].upper() + reasons[1:])          # (the names of supports stay as they are)
         if guessed and record["fit"] == "drawn":
             said.append("Its place across the line is a guess: check it in the cross-section.")
         still = [q for q in self.review.questions(span) if q["kind"] == rules.MISSING] if span >= 0 else []

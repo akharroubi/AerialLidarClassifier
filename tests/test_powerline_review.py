@@ -451,7 +451,9 @@ def test_a_wrong_conductor_between_two_cables_rejected(tmp_path, apart):
     job, again = job_of(tmp_path, paths, near_points=False, review=str(work))
     result = worker.run(job)
     span = results(again)["spans"][0]
-    assert span["status"] == "to check" and any("on no conductor" in r for r in span["reasons"]), span
+    assert span["status"] == "to check", span
+    # (Closer together, most points of both lie on the wrong curve: the span beside it has more cables.)
+    assert any(("on no conductor" if apart > 0.5 else "one may be missing") in r for r in span["reasons"]), span
     assert result["wire_apart"] < 10                        # they lie along the span
 
 
@@ -471,6 +473,65 @@ def test_the_noise_of_a_rejected_conductor(tmp_path):
     job, again = job_of(tmp_path, paths, near_points=False, review=str(work))
     result = worker.run(job)
     assert [q["kind"] for q in results(again)["spans"][0]["questions"]] == ["missing"] and result["wire_apart"] < 50
+
+
+def test_a_false_conductor_with_scattered_points_rejected(tmp_path):
+    """Three sound cables and a false one below them, with points around it:
+    once it is rejected nothing is asked."""
+    from test_powerline import measure, plain
+    scene = plain((0, 80, 160), top=14, constant=700.0, per_m=25)
+    truth = scene.cables[1][2] - [0, 0, 2.0]
+    core = np.repeat(truth, 5, axis=0) + scene.rng.normal(0, 0.02, (5 * len(truth), 3))
+    halo = truth[scene.rng.integers(0, len(truth), 230)] + scene.rng.uniform(-0.6, 0.6, (230, 3)) * [0, 1, 1]
+    scene.add(14, np.vstack([core, halo]))
+    _, state, _, paths, work = measure(tmp_path, scene)
+    review = Review(work)
+    low = min(review.members(0), key=lambda k: review._ends(k)[:, 2].mean())
+    review.set_status(low, "rejected")
+    said = [q["kind"] for q in review.questions(0)]
+    review.save()
+    job, second = job_of(tmp_path, paths, near_points=False, review=str(work))
+    worker.run(job)
+    assert [q["kind"] for q in results(second)["spans"][0]["questions"]] == said == [], results(second)["spans"][0]
+
+
+@pytest.mark.parametrize("how", ["add", "join"])
+def test_a_cable_drawn_over_short_pieces_has_their_points(tmp_path, how):
+    """The middle cable was seen in pieces of 7 m, which are in no span. Drawn
+    with three clicks, or joined from the pieces, it is fitted on their points,
+    the pieces are gone, and the next measure says what the panel says."""
+    from test_powerline import measure, plain, scenes_module
+    scene = plain((0, 90, 180), offsets=((-4, 0), (4, 0)), top=14, constant=700.0)
+    truth = scenes_module.catenary(np.array([0, 0, 14.0]), np.array([90, 0, 14.0]), 700.0)
+    some = truth[((truth[:, 0] - 14) % 18 < 7) & (np.abs(truth[:, 0] - 45) < 32)]
+    some = np.repeat(some, 3, axis=0)
+    scene.add(14, some + scene.rng.normal(0, 0.02, some.shape))
+    _, state, _, paths, work = measure(tmp_path, scene)
+    review = Review(work)
+    pieces = [k for k, c in enumerate(review.conductors) if c["span"] < 0]
+    assert len(pieces) >= 3, [(c["name"], c["span"], c["kind"]) for c in review.conductors]
+    if how == "add":
+        origin = np.array(review.state["origin"]) - [500000.0, 4000000.0, 100.0]
+        k = review.add(0, [truth[i] - origin for i in (20, 200, 380)])
+        assert review.conductors[k]["fit"] == "drawn and fitted"
+    else:
+        order = sorted(pieces, key=lambda k: review._ends(k)[:, 0].mean())
+        k = review.join(order[0], order[-1])
+    # (Beyond its last piece a joined cable is not drawn.)
+    of_it = np.count_nonzero(np.abs(review.wire[:, 1] + review.state["origin"][1] - 4000000.0) < 1.0)
+    held = len(review.points_of(k))
+    assert held > 0.95 * of_it > 200, (held, of_it, [(c["name"], c["drawn"], c.get("deleted")) for c in review.conductors])
+    alive = [c["name"] for c in review.conductors if c["span"] < 0 and not c.get("deleted")]
+    assert alive == ([] if how == "add" else [review.conductors[k]["name"]]), alive
+    said = [review.span_status(i) for i in range(len(review.spans))]
+    counts = review._wire_counts()
+    review.save()
+    job, second = job_of(tmp_path, paths, near_points=False, review=str(work))
+    worker.run(job)
+    after = results(second)
+    assert [s["status"] for s in after["spans"]] == said, (said, [(s["status"], s["reasons"]) for s in after["spans"]])
+    assert all(abs(s["wire_left"] - c[0]) <= 5 for s, c in zip(after["spans"], counts))
+    assert not [c for c in after["conductors"] if c["span"] < 0 and c["points"] < 6]
 
 
 def test_a_piece_on_a_cable_takes_none_of_its_points(tmp_path):

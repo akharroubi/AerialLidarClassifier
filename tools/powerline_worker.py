@@ -76,7 +76,8 @@ BELOW, FOOT = 2.0, 6.0
 # Where the cloud is looked for beyond the end of a cable (metres), and how
 # close to a building a cable ends that is fixed to it.
 AHEAD, FARTHER = (4.0, 7.0, 10.0), (15.0, 20.0, 27.0, 35.0)
-AT_WALL = 0.3                               # a wall reaches this close to the height of a cable that ends at it
+# A wall reaches this close to the height of a cable that ends at it, and is this close to its continuation.
+AT_WALL, WALL_ASIDE = 0.3, 0.6
 HELD = 1.5
 NOISE_CLASSES = (7, 18)
 
@@ -452,9 +453,6 @@ def run(job, report=None, cancelled=None):
     state["table_unit"] = "ft" if job.get("table_unit") == "ft" else "m"
 
     # 2. The quality of each conductor, on all its points.
-    measured = [k for k, c in enumerate(state["conductors"])
-                if c["status"] != "rejected" and (c["kind"] == "conductor" or c["status"] == "approved")]
-    is_measured = set(measured)
     pieces = [rules().is_piece(c) for c in state["conductors"]]
     kept = [k for k, c in enumerate(state["conductors"]) if c["status"] != "rejected" and not pieces[k]]
     drawn = [c["drawn"] for c in state["conductors"]]
@@ -472,6 +470,16 @@ def run(job, report=None, cancelled=None):
         free = (owner == len(lines)) & (far < reach[which])
         owner[free] = which[free]
     owner = np.where(owner < len(lines), owner, -1).astype(np.int32)
+    # A short piece whose points a cable has now is none any more.
+    has = np.bincount(owner[owner >= 0], minlength=len(lines))
+    stays = np.array([not piece or n >= rules().PIECE_LEAST for piece, n in zip(pieces, has)], dtype=bool)
+    if not stays.all():
+        owner = np.append(np.where(stays, np.cumsum(stays) - 1, -1), -1)[owner].astype(np.int32)
+        state["conductors"], lines, pieces = ([value for value, stay in zip(values, stays) if stay]
+                                              for values in (state["conductors"], lines, pieces))
+    measured = [k for k, c in enumerate(state["conductors"])
+                if c["status"] != "rejected" and (c["kind"] == "conductor" or c["status"] == "approved")]
+    is_measured = set(measured)
     # Wire points along a span that belong to none of its conductors.
     span_number = np.array([c["span"] for c in state["conductors"]] + [-1])
     on_span = span_number[owner[owner >= 0]]
@@ -480,7 +488,7 @@ def run(job, report=None, cancelled=None):
     free = (owner < 0) | on_piece
     left, apart = rules().left_over(state, lines.__getitem__, wire[free], on_surface[free], on_span,
                                     piece=np.where(on_piece, owner, -1)[free])
-    used, in_order = {state["conductors"][k]["span"] for k in kept}, None
+    used, in_order = {c["span"] for c in state["conductors"] if c["status"] != "rejected"}, None
     for i, (span, found) in enumerate(zip(state["spans"], left)):
         span.update(zip(rules().WIRE_COUNTS, rules().counts_of(found, on_span[i])))
         if i not in used:
@@ -762,6 +770,8 @@ def _surroundings(job, survey, state, lines, measured, own_u, classes, values, c
     ends = rules().open_ends(state, measured, lines.__getitem__)
     held, walled = np.zeros(len(ends), dtype=bool), np.zeros(len(ends), dtype=bool)
     ends_tree = cKDTree(np.array([end for _k, _side, end in ends])) if ends else None
+    ends_around = cKDTree(ends_tree.data[:, :2]) if ends else None
+    other_ends = [lines[k].world(np.array([records[k]["drawn"][1 - side]]))[0] for k, side, _end in ends]
     ground, tops = clearance.Ground(), clearance.Highest()
     present, below = clearance.Presence(2.0), clearance.Presence(2.0)
     sample = clearance.Sample()
@@ -795,15 +805,15 @@ def _surroundings(job, survey, state, lines, measured, own_u, classes, values, c
             ground.add(xyz[kind == KINDS.index("ground")])
             present.add(xyz)
             below.add(xyz[codes_seen[codes]])
-            if ends_tree is not None and not held.all():
+            if ends_tree is not None and not (held & walled).all():
                 # The ends of cables that are fixed to a building.
                 walls = xyz[kind == KINDS.index("building")]
+                walls = walls[np.isfinite(ends_around.query(walls[:, :2], distance_upper_bound=HELD)[0])]
                 if len(walls):
                     held |= np.isfinite(cKDTree(walls).query(ends_tree.data, distance_upper_bound=HELD)[0])
-                    # A wall or a gable goes up to the cable; a roof that it passes lies below.
-                    high = [walls[near][:, 2].max() if near else -np.inf
-                            for near in cKDTree(walls[:, :2]).query_ball_point(ends_tree.data[:, :2], HELD)]
-                    walled |= np.array(high) > ends_tree.data[:, 2] - AT_WALL
+                    walls_at = cKDTree(walls[:, :2]).query_ball_point(ends_tree.data[:, :2], HELD)
+                    walled |= np.array([bool(some) and _wall_ahead(walls[some], end, other)
+                                        for some, (_k, _side, end), other in zip(walls_at, ends, other_ends)])
             # Points on a cable that have another class: whether they are
             # returns from it is decided when all points around are known.
             on_cable = np.zeros(len(xyz), dtype=bool)
@@ -923,14 +933,14 @@ def _surroundings(job, survey, state, lines, measured, own_u, classes, values, c
         for s in state["spans"][records[k]["span"]]["supports"] if records[k]["span"] >= 0 else ():
             if s >= 0:
                 hangs.setdefault(s, []).append(lines[k].axis[:2])
-    for (k, side, end), fixed, wall in zip(ends, held, walled):
+    for n, ((k, side, end), fixed, wall) in enumerate(zip(ends, held, walled)):
         line, u = lines[k], records[k]["drawn"][side]
         out = -1.0 if side == 0 else 1.0
         near, far = (present.has(line.world(np.array([u + out * d for d in some]),
                                             v=np.full(len(some), float(line.curve.v(u))))) for some in (AHEAD, FARTHER))
         # A cable held by a wall ends there; one that ends over a roof does not, when a pole stands ahead.
-        inner = line.world(np.array([records[k]["drawn"][1 - side]]))[0]
-        fixed = fixed and (wall or not _pole_ahead(pole_points, end, inner, state["supports"], hangs))
+        mates_ends = np.array([place for m, _side, place in ends if records[m]["span"] == records[k]["span"]])
+        fixed = fixed and (wall or not _pole_ahead(pole_points, end, other_ends[n], state["supports"], hangs, mates_ends))
         records[k]["at_building"] = records[k]["at_building"] or bool(fixed)
         # (A shadow right behind the end does not hide that the cloud goes on.)
         if not fixed and (np.count_nonzero(near) >= 2 or np.count_nonzero(far) >= 3):
@@ -980,23 +990,41 @@ def _surroundings(job, survey, state, lines, measured, own_u, classes, values, c
                  "no_ground": not bool(kinds_seen[KINDS.index("ground")])}, **_counts(state))
 
 
-def _pole_ahead(poles, end, inner, supports, hangs) -> bool:
-    """Whether a pole stands where the next support would be, beyond the
-    ``end`` of a cable whose other end is ``inner``. A pole whose cables
-    (``hangs``) all run across is one of another street."""
+def _wall_ahead(walls, end, inner) -> bool:
+    """Whether a wall or a gable stands at the ``end`` of a cable whose other
+    end is ``inner``: points of a building right ahead of it, up to its
+    height. A roof that it passes lies below, a facade beside it."""
     way = (end - inner)[:2]
     length = float(np.hypot(*way))
-    if length < 1.0:
+    d = walls[:, :2] - end[:2]
+    there = walls[:, 2] > end[2] - AT_WALL
+    if length > 1.0:
+        there &= (d @ way > -0.3 * length) & (np.abs(d @ np.array([-way[1], way[0]])) < WALL_ASIDE * length)
+    return bool(there.any())
+
+
+def _pole_ahead(poles, end, inner, supports, hangs, beside) -> bool:
+    """Whether a pole stands where the next support would be, beyond the
+    ``end`` of a cable whose other end is ``inner``. A pole whose known cables
+    (``hangs``) all run across is one of another street, unless it stands
+    right in line with this cable, or with those that end ``beside`` it."""
+    way = (end - inner)[:2]
+    length = float(np.hypot(*way))
+    if length < 1.0 or not len(poles):
         return False
-    across = [(supports[s]["x"], supports[s]["y"]) for s, axes in hangs.items()
-              if max(abs(float(np.dot(axis, way))) for axis in axes) < 0.7 * length]
-    if len(poles) and across:
-        poles = poles[~np.isfinite(cKDTree(np.array(across)).query(poles[:, :2], distance_upper_bound=4.0)[0])]
-    if not len(poles):
-        return False
+    way, side = way / length, np.array([-way[1], way[0]]) / length
     d = poles[:, :2] - end[:2]
-    ahead, aside = d @ (way / length), np.abs(d @ np.array([-way[1], way[0]]) / length)
-    there = (ahead > 5.0) & (ahead < max(60.0, 1.5 * length)) & (aside < 1.5 + 0.12 * ahead) & (poles[:, 2] > end[2] - 5.0)
+    ahead, aside = d @ way, d @ side
+    there = (ahead > 5.0) & (ahead < max(60.0, 1.5 * length)) & (poles[:, 2] > end[2] - 5.0)
+    across = [(supports[s]["x"], supports[s]["y"]) for s, axes in hangs.items()
+              if max(abs(float(np.dot(axis, way))) for axis in axes) < 0.7]
+    others = (np.isfinite(cKDTree(np.array(across)).query(poles[:, :2], distance_upper_bound=4.0)[0]) if across
+              else np.zeros(len(poles), dtype=bool))
+    places = (beside[:, :2] - end[:2]) @ side
+    places = places[(np.abs((beside[:, :2] - end[:2]) @ way) < 0.5 * length) & (np.abs(places) < 8.0)]
+    middle, spread = 0.5 * (places.min() + places.max()), 0.5 * np.ptp(places)
+    in_line = np.abs(aside - middle) < 0.5 + spread + 0.02 * ahead
+    there &= np.where(others, in_line, np.abs(aside) < 1.5 + 0.12 * ahead)
     return int(np.count_nonzero(there)) >= 5
 
 

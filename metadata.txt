@@ -96,7 +96,7 @@ changelog=
           add a conductor with three clicks) and measure again.
         - Fixed: on an NVIDIA card, a Processing batch of Classify LiDAR
           Point Cloud could stop QGIS at its second file. The labels are
-          unchanged.
+          unchanged. Restart QGIS after this update.
     1.7.0
         - New tool, Tree segmentation: separates the individual trees of
           a forest point cloud. Every point gets the number of its tree
