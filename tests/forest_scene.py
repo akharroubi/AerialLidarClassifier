@@ -20,6 +20,7 @@ Options of "write" (all optional):
                must refuse)
   ground_class false: no point is in class 2 (the tool then computes the ground itself)
   tree_field   true: the file already has an extra field "treeID" (uint8, value 7)
+  copc         true: the file has the info record of a COPC file
   copies       repeat the scene this many times side by side (a larger file for cancel checks)
 
 The trees stand at known places with known trunk radii: the job answer lists them
@@ -150,6 +151,8 @@ def write(job) -> dict:
             record.geo_keys.append(entry)
         record.geo_keys_header.number_of_keys = len(entries)
         las.header.vlrs.append(record)
+    if job.get("copc"):
+        las.header.vlrs.append(laspy.VLR(user_id="copc", record_id=1, record_data=bytes(160)))
     las.write(str(job["write"]))
     return {"points": int(len(xyz)), "truth": truth, "origin": [float(v) for v in ORIGIN],
             "ground_points": int((labels == 0).sum())}

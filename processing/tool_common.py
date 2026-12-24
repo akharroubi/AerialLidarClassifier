@@ -97,6 +97,15 @@ def primary_of_view(path) -> Path:
         "classified LAS / LAZ file itself.")
 
 
+def full_path(text) -> str:
+    """The complete path of a file or folder given relative to the folder
+    QGIS was started in (qgis_process, a script). The programs of the tools
+    run in other folders, and a result keeps the path of its input. A
+    complete path stays as it is written."""
+    text = str(text or "")
+    return os.path.abspath(text) if text and not os.path.isabs(text) else text
+
+
 def point_cloud_file(algorithm, parameters, name, context):
     """(file, None) behind the point-cloud parameter ``name``.
 
@@ -114,7 +123,7 @@ def point_cloud_file(algorithm, parameters, name, context):
         raise QgsProcessingException(
             f"The point cloud '{text}' is not a file on this computer. Choose a LAS / LAZ "
             "file. Remote and EPT sources are not supported: export them to LAZ first.")
-    path = Path(text)
+    path = Path(full_path(text))
     if is_view_file(path):
         try:
             path = primary_of_view(path)

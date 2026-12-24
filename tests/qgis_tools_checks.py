@@ -3085,6 +3085,37 @@ class ToolChecks(unittest.TestCase):
         self.assertTrue(any("works in" in line for line in outcome["cases"][2]["messages"]))
         del algorithm
 
+    def test_62_paths_relative_to_the_start_folder(self):
+        """As qgis_process and scripts give them: the programs of the tools
+        run in other folders, and every result lands where it was asked."""
+        start = self.out / "start"
+        start.mkdir()
+        shutil.copyfile(SOURCE, start / "t.las")
+        lake = polygon_layer(self.out / "lake_start.gpkg", [box_wkt(X0 + 2, Y0 + 2, X0 + 12, Y0 + 9)], name="lake")
+        roofs = polygon_layer(self.out / "roofs_start.gpkg", [box_wkt(*self.roof)], name="roofs")
+        before = os.getcwd()
+        os.chdir(start)
+        try:
+            water, _ = run("aeriallidar:classfrompolygons", {
+                "INPUT": "t.las", "POLYGONS": lake, "TARGET_CLASS": 9, "OUTPUT": "water.laz", "LOAD_AS_LAYER": False})
+            prints, _ = run("aeriallidar:buildingfootprints", {
+                "INPUT": "t.las", "CLASSIFICATION": 0, "OUTPUT": "prints", "LOAD_AS_LAYER": False})
+            model, _ = run("aeriallidar:buildings3d", {
+                "INPUT": "t.las", "FOOTPRINTS": roofs, "OUTPUT": "model", "LOAD_AS_LAYER": False})
+            names = {}
+            for name in ("treesegmentation", "woodleafseparation"):
+                algorithm = QgsApplication.processingRegistry().createAlgorithmById(f"aeriallidar:{name}")
+                names[name] = algorithm._output({"OUTPUT": "plot.laz"}, QgsProcessingContext())
+        finally:
+            os.chdir(before)
+        self.assertGreater(water["CHANGED"], 0)
+        self.assertEqual((prints["BUILDINGS"], model["MODELLED"]), (1, 1))
+        for result, folder in ((prints["GEOPACKAGE"], "prints"), (model["CITYJSON"], "model")):
+            self.assertEqual(os.path.normcase(Path(result).parent), os.path.normcase(start / folder))
+        for path in names.values():
+            self.assertEqual(os.path.normcase(path), os.path.normcase(start / "plot.laz"))
+        self.assertEqual(sorted(path.name for path in start.iterdir()), ["model", "prints", "t.las", "water.laz"])
+
     def test_30_tool_panels_build_from_the_algorithms(self):
         from qgis.gui import QgsMapCanvas, QgsMessageBar
         from qgis.PyQt.QtWidgets import QMainWindow

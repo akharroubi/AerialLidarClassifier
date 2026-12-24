@@ -60,6 +60,7 @@ from ..utils.compat import scoped_enum
 from .tool_common import (
     POINT_CLOUD_FILTER,
     force_layer_name,
+    full_path,
     las_header_crs,
     place_in_group,
     point_cloud_file,
@@ -400,7 +401,7 @@ class TreeSegmentationAlgorithm(QgsProcessingAlgorithm):
 
     # ------------------------------------------------------------------
     def _output(self, parameters, context) -> Path:
-        output = Path(self.parameterAsFileOutput(parameters, self.OUTPUT, context))
+        output = Path(full_path(self.parameterAsFileOutput(parameters, self.OUTPUT, context)))
         if output.suffix.lower() not in (".las", ".laz"):
             output = output.with_name(output.name + ".laz")
         return output

@@ -64,7 +64,7 @@ from ..config import PLUGIN_NAME, PLUGIN_VERSION
 from ..core import forest_config
 from ..utils.compat import scoped_enum
 from .tool_common import (
-    POINT_CLOUD_FILTER, force_layer_name, geopackage_layers as _layer_names, las_header_crs,
+    POINT_CLOUD_FILTER, force_layer_name, full_path, geopackage_layers as _layer_names, las_header_crs,
     place_in_group, point_cloud_file, register_point_cloud_output,
 )
 
@@ -838,7 +838,7 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
         """(output folder, name, {key: path}) of the run, or None."""
         text = (self.parameterAsFile(parameters, self.INPUT, context)
                 or self.parameterAsString(parameters, self.INPUT, context) or "").split("|")[0]
-        folder = self.parameterAsString(parameters, self.OUTPUT, context)
+        folder = full_path(self.parameterAsString(parameters, self.OUTPUT, context))
         if not text or not folder:
             return None
         name = file_stem(text)
@@ -1117,7 +1117,7 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
         if not handled:
             raise QgsProcessingException(NOT_READY.format(label=label.split(" (")[0]))
         source_path, _layer = point_cloud_file(self, parameters, self.INPUT, context)
-        output_folder = Path(self.parameterAsString(parameters, self.OUTPUT, context))
+        output_folder = Path(full_path(self.parameterAsString(parameters, self.OUTPUT, context)))
         name = file_stem(source_path)
         # The files this run writes: those of the ticked products and the record.
         delivered = forest_config.product_files(products)

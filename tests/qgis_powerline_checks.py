@@ -815,6 +815,28 @@ class Clearance(unittest.TestCase):
         self.assertIn("your corrections are kept", str(caught.exception))
         self.assertTrue((Path(first["OUTPUT"]) / "powerline_state.json").is_file())
 
+    def test_29_paths_relative_to_the_start_folder(self):
+        """As qgis_process and scripts give them: the program of the tool
+        runs in another folder, and the result keeps the path of its input."""
+        start = self.out / "start"
+        start.mkdir()
+        shutil.copyfile(CLOUD, start / "line.las")
+        shutil.copyfile(CLOUD, start / "part.las")
+        before = os.getcwd()
+        os.chdir(start)
+        try:
+            first, _ = run({"INPUT": "line.las", "OUTPUT": "result", "LOAD_RESULTS": False})
+            again, _ = run({"REVIEW": "result", "OUTPUT": "result", "LOAD_RESULTS": False})
+            run({"TILES": ["part.las"], "OUTPUT": "tiles", "LOAD_RESULTS": False})
+        finally:
+            os.chdir(before)
+        for folder, name in (("result", "line.las"), ("tiles", "part.las")):
+            state = json.loads((start / folder / "powerline_state.json").read_text(encoding="utf-8"))
+            self.assertEqual([os.path.normcase(path) for path in state["inputs"]], [os.path.normcase(str(start / name))])
+        self.assertEqual(first["SPANS"], again["SPANS"])
+        self.assertTrue(Path(first["GEOPACKAGE"]).is_absolute() and Path(first["GEOPACKAGE"]).is_file())
+        self.assertEqual(sorted(path.name for path in start.iterdir()), ["line.las", "part.las", "result", "tiles"])
+
     def test_23_tiles_of_one_name(self):
         """Two tiles called the same, in two folders, are classified into two files."""
         import processing as processing_module

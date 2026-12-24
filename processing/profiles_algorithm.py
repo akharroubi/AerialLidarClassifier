@@ -66,7 +66,7 @@ from ..utils.compat import scoped_enum
 from .footprints_algorithm import _entries, file_stem, same_file_key, tile_file
 from .forest_algorithm import _Layers, replaceable
 from .tool_common import (
-    POINT_CLOUD_FILTER, force_layer_name, geopackage_layers, las_header_crs, place_in_group,
+    POINT_CLOUD_FILTER, force_layer_name, full_path, geopackage_layers, las_header_crs, place_in_group,
     point_cloud_file, prepare_tools, refuse_unwritable, tool_output_lock,
 )
 
@@ -663,7 +663,7 @@ class ProfilesAlgorithm(QgsProcessingAlgorithm):
 
     # ------------------------------------------------------------------
     def processAlgorithm(self, parameters, context, feedback):  # noqa: N802
-        output_folder = Path(self.parameterAsString(parameters, self.OUTPUT, context))
+        output_folder = Path(full_path(self.parameterAsString(parameters, self.OUTPUT, context)))
         try:
             with tool_output_lock(output_folder, TOOL, "into this output folder", feedback):
                 results = self._process(parameters, context, feedback, output_folder)

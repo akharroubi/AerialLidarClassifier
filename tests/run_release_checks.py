@@ -139,7 +139,7 @@ MIN_EXECUTED = {
     "qgis_dock_lifecycle_checks.py": 35,
     "qgis_ground_checks.py": 10,
     "qgis_download_resume_checks.py": 13,
-    "qgis_tools_checks.py": 47,
+    "qgis_tools_checks.py": 48,
     "qgis_footprints_mosaic_checks.py": 13,
     "qgis_tool_panel_message_checks.py": 11,
     "qgis_licence_checks.py": 74,
@@ -152,11 +152,11 @@ MIN_EXECUTED = {
     "qgis_promotion_crs_checks.py": 12,
     "qgis_footprints_rerun_checks.py": 6,
     "qgis_footprints_units_checks.py": 8,
-    "qgis_forest_checks.py": 41,
+    "qgis_forest_checks.py": 42,
     "qgis_woodleaf_checks.py": 15,
-    "qgis_profiles_checks.py": 25,
+    "qgis_profiles_checks.py": 26,
     "qgis_treeseg_checks.py": 21,
-    "qgis_powerline_checks.py": 77,
+    "qgis_powerline_checks.py": 78,
 }
 
 # The figures of the GPU checks with --expect-reference: (points that

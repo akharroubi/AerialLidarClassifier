@@ -61,7 +61,7 @@ from .profiles_algorithm import (
     cloud_units,
 )
 from .tool_common import (
-    POINT_CLOUD_FILTER, force_layer_name, geopackage_layers, las_header_crs, place_in_group, prepare_tools,
+    POINT_CLOUD_FILTER, force_layer_name, full_path, geopackage_layers, las_header_crs, place_in_group, prepare_tools,
     refuse_unwritable, tool_output_lock,
 )
 
@@ -631,7 +631,7 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
 
     def _review_folder(self, parameters, context):
         text = (self.parameterAsString(parameters, self.REVIEW, context) or "").strip()
-        return Path(text) if text else None
+        return Path(full_path(text)) if text else None
 
     def checkParameterValues(self, parameters, context):  # noqa: N802
         review = self._review_folder(parameters, context)
@@ -657,7 +657,7 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
         return True, ""
 
     def processAlgorithm(self, parameters, context, feedback):  # noqa: N802
-        output_folder = Path(self.parameterAsString(parameters, self.OUTPUT, context))
+        output_folder = Path(full_path(self.parameterAsString(parameters, self.OUTPUT, context)))
         self._classified = []
         try:
             with tool_output_lock(output_folder, TOOL, "into this output folder", feedback):

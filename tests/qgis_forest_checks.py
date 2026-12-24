@@ -885,6 +885,29 @@ class ForestChecks(unittest.TestCase):
         self.assertEqual(read["tree_ids"], 4)
 
     @needs_engine
+    def test_47_a_copc_file_and_paths_relative_to_the_start_folder(self):
+        """The records of a COPC file (QGIS makes one beside each LAZ file it
+        shows) describe the order of its own points: the result has none.
+        The paths are those qgis_process and scripts give."""
+        start = WORK / "start"
+        shutil.rmtree(start, ignore_errors=True)
+        start.mkdir()
+        scene_tool({"write": str(start / "plot.copc.laz"), "epsg": 32631, "copc": True})
+        self.assertIn("CopcInfoVlr", scene_tool({"read": str(start / "plot.copc.laz")})["vlrs"])
+        before = os.getcwd()
+        os.chdir(start)
+        try:
+            results, _feedback = run_tool(INPUT="plot.copc.laz", OUTPUT="result", ACCEPT_LICENCE=True)
+        finally:
+            os.chdir(before)
+        read = scene_tool({"read": results["POINT_CLOUD"]})
+        self.assertNotIn("CopcInfoVlr", read["vlrs"])
+        self.assertIn([3072, 32631], read["geo_keys"])
+        self.assertEqual(read["tree_ids"], 4)
+        self.assertEqual(os.path.normcase(Path(results["POINT_CLOUD"]).parent), os.path.normcase(start / "result"))
+        self.assertEqual(sorted(path.name for path in start.iterdir()), ["plot.copc.laz", "result"])
+
+    @needs_engine
     def test_36_a_file_without_crs_takes_the_crs_given_and_says_so(self):
         scene = WORK / "plot_nocrs.las"
         scene_tool({"write": str(scene)})

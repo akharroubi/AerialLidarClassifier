@@ -454,6 +454,10 @@ def run(job) -> dict:
     if cancel():
         raise InterruptedError()
     crs = resolve_crs(crs_units, las, job)
+    # The engine writes the result with the header of the input. The records
+    # of a COPC file describe the order of its own points, and the writer
+    # refuses a header that has them, after all the work.
+    load_module("alc_woodleaf_worker", PLUGIN / "tools" / "woodleaf_worker.py").strip_copc(las.header)
     lost = records_not_copied(las)
     xyz = np.column_stack([las.x * crs.h_to_m, las.y * crs.h_to_m, las.z * crs.v_to_m])
     boundary = job.get("boundary")

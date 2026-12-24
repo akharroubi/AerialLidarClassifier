@@ -39,7 +39,7 @@ from ..config import PLUGIN_NAME, ClassInfo
 from ..core import woodleaf_config
 from ..core.credits import forpt_model_credit, forpt_model_credit_html
 from ..utils.compat import scoped_enum
-from .tool_common import POINT_CLOUD_FILTER, point_cloud_file, register_point_cloud_output
+from .tool_common import POINT_CLOUD_FILTER, full_path, point_cloud_file, register_point_cloud_output
 
 _LOG = logging.getLogger(__name__)
 
@@ -218,7 +218,7 @@ class WoodLeafSeparationAlgorithm(QgsProcessingAlgorithm):
 
     # ------------------------------------------------------------------
     def _output(self, parameters, context) -> Path:
-        output = Path(self.parameterAsFileOutput(parameters, self.OUTPUT, context))
+        output = Path(full_path(self.parameterAsFileOutput(parameters, self.OUTPUT, context)))
         if output.suffix.lower() not in (".las", ".laz"):
             output = output.with_name(output.name + ".laz")
         return output

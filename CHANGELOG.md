@@ -43,6 +43,14 @@ A new tool, Power line clearance.
   with the loading. The labels are the same, point by point. Runs from the
   panels and on the processor were not affected. After updating the plugin,
   restart QGIS if a classification ran on the graphics card in that session.
+- **The tools take paths relative to the start folder.** With `qgis_process`
+  or in a script, `INPUT=survey.laz` stopped *Class from polygons*, *Building
+  footprints*, *3D buildings*, *Forest inventory*, *Wood and leaf separation*,
+  *Tree segmentation* and *Profiles and cross-sections*, because their programs
+  run in other folders. Only complete paths worked.
+- **Forest inventory takes COPC files** (`.copc.laz`, which QGIS makes beside
+  the LAZ files it shows). It did all its work and then stopped when it wrote
+  the result.
 
 ## [1.7.0] - 2026-12-22
 

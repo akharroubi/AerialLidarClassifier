@@ -40,7 +40,7 @@ from qgis.core import (
 
 from ..utils.compat import scoped_enum
 from .tool_common import (
-    POINT_CLOUD_FILTER, las_info, point_cloud_crs, point_cloud_file, prepare_tools,
+    POINT_CLOUD_FILTER, full_path, las_info, point_cloud_crs, point_cloud_file, prepare_tools,
     register_point_cloud_output, tool_output_lock,
 )
 
@@ -329,7 +329,7 @@ class ClassFromPolygonsAlgorithm(QgsProcessingAlgorithm):
     def processAlgorithm(self, parameters, context, feedback):  # noqa: N802
         # The temporary files of a run are named after its output file: two
         # runs on one output file would clean up each other's.
-        output = Path(self.parameterAsFileOutput(parameters, self.OUTPUT, context))
+        output = Path(full_path(self.parameterAsFileOutput(parameters, self.OUTPUT, context)))
         if output.suffix.lower() not in (".las", ".laz"):
             output = output.with_name(output.name + ".laz")
         with tool_output_lock(output, "Class from polygons", "this output file", feedback):
@@ -415,7 +415,7 @@ class ClassFromPolygonsAlgorithm(QgsProcessingAlgorithm):
                     else "units of the file")
             feedback.pushInfo(f"Buffer: {buffer_distance:g} {unit} around every polygon.")
 
-        output = Path(self.parameterAsFileOutput(parameters, self.OUTPUT, context))
+        output = Path(full_path(self.parameterAsFileOutput(parameters, self.OUTPUT, context)))
         if output.suffix.lower() not in (".las", ".laz"):
             output = output.with_name(output.name + ".laz")
 

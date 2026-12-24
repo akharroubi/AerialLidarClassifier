@@ -33,6 +33,7 @@ import csv  # noqa: E402
 import importlib  # noqa: E402
 import json  # noqa: E402
 import math  # noqa: E402
+import shutil  # noqa: E402
 import time  # noqa: E402
 import unittest  # noqa: E402
 
@@ -785,6 +786,22 @@ class ProfileChecks(unittest.TestCase):
                             for text in feedback.warnings), feedback.warnings)
         record = json.loads((self.out / "circle_small" / "run.json").read_text(encoding="utf-8"))
         self.assertEqual(record["settings"]["largest_circle_radius_of_a_triangle"], 0.9)
+
+    def test_47_paths_relative_to_the_start_folder(self):
+        """As qgis_process and scripts give them: the program of the tool
+        runs in another folder."""
+        start = self.out / "start"
+        start.mkdir()
+        shutil.copyfile(METRES, start / "scene.las")
+        before = os.getcwd()
+        os.chdir(start)
+        try:
+            results, _ = run(self.base("unused", INPUT="scene.las", OUTPUT="result"))
+        finally:
+            os.chdir(before)
+        self.assertGreater(results["PROFILES"], 0)
+        self.assertEqual(sorted(path.name for path in start.iterdir()), ["result", "scene.las"])
+        self.assertTrue((start / "result" / "profiles.gpkg").is_file())
 
     # ---- layers loaded ------------------------------------------------------
     def test_50_results_are_loaded_as_three_named_layers_in_one_group(self):

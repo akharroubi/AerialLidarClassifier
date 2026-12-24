@@ -127,7 +127,7 @@ from .polygon_class_algorithm import (
     _FILE, _FLAG_ADVANCED, _METERS, _NUMBER_DOUBLE, _NUMBER_INTEGER, _POLYGON_GEOMETRY,
 )
 from .tool_common import (
-    POINT_CLOUD_FILTER, TOOLS_DIR, force_layer_name, las_info, point_cloud_crs,
+    POINT_CLOUD_FILTER, TOOLS_DIR, force_layer_name, full_path, las_info, point_cloud_crs,
     point_cloud_file, prepare_tools, tool_output_lock,
 )
 
@@ -2452,7 +2452,7 @@ class Buildings3DAlgorithm(QgsProcessingAlgorithm):
             problem = vertical_unit_problem(vertical)
             if problem:
                 raise QgsProcessingException(problem)
-        output_folder = Path(self.parameterAsString(parameters, self.OUTPUT, context))
+        output_folder = Path(full_path(self.parameterAsString(parameters, self.OUTPUT, context)))
         name = source_path.name
         for ending in (".copc.laz", ".laz", ".las"):
             if name.lower().endswith(ending):
@@ -2491,7 +2491,7 @@ class Buildings3DAlgorithm(QgsProcessingAlgorithm):
 
         # ---- the program, before any long step: a missing build is said at once
         feedback.setProgress(1)
-        custom = self.parameterAsFile(parameters, self.ROOFER, context)
+        custom = full_path(self.parameterAsFile(parameters, self.ROOFER, context))
         try:
             if custom:
                 program = Path(custom)

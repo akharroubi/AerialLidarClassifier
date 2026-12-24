@@ -72,7 +72,7 @@ from qgis.core import (
 from ..core import footprints_config as fp_config
 from ..utils.compat import scoped_enum
 from .tool_common import (
-    POINT_CLOUD_FILTER, TOOLS_DIR, force_layer_name, las_header_crs, las_info,
+    POINT_CLOUD_FILTER, TOOLS_DIR, force_layer_name, full_path, las_header_crs, las_info,
     place_in_group, point_cloud_file, prepare_tools, primary_of_view,
     register_point_cloud_output,
 )
@@ -168,7 +168,7 @@ def tile_file(value, context) -> Path:
         raise QgsProcessingException(
             f"The tile '{text or value}' is not a file on this computer. Give LAS / LAZ files; "
             "remote and EPT sources are not supported: export them to LAZ first.")
-    path = Path(text)
+    path = Path(full_path(text))
     if is_view_file(path):
         try:
             path = primary_of_view(path)
@@ -1035,7 +1035,7 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
             raise QgsProcessingException(self._CORE_WITH_TILES)
         # One run at a time writes into an output folder, also from another QGIS: a second run
         # is refused here, before it renames, removes or writes anything.
-        output_folder = Path(self.parameterAsString(parameters, self.OUTPUT, context))
+        output_folder = Path(full_path(self.parameterAsString(parameters, self.OUTPUT, context)))
         try:
             output_folder.mkdir(parents=True, exist_ok=True)
             lock = OutputLock(output_folder).acquire()
@@ -1064,7 +1064,7 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
 
         mode = self.parameterAsEnum(parameters, self.CLASSIFICATION, context)
         scheme = fp_config.SCHEME
-        output_folder = Path(self.parameterAsString(parameters, self.OUTPUT, context))
+        output_folder = Path(full_path(self.parameterAsString(parameters, self.OUTPUT, context)))
         output_folder.mkdir(parents=True, exist_ok=True)
         name = source_path.name
         for ending in (".copc.laz", ".laz", ".las"):
@@ -1169,7 +1169,7 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
             if not extent.isNull() and not extent.isEmpty():
                 cmd += ["--core", repr(extent.xMinimum()), repr(extent.yMinimum()),
                         repr(extent.xMaximum()), repr(extent.yMaximum())]
-        overrides = self.parameterAsFile(parameters, self.PARAMS, context)
+        overrides = full_path(self.parameterAsFile(parameters, self.PARAMS, context))
         if overrides:
             cmd += ["--params", overrides]
         feedback.pushInfo(f"Extracting buildings from {cloud_file.name} "
@@ -1441,7 +1441,7 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
         scheme = fp_config.SCHEME
         if parameters.get(self.CORE):
             raise QgsProcessingException(self._CORE_WITH_TILES)
-        output_folder = Path(self.parameterAsString(parameters, self.OUTPUT, context))
+        output_folder = Path(full_path(self.parameterAsString(parameters, self.OUTPUT, context)))
         output_folder.mkdir(parents=True, exist_ok=True)
         ids = tile_ids(sources)
         name = f"{file_stem(sources[0])}_mosaic"
@@ -1588,7 +1588,7 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
                           else "unknown free memory")
                 feedback.pushInfo(f"Workers: {workers} (automatic: {memory}, "
                                   f"{os.cpu_count()} cores).")
-            overrides = self.parameterAsFile(parameters, self.PARAMS, context)
+            overrides = full_path(self.parameterAsFile(parameters, self.PARAMS, context))
             keep_records = True
             for number, tile in enumerate(tiles, start=1):
                 label = Path(tile["path"]).name
