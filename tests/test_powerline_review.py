@@ -510,9 +510,10 @@ def test_a_cable_drawn_over_short_pieces_has_their_points(tmp_path, how):
     review = Review(work)
     pieces = [k for k, c in enumerate(review.conductors) if c["span"] < 0]
     assert len(pieces) >= 3, [(c["name"], c["span"], c["kind"]) for c in review.conductors]
+    span = next(i for i in range(len(review.spans)) if any(q["kind"] == "wire" for q in review.questions(i)))
     if how == "add":
         origin = np.array(review.state["origin"]) - [500000.0, 4000000.0, 100.0]
-        k = review.add(0, [truth[i] - origin for i in (20, 200, 380)])
+        k = review.add(span, [truth[i] - origin for i in (20, 200, 380)])
         assert review.conductors[k]["fit"] == "drawn and fitted"
     else:
         order = sorted(pieces, key=lambda k: review._ends(k)[:, 0].mean())
@@ -532,6 +533,75 @@ def test_a_cable_drawn_over_short_pieces_has_their_points(tmp_path, how):
     assert [s["status"] for s in after["spans"]] == said, (said, [(s["status"], s["reasons"]) for s in after["spans"]])
     assert all(abs(s["wire_left"] - c[0]) <= 5 for s, c in zip(after["spans"], counts))
     assert not [c for c in after["conductors"] if c["span"] < 0 and c["points"] < 6]
+
+
+def pieces_scene():
+    """Two sound cables; the third one was seen in pieces of 7 m."""
+    from test_powerline import plain, scenes_module
+    scene = plain((0, 90, 180), offsets=((-4, 0), (4, 0)), top=14, constant=700.0)
+    truth = scenes_module.catenary(np.array([0, 0, 14.0]), np.array([90, 0, 14.0]), 700.0)
+    some = np.repeat(truth[((truth[:, 0] - 14) % 18 < 7) & (np.abs(truth[:, 0] - 45) < 32)], 3, axis=0)
+    scene.add(14, some + scene.rng.normal(0, 0.02, some.shape))
+    return scene, truth
+
+
+@pytest.mark.parametrize("measured_first", [False, True])
+def test_a_drawn_conductor_that_is_rejected_is_taken_back(tmp_path, measured_first):
+    """Drawn over the pieces and then rejected, instead of undone: the span
+    asks again, in the panel and at the next measure."""
+    from test_powerline import measure
+    scene, truth = pieces_scene()
+    _, state, _, paths, work = measure(tmp_path, scene)
+    review = Review(work)
+
+    def asks(spans, questions):
+        return [spans[i]["name"] for i in range(len(spans)) if any(q["kind"] == "wire" for q in questions(i))]
+
+    asked = asks(review.spans, review.questions)
+    assert len(asked) == 1, [review.reasons(i) for i in range(len(review.spans))]
+    span = next(i for i, s in enumerate(review.spans) if s["name"] == asked[0])
+    origin = np.array(review.state["origin"]) - [500000.0, 4000000.0, 100.0]
+    k = review.add(span, [truth[i] - origin for i in (20, 200, 380)])
+    assert not asks(review.spans, review.questions)
+    if measured_first:
+        review.save()
+        job, work = job_of(tmp_path, paths, near_points=False, review=str(work))
+        worker.run(job)
+        review = Review(work)
+        k = next(k for k, c in enumerate(review.conductors) if c.get("by_hand"))
+        assert not asks(review.spans, review.questions)
+    review.set_status(k, "rejected")
+    assert asks(review.spans, review.questions) == asked and review.span_status(span) == "to check", review.reasons(span)
+    review.save()
+    job, second = job_of(tmp_path, paths, near_points=False, review=str(work))
+    worker.run(job)
+    after = results(second)["spans"]
+    assert asks(after, lambda i: after[i]["questions"]) == asked and after[span]["status"] == "to check", after[span]["reasons"]
+
+
+def test_a_box_leaves_a_piece_that_only_lies_in_it(tmp_path):
+    """The box around a cable in the profile holds a short piece of another
+    one, a metre above it: the piece stays, with its points."""
+    from test_powerline import measure, plain
+    scene = plain((0, 150, 300), top=16, constant=600.0)
+    cable = scene.cables[4][2]
+    some = np.repeat(cable[(cable[:, 0] > 210) & (cable[:, 0] < 219)], 3, axis=0) + [0, 0, 1.0]
+    scene.add(14, some + scene.rng.normal(0, 0.02, some.shape))
+    _, state, _, paths, work = measure(tmp_path, scene)
+    review = Review(work)
+    piece = next(k for k, c in enumerate(review.conductors) if c["span"] < 0)
+    has = set(review.points_of(piece).tolist())
+    assert len(has) > 50
+    span = max(range(len(review.spans)), key=lambda i: len(set(review.points_of(piece)) and [
+        1 for k in review.members(i) if abs(review._ends(k)[:, 0].mean() - review._ends(piece)[:, 0].mean()) < 60]))
+    k = min(review.members(span), key=lambda k: abs(review._ends(k)[:, 1].mean() - review._ends(piece)[:, 1].mean()))
+    before = len(review.points_of(k))
+    review.fit_again(k, only=np.concatenate([review.points_of(k), review.points_of(piece)]))
+    assert set(review.points_of(piece).tolist()) == has and not review.conductors[piece].get("deleted")
+    assert abs(len(review.points_of(k)) - before) < 0.02 * before
+    review.save()
+    job, second = job_of(tmp_path, paths, near_points=False, review=str(work))
+    assert worker.run(job)["loose"] == 1
 
 
 def test_a_piece_on_a_cable_takes_none_of_its_points(tmp_path):
@@ -991,13 +1061,13 @@ def test_many_spans_stay_quick(review):
     review._first = list(conductors)
     review._forget()
     assert review.order() and review.span_status(1999) == "measured"
-    start = time.perf_counter()
+    start = time.process_time()                 # (not the clock: other programs may be busy)
     for k in (5, 700, 5000):
         review.set_status(k, "rejected")
         review.order(), review.left_to_check(), review.spans_to_check()
         assert review.span_status(k // 3) == "measured"
     review.undo()
-    assert time.perf_counter() - start < 3.0
+    assert time.process_time() - start < 3.0
 
 
 def test_divide_then_join(measured, review):

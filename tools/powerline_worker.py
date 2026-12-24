@@ -463,7 +463,8 @@ def run(job, report=None, cancelled=None):
     owner = np.where(distance < reach[owner], owner, len(lines))
     # The points of a rejected conductor stay its own, where no other has
     # them; and those of a short piece that nobody decided about.
-    gone = [k for k in range(len(lines)) if k not in set(kept)]
+    gone = [k for k, c in enumerate(state["conductors"])
+            if pieces[k] or (c["status"] == "rejected" and rules().keeps_points(c))]
     if gone:
         far, which = rules().nearest_curve(wire, [lines[k] for k in gone], [drawn[k] for k in gone])
         which = np.array(gone, dtype=np.int64)[np.where(np.isfinite(far), which, 0)]
@@ -992,15 +993,17 @@ def _surroundings(job, survey, state, lines, measured, own_u, classes, values, c
 
 def _wall_ahead(walls, end, inner) -> bool:
     """Whether a wall or a gable stands at the ``end`` of a cable whose other
-    end is ``inner``: points of a building right ahead of it, up to its
-    height. A roof that it passes lies below, a facade beside it."""
+    end is ``inner``: points of a building across its way, up to its height.
+    A roof that it passes lies below, a facade or eaves on one side of it."""
     way = (end - inner)[:2]
     length = float(np.hypot(*way))
-    d = walls[:, :2] - end[:2]
-    there = walls[:, 2] > end[2] - AT_WALL
+    walls = walls[walls[:, 2] > end[2] - AT_WALL]
     if length > 1.0:
-        there &= (d @ way > -0.3 * length) & (np.abs(d @ np.array([-way[1], way[0]])) < WALL_ASIDE * length)
-    return bool(there.any())
+        d = (walls[:, :2] - end[:2]) / length
+        aside = (d @ np.array([-way[1], way[0]]))[d @ way > -0.3]
+        aside = aside[np.abs(aside) < WALL_ASIDE]
+        return bool(len(aside)) and aside.min() < 0.2 and aside.max() > -0.2
+    return len(walls) > 0
 
 
 def _pole_ahead(poles, end, inner, supports, hangs, beside) -> bool:

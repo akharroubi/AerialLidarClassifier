@@ -159,7 +159,7 @@ class Review:
             for span in spans:
                 self._cables.pop(span, None)
         else:
-            self._cables, self._lines, self._ends_held = {}, {}, {}
+            self._cables, self._lines = {}, {}
 
     # -- looking ----------------------------------------------------------
     @property
@@ -242,15 +242,11 @@ class Review:
         return Frame(*self._ends(k))
 
     def _ends(self, k):
-        record = self.conductors[k]
-        held = self._ends_held.get(k)
-        if held is None or held[0] is not record["curve"] or held[1] is not record["drawn"]:
-            held = self._ends_held[k] = (record["curve"], record["drawn"], self._ends_of(record))
-        return held[2]
+        return self.line(k).ends_at(self.conductors[k]["drawn"])
 
     @staticmethod
     def _ends_of(record):
-        return Conductor.from_record(record["curve"]).world(np.array(record["drawn"], dtype=float))
+        return Conductor.from_record(record["curve"]).ends_at(record["drawn"])
 
     def path(self, k, frame, count=161):
         """The curve of a conductor in a frame: (n, 3) and, for each vertex,
@@ -326,7 +322,10 @@ class Review:
         measure counted them, or as the next one will."""
         counts = [rules.wire_of(span) for span in self.spans]
         changed = {k for k in range(len(self.conductors)) if not self._is_first(k)}
-        if not changed:
+        # (A span without a line goes at the next measure: its points are looked at for the others.)
+        hold = {c["span"] for c in self.conductors if c["status"] != "rejected" and not c.get("deleted")}
+        going = [i for i, span in enumerate(self.spans) if rules.no_line(span) and i not in hold]
+        if not changed and not going:
             return counts
         # Only the spans near a change have other points than before; and
         # the ones near those can have some of theirs.
@@ -334,7 +333,11 @@ class Review:
         places = [self._ends(k)[:, :2] for k in changed]
         places += [self._ends_of(self._first[k])[:, :2] for k in changed
                    if k < len(self._first) and self._first[k].get("curve") is not None]
-        touched = _meet(boxes, np.array([(*place.min(0), *place.max(0)) for place in places]))
+        touched = np.zeros(len(boxes), dtype=bool)
+        if places:
+            touched |= _meet(boxes, np.array([(*place.min(0), *place.max(0)) for place in places]))
+        if going:
+            touched |= _meet(boxes, boxes[going])
         if not touched.any():
             return counts                           # a piece of wire away from every span
         around = set(np.flatnonzero(_meet(boxes, boxes[touched])).tolist())
@@ -349,6 +352,9 @@ class Review:
         last = {k for k in there if self.conductors[k]["status"] == "rejected" or rules.is_piece(self.conductors[k])}
         for k in changed.intersection(there) | last:
             owner[self.points_of(k)] = -1
+        # (One that was drawn by hand and rejected is only taken back.)
+        there = [k for k in there if self.conductors[k]["status"] != "rejected" or rules.keeps_points(self.conductors[k])]
+        last.intersection_update(there)
         for some in ([k for k in there if k not in last], sorted(last)):
             # To the nearest curve, where it is within reach; a rejected one and a short piece get what is left.
             index = np.flatnonzero((owner < 0) & (self.wire[:, :2] >= low).all(1) & (self.wire[:, :2] <= high).all(1))
@@ -598,6 +604,7 @@ class Review:
         """Take the short pieces out of the list whose points a cable has now."""
         for k, record in enumerate(self.conductors):
             if rules.is_piece(record) and not record.get("deleted") and len(self.points_of(k)) < rules.PIECE_LEAST:
+                self._give(self.points_of(k), -1)
                 self._edit(k).update({"deleted": True, "status": "rejected", "measured": False})
 
     def fit_again(self, k, leave_out=(), only=None):
@@ -614,7 +621,7 @@ class Review:
                               "points spread along the cable.")
         # The conductor is measured as far as before: fitted on a part of its
         # points, it is still the whole cable.
-        ends = self._ends(k)
+        ends, before = self._ends(k), self.owner
         self._remember("Fit again", k)
         self._give(self.points_of(k), -1)
         self._give(index, k)
@@ -623,6 +630,14 @@ class Review:
         if only is not None:
             # The points on the curve are its points, whichever made the fit.
             self._claim(k)
+            # A short piece of wire that only lies in the box keeps its points.
+            pieces = np.array([rules.is_piece(c) for c in self.conductors] + [False])
+            lent = index[pieces[before[index]] & (before[index] != k)]
+            lent = lent[~self._on_curve(k, self.wire[lent])]
+            if len(lent):
+                self.owner = self.owner.copy()
+                self.owner[lent] = before[lent]
+                self._points = {}
             self._put(k, line, fit, self._ends(k))
         self._drop_pieces()
         self._settle(self.conductors[k]["span"])
@@ -702,7 +717,7 @@ class Review:
         while f"{base} / {number}" in taken:
             number += 1
         self.conductors.append({
-            "name": f"{base} / {number}", "span": span, "kind": "conductor", "drawn": [0.0, 0.0], "fit": fit,
+            "name": f"{base} / {number}", "span": span, "kind": "conductor", "drawn": [0.0, 0.0], "fit": fit, "by_hand": True,
             "status": "approved", "curve": line.record(), "reasons": [], "measured": True, "seen": 0.0,
             "gap": 0.0, "beyond": 0.0, "unsure": 0.0, "length": 0.0, "plan_length": 0.0})
         k = len(self.conductors) - 1

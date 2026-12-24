@@ -36,6 +36,7 @@ STRETCH, IN_STRETCH, APART = 10.0, 3, 0.3       # a cable in pieces has some in 
 ALONG_LEAST = 0.25
 AT_SUPPORT = 3.0                # insulators and jumpers with the wire class lie this close to a support
 BESIDE_CLOSE = 1.0              # noise around a cable reaches this far
+STRAY = 1.2                     # farther from its cable than this no stray point lies
 OBJECT_LEAST = 10               # points of a tree or a roof with the wire class, in one stretch
 PIECE_LEAST = 6                 # a short piece of wire with fewer points of its own is none any more
 CROSSING = 0.34                 # sine of 20 degrees: a piece of wire that lies more across a span crosses it
@@ -139,7 +140,7 @@ def continuations(own, state, line_of) -> dict:
     parts of one cable that meet and lead away from each other, on one curve.
     An end has one continuation at most: the end of a cable beside it is
     none, also where both were divided at the same place."""
-    ends = {k: line_of(k).world(np.array(state["conductors"][k]["drawn"], dtype=float)) for k in own}
+    ends = {k: line_of(k).ends_at(state["conductors"][k]["drawn"]) for k in own}
     found = []
     for n, k in enumerate(own):
         for m in own[:n]:
@@ -417,6 +418,13 @@ def is_piece(record) -> bool:
     return record["span"] < 0 and record["kind"] == "short" and record["status"] not in ("approved", "rejected")
 
 
+def keeps_points(record) -> bool:
+    """Whether the points on a conductor that was rejected are its own: they
+    lie on something that is no cable. One that was drawn by hand and
+    rejected is only taken back, and explains none of them."""
+    return not record.get("by_hand")
+
+
 class _Corridor:
     """Where the wire points of a span lie: beside its cables, as far as
     another one of this line would hang."""
@@ -514,7 +522,7 @@ def left_over(state, line_of, points, surface, on, only=None, piece=None) -> tup
         ways[piece == k] = line_of(int(k)).axis[:2]
     members, turned = {}, {}
     for k, record in enumerate(conductors):
-        if not record.get("deleted"):
+        if not record.get("deleted") and (record["status"] != "rejected" or keeps_points(record)):
             (turned if record["status"] == "rejected" else members).setdefault(record["span"], []).append(k)
     nearest, counted, found = np.full(len(points), np.inf), np.zeros(len(points), dtype=bool), {}
     for i in range(len(spans)) if only is None else sorted(only):
@@ -585,9 +593,12 @@ def left_over(state, line_of, points, surface, on, only=None, piece=None) -> tup
         # No noise: what lies away from the cables, and on the way between
         # the supports (there: tension strings) what is on a piece of wire
         # along the span, or in heaps beside a cable, as one in pieces is.
+        # (A ball or a bird diverter on a cable is shorter than a piece of one.)
         clear = wire & (~close | ((piece[index] >= 0) & ~corridor.at_support(along, STRETCH)))
-        heaps = ((stretches(wire & ~flat, cable, count) >= least)
-                 | (stretches(wire & ~flat & (next_off < BESIDE_CLOSE), pair, count * count) >= least))
+        some = wire & ~flat
+        some &= _on_a_run(along, some)
+        heaps = ((stretches(some, cable, count) >= least)
+                 | (stretches(some & (next_off < BESIDE_CLOSE), pair, count * count) >= least))
         if np.count_nonzero(heaps[1:-1]) >= 2:
             clear |= wire & heaps[part]
         out[i]["clear"] = int(np.count_nonzero(clear))
@@ -596,33 +607,61 @@ def left_over(state, line_of, points, surface, on, only=None, piece=None) -> tup
         beside, away = (stretches(some & close, cable, count) >= max(OBJECT_LEAST, least),
                         stretches(some & ~close) >= OBJECT_LEAST)
         if (beside | away).any() and members.get(i):
-            number, at = _objects(along[some], off[some], part[some], beside, away, corridor.length / parts)
-            out[i].update({"objects": number, "object_at": round(at, 2)})
+            # (Near a tree a stray point looks like a part of it: all of them count.)
+            stray = mine & ~at_support & ~few & (off < STRAY) & ~(beside | away)[part]
+            number, at = _objects(along[some], off[some], cable[some], part[some], beside, away, corridor.length / parts,
+                                  [np.sort(off[stray & (cable == c)]) for c in range(count)])
+            if number:
+                out[i].update({"objects": number, "object_at": round(at, 2)})
     return out, int(np.count_nonzero(~counted & ~surface))
 
 
-def _objects(along, off, part, beside, away, size) -> tuple:
+def _runs(filled) -> np.ndarray:
+    """(first, behind the last) of each run of true values."""
+    return np.flatnonzero(np.diff(np.concatenate([[0], np.asarray(filled, dtype=np.int8), [0]]))).reshape(-1, 2)
+
+
+def _on_a_run(along, some, step=0.5, least=1.5) -> np.ndarray:
+    """Which places ``along`` a span lie where ``some`` of the points follow
+    each other over ``least`` metres."""
+    cell = np.floor((along - along.min(initial=0.0)) / step).astype(np.int64)
+    size = int(cell.max(initial=0)) + 3
+    low, high = np.full(size, np.inf), np.full(size, -np.inf)
+    np.minimum.at(low, cell[some], along[some])
+    np.maximum.at(high, cell[some], along[some])
+    filled = np.isfinite(low)
+    filled[1:-1] |= filled[:-2] & filled[2:]
+    long = np.zeros(size, dtype=bool)
+    for first, last in _runs(filled):
+        long[first:last] = high[first:last].max() - low[first:last].min() >= least
+    return long[cell]
+
+
+def _objects(along, off, cable, part, beside, away, size, strays) -> tuple:
     """(how many, how close) of the points on a surface in the stretches,
     each ``size`` metres long, that have enough of them right ``beside`` a
-    cable or farther ``away``. Stray points lie beside the cables all along
-    the span: as many as an object can have of them, by what there is in the
-    other stretches, are left out before the closest one is taken."""
+    cable or farther ``away``. ``strays``: for each cable, how far from it the
+    stray points of the other stretches lie. An object begins where there are
+    more points up to that distance from a cable than these have on the same
+    length, or beyond their reach."""
     here = beside | away
     clean = np.count_nonzero(~here) * size
-    stray = np.count_nonzero(~here[part]) / clean if clean else 0.0         # for each metre
-    far = off >= BESIDE_CLOSE
-    makes_it = np.where(far, away[part], beside[part])
+    makes_it = np.where(off >= BESIDE_CLOSE, away[part], beside[part])
     number, closest = 0, np.inf
-    edges = np.flatnonzero(np.diff(np.concatenate([[0], here.astype(np.int8), [0]])))
-    for first, last in edges.reshape(-1, 2):
+    for first, last in _runs(here):
         own = (part >= first) & (part < last)
         low, high = along[own & makes_it].min() - 0.5, along[own & makes_it].max() + 0.5
-        near = np.sort(off[own & (along >= low) & (along <= high)])
-        expected = stray * (high - low)
-        left_out = min(int(np.ceil(expected + 2.0 * np.sqrt(expected))), len(near) // 2)
-        number += len(near)
-        closest = min([closest, float(near[left_out]), *off[own & makes_it & far]])
-    return number, float(closest)
+        begins = np.sort(off[own & makes_it & (off >= STRAY)])[:1].tolist()
+        own &= (along >= low) & (along <= high)
+        for c in np.unique(cable[own]):
+            near = np.sort(off[own & (cable == c)])
+            expected = np.searchsorted(strays[c], near, side="right") * (high - low) / clean if clean else np.zeros(len(near))
+            least = 2 if clean and len(strays[c]) else 0                # (one or two can be stray points by chance)
+            begins += near[np.arange(1, len(near) + 1) > expected + 3.0 * np.sqrt(expected) + least][:1].tolist()
+        if begins:
+            number += int(np.count_nonzero(own))
+            closest = min(closest, *begins)
+    return number, closest
 
 
 def accepted(question, answers):

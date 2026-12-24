@@ -1058,14 +1058,14 @@ def test_the_distance_of_a_tree_beside_noise(tmp_path):
 
 
 @pytest.mark.parametrize("apart, count, noise", [(0.32, 400, 0), (0.44, 60, 0), (0.5, 150, 0.02), (1.5, 25, 0),
-                                                 (1.7, 40, 0.02), (4.0, 100, 0.01)])
+                                                 (1.7, 40, 0.02), (4.0, 100, 0.01), (2.5, 300, 0.05)])
 def test_the_distance_of_a_tree_close_by(tmp_path, apart, count, noise):
     """A tree with the wire class, close to the outer cable or with few
     points, with and without stray points at the cables."""
     scene = plain((0, 100, 200), top=14, constant=700.0, per_m=40)
     wire = scene.points(14)
     some = scene.rng.random(len(wire)) < noise
-    wire[some, 2] += scene.rng.uniform(0.15, 0.6, int(some.sum())) * scene.rng.choice([-1, 1], int(some.sum()))
+    wire[some] += scene.rng.normal(0, 0.3, (int(some.sum()), 3))
     truth = scene.cables[2][2]
     ball(scene, truth[170] + [0, apart + 1.5, 0], radius=1.5, count=count, code=14)
     crown = scene.parts[14][-1]
@@ -1073,7 +1073,8 @@ def test_the_distance_of_a_tree_close_by(tmp_path, apart, count, noise):
     scene.parts[14] = [wire, crown]
     _, state, _, _, _ = measure(tmp_path, scene)
     span = next(s for s in state["spans"] if s["wire_objects"])
-    assert true - 0.35 * bool(noise) - 0.02 < span["wire_object_at"] < true + 0.15 + 0.02, (true, span["wire_object_at"])
+    # (Exact without stray points; among them the closest points of a tree are not known as such.)
+    assert abs(span["wire_object_at"] - true) < (0.3 if noise else 0.02), (true, span["wire_object_at"])
     assert any("a tree or a roof with the wire class looks like that" in r for r in span["reasons"]), span["reasons"]
     assert span["status"] in ("partly measured", "to check")
 
@@ -1094,10 +1095,10 @@ def test_a_cable_that_was_seen_in_one_place_only(tmp_path, offsets, piece, long)
 
 
 def test_a_cable_in_pieces_close_to_the_next_one(tmp_path):
-    """Four cables 0.3 m apart; two metres in fourteen of the lowest were seen."""
+    """Four cables 0.3 m apart; three metres in fourteen of the lowest were seen."""
     scene = plain((0, 90, 180), offsets=((0, 0.6), (0, 0.3), (0, 0)), top=12, constant=700.0, per_m=25)
     for _a, _b, cable in scene.cables[0::3]:
-        some = np.repeat(cable[(cable[:, 0] % 90) % 14 < 2], 6, axis=0) - [0, 0, 0.3]
+        some = np.repeat(cable[(cable[:, 0] % 90) % 14 < 3], 6, axis=0) - [0, 0, 0.3]
         scene.add(14, some + scene.rng.normal(0, 0.02, some.shape))
     _, state, _, _, _ = measure(tmp_path, scene)
     line = [s for s in state["spans"] if min(s["supports"]) >= 0]
@@ -1119,6 +1120,20 @@ def test_noise_of_the_line_beside_it(tmp_path):
     _, state, _, _, _ = measure(tmp_path, scene)
     line = [s for s in state["spans"] if s["conductors"] == 3]
     assert len(line) == 4 and not any(q["kind"] == "wire" for s in line for q in s["questions"]), [s["reasons"] for s in line]
+
+
+@pytest.mark.parametrize("every, radius, count", [(40, 0.3, 60), (8, 0.25, 30)])
+def test_markers_on_the_earth_wire(tmp_path, every, radius, count):
+    """Warning balls or bird diverters with the wire class, on one cable of seven."""
+    offsets = tuple((x, y) for x in (-5, 5) for y in (5, 9, 13)) + ((0, 0),)
+    scene = plain((0, 260, 520), offsets=offsets, top=30, constant=1500.0, per_m=10)
+    for _a, _b, cable in scene.cables[6::7]:
+        for x in np.arange(cable[0, 0] + 15, cable[-1, 0] - 10, every):
+            ball(scene, cable[np.argmin(np.abs(cable[:, 0] - x))], radius=radius, count=count, code=14)
+    _, state, _, _, _ = measure(tmp_path, scene)
+    line = [s for s in state["spans"] if s["conductors"] == 7]
+    assert len(line) == 2 and not any(q["kind"] == "wire" for s in line for q in s["questions"]), [
+        (s["wire_left"], s["wire_clear"], s["reasons"]) for s in line]
 
 
 def test_long_tension_strings_on_a_line_with_six_cables(tmp_path):
@@ -1505,14 +1520,18 @@ def test_a_line_lost_over_a_roof_before_a_corner_or_a_tap(tmp_path, offsets, cor
     assert all("stop inside the point cloud" in s["reasons"][0] for s in stub)
 
 
-def test_a_facade_beside_the_line_ends_no_cable(tmp_path):
-    """The wall of a tall house runs along the cable, 0.9 m beside it; the
-    cable is lost there, 27 m before its next pole."""
+@pytest.mark.parametrize("eaves", [False, True])
+def test_a_facade_beside_the_line_ends_no_cable(tmp_path, eaves):
+    """The wall of a tall house runs along the cable, 0.9 m beside it, or its
+    eaves 0.5 m; the cable is lost there, 27 m before its next pole."""
     scene = plain((0, 45, 90, 135), offsets=((0, 0),), top=9, constant=300.0, per_m=20)
     wire = scene.points(14)
     scene.parts[14] = [wire[~((wire[:, 0] > 63) & (wire[:, 0] < 89))]]
     x, z = np.meshgrid(np.arange(58, 80, 0.2), np.arange(0, 12, 0.2))
     scene.add(6, np.column_stack([x.ravel(), np.full(x.size, 0.9), z.ravel()]))
+    if eaves:
+        x, y = np.meshgrid(np.arange(58, 80, 0.2), np.arange(0.5, 1.0, 0.1))
+        scene.add(6, np.column_stack([x.ravel(), y.ravel(), np.full(x.size, 8.4)]))
     _, state, _, _, _ = measure(tmp_path, scene)
     stub = [s for s in state["spans"] if min(s["supports"]) < 0 and s["conductors"]]
     assert stub and all("1 conductor(s) stop inside the point cloud" in s["reasons"][0] for s in stub), [

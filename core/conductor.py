@@ -36,6 +36,7 @@ MAX_SWING = 0.6
 BLOCK = 1.0
 MIN_POINTS = 6
 PARAMETERS = ("a", "b", "s", "h", "g", "k")
+UPPER = np.triu_indices(6)              # of the covariance, as it is stored
 
 
 def _hyperbolic(d, k):
@@ -304,6 +305,16 @@ class Conductor:
     def ends(self):
         return self.world(np.array([self.curve.start, self.curve.end]))
 
+    def ends_at(self, drawn):
+        """Coordinates of the two ends of its ``drawn`` part. Kept: a survey
+        has thousands of conductors, and they are asked for again and again."""
+        low, high = float(drawn[0]), float(drawn[1])
+        held = getattr(self, "_held", None)
+        if held is None or held[0] != (low, high):
+            held = self._held = ((low, high), self.world(np.array([low, high])))
+            held[1].setflags(write=False)
+        return held[1]
+
     def aside(self, xyz):
         """(u, distance to the curve across the line) of points."""
         u, v, z = self.local(xyz)
@@ -326,7 +337,7 @@ class Conductor:
             out[name] = value if math.isfinite(value) else None
         out["points"] = int(curve.points)
         if curve.cov is not None:
-            out["cov"] = [float(x) for x in curve.cov[np.triu_indices(6)]]
+            out["cov"] = [float(x) for x in curve.cov[UPPER]]
         return out
 
     @classmethod
@@ -340,7 +351,7 @@ class Conductor:
                       points=int(record.get("points") or 0))
         if record.get("cov"):
             cov = np.zeros((6, 6))
-            cov[np.triu_indices(6)] = record["cov"]
+            cov[UPPER] = record["cov"]
             curve.cov = cov + np.triu(cov, 1).T
         return cls(tuple(record["origin"]), tuple(record["axis"]), curve)
 
