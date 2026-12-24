@@ -1284,7 +1284,7 @@ conductors of other spans. *Open result...* opens the folder of another result.
 | Button | What it does |
 |---|---|
 | Approve | You looked, and accept the fit or the remark: it is not *to check* any more, and the remark stays in the tables and the report. On a span, it answers the question asked about it (a missing cable, wire points left over); another question that comes up later is asked again. A span without any conductor stays *not assessed* |
-| Reject | Not a conductor: it stays in the list and is not measured. On a span without any conductor: no line hangs there, and the span goes at the next update |
+| Reject | Not a conductor: it stays in the list and is not measured. One that you drew yourself is only taken back: the span asks again when wire points are left over. On a span without any conductor: no line hangs there, and the span goes at the next update |
 | Leave points out, Fit on a box | Draw a box in one of the two views; the conductor is fitted again at once |
 | Move an attachment | Drag the square at the end of the curve |
 | Add conductor | Three clicks on a cable that has no curve; wire points around it are used when there are some, and the panel says when there are none |
