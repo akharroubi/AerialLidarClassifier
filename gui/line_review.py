@@ -10,6 +10,7 @@ parts, divide one. "Update distances" measures again with the corrections.
 The changes themselves are made by utils/powerline_review.py.
 """
 import logging
+import time
 from pathlib import Path
 
 import numpy as np
@@ -40,7 +41,7 @@ from qgis.PyQt.QtWidgets import (
 )
 
 from ..utils.compat import scoped_enum
-from ..utils.powerline_review import STATE, Review, ReviewError
+from ..utils.powerline_review import MISSING, STATE, Review, ReviewError
 from .section_view import BOX, LOOK, PICK, Curve, SectionView
 
 _LOG = logging.getLogger(__name__)
@@ -53,6 +54,7 @@ except AttributeError:
 TITLE = "Check conductors"
 _ROLE = Qt.ItemDataRole.UserRole
 RED, BLUE, GREEN, GREY, YELLOW = "#C81E1E", "#1A73E8", "#12813A", "#969BA5", "#AA8C00"
+BROWN = "#8C7864"
 # A curve is drawn in the colour of its status; "" is the ink of the theme.
 STATUS_COLOURS = {"to check": RED, "approved": BLUE, "ok": "", "rejected": GREY}
 STATUS_TEXT = {"to check": "to check", "approved": "approved", "ok": "fitted", "rejected": "rejected"}
@@ -222,30 +224,51 @@ class LineReviewDock(QDockWidget):
         except ReviewError as exc:
             self.tell(str(exc), RED)
             return False
+        self._offer_unsaved(review)
         self.review, self.unit = review, unit
         self.span = self.selected = self.frame = None
         for view in (self.profile, self.section):
-            view.unit, view.factor = unit, self._factor()
+            view.unit, view.factor, view.base = unit, self._factor(), review.base
         self.station_spin.setSuffix(f" {unit}")
         self.thickness_spin.setSuffix(" m")
         self.setWindowTitle(f"{TITLE}: {Path(folder).name}")
         self._fill()
         left = len(review.left_to_check())
         missing = len(review.spans_to_check())
+        if not self.go_to_next(quiet=True) and review.spans:
+            self.show_span(review.order()[0])
         if review.state.get("review_pending"):
             self.tell("This result holds corrections that were saved but not measured yet: click Update "
                       "distances.", YELLOW)
+        elif review.changed:
+            self.tell("The unsaved corrections are back: save them, or click Update distances.", YELLOW)
         elif missing and not left:
-            self.tell(f"Spans where a conductor may be missing: {missing}.")
+            self.tell(f"{self.message.text()} (Spans with a question: {missing}.)")
         elif left:
             self.tell(f"{left} conductor(s) to check. Does the curve follow the points in both views? Approve it, "
                       "correct it, or reject it.")
         else:
             self.tell("Every conductor was fitted without a remark. Look at some of them all the same, above all "
                       "where something is close.")
-        if not self.go_to_next(quiet=True) and review.spans:
-            self.show_span(review.order()[0])
         return True
+
+    def _offer_unsaved(self, review):
+        """Corrections that were not saved when QGIS closed."""
+        when = review.aside()
+        if when is None:
+            return
+        buttons = QMessageBox.StandardButton
+        text = time.strftime("%d %B %Y, %H:%M", time.localtime(when))
+        answer = QMessageBox.question(
+            self, TITLE, f"Corrections of this result made until {text} were not saved when QGIS closed. Take them "
+                         "back?", buttons.Yes | buttons.No, buttons.Yes)
+        if answer == buttons.Yes:
+            try:
+                review.take_aside()
+            except ReviewError as exc:
+                self.tell(str(exc), RED)
+        else:
+            review.drop_aside()
 
     def leave_result(self) -> bool:
         """Ask what to do with unsaved corrections. False: stay here."""
@@ -270,8 +293,14 @@ class LineReviewDock(QDockWidget):
         self.closed.emit()
 
     def shutdown(self):
-        """The plugin is being unloaded: nothing stays on the map."""
+        """The plugin is being unloaded, or QGIS closes: nothing stays on the
+        map, and corrections that were not saved are put aside."""
         self.clear_map()
+        if self.review is not None and self.review.changed:
+            try:
+                self.review.put_aside()
+            except (OSError, ValueError):
+                _LOG.warning("The unsaved corrections could not be kept", exc_info=True)
         self.review = None
 
     def changeEvent(self, event):  # noqa: N802
@@ -322,7 +351,7 @@ class LineReviewDock(QDockWidget):
                     cell = QTableWidgetItem(text)
                     if column == 0:
                         cell.setData(_ROLE, place["id"])
-                        cell.setForeground(QColor(RED if place["level"] == 1 else YELLOW))
+                        cell.setForeground(QColor({1: RED, 2: YELLOW}.get(place["level"], BROWN)))
                     self.places.setItem(row, column, cell)
             self.places.resizeColumnsToContents()
             self.tabs.setTabText(1, f"Close places ({len(table)})")
@@ -491,7 +520,7 @@ class LineReviewDock(QDockWidget):
         links, across = [], []
         for place in (review.places_of(self.span) if not review.changed else []):
             a, b = frame.local(np.array(place["point"])), frame.local(np.array(place["place"]))
-            colour = RED if place["level"] == 1 else YELLOW
+            colour = {1: RED, 2: YELLOW}.get(place["level"], BROWN)
             text = f"{place['distance'] * self._factor():.1f}"
             links.append((a[0], a[2], b[0], b[2], colour, text))
             if abs(a[0] - self.station) <= 0.5 * self.thickness_spin.value() + 0.5:
@@ -714,17 +743,20 @@ class LineReviewDock(QDockWidget):
     def _tell_span(self, span):
         record = self.review.spans[span]
         text = "; ".join(record.get("reasons") or [])
-        if self.review.lacks_conductor(span):
+        questions = self.review.questions(span)
+        if any(MISSING in question for question in questions):
             text += (". Look for wire points without a curve: add the conductor with 'Add conductor', or click Approve "
                      "if none is missing")
+        elif questions:
+            text += ". Click Approve to accept the span as it is"
         self.tell(f"{record['name']}: {text or self.review.span_status(span)}.")
 
     def _approve(self):
         if self.on_span and self.review is not None and self.span is not None and self.span >= 0 \
-                and self.review.lacks_conductor(self.span):
+                and self.review.questions(self.span):
             span = self.span
             if self._change(lambda: self.review.approve_span(span),
-                            f"{self.review.spans[span]['name']}: no conductor is missing."):
+                            f"{self.review.spans[span]['name']} accepted as it is."):
                 self.go_to_next(quiet=True)
             return
         if self.selected is not None and self.review is not None:
@@ -813,12 +845,22 @@ class LineReviewDock(QDockWidget):
             if len(chosen) == 0:
                 self.tell("No point of this conductor lies in the box. Its points are the larger ones.", RED)
                 return
-            self._change(lambda: self.review.fit_again(k, leave_out=chosen) and None,
-                         f"Fitted again without {len(chosen)} points.")
+            if self._change(lambda: self.review.fit_again(k, leave_out=chosen) and None,
+                            f"Fitted again without {len(chosen)} points."):
+                self._tell_sureness(k)
         elif what == "only":
             chosen = index[inside & ((owner == k) | (owner < 0))]
-            self._change(lambda: self.review.fit_again(k, only=chosen) and None,
-                         f"Fitted on the {len(chosen)} wire points of the box.")
+            if self._change(lambda: self.review.fit_again(k, only=chosen) and None,
+                            f"Fitted on the {len(chosen)} wire points of the box."):
+                self._tell_sureness(k)
+
+    def _tell_sureness(self, k):
+        """After a fit on fewer points: how well the rest of the cable is known."""
+        unsure = self.review.least_sure(k)
+        if unsure > 0.3:
+            self.tell(f"{self.message.text()} It is drawn as far as before, but its height is uncertain by "
+                      f"{unsure * self._factor():.1f} {self.unit} where it has no points: move its attachment there, or "
+                      "fit it on points along its whole length.", RED)
 
     def _on_handle(self, side, x, y):
         k = self.selected
@@ -954,11 +996,14 @@ class LineReviewDock(QDockWidget):
         if self.review is None:
             return False
         try:
-            self.review.save()
+            number = self.review.save()
         except ReviewError as exc:
             self.tell(str(exc), RED)
             return False
-        self.selected = None if self.selected is None else min(self.selected, len(self.review.conductors) - 1)
+        # Deleted conductors are gone: the others have new numbers.
+        self.selected = number.get(self.selected)
+        if self.selected is None and self.span is not None and self.span >= 0:
+            self.selected = next(iter(self.review.members(self.span)), None)
         self._after_change()
         self.review.changed = False
         self._refresh_buttons()

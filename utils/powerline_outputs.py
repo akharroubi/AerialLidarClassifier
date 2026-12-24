@@ -39,6 +39,11 @@ class Places:
         return (point[0] / self.xy_m + self.origin[0], point[1] / self.xy_m + self.origin[1],
                 point[2] / self.z_m + self.origin[2])
 
+    @property
+    def base(self):
+        """What added to the heights of the state gives elevations, in metres."""
+        return self.origin[2] * self.z_m
+
     def length(self, metres, digits=2):
         if metres is None or not math.isfinite(metres):
             return None
@@ -83,8 +88,15 @@ def span_ends(state, index):
 
 def level_text(settings, level, places):
     """What a level means, in the words of the user's own distances."""
+    if level == 3:
+        return f"ground lower than {places.length(settings['ground_limit']):g} {places.unit}"
     value = settings["near"] if level == 1 else settings["far"]
     return f"closer than {places.length(value):g} {places.unit}"
+
+
+def position_text(state) -> str:
+    """The positions of the conductors the distances stand for."""
+    return state["settings"].get("assumed") or "as surveyed"
 
 
 # ---------------------------------------------------------------------------
@@ -101,7 +113,8 @@ def span_rows(state, places):
             "closest_vegetation": places.length(span["closest_vegetation"]),
             "closest_building": places.length(span["closest_building"]),
             "closest_other": places.length(span["closest_other"]),
-            "places": span["places"], "places_nearer": span["nearer"], "tall_trees": span["trees"],
+            "places": span["places"], "places_nearer": span["nearer"], "low_ground": span.get("ground_places", 0),
+            "tall_trees": span["trees"], "conductor_position": position_text(state),
             "note": "; ".join(span["reasons"]), "unit": places.unit}
 
 
@@ -124,8 +137,7 @@ def place_rows(state, places):
         c = state["conductors"][p["conductor"]]
         yield i, {
             "place": p["id"], "level": p["level"],
-            "distance_set": (level_text(state["settings"], p["level"], places) if p["kind"] != "ground"
-                             else f"lower than {places.length(state['settings']['ground_limit']):g} {places.unit}"),
+            "distance_set": level_text(state["settings"], p["level"], places),
             "object": p["kind"], "distance": places.length(p["distance"]),
             "horizontal": places.length(p["horizontal"]), "vertical": places.length(p["vertical"]),
             "position": f"{p['where']} the conductor", "object_height": places.length(p["height"], 1),
@@ -134,7 +146,7 @@ def place_rows(state, places):
             "station": places.length(p["station"], 1), "station_from": places.length(p["station_from"], 1),
             "station_to": places.length(p["station_to"], 1),
             "conductor_seen": "yes" if p["seen"] else "no", "height_uncertainty": places.length(p["unsure"]),
-            "points": p["points"], "unit": places.unit}
+            "conductor_position": position_text(state), "points": p["points"], "unit": places.unit}
 
 
 def tree_rows(state, places):
@@ -144,7 +156,7 @@ def tree_rows(state, places):
             "reaches_beyond": places.length(t["over"], 1),
             "span": state["spans"][t["span"]]["name"] if t["span"] >= 0 else "",
             "conductor": state["conductors"][t["conductor"]]["name"], "station": places.length(t["station"], 1),
-            "unit": places.unit}
+            "conductor_position": position_text(state), "unit": places.unit}
 
 
 def support_rows(state, places):
@@ -153,9 +165,9 @@ def support_rows(state, places):
                   "source": s["source"], "points": s["points"], "unit": places.unit}
 
 
-INTEGERS = {"conductors", "places", "places_nearer", "tall_trees", "points", "seen_percent", "place", "level", "tree"}
+INTEGERS = {"conductors", "places", "places_nearer", "low_ground", "tall_trees", "points", "seen_percent", "place", "level", "tree"}
 TEXTS = {"span", "line", "from_support", "to_support", "status", "note", "unit", "conductor", "kind", "measured",
-         "fit", "distance_set", "object", "position", "conductor_seen", "support", "source"}
+         "fit", "distance_set", "conductor_position", "object", "position", "conductor_seen", "support", "source"}
 
 
 def _fields(ogr, layer, names):

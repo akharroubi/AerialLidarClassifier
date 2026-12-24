@@ -93,9 +93,70 @@ def test_status_undo_and_redo(review):
     assert review.redo() is None
 
 
+def test_a_refit_keeps_the_measured_length(measured, review):
+    """Fitted on a part of its points, a conductor is still the whole cable."""
+    k = review.members(0)[1]
+    truth = truth_of(measured, review, k)
+    before = review.conductors[k]["drawn"][1] - review.conductors[k]["drawn"][0]
+    own = np.flatnonzero(review.owner == k)
+    u = review.line(k).local(review.wire[own])[0]
+    review.fit_again(k, only=own[(u > np.percentile(u, 20)) & (u < np.percentile(u, 60))])
+    drawn = review.conductors[k]["drawn"]
+    assert drawn[1] - drawn[0] == pytest.approx(before, abs=0.5)
+    path, seen = review.path(k, review.frame(0))
+    assert 0.3 < seen.mean() < 0.55                         # the rest is drawn dashed
+    assert review.least_sure(k) > 0.02 and error_of(review, k, truth) < 1.0
+
+
+def test_a_gap_is_drawn_as_a_gap(review):
+    k = review.members(0)[0]
+    own = np.flatnonzero(review.owner == k)
+    u = review.line(k).local(review.wire[own])[0]
+    middle = 0.5 * (u.min() + u.max())
+    review.owner[own[np.abs(u - middle) < 15]] = -1
+    _path, seen = review.path(k, review.frame(0))
+    assert seen[0] and seen[-1] and not seen[80] and 0.8 < seen.mean() < 0.9
+
+
+def test_unsaved_corrections_come_back(review):
+    k = review.members(0)[0]
+    assert review.aside() is None
+    review.set_status(k, "rejected")
+    review.spans[1]["approved"] = True
+    review.put_aside()
+    again = Review(review.folder)
+    assert again.conductors[k]["status"] == "ok" and again.aside() is not None
+    again.take_aside()
+    assert again.conductors[k]["status"] == "rejected" and again.spans[1]["approved"] and again.changed
+    again.undo()
+    assert again.conductors[k]["status"] == "ok"
+    again.redo()
+    again.save()
+    assert again.aside() is None and Review(review.folder).conductors[k]["status"] == "rejected"
+
+
+def test_numbers_after_a_join_are_told(review):
+    a, b = review.members(0)[0], review.members(1)[-1]
+    name = review.conductors[b]["name"]
+    new = review.divide(a, review.frame(0).world(np.array([80.0, 0, 0])))
+    review.join(new, a)                                     # the first one disappears
+    number = review.save()
+    assert a not in number and review.conductors[number[b]]["name"] == name and number[b] == b - 1
+
+
+def test_elevations(review):
+    assert review.base == pytest.approx(review.state["origin"][2])
+    top = max(s["top"] for s in review.state["supports"]) + review.base
+    assert top == pytest.approx(116.0, abs=0.5)
+
+
 def test_a_span_that_may_lack_a_conductor(review):
     review.spans[0]["reasons"] = ["2 conductor(s), but 3 in the spans on both sides: one may be missing"]
     assert review.spans_to_check() == [0] and review.span_status(0) == "to check"
+    review.spans[1]["reasons"] = ["the ground was not seen under 20 % of the span"]
+    assert review.spans_to_check() == [0, 1]
+    review.spans[1]["reasons"] = ["2 conductor(s) stop inside the point cloud: what lies beyond was not measured"]
+    assert review.spans_to_check() == [0] and review.span_status(1) == "partly measured"
     review.approve_span(0)
     assert review.spans_to_check() == [] and review.span_status(0) == "measured" and review.changed
     assert review.undo() == "Approve the span" and review.spans_to_check() == [0]

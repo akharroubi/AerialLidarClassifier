@@ -13,7 +13,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .powerline_outputs import Places, place_rows, span_rows
+from .powerline_outputs import Places, place_rows, position_text, span_rows
 
 def nice_step(span, pixels, apart=70):
     """A round distance between grid lines about ``apart`` pixels from each other."""
@@ -105,7 +105,7 @@ def profile_svg(review, span, places) -> str:
     if not heights:
         return ""
     low, high = min(heights) - 1.0, max(heights) + 2.0
-    f = places.factor
+    f, base = places.factor, places.base
 
     def x(u):
         return LEFT + u / max(frame.length, 1e-6) * (WIDTH - LEFT - RIGHT)
@@ -121,7 +121,7 @@ def profile_svg(review, span, places) -> str:
            f'<rect x="{LEFT}" y="{TOP}" width="{WIDTH - LEFT - RIGHT}" height="{HEIGHT - TOP - BOTTOM}" '
            'fill="none" stroke="#c3c7ce"/>']
     for start, end, pixels, flat in ((0.0, frame.length * f, WIDTH - LEFT - RIGHT, True),
-                                     (low * f, high * f, HEIGHT - TOP - BOTTOM, False)):
+                                     ((low + base) * f, (high + base) * f, HEIGHT - TOP - BOTTOM, False)):
         size = nice_step(end - start, pixels, 90 if flat else 45)
         value = math.ceil(start / size) * size
         while value <= end + 1e-9:
@@ -129,12 +129,12 @@ def profile_svg(review, span, places) -> str:
                 out.append(f'<text x="{x(value / f):.1f}" y="{HEIGHT - BOTTOM + 16}" text-anchor="middle" '
                            f'fill="#5b616e">{value:g}</text>')
             else:
-                out.append(f'<line x1="{LEFT}" x2="{WIDTH - RIGHT}" y1="{y(value / f):.1f}" y2="{y(value / f):.1f}" '
-                           f'stroke="#eceef1"/><text x="{LEFT - 6}" y="{y(value / f) + 4:.1f}" text-anchor="end" '
+                at = y(value / f - base)
+                out.append(f'<line x1="{LEFT}" x2="{WIDTH - RIGHT}" y1="{at:.1f}" y2="{at:.1f}" '
+                           f'stroke="#eceef1"/><text x="{LEFT - 6}" y="{at + 4:.1f}" text-anchor="end" '
                            f'fill="#5b616e">{value:g}</text>')
             value += size
-    base = ground or [(0.0, low), (frame.length, low)]
-    bu, bz = np.array(base).T
+    bu, bz = np.array(ground or [(0.0, low), (frame.length, low)]).T
     for tops, colour, strength in shapes:
         for run in _runs(tops, 3.0 * step):
             foot = [(u, float(np.interp(u, bu, bz))) for u, _z in reversed(run)]
@@ -161,7 +161,7 @@ def profile_svg(review, span, places) -> str:
                        f'stroke-width="1.6"{dash}/>')
     for place in sorted(review.places_of(span), key=lambda p: p["distance"])[:12]:
         a, b = frame.local(np.array(place["point"])), frame.local(np.array(place["place"]))
-        colour = "#c81e1e" if place["level"] == 1 else "#8a7200"
+        colour = {1: "#c81e1e", 2: "#8a7200"}.get(place["level"], "#7d6a55")
         out.append(f'<line x1="{x(a[0]):.1f}" y1="{y(a[2]):.1f}" x2="{x(b[0]):.1f}" y2="{y(b[2]):.1f}" '
                    f'stroke="{colour}" stroke-width="2.5"/><text x="{x(a[0]) + 5:.1f}" y="{y(a[2]) + 12:.1f}" '
                    f'fill="{colour}">{_number(place["distance"] * f)}</text>')
@@ -189,11 +189,13 @@ def write_report(path, review, unit, title, meaning, facts, note="", cancelled=N
         out.append(f"<p><b>Survey:</b> {_text(note)}</p>")
     out.append("<table>" + "".join(f"<tr><td class=\"text\">{_text(name)}</td><td class=\"text\">{_text(value)}</td></tr>"
                                    for name, value in facts) + "</table>")
-    out.append(f"<h2>Spans</h2><p class=\"muted\">Lengths and distances in {_text('feet' if unit == 'ft' else 'metres')}. "
-               "A span that is not assessed was not seen well enough: an empty cell says nothing there. In the "
+    out.append(f"<h2>Spans</h2><p class=\"muted\">Conductors {_text(position_text(state))}. Lengths and distances in {_text('feet' if unit == 'ft' else 'metres')}. "
+               "A span that is not assessed was not seen well enough: an empty cell says nothing there. Of a span "
+               "that is partly measured, only the part with cables was seen. In the "
                "drawings, dark green stands under the conductors and pale green beside them.</p><table><tr>"
                "<th>Span</th><th>Status</th><th>Length</th><th>Conductors</th><th>Lowest height</th><th>Vegetation</th>"
                f"<th>Building</th><th>Places closer than {_text(near)}</th><th>closer than {_text(far)}</th>"
+               + ("<th>Low ground</th>" if state["settings"]["ground_limit"] else "") +
                "<th>Trees that reach</th></tr>")
     for _i, row in rows:
         out.append(f"<tr><td>{_text(row['span'])}</td><td class=\"{'near' if row['status'] != 'measured' else ''}\">"
@@ -201,7 +203,9 @@ def write_report(path, review, unit, title, meaning, facts, note="", cancelled=N
                    f"<td>{_number(row['lowest_height'])}</td><td>{_number(row['closest_vegetation'])}</td>"
                    f"<td>{_number(row['closest_building'])}</td>"
                    f"<td class=\"{'near' if row['places_nearer'] else ''}\">{row['places_nearer']}</td>"
-                   f"<td>{row['places']}</td><td>{row['tall_trees']}</td></tr>")
+                   f"<td>{row['places']}</td>"
+                   + (f"<td>{row['low_ground']}</td>" if state["settings"]["ground_limit"] else "")
+                   + f"<td>{row['tall_trees']}</td></tr>")
     out.append("</table>")
     wanted = [i for i, row in rows if row["places"] or row["status"] != "measured"]
     closest = {i: min((p["distance"] for p in review.places_of(i)), default=1e9) for i in wanted}

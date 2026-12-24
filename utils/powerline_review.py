@@ -30,8 +30,14 @@ EXTEND = 15.0
 UNDO_LEVELS = 60
 
 
-# What the tool writes when a span seems to lack a conductor.
+# What the tool writes when a span seems to lack a conductor, when the
+# ground under it was seen in part, and when its cables go on unseen.
 MISSING = "may be missing"
+GROUND = "the ground was not seen under"
+MOST = "under most of"
+GOES_ON = "stop inside the point cloud"
+WITHIN = 2.5                    # a place of a curve this close to one of its points was seen
+ASIDE = "powerline_corrections.unsaved.npz"
 
 
 class ReviewError(Exception):
@@ -122,12 +128,20 @@ class Review:
 
     def path(self, k, frame, count=161):
         """The curve of a conductor in a frame: (n, 3) and, for each vertex,
-        whether points were seen there."""
+        whether the cable has points there."""
         line = self.line(k)
-        low, high = self.conductors[k]["drawn"]
-        u = np.linspace(low, high, count)
-        seen = (u >= line.curve.start - 0.5) & (u <= line.curve.end + 0.5)
-        return frame.local(line.world(u)), seen
+        u = np.linspace(*self.conductors[k]["drawn"], count)
+        own = np.sort(line.local(self.wire[self.owner == k])[0])
+        if len(own) == 0:
+            return frame.local(line.world(u)), np.zeros(count, dtype=bool)
+        after = np.minimum(np.searchsorted(own, u), len(own) - 1)
+        near = np.minimum(np.abs(own[after] - u), np.abs(own[np.maximum(after - 1, 0)] - u))
+        return frame.local(line.world(u)), near <= WITHIN
+
+    @property
+    def base(self):
+        """What added to a height of the state gives its elevation, in metres."""
+        return float(self.state["origin"][2]) * float(self.state["z_to_m"])
 
     def uncertainty(self, k, count=161):
         line = self.line(k)
@@ -160,26 +174,34 @@ class Review:
 
     def order(self):
         """Spans, the ones that need a look first."""
-        rank = {"to check": 0, "not assessed": 1, "measured": 2}
-        return sorted(range(len(self.spans)), key=lambda i: (rank.get(self.span_status(i), 3), i))
+        rank = {"to check": 0, "not assessed": 1, "partly measured": 2, "measured": 3}
+        return sorted(range(len(self.spans)), key=lambda i: (rank.get(self.span_status(i), 4), i))
 
     def span_status(self, span):
-        members = [self.conductors[k] for k in self.members(span)]
-        if any(c["status"] == "to check" for c in members) or self.lacks_conductor(span):
-            return "to check"
+        """The status of a span with the answers given so far."""
         status = self.spans[span]["status"]
-        return "measured" if status == "to check" and members else status
+        members = [self.conductors[k] for k in self.members(span)]
+        if status == "not assessed":
+            return status
+        if any(c["status"] == "to check" for c in members) or self.questions(span):
+            return "to check"
+        reasons = self.spans[span].get("reasons") or []
+        return "partly measured" if any(GOES_ON in reason for reason in reasons) else "measured"
 
-    def lacks_conductor(self, span) -> bool:
-        """A conductor may be missing there, and nobody said that none is."""
+    def questions(self, span) -> list:
+        """What the tool asks about a span as a whole and nobody answered: a
+        conductor may be missing, the ground was not seen everywhere."""
         record = self.spans[span]
-        return not record.get("approved") and any(MISSING in reason for reason in record.get("reasons") or [])
+        if record.get("approved"):
+            return []
+        return [reason for reason in record.get("reasons") or []
+                if MISSING in reason or (GROUND in reason and MOST not in reason)]
 
     def spans_to_check(self):
-        return [i for i in range(len(self.spans)) if self.lacks_conductor(i)]
+        return [i for i in range(len(self.spans)) if self.questions(i)]
 
     def approve_span(self, span):
-        """No conductor is missing in this span."""
+        """The span is accepted as it is."""
         self._remember("Approve the span")
         self.spans[span]["approved"] = True
 
@@ -264,11 +286,20 @@ class Review:
         if line is None or line.length < 1.0:
             raise ReviewError("These points do not make a conductor: they do not lie along one line. Choose "
                               "points spread along the cable.")
+        # The conductor is measured as far as before: fitted on a part of its
+        # points, it is still the whole cable.
+        ends = self._ends(k)
         self._remember("Fit again")
         self.owner[self.owner == k] = -1
         self.owner[index] = k
-        self._put(k, line, "on chosen points" if (len(leave_out) or only is not None) else "again")
+        self._put(k, line, "on chosen points" if (len(leave_out) or only is not None) else "again",
+                  keep_drawn=[ends[0], ends[1]])
         return line
+
+    def least_sure(self, k) -> float:
+        """The largest uncertainty of the height of a conductor (metres)."""
+        sigma = self.uncertainty(k)
+        return float(np.nanmax(sigma)) if np.isfinite(sigma).any() else 0.0
 
     def _fit_through(self, places, index):
         """A conductor through places given by hand (world coordinates),
@@ -385,8 +416,44 @@ class Review:
         return new
 
     # -- keeping ----------------------------------------------------------
-    def save(self):
-        """Write the corrections into the result folder (all or nothing)."""
+    def put_aside(self):
+        """Keep unsaved corrections in a file of their own (QGIS is closing)."""
+        content = {"conductors": self.conductors, "approved": self._approved()}
+        target, temporary = self.folder / ASIDE, self.folder / (ASIDE + ".partial")
+        with open(temporary, "wb") as handle:
+            np.savez(handle, owner=self.owner, content=np.array(json.dumps(_plain(content))),
+                     wire_points=np.array(len(self.wire)))
+        os.replace(temporary, target)
+
+    def aside(self):
+        """When the corrections put aside were made (None: there are none)."""
+        target = self.folder / ASIDE
+        return target.stat().st_mtime if target.is_file() else None
+
+    def take_aside(self):
+        """Go on with the corrections put aside."""
+        try:
+            with np.load(self.folder / ASIDE, allow_pickle=False) as stored:
+                content = json.loads(str(stored["content"]))
+                owner = stored["owner"].astype(np.int64)
+        except (OSError, ValueError, KeyError) as exc:
+            raise ReviewError(f"The unsaved corrections could not be read ({exc}).") from exc
+        if len(owner) != len(self.wire) or len(content["approved"]) != len(self.spans):
+            raise ReviewError("The unsaved corrections belong to an earlier result and cannot be used.")
+        self._remember("Unsaved corrections")
+        self.state["conductors"], self.owner = content["conductors"], owner
+        for span, value in zip(self.spans, content["approved"]):
+            span["approved"] = value
+
+    def drop_aside(self):
+        try:
+            (self.folder / ASIDE).unlink()
+        except FileNotFoundError:
+            pass
+
+    def save(self) -> dict:
+        """Write the corrections into the result folder (all or nothing).
+        Returns {number of a conductor before: after} (deleted ones are gone)."""
         state = copy.deepcopy(self.state)
         keep = [k for k, c in enumerate(state["conductors"]) if not c.get("deleted")]
         number = {k: i for i, k in enumerate(keep)}
@@ -416,6 +483,8 @@ class Review:
         self.state, self.owner = state, owner
         self.undo_stack, self.redo_stack = [], []
         self.changed = False
+        self.drop_aside()
+        return number
 
 
 def _plain(value):

@@ -358,12 +358,77 @@ class Clearance(unittest.TestCase):
         self.assertEqual((folder / "notes.txt").read_text(encoding="utf-8"), "mine")
         places, _ = rows(result["GEOPACKAGE"], "close_places")
         self.assertIn("ground", {r["object"] for r, _g in places})
+        self.assertEqual({r["distance_set"] for r, _g in places if r["object"] == "ground"}, {"ground lower than 9.5 m"})
+        self.assertEqual({r["conductor_position"] for r, _g in places},
+                         {"as surveyed, and assumed with up to 1.00 m more sag and a swing of 10 degrees"})
+        spans, _ = rows(result["GEOPACKAGE"], "spans")
+        heights = [(a["lowest_height"], b["lowest_height"]) for (a, _g), (b, _h) in zip(
+            rows(plain["GEOPACKAGE"], "spans")[0], spans)]
+        for before_, after_ in heights:
+            self.assertAlmostEqual(before_ - after_, 1.0, delta=0.15)
+        self.assertGreater(sum(r["low_ground"] for r, _g in spans), 0)
+        self.assertEqual(result["PLACES_NEARER"], sum(r["level"] == 1 for r, _g in places))
         under = min(r["distance"] for r, _g in places if r["object"] == "vegetation")
         before = min(r["distance"] for r, _g in rows(plain["GEOPACKAGE"], "close_places")[0])
         self.assertAlmostEqual(before - under, 1.0, delta=0.1)
         self.assertTrue(any("Assumed positions are included" in w for w in feedback.warnings))
         record = json.loads((folder / "run.json").read_text(encoding="utf-8"))
         self.assertEqual(record["settings"]["assumed_extra_sag"], 1.0)
+
+    def test_21_checked_conductors_are_never_lost(self):
+        """A new run into a folder with conductors checked by hand keeps them
+        apart and says where; measuring with that folder uses them."""
+        first, _ = run(self.base("checked", NEAR=1.5, FAR=2.5))
+        folder = Path(first["OUTPUT"])
+        state = json.loads((folder / "powerline_state.json").read_text(encoding="utf-8"))
+        state["conductors"][0]["status"] = "rejected"
+        (folder / "powerline_state.json").write_text(json.dumps(state), encoding="utf-8")
+        second, feedback = run(self.base("checked", NEAR=1.5, FAR=2.5))
+        self.assertEqual(second["CONDUCTORS"], 6)
+        kept = [p for p in folder.iterdir() if p.is_dir()]
+        self.assertEqual(len(kept), 1)
+        self.assertTrue(any(str(kept[0]) in w for w in feedback.warnings), feedback.warnings)
+        # A third run finds nothing checked by hand: no second copy.
+        run(self.base("checked", NEAR=1.5, FAR=2.5))
+        self.assertEqual(len([p for p in folder.iterdir() if p.is_dir()]), 1)
+        again, _ = run(self.base("from_kept", NEAR=1.5, FAR=2.5, REVIEW=str(kept[0])))
+        self.assertEqual(again["CONDUCTORS"], 5)
+
+    def test_22_the_point_cloud_was_moved(self):
+        copy = self.out / "moved.las"
+        shutil.copyfile(CLOUD, copy)
+        first, _ = run(self.base("moved_result", INPUT=str(copy)))
+        copy.unlink()
+        with self.assertRaises(QgsProcessingException) as caught:
+            run({"REVIEW": first["OUTPUT"], "OUTPUT": first["OUTPUT"], "LOAD_RESULTS": False})
+        self.assertIn("your corrections are kept", str(caught.exception))
+        self.assertTrue((Path(first["OUTPUT"]) / "powerline_state.json").is_file())
+
+    def test_23_tiles_of_one_name(self):
+        """Two tiles called the same, in two folders, are classified into two files."""
+        import processing as processing_module
+        algorithm = algorithm_module.PowerLineClearanceAlgorithm
+        kept, real = algorithm._power_lines, processing_module.run
+        asked = []
+
+        def classify(_name, parameters, **_more):
+            asked.append(parameters["SUFFIX"])
+            made = self.out / f"made_{len(asked)}.las"
+            shutil.copyfile(CLOUD, made)
+            return {"OUTPUT_FILE": str(made)}
+
+        try:
+            algorithm._power_lines = staticmethod(lambda: (3, True))
+            processing_module.run = classify
+            tool = algorithm()
+            out = tool._classify_first([Path("A/cloud.las"), Path("B/cloud.las"), Path("B/other.las")], self.out,
+                                       QgsProcessingContext(), Feedback())
+        finally:
+            algorithm._power_lines, processing_module.run = kept, real
+        self.assertEqual(asked, ["_powerlines", "_powerlines_2", "_powerlines"])
+        self.assertEqual(len(set(out)), 3)
+        for path in out:
+            path.unlink()
 
     def test_19_layers_are_loaded_and_replaced(self):
         parameters = self.base("loaded", LOAD_RESULTS=True)
@@ -392,6 +457,8 @@ class Clearance(unittest.TestCase):
                      "not a rule", "under the conductor"):
             self.assertIn(part, page)
         self.assertEqual(page.count("<svg"), 2)
+        # Heights are elevations: the ground of the scene is at 100 m.
+        self.assertIn(">100<", page.replace(".0<", "<"))
         for word in ("http", "<script", "\u2014", "nan"):
             self.assertNotIn(word, page)
         result, _ = run(self.base("no_report", WRITE_REPORT=False))
@@ -516,6 +583,27 @@ class Panels(unittest.TestCase):
         self.assertFalse(dock.next_button.isEnabled())
 
     # -- correcting -------------------------------------------------------
+    def test_34_the_axis_shows_elevations(self):
+        self.assertAlmostEqual(self.dock.profile.base, self.dock.review.state["origin"][2], delta=1e-6)
+
+    def test_35_unsaved_corrections_survive_the_end_of_qgis(self):
+        dock = self.dock
+        k = dock.selected
+        dock.reject_button.click()
+        dock.shutdown()                                   # as when the plugin is unloaded
+        asked = []
+        real = review_module.QMessageBox.question
+        try:
+            review_module.QMessageBox.question = staticmethod(
+                lambda *a: asked.append(a[2]) or review_module.QMessageBox.StandardButton.Yes)
+            self.assertTrue(dock.open_folder(str(self.folder)))
+        finally:
+            review_module.QMessageBox.question = real
+        self.assertEqual(len(asked), 1)
+        self.assertEqual(dock.review.conductors[k]["status"], "rejected")
+        self.assertTrue(dock.save_button.isEnabled())
+        self.assertIn("unsaved corrections are back", dock.message.text())
+
     def test_40_approve_reject_undo(self):
         dock = self.dock
         k = dock.selected
@@ -603,6 +691,11 @@ class Panels(unittest.TestCase):
         self.click(dock.profile, float(middle[0]), float(middle[2]))
         self.assertEqual(len(dock.profile.curves), 3, dock.message.text())
         self.assertEqual(dock.message.text(), "Joined.")
+        # After saving, the buttons still act on the conductor that is shown.
+        name = dock.review.conductors[dock.selected]["name"]
+        self.assertTrue(dock.save())
+        self.assertEqual(dock.review.conductors[dock.selected]["name"], name)
+        self.assertEqual(dock.review.conductors[dock.selected]["span"], dock.span)
 
     def test_46_unsaved_corrections_are_asked_about(self):
         dock = self.dock

@@ -15,7 +15,7 @@ from qgis.PyQt.QtWidgets import QSizePolicy, QWidget
 
 from ..utils.powerline_report import nice_step
 
-LEFT, RIGHT, TOP, BOTTOM = 46, 10, 22, 24          # margins of the drawing, in pixels
+LEFT, RIGHT, TOP, BOTTOM = 52, 10, 22, 24          # margins of the drawing, in pixels
 LOOK, PICK, BOX = "look", "pick", "box"
 
 
@@ -43,6 +43,7 @@ class SectionView(QWidget):
         self.strong = np.empty(0, bool)             # points drawn larger
         self.curves, self.marks, self.links, self.handles, self.verticals = [], [], [], [], []
         self.station = None                         # position of the movable line
+        self.base = 0.0                             # added to y in the labels of the axis
         self.range = [0.0, 1.0, 0.0, 1.0]           # x0, x1, y0, y1
         self.mode = LOOK
         self.empty_text = ""
@@ -382,7 +383,8 @@ class SectionView(QWidget):
         faint = QColor(ink)
         faint.setAlpha(36)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
-        x0, x1, y0, y1 = (value * self.factor for value in self.range)
+        x0, x1 = (value * self.factor for value in self.range[:2])
+        y0, y1 = ((value + self.base) * self.factor for value in self.range[2:])
         for low, high, pixels, flat in ((x0, x1, area.width(), True), (y0, y1, area.height(), False)):
             step = nice_step(high - low, pixels, 80 if flat else 45)
             digits = max(0, -int(math.floor(math.log10(step) + 1e-9)))
@@ -397,7 +399,7 @@ class SectionView(QWidget):
                                      int(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop),
                                      f"{value + 0.0:.{digits}f}")
                 else:
-                    p = int(self.to_pixel(0, value / self.factor)[1])
+                    p = int(self.to_pixel(0, value / self.factor - self.base)[1])
                     painter.setPen(faint)
                     painter.drawLine(area.left(), p, area.right(), p)
                     painter.setPen(ink)
