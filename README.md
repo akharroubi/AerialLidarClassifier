@@ -1331,8 +1331,10 @@ Roofs, walls and trees that a classifier labelled as wire are left out, and the
 run says how many of the wire points they are.
 
 **What it needs.** Cables that the scanner saw: two points per metre of cable
-are enough, national surveys with one or two points per square metre are
-usually not. Coordinates in metres or feet; a file in degrees must be
+are enough, and about five where cables hang less than half a metre above each
+other; national surveys with one or two points per square metre are usually
+not. Cross-arms wider than about 8 m to each side should be in the pole class.
+Coordinates in metres or feet; a file in degrees must be
 reprojected first. A run takes about 1 to 2 minutes for 50 to 100 million
 points along a few lines, and longer in a town with hundreds of cables. Only
 the points near the lines are kept: a survey of 71 million points needed about

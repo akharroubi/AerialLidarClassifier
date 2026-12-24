@@ -731,6 +731,124 @@ def test_a_span_without_any_wire_point(tmp_path):
     assert all(s["conductors"] for s in state["spans"])
 
 
+def test_the_last_span_without_any_wire_point(tmp_path):
+    """A pole where the next support would be, and no cable to it. A lamp or
+    a pole aside makes no span."""
+    scene = plain((0, 150, 300, 450))
+    wire = scene.points(14)
+    scene.parts[14] = [wire[wire[:, 0] < 300.3]]
+    result, state, _, _, _ = measure(tmp_path, scene)
+    empty = [s for s in state["spans"] if s["conductors"] == 0]
+    assert len(empty) == 1 and empty[0]["status"] == "not assessed" and result["spans_empty"] == 1
+    assert empty[0]["length"] == pytest.approx(150.0, abs=1.0) and len(state["supports"]) == 4
+    other = plain((0, 150, 300))
+    other.support(420, 90, height=16.0)                   # not ahead
+    other.support(430, 2, height=6.0)                     # a lamp
+    other.support(640, 0, height=16.0)                    # too far
+    _, state, _, _, _ = measure(tmp_path, other, "lamps")
+    assert all(s["conductors"] for s in state["spans"]) and len(state["supports"]) == 3
+
+
+@pytest.mark.parametrize("turn", [0, 90, 180, 270, 25])
+def test_a_corner_in_every_direction(tmp_path, turn):
+    """Cables on 7 m arms at a corner of 60 degrees end metres beyond the
+    tower centre: a tree under such an end has its distance, whatever the
+    direction of the line."""
+    a = math.radians(60)
+    scene = scenes_module.line_scene([(-7, 0.5), (0, 0), (7, 0.5)], [0, 220, 220 + 220 * math.cos(a)], [22] * 3, 800.0,
+                                     seed=4, bends=[0, 0, 220 * math.sin(a)])
+    for s in range(3):                                    # the arms are in the pole class
+        x, y = scene.supports[s][:2]
+        ends = [t[0 if i else -1] for i, (p, q, t) in ((n // 3, c) for n, c in enumerate(scene.cables)) if s in (p, q)]
+        for end in ends[:3]:
+            share = np.linspace(0, 1, 60)[:, None]
+            scene.add(15, np.array([x, y, 21.7]) * (1 - share) + np.append(end[:2], 21.7) * share)
+    outer = max((t[-1] for p, q, t in scene.cables[:3]), key=lambda e: math.hypot(e[0] - 220, e[1]) + (e[1] < 0) * 0.1)
+    ball(scene, outer - [0, 0, 2.0 + 0.4], 0.4)
+    scene.ground((-30, -40), (400, 260), 1.0)
+    c, s = math.cos(math.radians(turn)), math.sin(math.radians(turn))
+    for code, parts in scene.parts.items():
+        scene.parts[code] = [np.column_stack([p[:, 0] * c - p[:, 1] * s, p[:, 0] * s + p[:, 1] * c, p[:, 2]]) for p in parts]
+    _, state, _, _, _ = measure(tmp_path, scene, f"corner{turn}")
+    near = sorted(s["closest_vegetation"] for s in state["spans"] if s["closest_vegetation"] is not None)
+    assert len(near) == 2 and near[0] == pytest.approx(2.0, abs=0.12) and near[1] < 2.9, near
+
+
+@pytest.mark.parametrize("cut", [80, 106, 150])
+def test_assumed_positions_where_the_cloud_ends(tmp_path, cut):
+    """The second span is cut by the edge of the cloud: the extra sag does
+    not end there. What is said is not farther than the truth."""
+    scene = plain((0, 200, 400), offsets=((0, 0),), top=26, constant=625.0)
+    truth = scene.cables[1][2]
+    at = 200 + cut - 6.0
+    share = (at - 200) / 200
+    z = float(np.interp(at, truth[:, 0], truth[:, 2]))
+    ball(scene, [at, 0, z - 6.0 - 0.3], 0.3)
+    for code in scene.parts:
+        scene.parts[code] = [p[p[:, 0] < 200 + cut] for p in scene.parts[code]]
+    _, state, _, _, _ = measure(tmp_path, scene, extra_sag=3.0)
+    span = state["spans"][1]
+    true = 6.0 - 4 * 3.0 * share * (1 - share)
+    assert true - 1.0 < span["closest_vegetation"] < true + 0.25, (true, span["closest_vegetation"])
+    assert span["status"] == "partly measured" and "estimated there" in "; ".join(span["reasons"])
+
+
+def test_an_assumption_never_makes_a_distance_larger(tmp_path):
+    """Small and thin objects under the cable, as surveyed and assumed."""
+    scene = plain((0, 180), offsets=((0, 0),))
+    truth = scene.cables[0][2]
+    ball(scene, truth[200] - [0, 0, 1.5], 0.2, 300)
+    x = np.linspace(-1.5, 1.5, 200)
+    scene.add(5, truth[90] + np.column_stack([x, np.zeros(200), np.full(200, -1.3)]) + scene.rng.normal(0, 0.03, (200, 3)))
+    scene.add(6, truth[310] + np.column_stack([np.zeros(80), np.zeros(80), -np.linspace(1.0, 3.0, 80)]))
+    _, before, _, paths, _ = measure(tmp_path, scene)
+    for sag, swing in ((3.0, 0.0), (2.0, 30.0), (0.0, 20.0)):
+        job, work = job_of(tmp_path, paths, near_points=False, extra_sag=sag, swing=swing)
+        result = worker.run(job)
+        after = results(work)
+        assert result["own_returns"] == 0 and len(after["places"]) >= 3 <= len(before["places"])
+        for name in ("closest_vegetation", "closest_building", "lowest"):
+            assert after["spans"][0][name] <= before["spans"][0][name] + 1e-3
+
+
+def test_returns_of_the_cable_beside_a_tree(tmp_path):
+    """Three in a hundred returns of the cable are labelled vegetation, and
+    a dense crown hangs 1.6 m below: that is its distance."""
+    scene = plain((0, 180), offsets=((0, 0),), per_m=30)
+    truth = scene.cables[0][2]
+    ball(scene, truth[200] - [0, 0, 1.6 + 1.2], 1.2, 1500)
+    wire = scene.points(14)
+    wrong = scene.rng.random(len(wire)) < 0.03
+    scene.parts[14], scene.parts[5] = [wire[~wrong]], [scene.points(5), wire[wrong]]
+    result, state, _, _, _ = measure(tmp_path, scene)
+    assert result["own_returns"] >= 0.98 * wrong.sum()
+    assert state["spans"][0]["closest_vegetation"] == pytest.approx(1.6, abs=0.05)
+
+
+def test_cables_that_cross_are_to_check():
+    """A curve that follows one cable of a stack at one end and another at
+    the other end; parallel cables and a fan of cables say nothing."""
+    def state_of(*ends):
+        records, lines = [], []
+        for n, (z0, z1, y0, y1) in enumerate(ends):
+            line = conductor.fit_conductor(scenes_module.catenary((0, y0, z0), (47, y1, z1), 200.0, n=300))
+            lines.append(line)
+            records.append({"name": f"L1 S1-S2 / {n + 1}", "span": 0, "drawn": [line.curve.start, line.curve.end],
+                            "scatter_z": 0.04})
+        return {"conductors": records}, lines
+
+    state, lines = state_of((9.2, 9.2, 0, 0), (8.8, 8.8, 0, 0), (8.4, 7.6, 0, 0), (8.0, 8.0, 0, 0))
+    said = [rules.among_others(k, state, lines.__getitem__, range(4)) for k in range(4)]
+    assert not said[0] and not said[1]
+    assert said[2] == ["crosses conductor 4 of this span: it may follow two cables"] and said[3]
+    state, lines = state_of((9, 9, -1, -1), (9, 9, 0, 0), (9, 9, 1, 1))
+    assert not any(rules.among_others(k, state, lines.__getitem__, range(3)) for k in range(3))
+    state, lines = state_of((9, 7, -2, 0.0), (9, 7, 0, 0.05), (9, 7, 2, 0.1))
+    assert not any(rules.among_others(k, state, lines.__getitem__, range(3)) for k in range(3))
+    state["conductors"][1]["scatter_z"] = 0.12
+    assert "scattered more than" in rules.among_others(1, state, lines.__getitem__, range(3))[0]
+
+
 def test_a_shed_below_the_line_holds_no_cable(tmp_path):
     """Cables that stop above a low building go on; at a wall they end."""
     for height, wanted in ((3.0, "partly measured"), (11.6, "measured")):

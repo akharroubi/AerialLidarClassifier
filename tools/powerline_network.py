@@ -356,7 +356,7 @@ def reach_supports(spans, pieces, supports):
                 at = float(piece.line.local(np.array([supports[s].x, supports[s].y, 0.0]))[0])
                 if at < 0.5 * (low + high):
                     if low - at < EXTEND:
-                        low = min(at, low) if at < low else max(at, low - EXTEND)
+                        low = min(at, low)
                 elif at - high < EXTEND:
                     high = max(at, high)
             drawn[k] = (low, high)
@@ -402,7 +402,9 @@ def _turn(at, a, b):
 def spans_without_wire(spans, supports, pieces, turn=35.0, longer=1.6):
     """Two supports where cables end that point at each other, at the
     distance of a span: the cables between them are not in the wire class.
-    Such a span has no conductor; it is in the result, as not assessed."""
+    Or a pole without any cable that stands where the next support of a line
+    would be. Such a span has no conductor; it is in the result, as not
+    assessed."""
     at = {}
     for i, span in enumerate(spans):
         for s in span.supports:
@@ -437,12 +439,32 @@ def spans_without_wire(spans, supports, pieces, turn=35.0, longer=1.6):
             way = way / far
             if min(way @ d, -way @ e) >= math.cos(math.radians(turn)):
                 options.append((far, x, y))
-    taken = set()
+    taken, count = set(), len(spans)
     for _far, x, y in sorted(options):
         if x not in taken and y not in taken:
             taken |= {x, y}
             spans.append(Span((last[x][0], last[y][0])))
-    return len(taken) // 2
+    # A pole alone: straight ahead, as far as the last span is long, and as
+    # tall as the last support. (Lamps and signs are poles as well.)
+    alone = [s for s, q in enumerate(supports) if s not in at and q.source == "pole class"]
+    place = np.array([[supports[s].x, supports[s].y] for s in alone]).reshape(-1, 2)
+    for x, (s, d, length) in enumerate(last):
+        if x in taken or not len(alone):
+            continue
+        way = place - [supports[s].x, supports[s].y]
+        far = np.hypot(way[:, 0], way[:, 1])
+        tall = np.array([_height(supports[p]) for p in alone]) >= 0.6 * _height(supports[s])
+        ahead = np.flatnonzero((way @ d >= math.cos(math.radians(15.0)) * far) & (far > max(0.5 * length, 15.0))
+                               & (far < 1.5 * length) & tall)
+        if len(ahead):
+            best = ahead[np.argmin(far[ahead])]
+            spans.append(Span((s, alone[int(best)])))
+            taken.add(x)
+    return len(spans) - count
+
+
+def _height(support):
+    return support.top - support.base if not math.isnan(support.base) else 0.0
 
 
 def name_lines(spans, supports, pieces):

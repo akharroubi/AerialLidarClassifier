@@ -630,10 +630,10 @@ class Group:
     """The conductors of one span: every span has distances of its own, so
     that a tree at a support, or between two lines, counts for both."""
 
-    def __init__(self, clearance, members, lines, drawn, values, limits):
+    def __init__(self, clearance, members, lines, drawn, values, limits, held):
         self.members = np.array(members, dtype=np.int64)      # places in the list of measured conductors
         self.curves = clearance.curves_of([lines[n] for n in members], [drawn[n] for n in members],
-                                          values["extra_sag"], values["swing"])
+                                          values["extra_sag"], values["swing"], [held[n] for n in members])
         self.shortcut = clearance.Shortcut(self.curves, values["search"])
         low, high = self.curves.box()
         self.low, self.high = low - values["search"] - 0.1, high + values["search"] + 0.1
@@ -666,7 +666,7 @@ def _surroundings(job, survey, state, lines, measured, own_u, classes, values, c
             record["goes_on"] = False
             if record["status"] not in ("approved", "rejected"):
                 record["status"] = "to check" if record["reasons"] else "ok"
-        _spans(state, lines, measured, {}, {}, {})
+        _spans(state, lines, measured, {}, {}, {}, values)
         xyz, code = stored_near if stored_near is not None else (np.empty((0, 3), np.float32), np.empty(0, np.uint8))
         if job.get("near_points"):
             NearWriter(survey, work / NEAR_POINTS, job.get("table_unit") or "m").close()
@@ -685,8 +685,9 @@ def _surroundings(job, survey, state, lines, measured, own_u, classes, values, c
         parts.append(line.world(u, v=line.curve.v(np.clip(u, low, high)))[:, :2])
     segments = np.vstack([np.hstack([p[:-1], p[1:]]) for p in parts])
     # An assumed swing carries the cables aside: the strip is as much wider.
-    aside = max(clearance.widest(line, low, high, values["extra_sag"], values["swing"])
-                for line, (low, high) in zip(here, drawn))
+    pinned = [_pinned(state, k, lines[k]) for k in measured]
+    aside = max(clearance.widest(line, low, high, values["extra_sag"], values["swing"], h)
+                for line, (low, high), h in zip(here, drawn, pinned))
     mask = sections.CorridorMask(segments, reach + 2.0 + aside)
     tight = sections.CorridorMask(segments, values["search"] + 1.0 + aside)
     beside = sections.CorridorMask(segments, clearance.AROUND_CABLE + 1.0)
@@ -707,7 +708,7 @@ def _surroundings(job, survey, state, lines, measured, own_u, classes, values, c
     for n, k in enumerate(measured):
         span = records[k]["span"]
         by_span.setdefault(span if span >= 0 else f"loose {k}", []).append(n)
-    groups = [Group(clearance, members, here, drawn, values, limits) for members in by_span.values()]
+    groups = [Group(clearance, members, here, drawn, values, limits, pinned) for members in by_span.values()]
     middle = np.array([0.5 * (g.low + g.high) for g in groups])
     axis = int(np.argmax(np.ptp(middle[:, :2], axis=0)))         # the way the spans follow each other
     surveyed = clearance.Lines(here, drawn)
@@ -842,7 +843,7 @@ def _surroundings(job, survey, state, lines, measured, own_u, classes, values, c
     for n, (line, (low, high)) in enumerate(zip(here, drawn)):
         if cancelled():
             raise RuntimeError("Cancelled")
-        paths = clearance.positions(line, low, high, values["extra_sag"], values["swing"], 1.0)
+        paths = clearance.positions(line, low, high, values["extra_sag"], values["swing"], 1.0, pinned[n])
         path = np.vstack(paths)
         over = path[:, 2] - ground.at(path[:, 0], path[:, 1], BELOW)
         height[n] = float(np.nanmin(over)) if np.isfinite(over).any() else None
@@ -861,7 +862,8 @@ def _surroundings(job, survey, state, lines, measured, own_u, classes, values, c
         if not fixed and np.count_nonzero(present.has(ahead)) >= 2:
             records[k]["goes_on"] = True
     for k in measured:
-        records[k]["reasons"] += rules().short_of(k, state, lines.__getitem__, measured)
+        records[k]["reasons"] += (rules().short_of(k, state, lines.__getitem__, measured)
+                                  + rules().among_others(k, state, lines.__getitem__, measured))
     for record in records:
         if record["status"] not in ("approved", "rejected"):
             record["status"] = "to check" if record["reasons"] else "ok"
@@ -890,7 +892,7 @@ def _surroundings(job, survey, state, lines, measured, own_u, classes, values, c
                 "x": item["xyz"][0], "y": item["xyz"][1], "z": item["xyz"][2], "height": item["height"],
                 "foot": item["foot"], "over": item["over"], "conductor": k, "span": records[k]["span"],
                 "station": ways[item["conductor"]](item["u"]), "ground_seen": not item["guessed"]})
-    _spans(state, lines, measured, best, height, seen)
+    _spans(state, lines, measured, best, height, seen, values)
     xyz, code = sample.finish()
     return dict({"sample_xyz": xyz, "sample_code": code, "own_returns": int(len(returned)),
                  "own_returns_spans": _spans_of_returns(state, lines, measured, on_xyz[returns], on_kind[returns]),
@@ -920,6 +922,18 @@ def _open_ends(state, measured, lines):
                  for s in state["spans"][record["span"]]["supports"] if s >= 0}
         out += [(k, side, line.world(np.array([(low, high)[side]]))[0]) for side in (0, 1) if side not in taken]
     return out
+
+
+def _pinned(state, k, line):
+    """Whether the two drawn ends of a conductor are at a support. (A piece
+    of wire in no span is taken as held at both.)"""
+    record = state["conductors"][k]
+    if record["span"] < 0:
+        return True, True
+    low, high = record["drawn"]
+    at = {rules().side_of(line, low, high, state["supports"][s])[0]
+          for s in state["spans"][record["span"]]["supports"] if s >= 0}
+    return 0 in at, 1 in at
 
 
 def _hold(held, ends, xyz):
@@ -1056,7 +1070,7 @@ def _places(close, values, clearance, state, lines, measured, own_u, span_of, wa
     return out
 
 
-def _spans(state, lines, measured, best, height, seen):
+def _spans(state, lines, measured, best, height, seen, values):
     """One summary per span, and whether it could be assessed."""
     by_span = {}
     for n, k in enumerate(measured):
@@ -1090,6 +1104,7 @@ def _spans(state, lines, measured, best, height, seen):
         for name in ("ground", "cloud"):
             span[name + "_seen"] = _finite(min((seen[(n, name)][0] for n in members), default=0.0))
             span[name + "_gap"] = _finite(max((seen[(n, name)][1] for n in members), default=0.0))
+    state["assumes"] = bool(values["extra_sag"] or values["swing"])
     judged = rules().judge(state, lambda k: lines[k], measured,
                            lambda i: (state["spans"][i].get("wire_left", 0), state["spans"][i].get("wire_on", 0)))
     for span, found in zip(state["spans"], judged):

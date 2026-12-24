@@ -91,7 +91,9 @@ def quality_of(curve, low, high, seen, gap, beyond):
     return reasons, unsure
 
 
-STOPS = "stops "                # how the reason of short_of begins
+STOPS, CROSSES, LOOSER = "stops ", "crosses ", "points scattered more than"     # how the reasons of the ends and
+#                                                                                 of the neighbours begin
+CLOSE_TOGETHER = 3.0            # cables of a span this close can be mixed up by the tracing
 
 
 def side_of(line, low, high, support):
@@ -121,6 +123,44 @@ def short_of(k, state, line_of, measured):
                   if m != k and state["conductors"][m]["span"] == record["span"])
         if not any(float(np.linalg.norm(ends - end, axis=1).min()) <= SHORT_OF_SUPPORT for ends in beside):
             reasons.append(f"{STOPS}{short:.0f} m before the support {state['supports'][s]['name']}")
+    return reasons
+
+
+def among_others(k, state, line_of, measured):
+    """Why a conductor needs a look for what the others of its span do: the
+    cables of a span do not cross, and are seen equally sharp. A curve that
+    follows one cable at one end and another at the other does."""
+    record, line = state["conductors"][k], line_of(k)
+    others = [m for m in measured if m != k and record["span"] >= 0 and state["conductors"][m]["span"] == record["span"]]
+    if not others:
+        return []
+    low, high = record["drawn"]
+    size = high - low
+    path = line.world(np.linspace(low + 0.05 * size, high - 0.05 * size, 25))
+    reasons, crossed, scatter = [], [], []
+    for m in others:
+        other, (first, last) = line_of(m), state["conductors"][m]["drawn"]
+        value = state["conductors"][m].get("scatter_z")
+        if value is not None and math.isfinite(value):
+            scatter.append(value)
+        u = other.local(path)[0]
+        both = (u > first) & (u < last)
+        if both.sum() < 5:
+            continue
+        # From the other cable to this one, in the frame of the other one.
+        here, there = path[both], other.world(u[both])
+        aside = (here - there)[:, :2] @ np.array(other.normal)
+        apart = np.column_stack([aside, (here - there)[:, 2]])
+        far = np.linalg.norm(apart, axis=1)
+        if far.max() > CLOSE_TOGETHER or far[0] < 0.1 or far[-1] < 0.1:
+            continue
+        if float(apart[0] @ apart[-1]) < 0:
+            crossed.append(state["conductors"][m]["name"].rsplit(" / ", 1)[-1])
+    if crossed:
+        reasons.append(f"{CROSSES}conductor {', '.join(crossed)} of this span: it may follow two cables")
+    own = record.get("scatter_z")
+    if len(scatter) >= 2 and own is not None and own > 0.10 and own > 2.5 * float(np.median(scatter)):
+        reasons.append(f"{LOOSER} on the other cables of the span ({own:.2f} m)")
     return reasons
 
 
@@ -258,6 +298,8 @@ def judge(state, line_of, measured, wire, known=None):
             questions.append({"kind": WIRE, "percent": percent,
                               "text": f"{percent} % of its wire points are on no conductor: one may be missing"})
         goes_on = sum(bool(r.get("goes_on")) for r in records)
+        if records and min(span["supports"]) < 0 and state.get("assumes"):
+            part.append("the support at its open end was not seen: the assumed sag and swing are estimated there")
         if goes_on:
             part.append(f"{goes_on} conductor(s) stop inside the point cloud: what lies beyond was not measured")
         if out["bare"]:

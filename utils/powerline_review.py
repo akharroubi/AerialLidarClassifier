@@ -402,8 +402,9 @@ class Review:
             if record["kind"] != "conductor" or record["status"] in ("approved", "rejected"):
                 continue
             before = record.get("reasons") or []
-            reasons = [r for r in before if not r.startswith(rules.STOPS)] + rules.short_of(k, self.state, self.line,
-                                                                                            measured)
+            reasons = ([r for r in before if not r.startswith((rules.STOPS, rules.CROSSES, rules.LOOSER))]
+                       + rules.short_of(k, self.state, self.line, measured)
+                       + rules.among_others(k, self.state, self.line, measured))
             if reasons != before:
                 self._edit(k).update({"reasons": reasons, "status": rules.TO_CHECK if reasons else "ok"})
 

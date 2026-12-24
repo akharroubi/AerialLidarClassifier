@@ -25,15 +25,35 @@ UNDER, BESIDE, ABOVE = 0, 1, 2
 WHERE = ("under", "beside", "above")
 
 
-def positions(line, low, high, sag=0.0, swing=0.0, step=STEP):
+def attachments(line, low, high, held=(True, True)):
+    """Where the cable hangs from, along its axis. ``held``: whether its two
+    drawn ends are at supports. Where one is not (the cloud ends there), the
+    support is taken where the curve comes back to the height of the other
+    end, at least a little beyond what is drawn."""
+    if all(held):
+        return low, high
+    size, lowest = high - low, line.curve.lowest
+    if not (low - size < lowest < high + size):
+        lowest = high if held[0] else low if held[1] else 0.5 * (low + high)
+    if held[0]:
+        return low, min(max(2.0 * lowest - low, high + 0.05 * size), high + 2.0 * size)
+    if held[1]:
+        return max(min(2.0 * lowest - high, low - 0.05 * size), low - 2.0 * size), high
+    half = 1.05 * max(high - lowest, lowest - low)
+    return lowest - half, lowest + half
+
+
+def positions(line, low, high, sag=0.0, swing=0.0, step=STEP, held=(True, True)):
     """The places of a conductor, as paths (n, 3): as surveyed first, then
     every position between that and the largest extra sag (metres at
     mid-span) and swing (degrees, to both sides) assumed by the user."""
     count = max(int(math.ceil((high - low) / step)), 1)
     u = np.linspace(low, high, count + 1)
     v, z = line.curve.v(u), line.curve.z(u)
-    share = np.linspace(0.0, 1.0, count + 1)
-    chord = z[0] + (z[-1] - z[0]) * share
+    a, b = attachments(line, low, high, held)
+    share = (u - a) / (b - a)
+    first, last = float(line.curve.z(a)), float(line.curve.z(b))
+    chord = first + (last - first) * share
     paths = [line.world(u)]
     if sag <= 0 and swing <= 0:
         return paths
@@ -55,18 +75,19 @@ def positions(line, low, high, sag=0.0, swing=0.0, step=STEP):
     return paths
 
 
-def widest(line, low, high, sag=0.0, swing=0.0):
+def widest(line, low, high, sag=0.0, swing=0.0, held=(True, True)):
     """The farthest an assumed position goes to the side (metres)."""
     if swing <= 0:
         return 0.0
-    return math.sin(math.radians(min(swing, 90.0))) * (max(line.sag(low, high), 0.0) + sag)
+    return math.sin(math.radians(min(swing, 90.0))) * (max(line.sag(*attachments(line, low, high, held)), 0.0) + sag)
 
 
-def curves_of(conductors, drawn, sag=0.0, swing=0.0):
+def curves_of(conductors, drawn, sag=0.0, swing=0.0, held=None):
     """What measures the distance to these conductors: to their curves as
-    surveyed, or to all their positions up to an assumed sag and swing."""
+    surveyed, or to all their positions up to an assumed sag and swing.
+    ``held``: per conductor, see attachments."""
     if sag > 0 or swing > 0:
-        return Swept(conductors, drawn, sag, swing)
+        return Swept(conductors, drawn, sag, swing, held)
     return Lines(conductors, drawn)
 
 
@@ -158,15 +179,17 @@ class Swept:
 
     CHUNK = 100_000
 
-    def __init__(self, conductors, drawn, sag, swing):
+    def __init__(self, conductors, drawn, sag, swing, held=None):
         self.sag, self.angle = float(sag), math.radians(min(float(swing), 90.0))
         self.lines, self.limits = list(conductors), [tuple(map(float, d)) for d in drawn]
+        held = held or [(True, True)] * len(self.lines)
+        self.ends = [attachments(line, low, high, h) for line, (low, high), h in zip(self.lines, self.limits, held)]
         lows, highs = [], []
-        for line, (low, high) in zip(self.lines, self.limits):
+        for line, (low, high), (a, b), h in zip(self.lines, self.limits, self.ends, held):
             path = line.world(np.linspace(low, high, max(int((high - low) / 2.0), 8) + 1))
-            aside = widest(line, low, high, sag, swing)
+            aside = widest(line, low, high, sag, swing, h)
             lows.append(path.min(axis=0) - [aside, aside, self.sag])
-            top = max(path[0, 2], path[-1, 2], path[:, 2].max())
+            top = max(float(line.curve.z(a)), float(line.curve.z(b)), path[:, 2].max())
             highs.append(np.append(path[:, :2].max(axis=0) + aside, top))
         self.lows, self.highs = np.array(lows).reshape(-1, 3), np.array(highs).reshape(-1, 3)
 
@@ -179,7 +202,7 @@ class Swept:
     def _ring(self, k, u, v, z):
         """(distance across the span, v and z of the nearest position) at the
         places ``u`` of conductor k."""
-        curve, (low, high) = self.lines[k].curve, self.limits[k]
+        curve, (low, high) = self.lines[k].curve, self.ends[k]
         first, last = float(curve.z(low)), float(curve.z(high))
         share = (u - low) / max(high - low, 1e-9)
         chord = first + (last - first) * share
@@ -316,11 +339,13 @@ def keep_closest(best, owner, kind, distance, least):
         best[name] = min(best.get(name, math.inf), float(distance[i]))
 
 
-def returns_of_the_cable(xyz, distance, kind, around=((0.8, 5), (2.0, 3))):
+def returns_of_the_cable(xyz, distance, kind, dense=40):
     """The points on a cable that belong to it, whatever their class: no
     object of their kind stands around them. A branch that touches the cable
     has points beside it as well: at least five within 0.8 m, or three within
-    2 m in a sparse cloud. In doubt the point is an object."""
+    2 m in a sparse cloud. Where ``dense`` points of the kind lie within 3 m
+    and hardly one within 0.8 m, there is a gap between the tree and the
+    cable: the point on the cable is not of the tree."""
     own = np.zeros(len(distance), dtype=bool)
     on = np.flatnonzero(distance < OWN_RETURN)
     if len(on) == 0:
@@ -332,10 +357,8 @@ def returns_of_the_cable(xyz, distance, kind, around=((0.8, 5), (2.0, 3))):
             own[mine] = True
             continue
         tree = cKDTree(xyz[beside])
-        alone = np.ones(len(mine), dtype=bool)
-        for radius, others in around:
-            alone &= tree.query_ball_point(xyz[mine], radius, return_length=True) < others
-        own[mine[alone]] = True
+        near, wide, around = (tree.query_ball_point(xyz[mine], radius, return_length=True) for radius in (0.8, 2.0, 3.0))
+        own[mine[(near < 5) & ((wide < 3) | (around >= dense))]] = True
     return own
 
 
@@ -516,8 +539,8 @@ class Ground(Cells):
     def at(self, x, y, farthest=6.0):
         """Height at plan places; nan where no ground was seen within
         ``farthest`` metres (the middle of the points of a cell). The four nearest cells
-        are weighted; where none of them is right below, the slope of the
-        ground around is followed to the place."""
+        are weighted, and the slope of the ground around is followed from them
+        to the place."""
         out = np.full(len(x), np.nan)
         if self.tree is None or len(x) == 0:
             return out
@@ -534,7 +557,7 @@ class Ground(Cells):
         some = ok[:, 0]
         total = np.where(some, weight.sum(1), 1.0)
         out[some] = ((weight * self.height[index]).sum(1) / total)[some]
-        aside = np.flatnonzero(some & (distance[:, 0] > 0.75 * self.cell) & (distance[:, 0] <= 6.0))
+        aside = np.flatnonzero(some & (distance[:, 0] > 0.3 * self.cell) & (distance[:, 0] <= 6.0))
         for start in range(0, len(aside), 200_000):
             rows = aside[start:start + 200_000]
             centre = (weight[rows][..., None] * self.places[index[rows]]).sum(1) / total[rows][:, None]
