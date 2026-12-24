@@ -710,9 +710,10 @@ class LineReviewDock(QDockWidget):
             chosen = place["id"] == self._place
             a, b = frame.local(np.array(place["point"])), frame.local(np.array(place["place"]))
             colour = {1: RED, 2: YELLOW}.get(place["level"], BROWN)
-            text = f"{place['distance'] * self._factor():.{2 if chosen else 1}f}"
+            text = f"{place['distance'] * self._factor():.1f}"
             if chosen:
-                objects.append((a, colour))
+                objects.append((a, colour, f"{place['distance'] * self._factor():.2f}"))
+                text = ""
             links.append((a[0], a[2], b[0], b[2], colour, text))
             if abs(a[0] - self.station) <= 0.5 * self._thickness() + 0.5:
                 across.append((a[1], a[2], b[1], b[2], colour, text))
@@ -721,11 +722,11 @@ class LineReviewDock(QDockWidget):
             path, _seen = review.path(self.selected, frame, 3)
             handles = [(side, float(path[i][0]), float(path[i][2])) for side, i in ((0, 0), (1, 2))]
         marks = [(p[0], p[2], BLUE, str(n + 1)) for n, p in enumerate(self.picking)]
-        marks += [(a[0], a[2], colour, "") for a, colour in objects]
+        marks += [(a[0], a[2], colour, text) for a, colour, text in objects]
         self.profile.set_overlays(marks, links, handles, verticals)
         self.section.set_overlays([(p[1], p[2], BLUE, str(n + 1)) for n, p in enumerate(self.picking)
                                    if abs(p[0] - self.station) < 0.5 * self._thickness() + 0.5]
-                                  + [(a[1], a[2], colour, "") for a, colour in objects
+                                  + [(a[1], a[2], colour, text) for a, colour, text in objects
                                      if abs(a[0] - self.station) < 0.5 * self._thickness() + 0.5], across)
 
     def _thickness(self):

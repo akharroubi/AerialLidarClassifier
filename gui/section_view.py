@@ -335,14 +335,14 @@ class SectionView(QWidget):
             painter.drawLine(QPointF(*top), QPointF(*bottom))
             if text:
                 self._label(painter, top[0] + 4, max(top[1] - 4, area.top() + 12), text)
-        for curve in self.curves:
-            self._curve(painter, curve)
         for x0, y0, x1, y1, colour, text in self.links:
             a, b = self.to_pixel(x0, y0), self.to_pixel(x1, y1)
             painter.setPen(QPen(self._shade(colour), 2.0))
             painter.drawLine(QPointF(*a), QPointF(*b))
             if text:
                 self._label(painter, 0.5 * (a[0] + b[0]) + 6, 0.5 * (a[1] + b[1]), text)
+        for curve in self.curves:
+            self._curve(painter, curve)
         if self.station is not None:
             px = self.to_pixel(self.station, 0)[0]
             painter.setPen(QPen(self._shade(STATION), 1.6))

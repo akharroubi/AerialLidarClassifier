@@ -1219,7 +1219,8 @@ never modifies the point cloud.
    they are.
 3. Run, then open **Check conductors**.
 
-**Classes.** The file needs a wire class (14 unless changed). Pole (15),
+**Classes.** The file needs a wire class (14 unless changed; earth wires are
+sometimes in class 13, then write `13, 14`). Pole (15),
 vegetation (3, 4, 5), building (6) and ground (2) classes make the result
 complete, and more classes can be measured as other objects. A file without
 wire points is classified first with the Power lines classifier, when it is
@@ -1232,9 +1233,10 @@ classified by any other program works as well.
 |---|---|
 | Closest distance, Second distance | The two levels of the result. The second one can hold the growth until the next cut |
 | Unit | Metres or feet, for the distances typed here and for the tables, whatever the unit of the point cloud |
-| Look for trees that could reach a conductor by falling | Takes every treetop with its foot on the ground below it, up to 60 m from a line: listed when its height, plus the margin (advanced), is at least the distance from its foot to the conductor. Where no ground was seen within 6 m of the tree, its height is taken from the nearest ground up to 30 m away, and the table says so |
+| Look for treetops that could reach a conductor by falling | Takes every highest point of the vegetation within 3 m, from 3 m of height, as a treetop with its foot on the ground below it, up to 60 m from a line (a broad crown can give several): listed when its height, plus the margin (advanced), is at least the distance from its foot to the conductor. Where no ground was seen within 6 m of the tree, its height is taken from the nearest ground up to 30 m away, and the table says so |
 | Lowest height above ground (advanced) | 0 only reports the height; a value also lists the places where the ground is lower than that below a conductor. Ground closer to a conductor than your two distances, such as a rock face beside it, is listed in any case |
 | Assumed extra sag, assumed swing (advanced) | Positions of the conductors that you assume. Distances and heights are then the smallest over the surveyed position and all positions up to the assumed ones. The tables, the layers and the report name the assumption. The tool does not compute it: that takes the data of the cable, its load and the weather of the survey |
+| Measure objects up to this distance (advanced) | How far the closest vegetation, building and other object of each span are looked for: 10 m unless changed. An empty cell means none within it |
 | Longest place (advanced) | Divides long places, along the line, into pieces of at most this length |
 | Points near the lines, CAD drawing (advanced) | Two more files, see below |
 
@@ -1250,73 +1252,91 @@ look has the status *to check*, with the reason.
 **Supports** come from the pole class. Where no pole was classified, they are
 placed where the conductors change spans side by side. Supports are numbered
 along each line, and a span is named by its line and supports, for example
-`L1 S3-S4`. Where a line leaves the point cloud, the span is `open`.
+`L1 S3-S4`. `open` stands for an end where no support was found: the line
+leaves the point cloud there, or its cables end inside it (then the span is
+*partly measured*).
 
-**Status of a span.** *Measured*: conductors and ground were seen. *Partly
-measured*: the cables stop inside the point cloud, or one is drawn over a part
-of the span only; what is close to the rest was not measured. *To check*: a conductor needs a look, one may be missing (the
-span next to it has more, or wire points are left over), or the ground was not
-seen under a part of the span.
-*Not assessed*: too little was seen, or no wire point lies between two supports
-where cables end. An empty result on such a span says nothing.
+**Status of a span**, with the reason in its `note`:
+
+| Status | Meaning |
+|---|---|
+| Measured | The cables, and the ground below them, were seen |
+| Partly measured | Something is not known: the cables stop inside the point cloud, one is drawn over a part of the span only, or no ground (or no point at all) was seen under more than a tenth of the span or 10 m of it |
+| To check | A conductor needs a look, or one may be missing (the span next to it has more, or wire points are left over) |
+| Not assessed | Too little was seen, or no wire point lies between two supports where cables end. An empty result on such a span says nothing |
+
 
 **Check conductors** opens a result span by span, the ones to check first,
 with the profile along the span and the cross-section at any place of it. The
 points have the colour of their class, heights are elevations, the parts of a
 curve without points are dashed, and the shown span and cross-section are
-marked on the map.
+marked on the map. The cross-section looks from the first support of the span
+towards the second, with its left and right marked. Thin grey curves are
+conductors of other spans. *Open result...* opens the folder of another result.
 
 | Button | What it does |
 |---|---|
-| Approve, Reject | A rejected conductor stays in the list and is not measured |
+| Approve | You looked, and accept the fit or the remark: it is not *to check* any more, and the remark stays in the tables and the report. On a span, it answers the question asked about it (a missing cable, wire points left over); another question that comes up later is asked again |
+| Reject | Not a conductor: it stays in the list and is not measured |
 | Leave points out, Fit on a box | Draw a box in one of the two views; the conductor is fitted again at once |
 | Move an attachment | Drag the square at the end of the curve |
-| Add conductor | Three clicks on a cable that has no curve; wire points around it are used when there are some |
+| Add conductor | Three clicks on a cable that has no curve; wire points around it are used when there are some, and the panel says when there are none |
 | Divide here, Join with... | Cut a conductor at the cross-section, or make one of two parts |
-| Update distances | Saves, then measures again with these conductors |
+| Update distances | Saves, then measures again with these conductors and the distances of the result. When others were typed in the form of the tool since, it asks which ones to use |
 
-Every change can be undone. The list *Close places* goes from place to place,
-the closest first. Corrections that were not saved when QGIS closed are
-offered at the next opening. When the tool runs again into a folder that holds
-conductors checked by hand, they are first copied to a folder `checked_<date>`
-in it; *Measure again with the conductors checked in this result folder*
-(advanced) uses them.
+A change can be undone until it is saved. The list *Close places* goes from
+place to place, the closest first. Corrections that were not saved when QGIS
+closed are offered at the next opening. When the tool runs again into a folder
+that holds conductors checked by hand, they are first copied to a folder
+`checked_<date>` in it; *Measure again with the conductors checked in this
+result folder* (advanced) uses them.
 
 **The results**, in the output folder (a new run replaces them):
 
 | File | What it holds |
 |---|---|
-| `powerlines.gpkg` | `spans` (status, lowest height above ground, closest vegetation and building, number of places), `supports`, `conductors` (3D, with the quality of each fit), `close_places` (outlines of what is closer than your distances, with the 3D, horizontal and vertical distance and the position under, beside or above the conductor), `distance_lines` (from the closest point of each place to the conductor) and `tall_trees` |
-| `report.html` | A page to read or print: the settings, the table of the spans, and the drawn profile of every span where something is close or that needs a look |
+| `powerlines.gpkg` | `spans` (status, lowest height above ground, closest vegetation, building and ground, number of places, share seen), `supports`, `conductors` (3D, with the quality of each fit), `close_places` (outlines of what is closer than your distances, with the 3D, horizontal and vertical distance and the position under, beside or above the conductor), `distance_lines` (from the closest point of each place to the conductor) and `treetops` |
+| `report.html` | A page to read or print: the settings, the table of the spans with every remark, and the drawn profile of every span where something is close or that needs a look, with all places closer than the closest distance and the closest of the others |
 | `spans.csv`, `close_places.csv` | The same tables for a spreadsheet |
-| `near_points.laz` | When ticked: the points near the lines, with their distance as a field |
-| `powerlines_3d.dxf` | When ticked: conductors, supports and distances in 3D for CAD |
+| `near_points.laz` | When ticked: the points near the lines, with their distance as a field, in the unit of the tables |
+| `powerlines_3d.dxf` | When ticked: conductors, supports and distances in 3D for CAD, heights in the unit of the plan coordinates |
+| `classified` | A folder with the classified point cloud, when the tool classified it first |
 | `powerline_state.json`, `powerline_points.npz` | What *Check conductors* opens |
 | `run.json` | Settings and counts |
+
+In the tables, `status` of a conductor is `fitted` when the tool had no remark
+and nobody checked it. `vertical` is how much higher the conductor is than the
+object (negative: the object is higher), `station` is counted along the span
+from its first support, and `height_uncertainty` is one standard deviation of
+the fit. The tool never replaces files in the output folder that it did not
+make: it asks for another folder.
 
 Distances are measured from each point to the curve of the conductor, not to
 the nearest wire point, so they are right also where the scanner got few
 returns from the cable. Points that lie on a cable but have another class are
-returns from the cable itself, unless other points of that class stand around
-them: they are not counted as objects, and the log says how many there are.
-Each span has distances of its own, so a tree at a support, or between two
-lines, is listed for each span it is close to. Points close to a conductor whose class is in none of the lists are not
-measured, and the run warns with their class numbers and the closest distance.
+taken for returns from the cable itself, unless other points of that class
+stand around them: they are not counted as objects, and the log says how many
+there are and on which spans. Each span has distances of its own, so a tree at
+a support, or between two lines, is listed for each span it is close to. Points
+close to a conductor whose class is in none of the lists are not measured, and
+the run warns with their class numbers and the closest distance.
 
 **How well it works.** On 16 synthetic lines with known cables (long and steep
 spans, bundles, stacks of cables 28 to 32 cm apart, wind, gaps, sparse and
 noisy points, corners, crossings, branches, missing and false poles), every
 cable is found as one conductor, with a height error of 1 to 16 mm. On five
 real surveys, from a distribution line and a town to transmission lines with
-spans of 390 m, about 99 % of the wire points or more lie on a conductor. Roofs, walls and trees that a classifier labelled as wire
-are left out, and the run says how many of the wire points they are.
+spans of 390 m, about 99 % of the wire points or more lie on a conductor.
+Roofs, walls and trees that a classifier labelled as wire are left out, and the
+run says how many of the wire points they are.
 
 **What it needs.** Cables that the scanner saw: two points per metre of cable
 are enough, national surveys with one or two points per square metre are
 usually not. Coordinates in metres or feet; a file in degrees must be
 reprojected first. A run takes about 1 to 2 minutes for 50 to 100 million
-points. Only the points near the lines are kept: a survey of 71 million points
-needed about 1 GB of memory.
+points along a few lines, and longer in a town with hundreds of cables. Only
+the points near the lines are kept: a survey of 71 million points needed about
+1 GB of memory.
 
 **What it does not do.** It does not predict the sag of a hot, loaded or iced
 conductor, does not know the voltage or the type of a line, and does not tell
