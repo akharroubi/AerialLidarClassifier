@@ -1,0 +1,321 @@
+"""Distances between conductors and what is around them (numpy and scipy).
+
+The distance of a point is measured to the curve of the conductor, not to
+the nearest point of the wire class: it is right also where the scanner
+got few returns from the cable.
+
+Coordinates are metres, heights up.
+"""
+from __future__ import annotations
+
+import math
+
+import numpy as np
+from scipy.spatial import cKDTree
+
+STEP = 0.5                      # length of the straight pieces of a curve, for the search
+UNDER, BESIDE, ABOVE = 0, 1, 2
+WHERE = ("under", "beside", "above")
+
+
+class Lines:
+    """The curves of the conductors, cut into short straight pieces."""
+
+    def __init__(self, conductors, drawn, sag=0.0, swing=0.0):
+        """``drawn``: (first, last) of each conductor along its axis. ``sag``
+        (metres at mid-span) and ``swing`` (degrees) make other positions of
+        the conductors, for a user who wants to assume them; the distance is
+        then the smallest over all the positions."""
+        starts, ends, owner, first_u, last_u = [], [], [], [], []
+        shapes = [(0.0, 0.0)]
+        if sag > 0 or swing > 0:
+            shapes += [(sag, angle) for angle in ({0.0, swing, -swing} if swing else {0.0})]
+        self.positions = shapes
+        for k, (line, (low, high)) in enumerate(zip(conductors, drawn)):
+            count = max(int(math.ceil((high - low) / STEP)), 1)
+            u = np.linspace(low, high, count + 1)
+            v, z = line.curve.v(u), line.curve.z(u)
+            share = np.linspace(0.0, 1.0, count + 1)
+            chord = z[0] + (z[-1] - z[0]) * share
+            for extra, angle in shapes:
+                lower = z - 4.0 * extra * share * (1.0 - share)
+                depth = np.maximum(chord - lower, 0.0)
+                a = math.radians(angle)
+                path = line.world(u, v + math.sin(a) * depth,
+                                  lower + (1.0 - math.cos(a)) * depth)
+                starts.append(path[:-1])
+                ends.append(path[1:])
+                owner.append(np.full(count, k))
+                first_u.append(u[:-1])
+                last_u.append(u[1:])
+        if starts:
+            self.a, self.b = np.vstack(starts), np.vstack(ends)
+            self.owner = np.concatenate(owner)
+            self.u0, self.u1 = np.concatenate(first_u), np.concatenate(last_u)
+            self.tree = cKDTree(0.5 * (self.a + self.b))
+        else:
+            self.a = self.b = np.empty((0, 3))
+            self.owner = np.empty(0, np.int64)
+            self.tree = None
+
+    def __len__(self):
+        return len(self.a)
+
+    def nearest(self, xyz, reach, k=8):
+        """For each point: distance to the nearest conductor (inf beyond
+        ``reach``), the conductor, the place along it and that place."""
+        n = len(xyz)
+        distance = np.full(n, np.inf)
+        owner = np.full(n, -1, dtype=np.int64)
+        u = np.full(n, np.nan)
+        place = np.full((n, 3), np.nan)
+        if self.tree is None or n == 0:
+            return distance, owner, u, place
+        k = min(k, len(self.a))
+        far, index = self.tree.query(xyz, k=k, distance_upper_bound=reach + STEP, workers=-1)
+        if k == 1:
+            far, index = far[:, None], index[:, None]
+        rows = np.flatnonzero(np.isfinite(far[:, 0]))
+        if len(rows) == 0:
+            return distance, owner, u, place
+        far, index = far[rows], index[rows]
+        ok = np.isfinite(far)
+        index = np.where(ok, index, 0)
+        a, d = self.a[index], self.b[index] - self.a[index]
+        rel = xyz[rows][:, None, :] - a
+        t = np.clip((rel * d).sum(2) / np.maximum((d * d).sum(2), 1e-12), 0.0, 1.0)
+        square = ((rel - t[..., None] * d) ** 2).sum(2)
+        square[~ok] = np.inf
+        best = np.argmin(square, axis=1)
+        line = np.arange(len(rows))
+        found = np.sqrt(square[line, best])
+        near = found <= reach
+        rows, line, best = rows[near], line[near], best[near]
+        piece, t = index[line, best], t[line, best]
+        distance[rows] = found[near]
+        owner[rows] = self.owner[piece]
+        u[rows] = self.u0[piece] + t * (self.u1[piece] - self.u0[piece])
+        place[rows] = self.a[piece] + t[:, None] * (self.b[piece] - self.a[piece])
+        return distance, owner, u, place
+
+
+def split_distance(xyz, place):
+    """Horizontal and vertical parts of the distance (positive: the
+    conductor is higher), and where the point is: under, beside or above
+    (under and above: within 45 degrees of the vertical)."""
+    d = place - xyz
+    horizontal = np.hypot(d[:, 0], d[:, 1])
+    vertical = d[:, 2]
+    where = np.full(len(xyz), BESIDE, dtype=np.int8)
+    where[(vertical > 0) & (horizontal <= vertical)] = UNDER
+    where[(vertical < 0) & (horizontal <= -vertical)] = ABOVE
+    return horizontal, vertical, where
+
+
+class Cells:
+    """A value per square cell, gathered from many blocks of points: only
+    the cells that hold a point take memory."""
+
+    def __init__(self, cell):
+        self.cell = cell
+        self.parts = []
+
+    def key(self, x, y):
+        return (np.floor(x / self.cell).astype(np.int64) << 32) + (
+            np.floor(y / self.cell).astype(np.int64) & 0xFFFFFFFF)
+
+    def centres(self, key):
+        x = (key >> 32).astype(np.float64)
+        low = key & 0xFFFFFFFF
+        y = np.where(low >= 2 ** 31, low - 2 ** 32, low).astype(np.float64)
+        return np.column_stack([(x + 0.5) * self.cell, (y + 0.5) * self.cell])
+
+
+class Ground(Cells):
+    """Height of the ground: the mean of the ground points of each cell, or
+    of the nearest cell that has some."""
+
+    def __init__(self, cell=1.0, farthest=10.0):
+        super().__init__(cell)
+        self.farthest = farthest
+        self.tree = None
+
+    def add(self, xyz):
+        if len(xyz) == 0:
+            return
+        key, inverse, count = np.unique(self.key(xyz[:, 0], xyz[:, 1]), return_inverse=True,
+                                        return_counts=True)
+        self.parts.append((key, np.bincount(inverse.ravel(), weights=xyz[:, 2]), count))
+
+    def finish(self):
+        if not self.parts:
+            return self
+        key = np.concatenate([p[0] for p in self.parts])
+        total = np.concatenate([p[1] for p in self.parts])
+        count = np.concatenate([p[2] for p in self.parts])
+        key, inverse = np.unique(key, return_inverse=True)
+        inverse = inverse.ravel()
+        self.height = np.bincount(inverse, weights=total) / np.bincount(inverse, weights=count)
+        self.places = self.centres(key)
+        self.tree = cKDTree(self.places)
+        self.parts = []
+        return self
+
+    def at(self, x, y):
+        """Height at plan places; nan where no ground is near. The four
+        nearest cells are weighted, so that a slope is followed."""
+        out = np.full(len(x), np.nan)
+        if self.tree is None or len(x) == 0:
+            return out
+        k = min(4, len(self.places))
+        distance, index = self.tree.query(np.column_stack([x, y]), k=k,
+                                          distance_upper_bound=self.farthest, workers=-1)
+        if k == 1:
+            distance, index = distance[:, None], index[:, None]
+        ok = np.isfinite(distance)
+        weight = np.where(ok, 1.0 / (np.where(ok, distance, 1.0) + 0.05) ** 2, 0.0)
+        # Cells much farther than the nearest one say little about this place.
+        weight = np.where(distance <= distance[:, :1] + 1.5 * self.cell, weight, 0.0)
+        height = self.height[np.where(ok, index, 0)]
+        some = ok[:, 0]
+        out[some] = (weight * height).sum(1)[some] / weight.sum(1)[some]
+        return out
+
+
+class Highest(Cells):
+    """The highest point of each cell."""
+
+    def __init__(self, cell=1.0):
+        super().__init__(cell)
+
+    @staticmethod
+    def _top(key, xyz):
+        order = np.lexsort((xyz[:, 2], key))
+        last = np.append(key[order][1:] != key[order][:-1], True)
+        return key[order][last], xyz[order][last]
+
+    def add(self, xyz):
+        if len(xyz):
+            self.parts.append(self._top(self.key(xyz[:, 0], xyz[:, 1]), xyz))
+
+    def finish(self):
+        if not self.parts:
+            return np.empty((0, 3))
+        return self._top(np.concatenate([p[0] for p in self.parts]),
+                         np.vstack([p[1] for p in self.parts]))[1]
+
+
+class Sample:
+    """One point per small cube, for the drawings of the review panel."""
+
+    def __init__(self, cell=0.2, most=4_000_000):
+        self.cell, self.most = cell, most
+        self.xyz, self.code, self.held = [], [], 0
+
+    def add(self, xyz, code):
+        if len(xyz) == 0:
+            return
+        keep = self._first(xyz)
+        self.xyz.append(xyz[keep].astype(np.float32))
+        self.code.append(code[keep])
+        self.held += len(keep)
+        if self.held > 2 * self.most:
+            self._shrink()
+
+    def _first(self, xyz):
+        index = np.floor(np.asarray(xyz, dtype=np.float64) / self.cell).astype(np.int64)
+        key = ((index[:, 0] & 0x1FFFFF) << 42) + ((index[:, 1] & 0x1FFFFF) << 21) + (index[:, 2] & 0x1FFFFF)
+        return np.unique(key, return_index=True)[1]
+
+    def _shrink(self):
+        xyz, code = np.vstack(self.xyz), np.concatenate(self.code)
+        while True:
+            keep = self._first(xyz)
+            xyz, code = xyz[keep], code[keep]
+            if len(xyz) <= self.most:
+                break
+            self.cell *= 1.25
+        self.xyz, self.code, self.held = [xyz], [code], len(xyz)
+
+    def finish(self):
+        if not self.xyz:
+            return np.empty((0, 3), np.float32), np.empty(0, np.uint8)
+        self._shrink()
+        return self.xyz[0], self.code[0]
+
+
+def tree_tops(tops, ground, lines, reach, margin, least=3.0, apart=3.0):
+    """Vegetation tall enough to reach a conductor if it fell.
+
+    Each highest point of a cell is taken as a treetop whose foot is on the
+    ground below it. A tree of height h whose foot is at the distance d from
+    the conductor (in space) reaches it when h + margin >= d: that is a tree
+    turning about its foot. Returns one entry per top that is the highest
+    within ``apart`` metres."""
+    if len(tops) == 0 or not len(lines):
+        return []
+    foot = ground.at(tops[:, 0], tops[:, 1])
+    height = tops[:, 2] - foot
+    ok = np.isfinite(height) & (height >= least)
+    tops, foot, height = tops[ok], foot[ok], height[ok]
+    if len(tops) == 0:
+        return []
+    base = np.column_stack([tops[:, :2], foot])
+    distance, owner, u, _ = lines.nearest(base, reach)
+    hit = np.flatnonzero(height + margin >= distance)
+    if len(hit) == 0:
+        return []
+    order = hit[np.argsort(-tops[hit, 2])]
+    tree = cKDTree(tops[order, :2])
+    kept, taken = [], np.zeros(len(order), bool)
+    for i in range(len(order)):
+        if taken[i]:
+            continue
+        near = tree.query_ball_point(tops[order[i], :2], apart)
+        taken[near] = True
+        kept.append(order[i])
+    return [{"xyz": tops[i], "height": float(height[i]), "foot": float(distance[i]),
+             "over": float(height[i] + margin - distance[i]), "conductor": int(owner[i]),
+             "u": float(u[i])} for i in kept]
+
+
+def places(xyz, distance, span, along, kind, cell=0.5, link=1.5, longest=20.0):
+    """Groups of the points closer than the user's distance: one group per
+    span, kind of object and connected patch, at most ``longest`` metres
+    along the line. Returns arrays of point indices."""
+    if len(xyz) == 0:
+        return []
+    column = np.floor(xyz / cell).astype(np.int64)
+    column -= column.min(axis=0)
+    stretch = np.floor(along / longest).astype(np.int64) if longest > 0 else np.zeros(len(xyz), np.int64)
+    stretch -= stretch.min()
+    table = np.column_stack([span, kind, stretch, column])
+    cells, inverse = np.unique(table, axis=0, return_inverse=True)
+    inverse = inverse.ravel()
+    middle = (cells[:, 3:6] + 0.5) * cell
+    # Another span, kind or stretch is far away in a fourth dimension.
+    other = np.unique(cells[:, :3], axis=0, return_inverse=True)[1].ravel() * (10.0 * link)
+    pairs = cKDTree(np.column_stack([middle, other])).query_pairs(link, output_type="ndarray")
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    graph = coo_matrix((np.ones(len(pairs), np.int8), (pairs[:, 0], pairs[:, 1])),
+                       shape=(len(cells),) * 2)
+    label = connected_components(graph, directed=False)[1][inverse]
+    order = np.argsort(label, kind="stable")
+    _, first = np.unique(label[order], return_index=True)
+    groups = np.split(order, first[1:])
+    return sorted(groups, key=lambda g: float(distance[g].min()))
+
+
+def outline(xy, size=0.5):
+    """Outline of a group of points: squares around them, joined and rounded."""
+    import shapely
+    from shapely.geometry import MultiPolygon, Polygon
+    centre = (np.unique(np.floor(xy / size).astype(np.int64), axis=0) + 0.5) * size
+    half = 0.5 * size
+    squares = shapely.box(centre[:, 0] - half, centre[:, 1] - half, centre[:, 0] + half,
+                          centre[:, 1] + half)
+    shape = shapely.union_all(squares).buffer(1.5 * size).buffer(-1.2 * size).simplify(0.2 * size)
+    if isinstance(shape, Polygon):
+        shape = MultiPolygon([shape])
+    return shape
