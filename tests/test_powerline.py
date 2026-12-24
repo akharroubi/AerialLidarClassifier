@@ -138,7 +138,7 @@ def test_every_cable_is_found_once(name):
 def test_stacked_cables_are_separated():
     scene, pieces, _, spans, _ = solve("stack")
     found = scenes_module.score(scene, [pieces[k].line for span in spans for k in span.members])
-    assert found["whole"] >= 10 and found["found"] > 0.93, found
+    assert found["whole"] >= 14 and found["found"] > 0.97 and found["right"] > 0.97, found
 
 
 def test_supports_without_pole_points():
@@ -157,6 +157,25 @@ def test_names_follow_the_line():
     order = {s.name: s.x for s in supports}
     x = [order[f"S{i}"] for i in range(1, 5)]
     assert x == sorted(x) or x == sorted(x, reverse=True)
+
+
+def test_roofs_labelled_as_wire_do_not_hide_the_line():
+    scene = SCENES["three_phases"]
+    rng = np.random.default_rng(4)
+    parts = [scene.points(14)]
+    for _building in range(4):
+        x, y = rng.uniform(0, 900), rng.choice([-1, 1]) * rng.uniform(15, 60)
+        parts.append(np.column_stack([rng.uniform(x, x + 20, 15000), rng.uniform(y, y + 12, 15000),
+                                      8 + rng.normal(0, .03, 15000)]))
+        parts.append(np.column_stack([rng.uniform(x, x + 20, 8000), y + rng.normal(0, .03, 8000),
+                                      rng.uniform(0, 8, 8000)]))
+    facts = {}
+    pieces, _ = trace.trace(np.vstack(parts), facts=facts)
+    found = scenes_module.score(scene, [piece.line for piece in pieces])
+    assert found["whole"] == 9 and found["found"] > 0.99
+    assert facts["surface"] > 0.8 * 4 * 23000
+    long = [piece for piece in pieces if piece.length > 25]
+    assert len(long) == 9
 
 
 def test_order_of_the_points_does_not_matter():

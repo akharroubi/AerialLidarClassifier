@@ -1293,11 +1293,9 @@ returns from the cable itself: they are not counted as objects, and the log
 says how many there are.
 
 **How well it works.** On 15 synthetic lines with known cables (long and steep
-spans, bundles, wind, gaps, sparse and noisy points, corners, crossings,
-branches, missing poles), every cable is found as one conductor in 14 of
-them, with a height error of 1 to 15 mm; in the last one, five cables stacked
-32 cm apart with 5 cm of scatter, 11 of 15 are found whole and 96 % of their
-length is followed. On five real surveys, from a distribution line and a town
+spans, bundles, stacks of cables 28 to 32 cm apart, wind, gaps, sparse and
+noisy points, corners, crossings, branches, missing poles), every cable is
+found as one conductor, with a height error of 1 to 16 mm. On five real surveys, from a distribution line and a town
 to transmission lines with spans of 390 m, about 99 % of the wire points or more
 lie on a conductor.
 

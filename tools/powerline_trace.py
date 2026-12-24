@@ -29,6 +29,9 @@ STEEPEST = 50.0                 # degrees; steeper is a jumper, a guy or an insu
 # (half thickness of a cable, how far to look along it) of each pass; every
 # pass takes what the ones before left. The last is for sparse clouds.
 PASSES = ((0.12, 3.0), (0.25, 3.0), (0.30, 10.0))
+# A second line at least this far from the direction of the cable, with this
+# share of its points: not a cable but a surface or a tree labelled as wire.
+RIVAL_ANGLE, RIVAL, RIVAL_LENGTH = 30.0, 0.6, 0.7
 GAP = 40.0                      # longest gap over which one cable is joined
 JOIN = 0.12                     # and the scatter allowed when joining
 MIN_LENGTH = 4.0
@@ -68,19 +71,24 @@ def even(xyz, cell=0.5, most=6, seed=0):
     return np.sort(order[by_cell[rank < most]])
 
 
-def directions(p, reach, radius, near=0.6, candidates=20, most=96, chunk=8000):
+def directions(p, reach, radius, near=0.6, candidates=20, most=96, chunk=8000, at=None):
     """Direction of the cable at each point, the number of points on that
-    line within ``reach``, and the length of the line they cover."""
+    line within ``reach``, the length of the line they cover, and how well
+    the best line in another direction does against it: near 0 on a cable,
+    near 1 on a roof, a wall or a tree, where every direction has points.
+    ``at``: the numbers of the points to look at (None: all of them)."""
     tree = cKDTree(p)
-    n = len(p)
+    here = p if at is None else p[at]
+    n = len(here)
     axis = np.zeros((n, 3))
     votes = np.zeros(n, np.int32)
     spread = np.zeros(n)
-    most = min(most, n)
+    rival = np.zeros(n)
+    most = min(most, len(p))
     if most < 2:
-        return axis, votes, spread
+        return axis, votes, spread, rival
     for start in range(0, n, chunk):
-        q = p[start:start + chunk]
+        q = here[start:start + chunk]
         distance, index = tree.query(q, k=most, distance_upper_bound=reach, workers=-1)
         ok = np.isfinite(distance)
         rel = np.where(ok[..., None], p[np.where(ok, index, 0)] - q[:, None, :], 0.0)
@@ -94,8 +102,18 @@ def directions(p, reach, radius, near=0.6, candidates=20, most=96, chunk=8000):
         along = np.matmul(rel, d.transpose(0, 2, 1))
         inside = ((rel ** 2).sum(axis=2)[..., None] - along ** 2 < radius ** 2) & ok[..., None]
         rows = np.arange(len(q))
-        best = np.argmax(inside.sum(axis=1), axis=1)
+        score = inside.sum(axis=1)
+        best = np.argmax(score, axis=1)
         chosen = inside[rows, :, best]
+        other = np.abs((d * d[rows, best][:, None, :]).sum(axis=2)) < np.cos(np.radians(RIVAL_ANGLE))
+        # A stack of cables has points in other directions too, but not far:
+        # a rival line is nearly as long as the best one. (The point itself
+        # is on every line: it does not count.)
+        length = (np.where(inside, along, -np.inf).max(axis=1)
+                  - np.where(inside, along, np.inf).min(axis=1))
+        other &= length > RIVAL_LENGTH * length[rows, best][:, None]
+        rival[start:start + chunk] = (np.where(other, score - 1, 0).max(axis=1)
+                                      / np.maximum(score[rows, best] - 1, 1))
         number = np.maximum(chosen.sum(axis=1), 1)
         mean = (chosen[..., None] * rel).sum(axis=1) / number[:, None]
         centred = np.where(chosen[..., None], rel - mean[:, None, :], 0.0)
@@ -104,7 +122,7 @@ def directions(p, reach, radius, near=0.6, candidates=20, most=96, chunk=8000):
         votes[start:start + chunk] = np.where(count > 0, chosen.sum(axis=1), 0)
         t = np.where(chosen, along[rows, :, best], 0.0)
         spread[start:start + chunk] = np.where(count > 0, t.max(axis=1) - t.min(axis=1), 0.0)
-    return axis, votes, spread
+    return axis, votes, spread, rival
 
 
 def strands(p, axis, usable, reach, offset, angle=7.0):
@@ -320,6 +338,31 @@ def _neighbours(models, base):
     return pairs
 
 
+def _without_diagonals(models, near, distance, base, rv, rz, close=0.22, share=0.9):
+    """Leave out a curve whose points the other curves explain: it runs from
+    one cable to the next, taking the edge of both."""
+    removed = True
+    while removed and len(models) > 2:
+        removed = False
+        d = np.stack([np.hypot(base @ mz - rz, base @ mv - rv) for mz, mv in models])
+        explained = []
+        for k in range(len(models)):
+            own = (near == k) & (distance < 0.35)
+            others = np.delete(d[:, own], k, axis=0).min(axis=0) if own.any() else np.zeros(1)
+            explained.append(float(np.mean(others < close)))
+        for k in np.argsort(explained)[::-1]:
+            if explained[k] < 0.5:
+                break
+            # It also pushed the real cables aside: they settle without it first.
+            own = (near == k) & (distance < 0.35)
+            trial = _settle([m for j, m in enumerate(models) if j != k], base, rv, rz, 0.3)
+            if not own.any() or np.mean(trial[2][own] < close) > share:
+                models, near, distance = trial
+                removed = True
+                break
+    return models, near, distance
+
+
 def separate(xyz, weight, radii=(0.11, 0.2), tries=1000, sample=1500, most=12, coverage=0.55,
              full=0.85, seed=0):
     """The conductors a piece of a strand holds: one, or several that touch."""
@@ -354,6 +397,7 @@ def separate(xyz, weight, radii=(0.11, 0.2), tries=1000, sample=1500, most=12, c
                 models[j] = _parabolas(base[both], rz[both], rv[both])
             del models[i]
             models, near, distance = _settle(models, base, rv, rz, max(2 * radius, 0.3), 3)
+        models, near, distance = _without_diagonals(models, near, distance, base, rv, rz)
         explained = float(np.mean(distance < 0.3))
         if best is None or explained > best[0] + 0.05:
             best = (explained, models, near, distance)
@@ -485,10 +529,26 @@ def nearest(xyz, lines, beyond=0.5):
     return best, which
 
 
-def trace(xyz, report=None, cancelled=None):
+def _on_surfaces(xyz, p, surface, cell=0.5):
+    """Mask of the points ``xyz`` in the cells where most of the points
+    ``p`` that were looked at lie on a surface."""
+    low = np.minimum(xyz.min(axis=0), p.min(axis=0))
+    index = np.floor((np.vstack([p, xyz]) - low) / cell).astype(np.int64)
+    size = index.max(axis=0) + 1
+    number = (index[:, 0] * size[1] + index[:, 1]) * size[2] + index[:, 2]
+    cells, inverse = np.unique(number, return_inverse=True)
+    inverse = inverse.ravel()
+    seen = np.bincount(inverse[:len(p)], minlength=len(cells))
+    flagged = np.bincount(inverse[:len(p)], weights=surface, minlength=len(cells))
+    return ((seen > 0) & (flagged > 0.6 * seen))[inverse[len(p):]]
+
+
+def trace(xyz, report=None, cancelled=None, facts=None):
     """Every conductor in the wire points ``xyz`` (metres). Returns the pieces
-    and the points that belong to none."""
+    and the points that belong to none. ``facts`` (a dictionary) receives
+    "surface": how many points lie on roofs, walls and the like."""
     pieces, left = [], np.asarray(xyz, dtype=np.float64)
+    on_surfaces = 0
     for turn, (radius, reach) in enumerate(PASSES):
         if len(left) < 6:
             break
@@ -497,9 +557,16 @@ def trace(xyz, report=None, cancelled=None):
         p, weight = thin(left, THIN)
         some = even(p)
         p, weight = p[some], weight[some]
-        axis, votes, spread = directions(p, reach, radius)
+        axis, votes, spread, rival = directions(p, reach, radius)
+        # A stack of many cables fills the first look with near points and
+        # passes for a wall: those points are looked at again, farther out.
+        again = np.flatnonzero(rival >= RIVAL)
+        if len(again):
+            wider = directions(p, reach, radius, most=180, chunk=5000, at=again)
+            for old, new in zip((axis, votes, spread, rival), wider):
+                old[again] = new
         usable = ((np.abs(axis[:, 2]) < np.sin(np.radians(STEEPEST))) & (votes >= 4)
-                  & (spread > 0.5 * reach))
+                  & (spread > 0.5 * reach) & (rival < RIVAL))
         label = strands(p, axis, usable, reach, radius)
         found = join(pieces_of(p, weight, label, 0.5 * radius), scatter=max(radius, JOIN))
         found = [q for q in found if q.length > max(MIN_LENGTH, 25.0 * q.curve.scatter)
@@ -508,6 +575,13 @@ def trace(xyz, report=None, cancelled=None):
         distance, which = nearest(left, [q.line for q in pieces])
         scatter = np.array([q.curve.scatter for q in pieces] + [0.0])
         left = left[distance >= np.maximum(4.0 * scatter[which], 0.15)]
+        surface = rival >= RIVAL
+        if len(left) and surface.any():
+            wide = _on_surfaces(left, p, surface)
+            on_surfaces += int(np.count_nonzero(wide))
+            left = left[~wide]
         if report is not None:
             report((turn + 1) / len(PASSES))
+    if facts is not None:
+        facts["surface"] = on_surfaces
     return join(pieces), left

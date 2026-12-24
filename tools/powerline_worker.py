@@ -252,7 +252,13 @@ def quality_of(line, low, high, seen, gap, beyond, closed):
 def new_network(wire, pole, report, cancelled):
     """Conductors, supports and spans from the points, as plain records."""
     conductor, trace, network, _ = modules()
-    pieces, _left = trace.trace(wire, lambda share: report("progress", 20 + 25 * share), cancelled)
+    facts = {}
+    pieces, _left = trace.trace(wire, lambda share: report("progress", 20 + 25 * share), cancelled, facts)
+    if facts["surface"] > max(0.05 * len(wire), 200):
+        report("warning",
+               f"{100.0 * facts['surface'] / len(wire):.0f} % of the wire points lie on surfaces such as roofs and "
+               "walls, not on cables: the classification took other objects for wire. They were left out. Look at "
+               "the wire class in a 3D view: real cables may be missing from it as well.")
     pieces, supports, ends, spans, loose = network.build(pieces, pole)
     network.name_lines(spans, supports, pieces)
     drawn = network.reach_supports(spans, pieces, supports)
