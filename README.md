@@ -1254,18 +1254,19 @@ placed where the conductors change spans side by side. Supports are numbered
 along each line, and a span is named by its line and supports, for example
 `L1 S3-S4`. `open` stands for an end where no support was found: the line
 leaves the point cloud there, or its cables end inside it (then the span is
-*partly measured*).
+*partly measured*). A cable that ends at a building, such as a service drop, is
+taken as whole, unless the next pole stands ahead of it.
 
 **Status of a span**, with the reason in its `note`:
 
 | Status | Meaning |
 |---|---|
-| Measured | The cables, and the ground below them, were seen |
-| Partly measured | Something is not known: the cables stop inside the point cloud, one is drawn over a part of the span only, or no ground (or no point at all) was seen under more than a tenth of the span or 10 m of it |
+| Measured | The cables were seen, and so was what lies below and beside them |
+| Partly measured | Something is not known: the cables stop inside the point cloud, one is drawn over a part of the span only, no ground (or no point at all) was seen under more than a tenth of the span or 10 m of it, nothing was scanned beside the cables on one side (the edge of the cloud), or wire points that are not on a cable lie close to it: a tree or a roof with the wire class, whose distance was not measured |
 | To check | A conductor needs a look, or one may be missing (the span next to it has more, or wire points along the span are on no conductor). When a line carries fewer cables on three or more of its last spans, the note says so and the span is not *to check* |
-| Not assessed | Too little was seen, every conductor was rejected, or no wire point lies between two supports where a line seems to go on. An empty result on such a span says nothing |
+| Not assessed | Too little was seen, every conductor was rejected, or no conductor was found between two supports where a line seems to go on. An empty result on such a span says nothing |
 
-Spans without any wire point are found from the poles and the direction of the
+Spans without any conductor are found from the poles and the direction of the
 line. One can be missed, above all at a corner, and one can be false: a lamp
 or another pole behind the end of a line looks the same. Choose such a span in
 *Check conductors* and click *Reject* when no line hangs there.

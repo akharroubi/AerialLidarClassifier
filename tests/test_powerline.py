@@ -914,6 +914,33 @@ def test_a_cable_in_pieces_beside_several(tmp_path, offsets, aside):
         assert span["wire_far"] == pytest.approx(aside, abs=0.3) and f"up to {span['wire_far']:.1f} m from its cables" in said[0]
 
 
+def test_the_middle_of_a_stack_in_pieces(tmp_path):
+    """Its points lie between two cables: few for each of them, and few
+    compared with those of all cables together."""
+    scene = plain((0, 45, 90), offsets=((0, 0), (0, 0.6), (0, 1.2), (0, 1.8)), top=9, constant=300.0)
+    wire, parts = scene.points(14), []
+    for a, b, truth in scene.cables:
+        low = truth[0, 2]
+        inside = (wire[:, 0] >= truth[0, 0]) & (wire[:, 0] < truth[-1, 0])
+        height = wire[:, 2] - np.interp(wire[:, 0], truth[:, 0], truth[:, 2])
+        own = wire[inside & (np.abs(height) < 0.2)]
+        parts.append(own[own[:, 0] % 15 < 2.5] if abs(low - (9 - 0.6)) < 0.01 else own)
+    scene.parts[14] = parts
+    _, state, _, _, _ = measure(tmp_path, scene)
+    line = [s for s in state["spans"] if s["conductors"] == 3]
+    assert len(line) == 2 and all(s["status"] == "to check" and any("on no conductor" in r for r in s["reasons"])
+                                  for s in line), state["spans"]
+
+
+def test_the_middle_cable_in_pieces_side_by_side(tmp_path):
+    scene = plain((0, 79, 158), offsets=((-0.7, 0), (0, 0), (0.7, 0)), per_m=28)
+    wire = scene.points(14)
+    scene.parts[14] = [wire[(np.abs(wire[:, 1]) > 0.35) | (wire[:, 0] % 13 < 1.3)]]
+    _, state, _, _, _ = measure(tmp_path, scene)
+    line = [s for s in state["spans"] if s["conductors"] == 2]
+    assert len(line) == 2 and all(s["status"] == "to check" and s["wire_along"] >= 0.25 for s in line), state["spans"]
+
+
 def test_noise_around_a_cable_asks_nothing(tmp_path):
     """A few percent of the points of a cable lie up to 0.6 m above and below it."""
     scene = plain((0, 60, 120), top=14, constant=900.0, per_m=40)
@@ -924,6 +951,96 @@ def test_noise_around_a_cable_asks_nothing(tmp_path):
     _, state, _, _, _ = measure(tmp_path, scene)
     line = [s for s in state["spans"] if s["conductors"] == 3]
     assert len(line) == 2 and all(s["status"] == "measured" and s["wire_left"] > 100 for s in line), line
+
+
+@pytest.mark.parametrize("length", [6.0, 10.0])
+def test_a_cable_in_longer_pieces(tmp_path, length):
+    """Pieces long enough for a curve, too short for a cable: their points
+    are on no conductor of the span."""
+    scene = plain((0, 60, 120, 180), offsets=((-1.2, 0), (0, 0), (1.2, 0)), top=12, constant=600.0)
+    wire = scene.points(14)
+    scene.parts[14] = [wire[(wire[:, 1] < 0.6) | (wire[:, 0] % 25 < length)]]
+    result, state, _, _, _ = measure(tmp_path, scene)
+    line = [s for s in state["spans"] if s["conductors"] >= 2]
+    # (A piece at a support is a row of its own, with an open end.)
+    opened = {max(s["supports"]) for s in state["spans"] if min(s["supports"]) < 0 and s["status"] != "measured"}
+    assert len(line) == 3 and all(s["status"] == "to check" or opened & set(s["supports"]) for s in line), state["spans"]
+    assert sum(s["status"] == "to check" for s in line) >= 2
+
+
+def test_wire_points_between_supports_are_told(tmp_path):
+    """Only the middle of a span was seen: it has wire points, and no conductor."""
+    scene = plain((0, 70, 140, 210), top=12, constant=600.0)
+    wire = scene.points(14)
+    scene.parts[14] = [wire[~((wire[:, 0] > 70.3) & (wire[:, 0] < 139.7)) | (np.abs(wire[:, 0] - 105) < 4)]]
+    _, state, _, _, _ = measure(tmp_path, scene)
+    empty = [s for s in state["spans"] if s["conductors"] == 0]
+    assert empty and all("wire points lie between these supports" in s["reasons"][0] for s in empty), state["spans"]
+
+
+def test_two_lines_closer_than_their_cables(tmp_path):
+    """The cable of one line that faces the other one is in pieces: its own
+    line is asked, though the other one is nearer."""
+    scene = plain((0, 150, 300), offsets=((-4, 0), (0, 0), (4, 0)))
+    wire = scene.points(14)
+    scene.parts[14] = [wire[(wire[:, 1] < 2) | (wire[:, 0] % 15 < 2.0)]]
+    other = scenes_module.line_scene([(-4, 0), (0, 0), (4, 0)], [0, 150, 300], [16] * 3, 600.0, seed=5, bends=[11.0] * 3)
+    for code in (14, 15):
+        scene.parts[code] = scene.parts[code] + other.parts[code]
+    _, state, _, _, _ = measure(tmp_path, scene)
+    mine = [s for s in state["spans"] if s["conductors"] == 2 and min(s["supports"]) >= 0]
+    assert len(mine) == 2 and all(s["status"] == "to check" for s in mine), state["spans"]
+
+
+def test_insulators_with_the_wire_class_ask_nothing(tmp_path):
+    """Strings and loops at the attachments, denser than the cables."""
+    scene = plain((0, 40, 80, 120), top=11, constant=400.0, per_m=25)
+    rng = scene.rng
+    for x in (0, 40, 80, 120):
+        for y in (-3, 0, 3):
+            for side in (-1, 1):
+                n = 40
+                scene.add(14, np.column_stack([x + side * rng.uniform(0.1, 0.8, n), y + rng.normal(0, .05, n),
+                                               11 - (0.5 if y else 0) + rng.uniform(0.3, 0.7, n)]))
+    _, state, _, _, _ = measure(tmp_path, scene)
+    line = [s for s in state["spans"] if s["conductors"] == 3]
+    assert len(line) == 3 and not any(q["kind"] == "wire" for s in line for q in s["questions"]), state["spans"]
+
+
+def test_a_tree_with_the_wire_class(tmp_path):
+    """The crown closest to a cable was classified as wire: its distance is
+    not known, and the span says so, however long it is."""
+    scene = plain((0, 400, 800), top=30, constant=1500.0)
+    truth = scene.cables[1][2]
+    place = truth[200]
+    ball(scene, place + [0, 0, -2.7], radius=1.5, count=1200, code=14)
+    result, state, _, _, _ = measure(tmp_path, scene)
+    span = next(s for s in state["spans"] if s["wire_objects"])
+    assert span["status"] == "partly measured" and span["conductors"] == 3
+    assert span["wire_object_at"] == pytest.approx(1.2, abs=0.2)
+    assert any("were not measured: a tree or a roof can have the wire class" in r for r in span["reasons"])
+    assert result["spans_objects"] == [span["name"]] and result["spans_part_below"] == 0
+
+
+def test_the_edge_of_the_cloud_beside_a_line(tmp_path):
+    """Nothing was scanned on one side: the span does not read measured."""
+    scene = plain((0, 150, 300))
+    for code in scene.parts:
+        scene.parts[code] = [p[p[:, 1] > -4.0] for p in scene.parts[code]]
+    result, state, _, _, _ = measure(tmp_path, scene)
+    assert {s["status"] for s in state["spans"]} == {"partly measured"} and result["spans_side"] == 2
+    assert all("nothing was scanned 5.0 m beside the cables, on one side, along 100 % of the span" in s["reasons"][0]
+               for s in state["spans"])
+
+
+def test_a_shield_wire_in_class_13_is_told(tmp_path):
+    scene = plain((0, 150, 300))
+    scene.add(13, scene.points(14)[::3] + [0, 0, 9.0])
+    result, _, _, paths, _ = measure(tmp_path, scene)
+    assert result["class_13"] > 1000
+    job, _ = job_of(tmp_path, paths, near_points=False)
+    job["classes"]["wire"] = [13, 14]
+    assert worker.run(job)["class_13"] == 0
 
 
 def test_a_line_that_was_not_found_is_said(tmp_path):
@@ -1190,8 +1307,10 @@ def test_cables_that_cross_are_to_check():
 
 
 def test_a_shed_below_the_line_holds_no_cable(tmp_path):
-    """Cables that stop above a low building go on; at a wall they end."""
-    for height, wanted in ((3.0, "partly measured"), (11.6, "measured")):
+    """Cables that stop above a low building go on; at a wall they end,
+    unless the next pole stands ahead."""
+    for height, ahead, wanted in ((3.0, True, "partly measured"), (11.6, True, "partly measured"),
+                                  (11.6, False, "measured")):
         scene = plain((0, 150, 350))
         wire = scene.points(14)
         scene.parts[14] = [wire[~(wire[:, 0] > 250)]]
@@ -1199,7 +1318,10 @@ def test_a_shed_below_the_line_holds_no_cable(tmp_path):
         top = scene.cables[4][2]
         z = float(np.interp(250, top[:, 0], top[:, 2])) if height > 5 else height
         scene.add(6, np.column_stack([x.ravel(), y.ravel(), np.full(x.size, z)]))
-        _, state, _, _, _ = measure(tmp_path, scene, f"shed{height}")
+        if not ahead:
+            pole = scene.points(15)
+            scene.parts[15] = [pole[pole[:, 0] < 300]]
+        _, state, _, _, _ = measure(tmp_path, scene, f"shed{height}{ahead}")
         stub = [s for s in state["spans"] if min(s["supports"]) < 0]
         assert {s["status"] for s in stub} == {wanted}, (height, [s["reasons"] for s in stub])
 

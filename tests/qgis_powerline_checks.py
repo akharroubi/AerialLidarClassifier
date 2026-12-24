@@ -1107,6 +1107,11 @@ class Panels(unittest.TestCase):
         for button in (dock.approve_button, dock.reject_button, dock.leave_button):
             self.assertFalse(button.isEnabled())
         self.assertTrue(dock.next_button.isEnabled())
+        # Its points are on no conductor of the span now: the span is asked about first.
+        dock.next_button.click()
+        self.assertEqual((dock.span, dock.on_span), (0, True))
+        self.assertIn("on no conductor", dock.message.text())
+        dock.approve_button.click()
         dock.next_button.click()
         self.assertEqual(dock.selected, 0)
         self.assertIn("Approve has it measured", dock.message.text())

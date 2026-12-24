@@ -388,6 +388,91 @@ def test_joined_beside_another_line(tmp_path):
     assert done == 3
 
 
+def test_joined_from_a_loose_piece(tmp_path):
+    """The cable stays a conductor that is measured, whichever part the join
+    was started from."""
+    from test_powerline import measure, plain
+    scene = plain((0, 150, 350))
+    for code in scene.parts:
+        scene.parts[code] = [p[p[:, 0] < 320] for p in scene.parts[code]]
+    wire = scene.points(14)
+    scene.parts[14] = [wire[(wire[:, 0] < 225) | ((wire[:, 0] > 302) & (wire[:, 0] < 308.5) & (np.abs(wire[:, 1]) < 1))]]
+    _, state, _, paths, work = measure(tmp_path, scene)
+    review = Review(work)
+    k = next(k for k, c in enumerate(review.conductors) if c["kind"] == "short")
+    assert k not in review.measured()
+    review.join(k, review.may_continue(k)[0])
+    span = review.conductors[k]["span"]
+    assert span >= 0 and review.conductors[k]["kind"] == "conductor" and k in review.measured()
+    assert review.judged()[span]["cables"] == 3
+    review.save()
+    job, second = job_of(tmp_path, paths, near_points=False, review=str(work))
+    worker.run(job)
+    assert results(second)["spans"][span]["conductors"] == 3
+
+
+def test_points_left_out_stay_answered_after_a_save(measured, review):
+    """Opened again, a small correction beside them brings no question up."""
+    _scene, paths, _work, folder = measured
+    k, other = review.members(1)[:2]
+    own = review.points_of(k)
+    review.fit_again(k, leave_out=own[::3])
+    review.save()
+    again = Review(review.folder)
+    before = again._wire_counts()
+    again.move_end(other, 0, again._ends(other)[0] + [0, 0, 0.05])
+    assert again.span_status(1) == "measured", again.reasons(1)
+    assert abs(again._wire_counts()[1][0] - before[1][0]) < 10
+
+
+def test_a_piece_away_from_every_span(tmp_path):
+    """Approved, rejected and set back: the spans stay as they are."""
+    from test_powerline import measure, plain
+    scene = plain((0, 150, 300))
+    x = np.linspace(100, 107, 90)
+    scene.add(14, np.column_stack([x, np.full(90, 60.0), np.full(90, 9.0)]) + scene.rng.normal(0, .02, (90, 3)))
+    _, state, _, _, work = measure(tmp_path, scene)
+    review = Review(work)
+    k = next(k for k, c in enumerate(review.conductors) if c["span"] < 0)
+    for status in ("approved", "rejected", "to check"):
+        review.set_status(k, status)
+        assert [review.span_status(i) for i in range(2)] == ["measured"] * 2
+
+
+def test_an_answer_about_an_empty_span_can_be_changed(tmp_path):
+    from test_powerline import measure, plain
+    scene = plain((0, 150, 300, 450))
+    wire = scene.points(14)
+    scene.parts[14] = [wire[~((wire[:, 0] > 150.3) & (wire[:, 0] < 299.7))]]
+    _, state, _, paths, work = measure(tmp_path, scene)
+    review = Review(work)
+    span = next(i for i, s in enumerate(state["spans"]) if s["conductors"] == 0)
+    review.approve_span(span)
+    review.save()
+    job, second = job_of(tmp_path, paths, near_points=False, review=str(work))
+    assert worker.run(job)["spans"] == 3
+    review = Review(second)
+    assert not review.is_empty(span) and review.can_go(span)
+    review.approve_span(span, gone=True)
+    assert not review.can_go(span) and review.spans[span]["accepted"] == [{"kind": "empty", "gone": True}]
+    review.save()
+    job, third = job_of(tmp_path, paths, near_points=False, review=str(second))
+    assert worker.run(job)["spans"] == 2
+
+
+def test_a_points_file_that_was_cut_can_be_replaced(review):
+    """Nothing keeps it open after it could not be read."""
+    path = review.folder / review_module.POINTS
+    content = path.read_bytes()
+    path.write_bytes(content[:int(0.9 * len(content))])
+    try:
+        Review(review.folder)
+    except ReviewError:
+        review.set_status(0, "rejected")
+        review.save()
+    assert Review(review.folder).conductors[0]["status"] == "rejected"
+
+
 def test_an_open_span_that_was_joined_away(tmp_path):
     """It asks nothing and is not counted: its cables are in another span."""
     from test_powerline import measure, plain

@@ -488,15 +488,17 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
             "to it, or draw a missing one with three clicks, then measure again. <i>Approve</i> says that you looked "
             "and accept the fit or the remark: the span is not marked <i>to check</i> any more, and the remark stays in the "
             "tables and the report.</p>"
-            "<p><b>Status of a span.</b> <i>Measured</i>: the cables, and the ground below them, were seen. "
+            "<p><b>Status of a span.</b> <i>Measured</i>: the cables were seen, and so was what lies below and beside "
+            "them. "
             "<i>Partly measured</i>: something is not known, and the note says what: the cables stop inside the point "
-            "cloud, one is drawn over a part of the span only, or no ground (or no point at all) was seen under more "
-            "than a tenth of the span or 10 m of it. <i>To "
+            "cloud, one is drawn over a part of the span only, no ground (or no point at all) was seen under more "
+            "than a tenth of the span or 10 m of it, nothing was scanned beside the cables on one side, or a tree or a "
+            "roof with the wire class lies close to them. <i>To "
             "check</i>: a conductor needs a look, or one may be missing (the span next to it has more, or "
             "wire points are left over). "
-            "<i>Not assessed</i>: too little was seen, or no wire point lies between two supports where a line goes on "
-            "(the tool finds these from the poles and the direction of the line, and can miss one). An empty "
-            "result on such a span says nothing.</p>"
+            "<i>Not assessed</i>: too little was seen, or no conductor was found between two supports where a line seems "
+            "to go on (the tool finds these from the poles and the direction of the line: one can be missed, and one can "
+            "be false). An empty result on such a span says nothing.</p>"
             "<p><b>Trees that could reach the line.</b> Every highest point of the vegetation within 3 m, "
             "from 3 m of height, is taken as a treetop with its foot on the "
             "ground below it: a broad crown can give several. It is listed when its height, plus the margin you give, "
@@ -1042,7 +1044,7 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
                 "spans", "spans_checked", "spans_part", "spans_to_check", "spans_missing", "spans_not", "spans_empty",
                 "spans_part_cables", "spans_part_below", "spans_rejected", "trees_lost", "trees_guessed", "supports",
                 "conductors", "rejected", "loose", "to_check", "wire_points", "wire_used",
-                "wire_apart", "places", "nearer", "ground_places",
+                "wire_apart", "wire_objects", "spans_side", "places", "nearer", "ground_places",
                 "trees", "own_returns", "own_returns_spans", "kinds", "unlisted")},
             "length_of_conductors": places.length(summary["length"], 1), "units_of_the_point_cloud": summary["units"],
             "parameters": self._parameters_to_repeat(parameters, context),
@@ -1209,8 +1211,8 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
                 "(field 'note' of the spans).")
         if summary["spans_empty"]:
             feedback.pushWarning(
-                f"Spans without any conductor: {summary['spans_empty']}. Two supports where a line goes on, and no wire "
-                "point lies between them: look at the wire class there. Nothing was measured on these spans. Where no line "
+                f"Spans without any conductor: {summary['spans_empty']}. Two supports where a line seems to go on, and no "
+                "conductor between them: look at the wire class there. Nothing was measured on these spans. Where no line "
                 "hangs (a lamp or another pole behind the end of a line), choose the span in 'Check conductors' and click "
                 "Reject.")
         if summary["spans_rejected"]:
@@ -1228,6 +1230,22 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
                 f"Spans where the ground, or anything at all, was not seen under a part of the cables: "
                 f"{summary['spans_part_below']}. Their lowest height above ground is not known there (field 'note' of the "
                 "spans).")
+        if summary["spans_side"]:
+            feedback.pushWarning(
+                f"Spans with nothing scanned {text(job['far'])} beside the cables, on one side: {summary['spans_side']}. The "
+                "line runs along the edge of the point cloud there, or beside a hole in it: what is close on that side is not known "
+                "(field 'note' of the spans). Add the other tiles of the survey if there are any.")
+        if summary["spans_objects"]:
+            names = summary["spans_objects"]
+            feedback.pushWarning(
+                f"Wire points that are not on a cable, closer than {text(job['far'])} to a conductor: "
+                f"{summary['wire_objects']:,}, on {', '.join(names[:12])}{', ...' if len(names) > 12 else ''}. A tree or a roof "
+                "can have the wire class: their distance was not measured.")
+        if summary["class_13"]:
+            feedback.pushInfo(
+                f"The point cloud has {summary['class_13']:,} points of class 13, the shield or earth wire of the standard, "
+                "which is in none of the lists. To have it measured as a cable, add 13 to "
+                "'Wire classes'.")
         self._say_unlisted(feedback, summary["unlisted"], text(job["far"]), text)
         if summary["spans_missing"]:
             feedback.pushWarning(

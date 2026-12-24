@@ -261,7 +261,14 @@ class LineReviewDock(QDockWidget):
             review = Review(folder)
         except ReviewError as exc:
             text, saved = str(exc), same and self.review.changed
-            if same and self.leave_result():
+        else:
+            text = ""
+        if text:
+            told = self.message.text()
+            left = same and self.leave_result()
+            if same and not left and self.message.text() != told:
+                text = f"{self.message.text()} {text}"          # the corrections could not be saved
+            if left:
                 if saved and self._closed is None and self._note is None:
                     # The corrections were saved into this folder just now, and its two files with them.
                     try:
@@ -998,7 +1005,7 @@ class LineReviewDock(QDockWidget):
         for button in (self.leave_button, self.only_button, self.divide_button, self.join_button):
             button.setEnabled(have)
         self.reject_button.setEnabled(have or (some and self.on_span and self.span is not None and self.span >= 0
-                                               and self.review.is_empty(self.span)))
+                                               and self.review.can_go(self.span)))
         self.approve_button.setEnabled(have or (some and self.on_span and self.span is not None and self.span >= 0
                                                 and bool(self.review.questions(self.span))))
         self.add_button.setEnabled(some and self.frame is not None)
@@ -1108,7 +1115,7 @@ class LineReviewDock(QDockWidget):
 
     def _reject(self):
         if (self.on_span and self.review is not None and self.span is not None and self.span >= 0
-                and self.review.is_empty(self.span)):
+                and self.review.can_go(self.span)):
             self._no_line()
             return
         if self.selected is not None and self.review is not None and not self.on_span:
