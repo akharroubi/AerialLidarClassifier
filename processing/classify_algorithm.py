@@ -620,7 +620,8 @@ class _ClassifyAlgorithmBase(QgsProcessingAlgorithm):
 
         # Resolve the compute device ("cuda", "mps" or "cpu"). The venv
         # was made importable above.
-        import torch
+        from ..core.native_libraries import load_library
+        torch = load_library("torch")
         cuda_available = torch.cuda.is_available()
         mps_attr = getattr(torch.backends, "mps", None)
         mps_available = bool(mps_attr is not None and mps_attr.is_available())

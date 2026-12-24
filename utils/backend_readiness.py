@@ -1,16 +1,16 @@
 """Check native LitePT dependencies before offering Run."""
 from functools import lru_cache
-import importlib
 import sys
 
 from ..config import PLUGIN_NAME
+from ..core.native_libraries import load_library
 
 
 @lru_cache(maxsize=1)
 def _check_imports():
     for name in ("spconv.pytorch", "scipy.spatial"):
         try:
-            importlib.import_module(name)
+            load_library(name)
         except Exception as exc:
             return False, (
                 f"The NVIDIA GPU models cannot import {name} in the plugin environment. "

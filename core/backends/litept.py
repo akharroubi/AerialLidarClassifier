@@ -39,6 +39,8 @@ from typing import Callable, Optional
 import numpy as np
 import logging
 
+from ..native_libraries import load_library
+
 _LOG = logging.getLogger(__name__)
 
 # Class names in the Airborne output order.
@@ -232,7 +234,7 @@ class LitePTBackend:
                 "(GPU installation)." + self._fallback_hint()
             )
         try:
-            import spconv.pytorch  # noqa: F401
+            load_library("spconv.pytorch")
         except ImportError as exc:
             raise RuntimeError(
                 f"{name} needs the spconv package, which is not installed "

@@ -31,6 +31,17 @@ A new tool, Power line clearance.
   measured, to check or not assessed. An empty result is only shown as
   measured where cables and ground were seen.
 
+### Fixed
+- **A batch of *Classify LiDAR Point Cloud* no longer stops at its second
+  file.** On an NVIDIA card, a Processing batch, or a model with this step run
+  as a batch, finished its first file and then stopped QGIS for good, without
+  a message, when no classifier panel had been opened since QGIS was started.
+  The sparse convolution library of the GPU models (spconv) goes back to the
+  thread that loaded it first, and QGIS uses that thread again for the next
+  file. The library and PyTorch are now loaded in a thread that ends with the
+  loading. The labels are the same, point by point. Runs from the panels and
+  on the processor were not affected.
+
 ## [1.7.0] - 2026-12-22
 
 A new tool, Tree segmentation. It includes every change of 1.6.0, which was

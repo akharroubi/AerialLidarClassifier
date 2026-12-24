@@ -111,7 +111,7 @@ QGIS_SCRIPTS = ("qgis_release_checks.py", "qgis_mls_checks.py", "qgis_rail_check
                 # Building footprints: reruns, cut files, units
                 "qgis_footprints_rerun_checks.py",
                 "qgis_footprints_units_checks.py")
-GPU_SCRIPTS = ("qgis_mls_gpu.py", "qgis_rail_gpu.py", "qgis_power_gpu.py")
+GPU_SCRIPTS = ("qgis_mls_gpu.py", "qgis_rail_gpu.py", "qgis_power_gpu.py", "qgis_batch_gpu.py")
 # Unit tests of the tools, which need the packages of the tools' environment
 # (shapely, geopandas, numba): run with its Python, pytest taken from the
 # plugin's environment (appended last, so the tools' own packages win).
@@ -125,8 +125,8 @@ TOOLS_TESTS = ("test_polygon_classify.py", "test_footprints_mosaic.py",
 # not collected, a filter, a class-level skip). Raise a number when its suite
 # grows; a suite that is not listed must still execute at least one test.
 MIN_EXECUTED = {
-    "pytest": 597,
-    "tools tests": 355,
+    "pytest": 610,
+    "tools tests": 370,
     "qgis_release_checks.py": 21,
     "qgis_mls_checks.py": 13,
     "qgis_rail_checks.py": 21,
@@ -156,16 +156,17 @@ MIN_EXECUTED = {
     "qgis_woodleaf_checks.py": 15,
     "qgis_profiles_checks.py": 25,
     "qgis_treeseg_checks.py": 21,
-    "qgis_powerline_checks.py": 76,
+    "qgis_powerline_checks.py": 77,
 }
 
-# The figures of the three GPU checks with --expect-reference: (points that
+# The figures of the GPU checks with --expect-reference: (points that
 # differ from the reference, points), the same in 1.4.0, 1.4.1, 1.4.2 and
 # 1.5.0. Their own tolerance is for development; a release run wants these.
 REFERENCE_COUNTS = {
     "qgis_mls_gpu.py": (615, 80031),
     "qgis_rail_gpu.py": (6, 267004),
     "qgis_power_gpu.py": (14, 608390),
+    "qgis_batch_gpu.py": (615, 80031),          # (1.8.0: the sample of qgis_mls_gpu.py)
 }
 
 # Skips that do not make a suite "not passed": text found in the line that

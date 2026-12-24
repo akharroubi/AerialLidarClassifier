@@ -51,8 +51,8 @@ def _get_torch():
     if _torch is None:
         from ..utils.venv_manager import ensure_venv_packages_available
         ensure_venv_packages_available()
-        import torch
-        _torch = torch
+        from ..core.native_libraries import load_library
+        _torch = load_library("torch")
     return _torch
 
 
