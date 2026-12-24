@@ -107,7 +107,7 @@ def scenes():
     out = {
         "three_phases": line_scene(three, [0, 320, 700, 990], [32, 36, 30, 34], 900.0),
         "steep": line_scene(three, [0, 250, 520], [30, 30, 30], 800.0, base=[0, 60, 95]),
-        "twin_streaks": line_scene([(a + d, 1) for a in (-6, 0, 6) for d in (-.27, .27)] + [(0, -5)],
+        "twin_streaks": line_scene([(a + d, 6) for a in (-6, 0, 6) for d in (-.27, .27)] + [(0, 0)],
                                    [0, 280, 540], [40, 40, 40], 1000.0, streak=0.19, noise=0.015, per_m=25),
         "one_streak": line_scene(three, [0, 280, 540], [40, 40, 40], 1000.0, streak=0.2, noise=0.02, per_m=25),
         "stack": line_scene([(0, 0.3 + 0.32 * i) for i in range(5)], [0, 42, 85, 125], [9, 9, 9, 9], 180.0,

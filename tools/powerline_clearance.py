@@ -14,6 +14,9 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 STEP = 0.5                      # length of the straight pieces of a curve, for the search
+# A point this close to the curve may be a return from the cable itself that
+# has another class.
+OWN_RETURN = 0.25
 UNDER, BESIDE, ABOVE = 0, 1, 2
 WHERE = ("under", "beside", "above")
 
@@ -97,6 +100,39 @@ class Lines:
         u[rows] = self.u0[piece] + t * (self.u1[piece] - self.u0[piece])
         place[rows] = self.a[piece] + t[:, None] * (self.b[piece] - self.a[piece])
         return distance, owner, u, place
+
+
+def keep_closest(best, owner, kind, distance, least):
+    """Update {(conductor, kind): smallest distance} with points at ``least`` or more."""
+    use = distance >= least
+    owner, kind, distance = owner[use], kind[use], distance[use]
+    if len(owner) == 0:
+        return
+    number = owner * 16 + kind
+    order = np.lexsort((distance, number))
+    first = np.append(True, number[order][1:] != number[order][:-1])
+    for i in order[first]:
+        name = (int(owner[i]), int(kind[i]))
+        best[name] = min(best.get(name, math.inf), float(distance[i]))
+
+
+def returns_of_the_cable(xyz, distance, kind, around=0.8, others=5):
+    """The points on a cable that belong to it, whatever their class: no
+    object of their kind stands around them. A branch that touches the cable
+    has points beside it as well."""
+    own = np.zeros(len(distance), dtype=bool)
+    on = np.flatnonzero(distance < OWN_RETURN)
+    if len(on) == 0:
+        return own
+    for value in np.unique(kind[on]):
+        mine = on[kind[on] == value]
+        beside = np.flatnonzero((distance >= OWN_RETURN) & (kind == value))
+        if len(beside) == 0:
+            own[mine] = True
+            continue
+        count = cKDTree(xyz[beside]).query_ball_point(xyz[mine], around, return_length=True)
+        own[mine[count < others]] = True
+    return own
 
 
 def split_distance(xyz, place):

@@ -164,12 +164,16 @@ def fit_curve(u, v, z, weight=None, swing=None, fixed=(), iterations=40, floor=0
     ``weight``: per point (what a point of a thinned cloud stands for).
     ``swing``: look for a leaning plane (None: when the span is long enough).
     ``fixed``: (u, v, z) places the curve goes through (attachments placed by
-    hand). Two of them, or one and a few points, are enough.
+    hand). Three of them make a curve without any point.
     """
     u, v, z = (np.asarray(values, dtype=np.float64) for values in (u, v, z))
     fixed = np.asarray(fixed, dtype=np.float64).reshape(-1, 3)
-    if len(u) + 2 * len(fixed) < MIN_POINTS or len(u) < 1:
+    if len(u) + 2 * len(fixed) < MIN_POINTS:
         return None
+    alone = len(u) == 0
+    if alone:
+        u, v, z = fixed.T.copy()
+        weight = None
     all_u = np.concatenate([u, fixed[:, 0]])
     if np.ptp(all_u) < 1.0:
         return None
@@ -229,7 +233,7 @@ def fit_curve(u, v, z, weight=None, swing=None, fixed=(), iterations=40, floor=0
         share = base[kept]
         curve.scatter_v = float(np.sqrt(np.average(rv[kept] ** 2, weights=share)))
         curve.scatter_z = float(np.sqrt(np.average(rz[kept] ** 2, weights=share)))
-    curve.points = int(np.count_nonzero(kept))
+    curve.points = 0 if alone else int(np.count_nonzero(kept))
     curve.start, curve.end = ((float(u[kept].min()), float(u[kept].max())) if kept.any()
                               else (float(all_u.min()), float(all_u.max())))
     block = np.floor(u[kept] / BLOCK).astype(np.int64)

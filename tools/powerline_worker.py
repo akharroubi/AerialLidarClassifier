@@ -429,7 +429,7 @@ def run(job, report=None, cancelled=None):
     state["settings"] = dict(values, classes=classes, trees=bool(job.get("trees")))
     state["inputs"] = [str(entry["path"]) for entry in survey.files]
     (work / STATE).write_text(json.dumps(_clean(state), allow_nan=False), encoding="utf-8")
-    np.savez_compressed(work / POINTS, wire=wire.astype(np.float32), wire_owner=owner,
+    np.savez(work / POINTS, wire=wire.astype(np.float32), wire_owner=owner,
                         pole=np.asarray(pole_points, np.float32), near=result.pop("sample_xyz"),
                         near_code=result.pop("sample_code"))
     report("progress", 100.0)
@@ -584,13 +584,7 @@ def _surroundings(job, survey, state, lines, measured, classes, values, clearanc
             if not hit.any():
                 continue
             xyz, distance, owner, u, place, kind = (a[hit] for a in (xyz, distance, owner, u, place, kind))
-            key = owner * len(KINDS) + kind
-            order = np.lexsort((distance, key))
-            first = np.append(True, key[order][1:] != key[order][:-1])
-            for i in order[first]:
-                name = (int(owner[i]), int(kind[i]))
-                if name not in best or distance[i] < best[name][0]:
-                    best[name] = (float(distance[i]), xyz[i], place[i], float(u[i]))
+            clearance.keep_closest(best, owner, kind, distance, clearance.OWN_RETURN)
             limit = np.where(kind == 2, values["ground_limit"], values["far"])
             under = distance < limit
             for name, value in (("xyz", xyz), ("distance", distance), ("owner", owner), ("u", u),
@@ -616,6 +610,10 @@ def _surroundings(job, survey, state, lines, measured, classes, values, clearanc
 
     joined = {name: (np.concatenate(value) if value else np.empty((0, 3) if name in ("xyz", "place") else 0))
               for name, value in close.items()}
+    own = clearance.returns_of_the_cable(joined["xyz"], joined["distance"], joined["kind"])
+    joined = {name: value[~own] for name, value in joined.items()}
+    clearance.keep_closest(best, joined["owner"].astype(np.int64), joined["kind"].astype(np.int64),
+                           joined["distance"], 0.0)
     state["places"] = _places(joined, values, clearance, surveyed, state, lines, measured, span_of, ways,
                               ground, cancelled)
     report("progress", 94.0)
@@ -633,7 +631,8 @@ def _surroundings(job, survey, state, lines, measured, classes, values, clearanc
     xyz, code = sample.finish()
     levels = [p["level"] for p in state["places"]]
     return {"sample_xyz": xyz, "sample_code": code, "places": len(levels), "nearer": levels.count(1),
-            "trees": len(state["trees"]), "near_points": writer.count if writer else 0,
+            "trees": len(state["trees"]), "own_returns": int(np.count_nonzero(own)),
+            "near_points": writer.count if writer else 0,
             "kinds": {name: int(kinds_seen[i]) for i, name in enumerate(KINDS)},
             "no_ground": not bool(kinds_seen[2]),
             "spans_checked": sum(s["status"] == "measured" for s in state["spans"]),
@@ -724,7 +723,7 @@ def _spans(state, measured, best, height, values, classes, kinds_seen):
         span["lowest"] = _finite(min(low, key=lambda h: h[0])[0]) if low else None
         for number, kind in enumerate(KINDS):
             found = [best[(n, number)] for n in members if (n, number) in best]
-            span["closest_" + kind] = _finite(min(f[0] for f in found)) if found else None
+            span["closest_" + kind] = _finite(min(found)) if found else None
         mine = count.get(i, [])
         span["places"] = len(mine)
         span["nearer"] = sum(p["level"] == 1 for p in mine)
