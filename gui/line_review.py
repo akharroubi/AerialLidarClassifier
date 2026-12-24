@@ -825,12 +825,19 @@ class LineReviewDock(QDockWidget):
         if self.profile.mode != PICK:
             self.set_station(x)
             return
-        i = self.profile.nearest_point(x, y)
+        # Cables side by side lie on each other in a profile: a wire point
+        # that has no conductor yet comes first, then any wire point.
+        near = self._near[0]
+        wires = (self.review.state["settings"].get("classes") or {}).get("wire") or []
+        inside = np.flatnonzero((np.abs(near[:, 1]) <= self._strip()) & ~np.isin(self._near[1], wires))
+        _index, wire, owner = self._wire()
+        other = np.zeros(len(inside), bool)
+        i = next((found for found in (
+            self.profile.nearest_point(x, y, 12, np.concatenate([other, owner < 0])),
+            self.profile.nearest_point(x, y, 9, np.concatenate([other, np.ones(len(wire), bool)])),
+            self.profile.nearest_point(x, y, 9)) if found is not None), None)
         if i is not None:
-            near = self._near[0]
-            wires = (self.review.state["settings"].get("classes") or {}).get("wire") or []
-            inside = np.flatnonzero((np.abs(near[:, 1]) <= self._strip()) & ~np.isin(self._near[1], wires))
-            place = near[inside[i]] if i < len(inside) else self._wire()[1][i - len(inside)]
+            place = near[inside[i]] if i < len(inside) else wire[i - len(inside)]
             self._pick([x, float(place[1]), y])
             return
         # No point there: across the line, as the place before, or the chosen conductor.
@@ -849,15 +856,28 @@ class LineReviewDock(QDockWidget):
         if self.review is not None and self.section.mode == PICK:
             self._pick([self.station, x, y])
 
-    def _on_curve(self, k):
+    def _on_curve(self, keys):
+        """A click on one or several curves that lie on each other."""
         if self._second is not None:
             first, self._second = self._second, None
-            if k != first:
-                self._change(lambda: self.review.join(first, k), "Joined.")
+            others = [k for k in keys if k != first]
+            if others:
+                self._change(lambda: self._join_one_of(first, others), "Joined.")
                 return
             self._stop_modes()
-        self.selected = k
+        # A second click at the same place takes the next of them.
+        self.selected = keys[(keys.index(self.selected) + 1) % len(keys)] if self.selected in keys else keys[0]
         self._after_select()
+
+    def _join_one_of(self, first, others):
+        """Join ``first`` with the curve under the click that continues it."""
+        problem = None
+        for k in others:
+            try:
+                return self.review.join(first, k)
+            except ReviewError as exc:
+                problem = problem or exc
+        raise problem
 
     def _after_select(self):
         self._draw_profile(keep=True)

@@ -40,7 +40,7 @@ class SectionView(QWidget):
     hovered = pyqtSignal(float, float)
     boxed = pyqtSignal(float, float, float, float)  # a rectangle: x0, y0, x1, y1
     dragged = pyqtSignal(object, float, float)      # a handle was moved: key, x, y
-    curve_clicked = pyqtSignal(object)
+    curve_clicked = pyqtSignal(object)              # the keys of the curves there, nearest first
     station_moved = pyqtSignal(float)
 
     def __init__(self, title, equal=False, unit="m", factor=1.0, parent=None):
@@ -130,18 +130,23 @@ class SectionView(QWidget):
         area = self.area()
         return ((self.range[1] - self.range[0]) / area.width(), (self.range[3] - self.range[2]) / area.height())
 
-    def nearest_point(self, x, y, pixels=9):
-        """Index of the point nearest to a place within ``pixels``, or None."""
+    def nearest_point(self, x, y, pixels=9, among=None):
+        """Index of the point nearest to a place within ``pixels``, or None.
+        ``among``: a mask of the points to choose from."""
         if len(self.points) == 0:
             return None
         sx, sy = self.scale()
         d = np.hypot((self.points[:, 0] - x) / sx, (self.points[:, 1] - y) / sy)
+        if among is not None:
+            d = np.where(among, d, np.inf)
         i = int(np.argmin(d))
         return i if d[i] <= pixels else None
 
-    def curve_at(self, x, y, pixels=7):
+    def curves_at(self, x, y, pixels=7):
+        """The curves under a place, nearest first (cables side by side lie
+        on each other in a profile)."""
         sx, sy = self.scale()
-        best = None
+        found = []
         for curve in self.curves:
             p = curve.xy / [sx, sy]
             q = np.array([x / sx, y / sy])
@@ -151,9 +156,9 @@ class SectionView(QWidget):
                 a, b = p[:-1], np.diff(p, axis=0)
                 t = np.clip(((q - a) * b).sum(1) / np.maximum((b * b).sum(1), 1e-12), 0, 1)
                 d = float(np.hypot(*(a + t[:, None] * b - q).T).min())
-            if d <= pixels and (best is None or d < best[0]):
-                best = (d, curve.key)
-        return None if best is None else best[1]
+            if d <= pixels:
+                found.append((d, curve.key))
+        return [key for _d, key in sorted(found, key=lambda item: item[0])]
 
     # -- mouse -----------------------------------------------------------------
     @staticmethod
@@ -253,9 +258,9 @@ class SectionView(QWidget):
         if moved:
             return
         if self.mode == LOOK:
-            key = self.curve_at(x, y)
-            if key is not None:
-                self.curve_clicked.emit(key)
+            keys = self.curves_at(x, y)
+            if keys:
+                self.curve_clicked.emit(keys)
                 return
         self.clicked.emit(x, y)
 

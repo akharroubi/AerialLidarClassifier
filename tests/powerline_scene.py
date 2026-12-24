@@ -2,7 +2,20 @@
 
 Every scene is made from supports and cables: the truth is the exact
 catenary of each cable, in metres.
+
+As a program (tools environment: numpy, laspy) it writes the survey the
+QGIS checks measure:
+
+    python powerline_scene.py JOB.json
+
+JOB.json: folder, name, and any of unit (metres per unit), keys (GeoTIFF
+keys), wkt, tiles, down (heights stored as depths), classes (one class for
+every point), origin ([X, Y]).
 """
+import json
+import sys
+from pathlib import Path
+
 import numpy as np
 
 WIRE, POLE, GROUND, VEGETATION, BUILDING = 14, 15, 2, 5, 6
@@ -185,3 +198,55 @@ def score(scene, lines, near=0.12):
     return {"cables": len(truth), "conductors": len(lines), "found": float(followed.mean()),
             "right": float(right / length) if length else 0.0, "whole": int(whole),
             "height": float(np.sqrt(np.mean(e ** 2)))}
+
+
+def survey(folder, name="scene", unit=1.0, keys=None, wkt=None, tiles=1, down=False, classes=None,
+           origin=(500000.0, 4000000.0)):
+    """A line of two spans over trees, on disk: the scene and its files.
+
+    2 m under the middle cable of the first span stands a crown, another is
+    4 m beside an outer cable of the second; at (90, -17) a tree of 24 m can
+    reach the line, at (60, -17) one of 12 m cannot."""
+    import laspy
+    scene = line_scene([(-3, 0.5), (0, 0), (3, 0.5)], [0, 180, 350], [16, 16, 16], 600.0, seed=8)
+    scene.ground((-20, -50), (370, 50), 1.0)
+    rng = scene.rng
+    truth = scene.cables[1][2]
+    place = truth[len(truth) // 2]
+    crown = rng.normal(0, 1, (900, 3))
+    crown /= np.linalg.norm(crown, axis=1)[:, None]
+    scene.add(VEGETATION, place + [0, 0, -2.0 - 1.5] + 1.5 * crown)
+    second = scene.cables[5][2][len(truth) // 2]
+    scene.add(VEGETATION, second + [0, 4.0 + 1.0, 0] + 1.0 * crown)
+    scene.add(VEGETATION, np.column_stack([rng.normal(90, .5, 300), rng.normal(-17, .5, 300), rng.uniform(5, 24, 300)]))
+    scene.add(VEGETATION, np.column_stack([rng.normal(60, .5, 300), rng.normal(-17, .5, 300), rng.uniform(3, 12, 300)]))
+    xyz, code = scene.all()
+    if classes is not None:
+        code = np.full(len(code), classes, np.uint8)
+    paths = []
+    edges = np.linspace(-30, 380, tiles + 1)
+    for i in range(tiles):
+        own = (xyz[:, 0] >= edges[i]) & (xyz[:, 0] < edges[i + 1])
+        header = laspy.LasHeader(point_format=3, version="1.2") if keys else laspy.LasHeader(point_format=6, version="1.4")
+        header.scales = [0.001] * 3
+        header.offsets = [float(origin[0]), float(origin[1]), 0.0]
+        if keys:
+            import crs_fixtures
+            header.vlrs.extend(crs_fixtures.geotiff_records(laspy, [tuple(key) for key in keys]))
+        if wkt:
+            header.vlrs.append(laspy.vlrs.known.WktCoordinateSystemVlr(wkt))
+            header.global_encoding.wkt = True
+        las = laspy.LasData(header)
+        las.x = origin[0] + xyz[own, 0] / unit
+        las.y = origin[1] + xyz[own, 1] / unit
+        las.z = (-1 if down else 1) * (100.0 + xyz[own, 2]) / unit
+        las.classification = code[own]
+        las.intensity = np.arange(own.sum()) % 5000
+        paths.append(Path(folder) / f"{name}_{i}.las")
+        las.write(str(paths[-1]))
+    return scene, [str(p) for p in paths]
+
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    print(json.dumps(survey(**json.loads(Path(sys.argv[1]).read_text(encoding="utf-8")))[1]))

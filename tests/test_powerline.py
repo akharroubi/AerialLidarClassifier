@@ -17,6 +17,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import powerline_scene as scenes_module  # noqa: E402
 import powerline_worker as worker  # noqa: E402
+from powerline_scene import survey  # noqa: E402
 
 conductor, trace, network, clearance = worker.modules()
 SCENES = scenes_module.scenes()
@@ -248,42 +249,6 @@ def test_returns_of_the_cable_are_not_objects():
 # ---------------------------------------------------------------------------
 # The whole run, on files
 # ---------------------------------------------------------------------------
-
-def survey(folder, name="scene", unit=1.0, epsg=None, tiles=1, down=False):
-    """A line of two spans over trees, on disk. ``unit``: metres per unit."""
-    laspy = pytest.importorskip("laspy")
-    scene = scenes_module.line_scene([(-3, 0.5), (0, 0), (3, 0.5)], [0, 180, 350], [16, 16, 16], 600.0, seed=8)
-    scene.ground((-20, -50), (370, 50), 1.0)
-    rng = scene.rng
-    truth = scene.cables[1][2]                       # the middle cable of the first span
-    place = truth[len(truth) // 2]
-    # A tree top 2 m right under the cable, and one 4 m beside the outer cable.
-    crown = rng.normal(0, 1, (900, 3))
-    crown /= np.linalg.norm(crown, axis=1)[:, None]
-    scene.add(5, place + [0, 0, -2.0 - 1.5] + 1.5 * crown)
-    second = scene.cables[5][2][len(truth) // 2]
-    scene.add(5, second + [0, 4.0 + 1.0, 0] + 1.0 * crown)
-    # A tall tree far from the line that reaches it by falling, and a low one that does not.
-    scene.add(5, np.column_stack([rng.normal(90, .5, 300), rng.normal(-17, .5, 300), rng.uniform(5, 24, 300)]))
-    scene.add(5, np.column_stack([rng.normal(60, .5, 300), rng.normal(-17, .5, 300), rng.uniform(3, 12, 300)]))
-    xyz, code = scene.all()
-    paths = []
-    edges = np.linspace(-30, 380, tiles + 1)
-    for i in range(tiles):
-        own = (xyz[:, 0] >= edges[i]) & (xyz[:, 0] < edges[i + 1])
-        header = laspy.LasHeader(point_format=6, version="1.4")
-        header.scales = [0.001] * 3
-        header.offsets = [500000.0, 4000000.0, 0.0]
-        las = laspy.LasData(header)
-        las.x = 500000.0 + xyz[own, 0] / unit
-        las.y = 4000000.0 + xyz[own, 1] / unit
-        las.z = (-1 if down else 1) * (100.0 + xyz[own, 2]) / unit
-        las.classification = code[own]
-        las.intensity = np.arange(own.sum()) % 5000
-        paths.append(Path(folder) / f"{name}_{i}.las")
-        las.write(str(paths[-1]))
-    return scene, [str(p) for p in paths]
-
 
 def job_of(folder, paths, **changes):
     work = Path(folder) / f"work_{len(list(Path(folder).glob('work_*')))}"
