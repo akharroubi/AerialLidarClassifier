@@ -157,6 +157,12 @@ def _first_guess(u, v, z, weight, floor):
                  float(np.clip(k, 1e-6, MAX_CURVATURE)), ref)
 
 
+def _solve(normal, right):
+    scale = np.sqrt(np.maximum(np.diag(normal), 1e-30))
+    return np.linalg.lstsq(normal / np.outer(scale, scale) + 1e-10 * np.eye(len(scale)), right / scale,
+                           rcond=None)[0] / scale
+
+
 def fit_curve(u, v, z, weight=None, swing=None, fixed=(), iterations=40, floor=0.01):
     """Robust fit of a Curve to the points (u, v, z), in metres; None when the
     points do not make one.
@@ -211,14 +217,21 @@ def fit_curve(u, v, z, weight=None, swing=None, fixed=(), iterations=40, floor=0
             tight = 1e3 * (wv.sum() + wz.sum() + 1.0)
             normal += tight * (fv.T @ fv + fz.T @ fz)
             right += tight * (fv.T @ (fixed[:, 1] - cv) + fz.T @ (fixed[:, 2] - cz))
-        scale = np.sqrt(np.maximum(np.diag(normal), 1e-30))
-        step = np.linalg.lstsq(normal / np.outer(scale, scale) + 1e-10 * np.eye(len(scale)),
-                               right / scale, rcond=None)[0] / scale
-        values = {name: getattr(curve, name) + float(change) for name, change in zip(names, step)}
-        values["k"] = min(max(values["k"], 1e-6), MAX_CURVATURE)
-        if swing:
-            values["s"] = min(max(values["s"], -MAX_SWING), MAX_SWING)
-        after = curve.replaced(**values)
+        step = _solve(normal, right)
+        limits = {"k": (1e-6, MAX_CURVATURE), "s": (-MAX_SWING, MAX_SWING)}
+        held = np.zeros(len(names), dtype=bool)
+        for i, name in enumerate(names):
+            if name in limits:
+                now = getattr(curve, name)
+                change = min(max(now + step[i], limits[name][0]), limits[name][1]) - now
+                if abs(change - step[i]) > 1e-15:
+                    held[i], step[i] = True, change
+        if held.any():
+            # At its limit a parameter stays there, and the others are solved
+            # again: the curve still passes through the held places.
+            free = ~held
+            step[free] = _solve(normal[np.ix_(free, free)], right[free] - normal[np.ix_(free, held)] @ step[held])
+        after = curve.replaced(**{name: getattr(curve, name) + float(change) for name, change in zip(names, step)})
         ends = np.linspace(all_u.min(), all_u.max(), 7)
         moved = np.max(np.abs(after.z(ends) - curve.z(ends)) + np.abs(after.v(ends) - curve.v(ends)))
         curve = after

@@ -9,6 +9,7 @@ numpy only. Lengths are metres.
 from __future__ import annotations
 
 import math
+import re
 
 import numpy as np
 
@@ -21,11 +22,35 @@ FEW_POINTS = 20
 SWING_LIMIT = 10.0              # degrees
 # What makes a span one that was not assessed, or not in full.
 MOSTLY_UNSEEN = 0.25            # share of a conductor with points
-GROUND_LEAST, GROUND_FULL = 0.5, 0.9     # share of the span with ground below
+# Share of a span with any points below its cables, and with ground points
+# there; and the longest stretch without them that says nothing (metres).
+CLOUD_LEAST, SEEN_FULL, GAP_BELOW = 0.5, 0.9, 10.0
 SHORT_OF_SUPPORT = 1.5          # metres between a cable and its support that say nothing
 
+_LENGTH = re.compile(r"(?<![\w.])(\d+(?:\.\d+)?) m\b")
+
+
+def in_unit(text, unit) -> str:
+    """A sentence of the engine, whose lengths are metres, in the unit of the tables."""
+    if unit != "ft":
+        return text
+
+    def feet(match):
+        digits = len(match.group(1).partition(".")[2])
+        return f"{float(match.group(1)) / 0.3048:.{digits}f} ft"
+
+    return _LENGTH.sub(feet, text)
+
+
 MEASURED, PARTLY, TO_CHECK, NOT_ASSESSED = "measured", "partly measured", "to check", "not assessed"
-MISSING, WIRE, GROUND = "missing", "wire", "ground"          # the questions about a span
+MISSING, WIRE = "missing", "wire"                # the questions about a span
+
+
+def longest_run(missing, step):
+    """Length of the longest run of True in a row of places ``step`` apart."""
+    missing = np.concatenate([[False], np.asarray(missing, dtype=bool), [False]]).astype(np.int8)
+    edges = np.flatnonzero(np.diff(missing))
+    return float((edges[1::2] - edges[::2]).max(initial=0) * step)
 
 
 def coverage_of(u, low, high):
@@ -179,15 +204,18 @@ def accepted(question, answers):
     return False
 
 
-def judge(state, line_of, measured, wire):
+def judge(state, line_of, measured, wire, known=None):
     """The status of every span: [{"status", "reasons", "questions",
     "cables", "bare"}].
 
     ``line_of(k)``: the Conductor of number k; ``measured``: the numbers of
     the conductors that are (or will be) measured; ``wire(i)``: wire points
     of span i on no conductor, and on one. Everything else is read from the
-    records of ``state``: "ground_seen" and "accepted" of a span, "seen",
-    "status" and "goes_on" of a conductor."""
+    records of ``state``: what was seen below ("cloud_seen", "ground_seen":
+    shares, "cloud_gap", "ground_gap": metres) and "accepted" of a span,
+    "seen", "status" and "goes_on" of a conductor. ``known``: {span: what
+    cables_of gave}, kept by the caller for the spans that did not change."""
+    known = {} if known is None else known
     spans, supports, conductors = state["spans"], state["supports"], state["conductors"]
     members = {}
     for k in measured:
@@ -198,25 +226,28 @@ def judge(state, line_of, measured, wire):
         a, b = span["supports"]
         bare = 0.0
         if a >= 0 and b >= 0:
-            p, q = ((supports[s]["x"], supports[s]["y"]) for s in (a, b))
-            number, bare = cables_of([drawn_over(line_of(k), conductors[k]["drawn"], p, q) for k in own],
+            if i not in known:
+                p, q = ((supports[s]["x"], supports[s]["y"]) for s in (a, b))
+                known[i] = cables_of([drawn_over(line_of(k), conductors[k]["drawn"], p, q) for k in own],
                                      math.hypot(p[0] - q[0], p[1] - q[1]))
+            number, bare = known[i]
         else:
             number = len(own)
         cables.append(number)
         found.append({"cables": number, "bare": bare if bare > 1.0 else 0.0})
     fewer = fewer_than_beside(spans, cables)
+    named = {c["span"] for c in conductors}
     for i, (span, out) in enumerate(zip(spans, found)):
         records = [conductors[k] for k in members.get(i, [])]
         hard, questions, part = [], [], []
         if not records:
-            hard.append("no conductor is measured" if any(c["span"] == i for c in conductors)
+            hard.append("no conductor is measured" if i in named
                         else "no wire point lies between these supports: nothing was measured")
         elif min(r.get("seen") or 0.0 for r in records) < MOSTLY_UNSEEN:
             hard.append("a conductor is mostly without points")
-        ground = span.get("ground_seen") or 0.0
-        if records and ground < GROUND_LEAST:
-            hard.append("the ground was not seen under most of the span")
+        cloud, ground = span.get("cloud_seen") or 0.0, span.get("ground_seen") or 0.0
+        if records and cloud < CLOUD_LEAST:
+            hard.append("there is no point of any object or of the ground under most of the span")
         if i in fewer and records:
             questions.append({"kind": MISSING, "have": cables[i], "want": fewer[i],
                               "text": f"{cables[i]} conductor(s), but {fewer[i]} in the span next to it: one may be "
@@ -226,21 +257,26 @@ def judge(state, line_of, measured, wire):
             percent = int(round(100.0 * left / max(left + on, 1)))
             questions.append({"kind": WIRE, "percent": percent,
                               "text": f"{percent} % of its wire points are on no conductor: one may be missing"})
-        if records and GROUND_LEAST <= ground < GROUND_FULL:
-            percent = int(round(100.0 * (1.0 - ground)))
-            questions.append({"kind": GROUND, "percent": percent,
-                              "text": f"the ground was not seen under {percent} % of the span"})
         goes_on = sum(bool(r.get("goes_on")) for r in records)
         if goes_on:
             part.append(f"{goes_on} conductor(s) stop inside the point cloud: what lies beyond was not measured")
         if out["bare"]:
             part.append(f"a cable is not drawn over {out['bare']:.0f} m of the span: what is close to it there was not "
                         "measured")
+        if records and cloud >= CLOUD_LEAST and (cloud < SEEN_FULL or (span.get("cloud_gap") or 0.0) > GAP_BELOW):
+            part.append(f"there is no point at all under {100.0 * (1.0 - cloud):.0f} % of the span (longest stretch "
+                        f"{span.get('cloud_gap') or 0.0:.0f} m)")
+        if records and cloud >= CLOUD_LEAST and (ground < SEEN_FULL or (span.get("ground_gap") or 0.0) > GAP_BELOW):
+            part.append(f"the ground was not seen under {100.0 * (1.0 - ground):.0f} % of the span (longest stretch "
+                        f"{span.get('ground_gap') or 0.0:.0f} m): the height above ground is not known there")
+        remarks = [r for r in records if r["status"] == "approved" and r.get("reasons")]
         check = sum(r["status"] == TO_CHECK for r in records)
         still = [q for q in questions if not accepted(q, span.get("accepted"))]
         out["questions"] = questions
         out["open"] = still
         out["reasons"] = (hard + ([f"{check} conductor(s) to check"] if check else []) + part
+                          + ([f"{len(remarks)} conductor(s) approved with a remark: "
+                              + "; ".join(sorted({reason for r in remarks for reason in r["reasons"]}))] if remarks else [])
                           + [q["text"] + ("" if q in still else " (accepted in the review)") for q in questions])
         out["status"] = NOT_ASSESSED if hard else TO_CHECK if check or still else PARTLY if part else MEASURED
     return found

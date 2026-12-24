@@ -32,6 +32,9 @@ HALF_WIDTH = 25.0               # of the strip of a span that is drawn
 ON_CABLE = 0.5                  # wire points this close to clicked places are fitted
 EXTEND = 15.0
 UNDO_LEVELS = 60
+STATE_VERSION = 1
+HELD = 0.10                     # a curve through a place set by hand passes this close to it
+BESIDE_CURVE = 1.0              # free points this far across from a curve are not of its cable
 WITHIN = 2.5                    # a place of a curve this close to one of its points was seen
 RECORD = "run.json"
 ASIDE = "powerline_corrections.unsaved.npz"
@@ -93,25 +96,62 @@ class Review:
     def __init__(self, folder):
         self.folder = Path(folder)
         self.digest = digest(folder)
-        self._judged = None
         try:
             self.state = json.loads((self.folder / STATE).read_text(encoding="utf-8"))
+            if int(self.state["version"]) > STATE_VERSION:
+                raise ReviewError(f"The result in {self.folder} was made by a newer version of the plugin than this one. "
+                                  "Update the plugin to open it.")
             with np.load(self.folder / POINTS, allow_pickle=False) as stored:
                 self.wire = stored["wire"].astype(np.float64)
-                self.owner = stored["wire_owner"].astype(np.int64).copy()
+                self.owner = stored["wire_owner"].astype(np.int32)
                 self.near = stored["near"]
                 self.near_code = stored["near_code"]
                 self.pole = stored["pole"]
-        except (OSError, ValueError, KeyError) as exc:
-            raise ReviewError(f"The result in {self.folder} could not be opened ({exc}). Run the tool "
-                              "again.") from exc
+            self._check()
+        except ReviewError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - a damaged file can fail in many ways
+            raise ReviewError(f"The result in {self.folder} could not be opened ({type(exc).__name__}: {exc}). Run the "
+                              "tool again.") from exc
         self.undo_stack, self.redo_stack = [], []
         self.changed = False
         self.aside_taken = False
-        self._first_owner = self.owner.copy()
+        self.last = (None, None)                    # (conductor, span) of the last undo or redo
+        self._first_owner = self.owner              # as the last measure left them
+        self._first = list(self.state["conductors"])
+        self._forget()
         # Which points lie near which place along x: a span is cut out quickly.
         self._near_order = np.argsort(self.near[:, 0]) if len(self.near) else np.empty(0, np.int64)
         self._near_x = self.near[self._near_order, 0] if len(self.near) else np.empty(0)
+
+    def _check(self):
+        """A state that can be shown; raises when a part of it is missing."""
+        spans, supports = self.state["spans"], self.state["supports"]
+        for name in ("origin", "xy_to_m", "z_to_m", "settings"):
+            self.state[name]
+        for span in spans:
+            if any(s >= len(supports) for s in span["supports"]):
+                raise ValueError("a span has no support")
+        for record in self.state["conductors"]:
+            Conductor.from_record(record["curve"])
+            record["drawn"], record["status"], record["fit"], record["kind"]
+            if record["span"] >= len(spans):
+                raise ValueError("a conductor has no span")
+        if len(self.owner) != len(self.wire) or len(self.near) != len(self.near_code):
+            raise ValueError("the points are not those of this result")
+        if len(self.owner) and int(self.owner.max()) >= len(self.state["conductors"]):
+            raise ValueError("the points belong to other conductors")
+
+    # What is worked out from the state, until something changes.
+    def _forget(self, *spans):
+        """``spans``: the ones whose conductors changed (none: all of them)."""
+        self._judged = self._members = None
+        self._points = {}
+        if spans:
+            for span in spans:
+                self._cables.pop(span, None)
+        else:
+            self._cables, self._lines = {}, {}
 
     # -- looking ----------------------------------------------------------
     @property
@@ -124,10 +164,48 @@ class Review:
 
     def members(self, span):
         """Conductors of a span; -1: those that belong to none."""
-        return [k for k, c in enumerate(self.conductors) if c["span"] == span and not c.get("deleted")]
+        if self._members is None:
+            self._members = {}
+            for k, c in enumerate(self.conductors):
+                if not c.get("deleted"):
+                    self._members.setdefault(c["span"], []).append(k)
+        return list(self._members.get(span, ()))
 
     def line(self, k) -> Conductor:
-        return Conductor.from_record(self.conductors[k]["curve"])
+        curve = self.conductors[k]["curve"]
+        held = self._lines.get(k)
+        if held is None or held[0] is not curve:
+            held = self._lines[k] = (curve, Conductor.from_record(curve))
+        return held[1]
+
+    def points_of(self, k):
+        """Numbers of the wire points of a conductor."""
+        if k not in self._points:
+            self._points[k] = np.flatnonzero(self.owner == k)
+        return self._points[k]
+
+    def free(self):
+        """Wire points that no conductor has, or only a rejected one."""
+        rejected = np.array([c["status"] == "rejected" or bool(c.get("deleted")) for c in self.conductors] + [True])
+        return rejected[self.owner]
+
+    def crs(self) -> str:
+        """The CRS of the result, as its run wrote it ("": unknown)."""
+        try:
+            record = json.loads((self.folder / RECORD).read_text(encoding="utf-8"))
+            return str(record.get("crs_wkt") or record.get("crs") or "")
+        except (OSError, ValueError, AttributeError):
+            return ""
+
+    def holds(self, place) -> bool:
+        """Whether a close place still says what it said: its conductor was
+        neither moved nor rejected since the last measure."""
+        k = place["conductor"]
+        if k >= len(self._first):
+            return False
+        now, then = self.conductors[k], self._first[k]
+        return (now["curve"] is then["curve"] or now["curve"] == then["curve"]) and now["drawn"] == then["drawn"] and (
+            now["status"] != "rejected" and not now.get("deleted"))
 
     def frame(self, span, conductor=None):
         """The frame of a span (or of one conductor that has no span)."""
@@ -158,7 +236,7 @@ class Review:
         whether the cable has points there."""
         line = self.line(k)
         u = np.linspace(*self.conductors[k]["drawn"], count)
-        own = np.sort(line.local(self.wire[self.owner == k])[0])
+        own = np.sort(line.local(self.wire[self.points_of(k)])[0])
         if len(own) == 0:
             return frame.local(line.world(u)), np.zeros(count, dtype=bool)
         after = np.minimum(np.searchsorted(own, u), len(own) - 1)
@@ -229,7 +307,7 @@ class Review:
                 span = self.spans[i]
                 return max(span.get("wire_left", 0) - int(found[i]), 0), span.get("wire_on", 0) + int(found[i])
 
-            self._judged = rules.judge(self.state, self.line, self.measured(), wire)
+            self._judged = rules.judge(self.state, self.line, self.measured(), wire, self._cables)
         return self._judged
 
     def questions(self, span) -> list:
@@ -244,18 +322,40 @@ class Review:
         """The open questions about the span are answered: it is as it should
         be. A question that comes up later, or a worse one, is asked again."""
         answers = [{name: value for name, value in q.items() if name != "text"} for q in self.questions(span)]
-        self._remember("Approve the span")
+        self._remember("Approve the span", span=span)
         self.spans[span]["accepted"] = list(self.spans[span].get("accepted") or []) + answers
 
     def left_to_check(self):
-        return [k for k, c in enumerate(self.conductors) if c["status"] == "to check" and not c.get("deleted")]
+        """Conductors that need a look; pieces of wire in no span apart."""
+        return [k for k in self.measured() if self.conductors[k]["status"] == "to check"]
+
+    def loose_to_check(self):
+        return [k for k in self.members(-1) if self.conductors[k]["status"] == "to check"]
 
     # -- changing ---------------------------------------------------------
-    def _remember(self, text):
-        self.undo_stack.append((text, copy.deepcopy(self.conductors), self.owner.copy(), self._accepted()))
+    def _remember(self, text, k=None, span=None):
+        """Before a change: what it needs to be undone, and where it is made.
+        Nothing is copied here: a change replaces what it changes (_edit)."""
+        if span is None:
+            span = self.conductors[k]["span"] if k is not None else None
+        self.undo_stack.append((text, (k, span), self.state["conductors"], self.owner, self._accepted(),
+                                self.state.get("places"), self.state.get("trees")))
         del self.undo_stack[:-UNDO_LEVELS]
         self.redo_stack.clear()
-        self.changed, self._judged = True, None
+        self.state["conductors"] = list(self.state["conductors"])
+        self.changed = True
+        self._forget(*([span] if span is not None else []))
+
+    def _edit(self, k) -> dict:
+        """The record of conductor ``k``, to be changed."""
+        self.conductors[k] = dict(self.conductors[k])
+        return self.conductors[k]
+
+    def _give(self, index, k):
+        """Wire points to conductor ``k`` (-1: to none)."""
+        self.owner = self.owner.copy()
+        self.owner[index] = k
+        self._points = {}
 
     def _accepted(self):
         return [list(span.get("accepted") or []) for span in self.spans]
@@ -267,11 +367,14 @@ class Review:
     def _swap(self, take, give):
         if not take:
             return None
-        text, conductors, owner, accepted = take.pop()
-        give.append((text, self.state["conductors"], self.owner, self._accepted()))
+        text, where, conductors, owner, accepted, places, trees = take.pop()
+        give.append((text, where, self.state["conductors"], self.owner, self._accepted(), self.state.get("places"),
+                     self.state.get("trees")))
         self.state["conductors"], self.owner = conductors, owner
+        self.state["places"], self.state["trees"] = places, trees
         self._accept(accepted)
-        self.changed, self._judged = True, None
+        self.changed, self.last = True, where
+        self._forget()
         return text
 
     def undo(self):
@@ -283,14 +386,14 @@ class Review:
     def set_status(self, k, status):
         if status not in ("approved", "rejected", "to check"):
             raise ReviewError(f"Unknown status: {status}")
-        self._remember({"approved": "Approve", "rejected": "Reject"}.get(status, "Set to check"))
-        self.conductors[k]["status"] = status
+        self._remember({"approved": "Approve", "rejected": "Reject"}.get(status, "Set to check"), k)
+        self._edit(k)["status"] = status
         self._settle(self.conductors[k]["span"])
 
     def _settle(self, span):
         """After a change, the ends of the other conductors of the span: one
         that went on where another stopped may be gone, or new."""
-        self._judged = None
+        self._forget(span)
         if span < 0:
             return
         measured = self.measured()
@@ -302,14 +405,14 @@ class Review:
             reasons = [r for r in before if not r.startswith(rules.STOPS)] + rules.short_of(k, self.state, self.line,
                                                                                             measured)
             if reasons != before:
-                record.update({"reasons": reasons, "status": rules.TO_CHECK if reasons else "ok"})
+                self._edit(k).update({"reasons": reasons, "status": rules.TO_CHECK if reasons else "ok"})
 
     def _put(self, k, line, fit, ends=(), to_supports=False, status=None):
         """Give conductor ``k`` a new curve. ``ends``: places (world) it is
         drawn between; ``to_supports``: and on to the supports of its span
         when they are near. Its status follows from its points, as in the
         engine, unless one is given."""
-        record = self.conductors[k]
+        record = self._edit(k)
         low, high = line.curve.start, line.curve.end
         if len(ends):
             at = [float(line.local(np.asarray(end, dtype=float))[0]) for end in ends]
@@ -324,7 +427,7 @@ class Review:
                     low = min(low, at)
                 elif at > 0.5 * (low + high) and at - high < EXTEND:
                     high = max(high, at)
-        u = line.local(self.wire[self.owner == k])[0]
+        u = line.local(self.wire[self.points_of(k)])[0]
         seen, gap, beyond = rules.coverage_of(u, low, high)
         reasons, unsure = rules.quality_of(line.curve, low, high, seen, gap, beyond)
         if record["kind"] != "conductor":
@@ -336,7 +439,7 @@ class Review:
                        "scatter_z": line.curve.scatter_z, "scatter_v": line.curve.scatter_v,
                        "sag": line.sag(low, high), "swing": line.curve.swing,
                        "constant": line.curve.constant if math.isfinite(line.curve.constant) else None})
-        self._judged = None
+        self._forget(record["span"])
 
     def _claim(self, k, near=None):
         """The wire points on the curve of ``k`` that no other conductor has."""
@@ -344,14 +447,14 @@ class Review:
         u, off = line.aside(self.wire)
         low, high = self.conductors[k]["drawn"]
         limit = max(4.0 * (line.curve.scatter if math.isfinite(line.curve.scatter) else 0.0), 0.15) if near is None else near
-        on = (off < limit) & (u > low - 1.0) & (u < high + 1.0) & ((self.owner < 0) | (self.owner == k))
-        self.owner[on] = k
-        return np.flatnonzero(on)
+        on = np.flatnonzero((off < limit) & (u > low - 1.0) & (u < high + 1.0) & (self.free() | (self.owner == k)))
+        self._give(on, k)
+        return on
 
     def fit_again(self, k, leave_out=(), only=None):
         """Fit conductor ``k`` on its points without ``leave_out``, or on
         ``only`` (indices of wire points)."""
-        index = np.flatnonzero(self.owner == k) if only is None else np.asarray(only, dtype=np.int64)
+        index = self.points_of(k) if only is None else np.asarray(only, dtype=np.int64)
         index = np.setdiff1d(index, np.asarray(leave_out, dtype=np.int64))
         if len(index) < MIN_POINTS:
             raise ReviewError(f"{len(index)} points are left: a conductor needs at least {MIN_POINTS}. Leave "
@@ -363,9 +466,9 @@ class Review:
         # The conductor is measured as far as before: fitted on a part of its
         # points, it is still the whole cable.
         ends = self._ends(k)
-        self._remember("Fit again")
-        self.owner[self.owner == k] = -1
-        self.owner[index] = k
+        self._remember("Fit again", k)
+        self._give(self.points_of(k), -1)
+        self._give(index, k)
         self._put(k, line, "on chosen points" if (len(leave_out) or only is not None) else "again", ends)
         self._settle(self.conductors[k]["span"])
         return line
@@ -387,14 +490,20 @@ class Review:
                               "and in between.")
         if len(index) >= 2 * MIN_POINTS:
             line = fit_conductor(self.wire[index], fixed=[first, last])
-            if line is not None:
+            if line is not None and self._meets(line, [first, last]):
                 return line, [first, last]
         if len(places) < 3:
             return None, None
         line = fit_conductor(np.empty((0, 3)), fixed=places)
-        if line is None:
-            raise ReviewError("No conductor passes through these places.")
+        if line is None or not self._meets(line, places):
+            raise ReviewError("No cable passes through these places: it hangs below the straight line between its two "
+                              "ends, and the place in between lies above that line or far from the others.")
         return line, [first, last]
+
+    @staticmethod
+    def _meets(line, places) -> bool:
+        """Whether the curve passes through places set by hand."""
+        return all(float(np.linalg.norm(line.world(line.local(place)[0]) - place)) <= HELD for place in places)
 
     def move_end(self, k, side, place):
         """Move the attachment ``side`` (0: at the start of the drawn curve,
@@ -402,15 +511,18 @@ class Review:
         and its other attachment."""
         ends = self._ends(k)
         other = ends[1 - side]
-        index = np.flatnonzero(self.owner == k)
+        index = self.points_of(k)
         places = [place, other] if side == 0 else [other, place]
         line, held = self._fit_through(places, index)
         if line is None:
             # Too few points to bend it: keep its lowest place as well.
             old = self.line(k)
             middle = old.world(np.array([0.5 * sum(self.conductors[k]["drawn"])]))[0]
+            old_place = ends[side]
+            share = 0.5                            # the middle moves with the attachment, half as far
+            middle = middle + share * (np.asarray(place, dtype=float) - old_place)
             line, held = self._fit_through([places[0], middle, places[1]], [])
-        self._remember("Move attachment")
+        self._remember("Move attachment", k)
         self._put(k, line, "attachment moved", held)
         self._settle(self.conductors[k]["span"])
 
@@ -422,13 +534,13 @@ class Review:
         line, held = self._fit_through(places, [])
         u, off = line.aside(self.wire)
         ends = sorted(float(line.local(end)[0]) for end in held)
-        near = np.flatnonzero((off < ON_CABLE) & (u > ends[0] - 0.5) & (u < ends[1] + 0.5) & (self.owner < 0))
+        near = np.flatnonzero((off < ON_CABLE) & (u > ends[0] - 0.5) & (u < ends[1] + 0.5) & self.free())
         fit = "drawn"
         if len(near) >= 3 * MIN_POINTS and np.ptp(u[near]) > 0.3 * (ends[1] - ends[0]):
             better = fit_conductor(self.wire[near])
             if better is not None and better.curve.scatter < 0.2:
                 line, fit = better, "drawn and fitted"
-        self._remember("Add conductor")
+        self._remember("Add conductor", span=span)
         base = self.spans[span]["name"] if span >= 0 else "added"
         taken = {c["name"] for c in self.conductors}
         number = 1
@@ -439,6 +551,8 @@ class Review:
             "status": "approved", "curve": line.record(), "reasons": [], "measured": True, "seen": 0.0,
             "gap": 0.0, "beyond": 0.0, "unsure": 0.0, "length": 0.0, "plan_length": 0.0})
         k = len(self.conductors) - 1
+        self.undo_stack[-1] = (self.undo_stack[-1][0], (k, span), *self.undo_stack[-1][2:])
+        self._forget(span)
         # Placed by hand: that is the approval.
         self._put(k, line, fit, held, to_supports=True, status="approved")
         self._claim(k)
@@ -450,19 +564,23 @@ class Review:
         """One conductor from two; ``m`` disappears."""
         if k == m or self.conductors[k]["span"] != self.conductors[m]["span"]:
             raise ReviewError("Choose two different conductors of one span.")
-        index = np.flatnonzero((self.owner == k) | (self.owner == m))
+        index = np.concatenate([self.points_of(k), self.points_of(m)])
         line = fit_conductor(self.wire[index]) if len(index) >= MIN_POINTS else None
         if line is None:
             raise ReviewError("The points of the two conductors do not make one curve.")
-        off = [float(np.median(line.aside(self.wire[self.owner == n])[1])) for n in (k, m) if (self.owner == n).any()]
+        off = [float(np.median(line.aside(self.wire[self.points_of(n)])[1])) for n in (k, m) if len(self.points_of(n))]
         if max(off) > 0.3:
             raise ReviewError(f"One curve does not fit both conductors (half of the points of one are more than "
                               f"{max(off):.2f} m away from it). They are two cables.")
         ends = np.vstack([self._ends(k), self._ends(m)])
-        self._remember("Join")
-        self.owner[self.owner == m] = k
+        self._remember("Join", k)
+        self._give(self.points_of(m), k)
         self._put(k, line, "joined", ends)
-        self.conductors[m].update({"deleted": True, "status": "rejected", "measured": False})
+        self._edit(m).update({"deleted": True, "status": "rejected", "measured": False})
+        # What was close to the part that is gone is close to the whole one.
+        for table in ("places", "trees"):
+            self.state[table] = [dict(item, conductor=k) if item["conductor"] == m else item
+                                 for item in self.state.get(table) or []]
         self._settle(self.conductors[k]["span"])
         return k
 
@@ -470,7 +588,7 @@ class Review:
         """Cut conductor ``k`` at the plan position of ``place`` (world)."""
         line = self.line(k)
         at = float(line.local(np.asarray(place, dtype=float))[0])
-        index = np.flatnonzero(self.owner == k)
+        index = self.points_of(k)
         u = line.local(self.wire[index])[0]
         parts = [index[u < at], index[u >= at]]
         lines = [fit_conductor(self.wire[part]) if len(part) >= MIN_POINTS else None for part in parts]
@@ -480,7 +598,7 @@ class Review:
         ends = self._ends(k)
         side = [float(line.local(end)[0]) for end in ends]
         ends = [ends[int(np.argmin(side))], ends[int(np.argmax(side))]]
-        self._remember("Divide")
+        self._remember("Divide", k)
         record = copy.deepcopy(self.conductors[k])
         base, number, taken = record["name"].rsplit(" / ", 1)[0], 1, {c["name"] for c in self.conductors}
         while f"{base} / {number}" in taken:
@@ -489,7 +607,7 @@ class Review:
         new = len(self.conductors) - 1
         cut = line.world(np.array([at]))[0]
         for n, part, fitted, end in zip((k, new), parts, lines, ends):
-            self.owner[part] = n
+            self._give(part, n)
             self._put(n, fitted, "divided", [end, cut])
         self._settle(self.conductors[k]["span"])
         return new
@@ -517,7 +635,7 @@ class Review:
         try:
             with np.load(self.folder / ASIDE, allow_pickle=False) as stored:
                 content = json.loads(str(stored["content"]))
-                owner = stored["owner"].astype(np.int64)
+                owner = stored["owner"].astype(np.int32)
         except Exception as exc:  # noqa: BLE001 - a damaged file can fail in many ways
             raise ReviewError(f"The unsaved corrections could not be read ({exc}).") from exc
         if (content.get("state") != self.digest or len(owner) != len(self.wire)
@@ -527,6 +645,7 @@ class Review:
         self._remember("Unsaved corrections")
         self.state["conductors"], self.owner = content["conductors"], owner
         self._accept(content["accepted"])
+        self._forget()
         self.aside_taken = True
 
     def drop_aside(self):
@@ -572,32 +691,46 @@ class Review:
             state[table] = [dict(item, conductor=number[item["conductor"]]) for item in state.get(table) or []
                             if item["conductor"] in number]
         state["review_pending"] = bool(state.get("review_pending")) or self.changed
-        owner = np.array([number.get(int(k), -1) for k in range(len(self.conductors))] + [-1], dtype=np.int64)[self.owner]
+        table = np.array([number.get(k, -1) for k in range(len(self.conductors))] + [-1], dtype=np.int32)
+        owner = table[self.owner]
         temporary = self.folder / (STATE + ".partial")
         points = self.folder / (POINTS + ".partial")
+        before = self.folder / (POINTS + ".before")
         try:
             temporary.write_text(json.dumps(_plain(state), allow_nan=False), encoding="utf-8")
             with open(points, "wb") as handle:
-                np.savez(handle, wire=self.wire.astype(np.float32), wire_owner=owner.astype(np.int32),
+                np.savez(handle, wire=self.wire.astype(np.float32), wire_owner=owner,
                          pole=self.pole, near=self.near, near_code=self.near_code)
+            if (self.folder / POINTS).is_file():
+                os.replace(self.folder / POINTS, before)
             os.replace(points, self.folder / POINTS)
             os.replace(temporary, self.folder / STATE)
+            _remove(before)
         except OSError as exc:
+            # Both files or none: the points belong to the numbers of the state.
+            if before.is_file():
+                os.replace(before, self.folder / POINTS)
             for path in (temporary, points):
-                try:
-                    path.unlink()
-                except OSError:
-                    pass
+                _remove(path)
             raise ReviewError(f"The corrections could not be saved in {self.folder} ({exc}).") from exc
+        self._first = [self._first[k] if k < len(self._first) else {"curve": None, "drawn": None} for k in keep]
         self.state, self.owner = state, owner
         self._first_owner = np.where(self._first_owner >= 0, owner, -1)
         self.undo_stack, self.redo_stack = [], []
-        self.changed, self._judged = False, None
+        self.changed = False
+        self._forget()
         self.digest = digest(self.folder)
         if self.aside_taken:
             self.drop_aside()
             self.aside_taken = False
         return number
+
+
+def _remove(path):
+    try:
+        path.unlink()
+    except OSError:
+        pass
 
 
 def _plain(value):

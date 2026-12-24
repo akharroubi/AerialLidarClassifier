@@ -35,6 +35,7 @@ RIVAL_ANGLE, RIVAL, RIVAL_LENGTH = 30.0, 0.6, 0.7
 GAP = 40.0                      # longest gap over which one cable is joined
 JOIN = 0.12                     # and the scatter allowed when joining
 MIN_LENGTH = 4.0
+BLOCK_POINTS = 60_000          # points whose neighbours are looked for at once
 
 
 def groups(count, pairs):
@@ -136,15 +137,25 @@ def strands(p, axis, usable, reach, offset, angle=7.0):
     if len(index) < 2:
         return label
     q, a = p[index], axis[index]
-    pairs = cKDTree(q).query_pairs(reach, output_type="ndarray")
-    first, second = a[pairs[:, 0]], a[pairs[:, 1]]
-    same = np.abs((first * second).sum(axis=1)) > np.cos(np.radians(angle))
-    pairs, first, second = pairs[same], first[same], second[same]
-    d = q[pairs[:, 1]] - q[pairs[:, 0]]
-    square = (d ** 2).sum(axis=1)
-    apart = np.maximum(square - (d * first).sum(axis=1) ** 2, square - (d * second).sum(axis=1) ** 2)
-    allowed = offset * (1.0 + 0.25 * np.sqrt(square))
-    label[index] = groups(len(index), pairs[apart < allowed ** 2])
+    way = int(np.argmax(np.ptp(q, axis=0)))
+    order = np.argsort(q[:, way], kind="stable")
+    q, a = q[order], a[order]
+    # Block by block along the survey: only the links are kept, not every
+    # pair of neighbours.
+    links = []
+    for start in range(0, len(q), BLOCK_POINTS):
+        last = np.searchsorted(q[:, way], q[min(start + BLOCK_POINTS, len(q)) - 1, way] + reach, "right")
+        pairs = start + cKDTree(q[start:last]).query_pairs(reach, output_type="ndarray")
+        pairs = pairs[pairs.min(axis=1) < start + BLOCK_POINTS]
+        first, second = a[pairs[:, 0]], a[pairs[:, 1]]
+        same = np.abs((first * second).sum(axis=1)) > np.cos(np.radians(angle))
+        pairs, first, second = pairs[same], first[same], second[same]
+        d = q[pairs[:, 1]] - q[pairs[:, 0]]
+        square = (d ** 2).sum(axis=1)
+        apart = np.maximum(square - (d * first).sum(axis=1) ** 2, square - (d * second).sum(axis=1) ** 2)
+        allowed = offset * (1.0 + 0.25 * np.sqrt(square))
+        links.append(pairs[apart < allowed ** 2].astype(np.int32))
+    label[index[order]] = groups(len(index), np.vstack(links))
     return label
 
 

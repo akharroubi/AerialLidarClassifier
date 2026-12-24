@@ -113,7 +113,7 @@ def test_a_gap_is_drawn_as_a_gap(review):
     own = np.flatnonzero(review.owner == k)
     u = review.line(k).local(review.wire[own])[0]
     middle = 0.5 * (u.min() + u.max())
-    review.owner[own[np.abs(u - middle) < 15]] = -1
+    review._give(own[np.abs(u - middle) < 15], -1)
     _path, seen = review.path(k, review.frame(0))
     assert seen[0] and seen[-1] and not seen[80] and 0.8 < seen.mean() < 0.9
 
@@ -122,7 +122,7 @@ def test_unsaved_corrections_come_back(review):
     k = review.members(0)[0]
     assert review.aside() is None
     review.set_status(k, "rejected")
-    review.spans[1]["accepted"] = [{"kind": "ground", "percent": 14}]
+    review.spans[1]["accepted"] = [{"kind": "wire", "percent": 14}]
     review.put_aside()
     again = Review(review.folder)
     assert again.conductors[k]["status"] == "ok" and again.aside() is not None
@@ -186,8 +186,8 @@ def test_elevations(review):
 
 
 def test_the_answers_about_a_span(review):
-    review.spans[0]["ground_seen"] = 0.8
-    review._judged = None
+    review.spans[0]["wire_left"] = 400
+    review._forget()
     assert review.spans_to_check() == [0] and review.span_status(0) == "to check"
     review.approve_span(0)
     assert review.spans_to_check() == [] and review.span_status(0) == "measured" and review.changed
@@ -205,8 +205,8 @@ def test_the_answers_about_a_span(review):
     assert review.span_status(0) == "not assessed" and "no conductor" in review.reasons(0)[0]
     review.save()
     assert Review(review.folder).span_status(0) == "not assessed"
-    review.conductors[review.members(1)[0]]["goes_on"] = True
-    review._judged = None
+    review._edit(review.members(1)[0])["goes_on"] = True
+    review._forget()
     assert review.span_status(1) == "partly measured"
 
 
@@ -270,8 +270,9 @@ def test_adding_a_missing_conductor(measured, review):
     k = review.members(0)[1]
     truth = truth_of(measured, review, k)
     review._remember("remove")
-    review.conductors[k].update({"deleted": True, "status": "rejected"})
-    review.owner[review.owner == k] = -1
+    review._edit(k).update({"deleted": True, "status": "rejected"})
+    review._give(review.points_of(k), -1)
+    review._forget()
     places = [truth[150] + [0, 0, .05], truth[2000], truth[3800] - [0, 0, .05]]
     new = review.add(0, places)
     assert error_of(review, new, truth) < 0.06
@@ -291,6 +292,169 @@ def test_adding_a_missing_conductor(measured, review):
     assert review.conductors[drawn]["seen"] == 0.0 and review.conductors[drawn]["status"] == "approved"
     with pytest.raises(ReviewError, match="Three places"):
         review.add(0, places[:2])
+
+
+def test_a_rejected_conductor_gives_its_points(measured, review):
+    """Rejected and drawn again: the new curve is fitted to the points."""
+    k = review.members(0)[1]
+    truth = truth_of(measured, review, k)
+    review.set_status(k, "rejected")
+    new = review.add(0, [truth[150], truth[2000], truth[3800]])
+    assert review.conductors[new]["fit"] == "drawn and fitted" and len(review.points_of(new)) > 1000
+    assert len(review.points_of(k)) < 50 and error_of(review, new, truth) < 0.06
+    # Undone, everything is as it was.
+    review.undo()
+    assert len(review.points_of(k)) > 1000 and len(review.members(0)) == 3
+
+
+def test_drawn_beyond_the_points(measured, review):
+    """Clicked from end to end of a cable that was seen in its middle only:
+    the whole of it is measured, not the part with points."""
+    k = review.members(0)[1]
+    truth = truth_of(measured, review, k)
+    u = review.line(k).local(review.wire[review.points_of(k)])[0]
+    review._remember("remove")
+    keep = review.points_of(k)[(u > np.percentile(u, 30)) & (u < np.percentile(u, 70))]
+    review._give(review.points_of(k), -1)
+    gone = np.setdiff1d(np.flatnonzero(review.owner == -1), keep)
+    review.wire[gone] += [0, 0, 500.0]
+    review._edit(k).update({"deleted": True, "status": "rejected"})
+    review._forget()
+    new = review.add(0, [truth[60], truth[2000], truth[3940]])
+    ends = np.sort(review.frame(0).local(review._ends(new))[:, 0])
+    assert ends[0] == pytest.approx(0.0, abs=0.6) and ends[1] == pytest.approx(review.frame(0).length, abs=0.6)
+    assert 0.3 < review.conductors[new]["seen"] < 0.5 and "without points" in "; ".join(review.conductors[new]["reasons"])
+    assert "approved with a remark" in "; ".join(review.reasons(0))
+
+
+def test_places_no_cable_passes_through(review):
+    """The middle place above the line between the ends: refused, and an
+    attachment that is moved is met exactly."""
+    frame = review.frame(0)
+    places = [frame.world(np.array([u, 9.0, z])) for u, z in ((5, 30.0), (90, 30.5), (170, 30.0))]
+    with pytest.raises(ReviewError, match="hangs below"):
+        review.add(0, places)
+    assert not review.changed
+    for k in review.members(0) + review.members(1):
+        for side in (0, 1):
+            for lower in (0.3, 1.0, 2.5):
+                ends = review._ends(k)
+                place = ends[side] - [0, 0, lower]
+                review.move_end(k, side, place)
+                after = review._ends(k)
+                assert min(np.linalg.norm(after - place, axis=1)) < 0.12
+                assert min(np.linalg.norm(after - ends[1 - side], axis=1)) < 0.12
+                review.undo()
+
+
+def test_steps_copy_nothing_they_do_not_change(review):
+    owner, first = review.owner, review.conductors[0]
+    review.set_status(1, "approved")
+    review.approve_span(0)
+    assert review.owner is owner and review.conductors[0] is first
+    assert review.undo_stack[0][3] is owner and review.owner.dtype == np.int32
+    before = json.dumps(review_module._plain(review.conductors)), review.owner.tolist()
+    steps = [lambda: review.divide(0, review.frame(0).world(np.array([80.0, 0, 0]))),
+             lambda: review.join(0, len(review.conductors) - 1), lambda: review.fit_again(2),
+             lambda: review.set_status(3, "rejected"),
+             lambda: review.move_end(1, 0, review._ends(1)[0] - [0, 0, 0.4])]
+    for step in steps:
+        step()
+    after = json.dumps(review_module._plain(review.conductors)), review.owner.tolist()
+    for _ in steps:
+        review.undo()
+    assert (json.dumps(review_module._plain(review.conductors)), review.owner.tolist()) == before
+    for _ in steps:
+        review.redo()
+    assert (json.dumps(review_module._plain(review.conductors)), review.owner.tolist()) == after
+
+
+def test_a_join_takes_the_close_places_along(review):
+    place = min(review.state["places"], key=lambda p: p["distance"])
+    k = place["conductor"]
+    assert review.holds(place)
+    new = review.divide(k, review.frame(0).world(np.array([80.0, 0, 0])))
+    assert not review.holds(place)
+    review.join(new, k)                                     # the one with the place disappears
+    assert all(not review.conductors[p["conductor"]].get("deleted") for p in review.state["places"])
+    count = len(review.state["places"])
+    review.save()
+    assert len(review.state["places"]) == count
+    review.set_status(0, "approved")
+    assert review.holds(max(review.state["places"], key=lambda p: p["distance"]))
+
+
+def test_a_save_that_fails_leaves_both_files(review, monkeypatch):
+    before = {n: (review.folder / n).read_bytes() for n in (review_module.STATE, review_module.POINTS)}
+    real = review_module.os.replace
+
+    def held(a, b):
+        if str(b).endswith(review_module.STATE):
+            raise PermissionError("in use")
+        return real(a, b)
+
+    review.set_status(0, "rejected")
+    review.divide(1, review.frame(0).world(np.array([80.0, 0, 0])))
+    monkeypatch.setattr(review_module.os, "replace", held)
+    with pytest.raises(ReviewError, match="could not be saved"):
+        review.save()
+    monkeypatch.undo()
+    assert {n: (review.folder / n).read_bytes() for n in before} == before and review.changed
+    assert sorted(p.name for p in review.folder.iterdir() if "partial" in p.name or "before" in p.name) == []
+    review.save()
+    assert Review(review.folder).conductors[0]["status"] == "rejected"
+
+
+@pytest.mark.parametrize("name, content, text", [
+    ("state", b"", "could not be opened"), ("state", b"[1]", "could not be opened"), ("state", b'{"version": 1}', "could not"),
+    ("points", b"", "could not be opened"), ("points", None, "could not be opened")])
+def test_damaged_files_are_said(review, name, content, text):
+    path = review.folder / {"state": review_module.STATE, "points": review_module.POINTS}[name]
+    path.write_bytes(path.read_bytes()[:-3000] if content is None else content)
+    with pytest.raises(ReviewError, match=text):
+        Review(review.folder)
+
+
+def test_a_result_of_a_newer_version(review):
+    path = review.folder / review_module.STATE
+    state = json.loads(path.read_text(encoding="utf-8"))
+    path.write_text(json.dumps(dict(state, version=2)), encoding="utf-8")
+    with pytest.raises(ReviewError, match="newer version"):
+        Review(review.folder)
+
+
+def test_sentences_in_feet():
+    rules = importlib.import_module("alc_plugin.core.powerline_rules")
+    said = rules.in_unit("points scattered in height (0.15 m); 40 m without points; seen under 12 % of 3 cables", "ft")
+    assert said == "points scattered in height (0.49 ft); 131 ft without points; seen under 12 % of 3 cables"
+    assert rules.in_unit("40 m without points", "m") == "40 m without points"
+
+
+def test_many_spans_stay_quick(review):
+    """A click must not take longer the more spans the survey has: 2,000
+    spans with 6,000 conductors."""
+    import time
+    state, records = review.state, [c for c in review.conductors if c["span"] == 0]
+    supports, spans, conductors = [], [], []
+    a, b = (state["supports"][s] for s in state["spans"][0]["supports"])
+    for i in range(2000):
+        n = len(supports)
+        supports += [dict(a, x=a["x"] + 1000.0 * i), dict(b, x=b["x"] + 1000.0 * i)]
+        spans.append(dict(state["spans"][0], supports=[n, n + 1], name=f"L{i} S1-S2", line=f"L{i}"))
+        for c in records:
+            curve = dict(c["curve"], origin=[c["curve"]["origin"][0] + 1000.0 * i, c["curve"]["origin"][1]])
+            conductors.append(dict(c, span=i, curve=curve))
+    state.update(supports=supports, spans=spans, conductors=conductors, places=[], trees=[])
+    review._first = list(conductors)
+    review._forget()
+    assert review.order() and review.span_status(1999) == "measured"
+    start = time.perf_counter()
+    for k in (5, 700, 5000):
+        review.set_status(k, "rejected")
+        review.order(), review.left_to_check(), review.spans_to_check()
+        assert review.span_status(k // 3) == "measured"
+    review.undo()
+    assert time.perf_counter() - start < 3.0
 
 
 def test_divide_then_join(measured, review):

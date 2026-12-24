@@ -504,9 +504,15 @@ def test_an_answer_holds_for_its_question_only():
     missing = {"kind": rules.MISSING, "have": 2, "want": 3}
     assert rules.accepted(missing, [dict(missing)])
     assert not rules.accepted({**missing, "have": 1}, [dict(missing)])
-    assert not rules.accepted(missing, [{"kind": rules.GROUND, "percent": 14}])
-    ground = {"kind": rules.GROUND, "percent": 14}
-    assert rules.accepted({**ground, "percent": 15}, [ground]) and not rules.accepted({**ground, "percent": 30}, [ground])
+    assert not rules.accepted(missing, [{"kind": rules.WIRE, "percent": 14}])
+    wire = {"kind": rules.WIRE, "percent": 14}
+    assert rules.accepted({**wire, "percent": 15}, [wire]) and not rules.accepted({**wire, "percent": 30}, [wire])
+
+
+def test_the_longest_run():
+    assert rules.longest_run([False, True, True, False, True], 2.0) == 4.0
+    assert rules.longest_run([True, True, True], 1.5) == 4.5 and rules.longest_run([False] * 3, 1.0) == 0.0
+    assert rules.longest_run([], 1.0) == 0.0
 
 
 def test_wire_points_left_over_are_said(tmp_path):
@@ -848,9 +854,15 @@ def test_a_class_in_no_list_is_said(tmp_path):
 def test_low_ground_is_counted_apart(tmp_path):
     scene = plain()
     ball(scene, scene.cables[1][2][200] + [0, 0, -2.8])
-    result, state, _, _, _ = measure(tmp_path, scene, ground_limit=13.0)
+    result, state, _, paths, _ = measure(tmp_path, scene, ground_limit=13.0)
     assert (result["nearer"], result["places"]) == (1, 1) and result["ground_places"] >= 2
     assert {p["level"] for p in state["places"] if p["kind"] == "ground"} == {3}
+    # Closer than a distance of the user as well: it is low ground all the same.
+    job, work = job_of(tmp_path, paths, near_points=False, ground_limit=13.0, near=3.0, far=14.0)
+    again = worker.run(job)
+    levels = {p["level"] for p in results(work)["places"] if p["kind"] == "ground" and p["low"]}
+    assert 2 in levels and again["ground_places"] >= 2
+    assert sum(s["ground_places"] for s in results(work)["spans"]) == again["ground_places"]
 
 
 def test_a_very_tall_tree_far_away(tmp_path):
@@ -988,12 +1000,143 @@ def test_refusals(tmp_path):
         worker.run(job)
 
 
-def test_a_span_without_ground_is_not_assessed(tmp_path):
+def test_a_span_without_ground(tmp_path):
+    """What is close to the cables was measured, their height was not. With
+    no point at all below them, nothing is known."""
     _, paths = survey(tmp_path)
     job, work = job_of(tmp_path, paths, classes={"wire": [14], "pole": [15], "ground": [9], "vegetation": [5]})
     result = worker.run(job)
     state = results(work)
-    assert result["no_ground"] and {s["status"] for s in state["spans"]} == {"not assessed"}
+    assert result["no_ground"] and {s["status"] for s in state["spans"]} == {"partly measured"}
+    assert len(state["places"]) == 2 and all(s["lowest"] is None for s in state["spans"])
+    _, state, _, _, _ = measure(tmp_path, plain(ground=False), "nothing")
+    assert {s["status"] for s in state["spans"]} == {"not assessed"}
+    assert "no point of any object" in state["spans"][0]["reasons"][0]
+
+
+def test_a_hole_in_the_cloud_is_said(tmp_path):
+    """No point under 18 m of a span: water, a shadow of the scan."""
+    scene = plain()
+    scene.parts[2] = [p[~((p[:, 0] > 80) & (p[:, 0] < 98))] for p in scene.parts[2]]
+    _, state, _, _, _ = measure(tmp_path, scene)
+    first, second = state["spans"]
+    assert first["status"] == "partly measured" and second["status"] == "measured"
+    assert any("no point at all under" in r and "longest stretch 1" in r for r in first["reasons"])
+
+
+def test_held_places_are_met_also_by_a_straight_cable():
+    """A short tight cable, one end pulled down: the curve would have to bulge
+    upwards. It stays straight, and passes through both ends."""
+    truth = scenes_module.catenary((0, 0, 10), (30, 0, 10), 900.0, n=300)
+    ends = [truth[0] - [0, 0, 1.0], truth[-1]]
+    fit = conductor.fit_conductor(truth, fixed=ends)
+    for end in ends:
+        assert np.linalg.norm(fit.world(fit.local(end)[0]) - end) < 0.03
+    # Three places whose middle one is above the chord: no cable passes there.
+    fit = conductor.fit_conductor(np.empty((0, 3)), fixed=[[0, 0, 10], [40, 0, 10.5], [80, 0, 10]])
+    assert fit is None or abs(float(fit.curve.z(fit.local(np.array([0, 0, 10.0]))[0])) - 10) > 0.05
+
+
+def test_cells_of_close_points_lose_nothing(tmp_path):
+    """The places from the cells and from every point: the same closest
+    points, counts, outlines and heights, however the blocks were cut."""
+    rng = np.random.default_rng(5)
+    line = conductor.fit_conductor(scenes_module.catenary((0, 0, 12), (100, 0, 12), 400.0, n=300))
+    curves = clearance.Lines([line], [(line.curve.start, line.curve.end)])
+    xyz = np.vstack([rng.normal([30, 2, 9], [2, 1, 1], (30000, 3)), rng.normal([70, -3, 8], [1, 1, 2], (30000, 3))])
+    distance, owner, u, place = curves.nearest(xyz, 5.0)
+    hit = np.isfinite(distance)
+    xyz, distance, owner, u, place = xyz[hit], distance[hit], owner[hit], u[hit], place[hit]
+    kind = np.zeros(len(xyz), np.int64)
+    whole = clearance.places(xyz, distance, np.zeros(len(xyz), np.int64), u, kind)
+    close = clearance.Close(20.0, most=3000)
+    for part in np.array_split(np.arange(len(xyz)), 7):
+        close.add(0, kind[part], xyz[part], distance[part], owner[part], u[part], place[part], u[part])
+    cells = close.finish()
+    assert len(cells["distance"]) < 0.1 * len(xyz) and cells["count"].sum() == len(xyz)
+    found = clearance.places(cells["xyz"], cells["distance"], cells["group"], cells["u"], cells["kind"])
+    assert len(found) == len(whole)
+    for a, b in zip(whole, found):
+        assert distance[a].min() == cells["distance"][b].min() and len(a) == cells["count"][b].sum()
+        assert xyz[a][:, 2].max() == cells["top"][b][:, 2].max()
+        assert (u[a].min(), u[a].max()) == (cells["first"][b].min(), cells["last"][b].max())
+        assert clearance.outline(xyz[a][:, :2]).equals(clearance.outline(cells["xyz"][b][:, :2]))
+
+
+def test_neighbours_are_counted_from_a_few():
+    rng = np.random.default_rng(6)
+    xyz, kind = rng.uniform(0, 4, (40000, 3)), rng.integers(0, 2, 40000)
+    keep = clearance.few_per_cell(xyz, kind)
+    assert len(keep) < 0.95 * len(xyz)
+    cell = np.column_stack([kind, np.floor(xyz / 0.25)])
+    before, after = (np.unique(cell[i], axis=0, return_counts=True) for i in (slice(None), keep))
+    assert (before[0] == after[0]).all() and (np.minimum(before[1], 5) == after[1]).all()
+
+
+def test_strands_in_blocks(monkeypatch):
+    """Cut into blocks of any size, the same points hang together."""
+    wire = trace.thin(scenes_module.scenes()["three_phases"].points(14), trace.THIN)[0]
+    axis, votes, spread, rival = trace.directions(wire, 3.0, 0.12)
+    labels = []
+    for size in (10 ** 9, 5000, 700):
+        monkeypatch.setattr(trace, "BLOCK_POINTS", size)
+        labels.append(trace.strands(wire, axis, votes > 3, 3.0, 0.12))
+    for other in labels[1:]:
+        pairs = np.unique(np.column_stack([labels[0], other]), axis=0)
+        assert len(pairs) == len(np.unique(labels[0])) == len(np.unique(other))
+
+
+def test_a_result_of_a_newer_version_or_damaged(tmp_path):
+    _, state, _, paths, work = measure(tmp_path, plain())
+    job, _ = job_of(tmp_path, paths, near_points=False, review=str(work))
+    (work / worker.STATE).write_text(json.dumps(dict(state, version=worker.STATE_VERSION + 1)), encoding="utf-8")
+    with pytest.raises(worker.Refused, match="newer version"):
+        worker.run(job)
+    for name, content in ((worker.STATE, b'{"version": 1'), (worker.STATE, b"{}")):
+        (work / name).write_bytes(content)
+        with pytest.raises(worker.Refused, match="damaged"):
+            worker.run(job)
+    (work / worker.STATE).write_text(json.dumps(state), encoding="utf-8")
+    (work / worker.POINTS).write_bytes((work / worker.POINTS).read_bytes()[:5000])
+    with pytest.raises(worker.Refused, match="damaged"):
+        worker.run(job)
+
+
+def test_a_rejected_conductor_leaves_its_points(tmp_path):
+    """Rejected, and drawn again: the points go to the one that counts."""
+    _, state, _, paths, work = measure(tmp_path, plain())
+    k = 1
+    count = state["conductors"][k]["points"]
+    again = dict(state["conductors"][k], name="again", status="approved", fit="drawn")
+    state["conductors"][k]["status"] = "rejected"
+    state["conductors"].append(again)
+    (work / worker.STATE).write_text(json.dumps(state), encoding="utf-8")
+    job, after = job_of(tmp_path, paths, near_points=False, review=str(work))
+    worker.run(job)
+    found = results(after)
+    assert found["conductors"][k]["points"] == 0 and found["conductors"][-1]["points"] > 0.98 * count
+    assert found["spans"][0]["status"] == "measured"
+    # Alone and rejected, its points are its own: they are not said to lack a conductor.
+    state["conductors"].pop()
+    (work / worker.STATE).write_text(json.dumps(state), encoding="utf-8")
+    job, after = job_of(tmp_path, paths, near_points=False, review=str(work))
+    worker.run(job)
+    found = results(after)
+    assert found["conductors"][k]["points"] > 0.98 * count and not any("%" in r for r in found["spans"][0]["reasons"])
+
+
+def test_near_points_in_the_unit_of_the_tables(tmp_path):
+    laspy = pytest.importorskip("laspy")
+    _, paths = survey(tmp_path)
+    most = []
+    for unit in ("m", "ft"):
+        job, work = job_of(tmp_path, paths, table_unit=unit)
+        worker.run(job)
+        las = laspy.read(str(work / worker.NEAR_POINTS))
+        most.append(float(las["conductor_distance"].max()))
+        text = {d.name: d.description for d in las.point_format.extra_dimensions}
+        assert text["conductor_distance"] == f"distance to the conductor ({unit})"
+    assert most[1] == pytest.approx(most[0] / 0.3048, rel=1e-3)
 
 
 def test_modules_are_loaded_by_path():

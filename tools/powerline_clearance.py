@@ -339,6 +339,95 @@ def returns_of_the_cable(xyz, distance, kind, around=((0.8, 5), (2.0, 3))):
     return own
 
 
+def few_per_cell(xyz, kind, cell=0.25, most=5):
+    """Numbers of at most ``most`` points per small cell and kind: enough to
+    count the neighbours of a point up to that number."""
+    key = np.column_stack([kind, np.floor(xyz / cell).astype(np.int64)])
+    order = np.lexsort(key.T)
+    key = key[order]
+    new = np.append(True, (key[1:] != key[:-1]).any(axis=1))
+    first = np.flatnonzero(new)
+    rank = np.arange(len(key)) - first[np.cumsum(new) - 1]
+    return np.sort(order[rank < most])
+
+
+class Beside:
+    """What lies within AROUND_CABLE of a cable as surveyed: every point on
+    it, and a few of the others per small cell."""
+
+    def __init__(self, most=1_000_000):
+        self.most, self.parts, self.held = most, [], 0
+
+    def add(self, xyz, distance, kind, number):
+        self.parts.append((xyz, distance, kind, number))
+        self.held += len(xyz)
+        if self.held > 2 * self.most:
+            self.finish()
+
+    def finish(self):
+        """(xyz, distance, kind, number) of the points kept."""
+        if not self.parts:
+            return np.empty((0, 3)), np.empty(0), np.empty(0, np.int64), np.empty(0, np.int64)
+        joined = [np.concatenate([part[i] for part in self.parts]) for i in range(4)]
+        on = joined[1] < OWN_RETURN
+        beside = np.flatnonzero(~on)
+        keep = np.sort(np.concatenate([np.flatnonzero(on), beside[few_per_cell(joined[0][beside], joined[2][beside])]]))
+        self.parts = [tuple(value[keep] for value in joined)]
+        self.held = len(keep)
+        return self.parts[0]
+
+
+class Close:
+    """The points closer than the distances of the user, as one entry per
+    cell of half a metre, span and kind of object: its closest point as it
+    is, the number of points, the highest of them, and the stretch along the
+    span. In dense vegetation that is a small share of the points.
+    ``longest``: as for places(), so that a cell is never in two of them."""
+
+    CELL = 0.5
+    NAMES = ("xyz", "distance", "owner", "u", "place", "group", "kind", "count", "top", "first", "last")
+
+    def __init__(self, longest=20.0, most=500_000):
+        self.longest, self.most, self.parts, self.held = longest, most, [], 0
+
+    def add(self, group, kind, xyz, distance, owner, u, place, station):
+        if len(xyz) == 0:
+            return
+        self._keep(self._joined([dict(
+            xyz=xyz, distance=distance, owner=owner, u=u, place=place, group=np.full(len(xyz), group, dtype=np.int64),
+            kind=kind, count=np.ones(len(xyz), np.int64), top=xyz, first=station, last=station)]))
+
+    def _keep(self, entries):
+        self.parts.append(entries)
+        self.held += len(entries["distance"])
+        if self.held > 2 * self.most:
+            joined = self.finish()
+            self.parts, self.held = [joined], len(joined["distance"])
+
+    def _joined(self, parts):
+        whole = {name: np.concatenate([part[name] for part in parts]) for name in self.NAMES}
+        cell = np.floor(whole["xyz"] / self.CELL).astype(np.int64)
+        stretch = np.floor(whole["first"] / self.longest).astype(np.int64) if self.longest > 0 else np.zeros(len(cell), np.int64)
+        key = np.column_stack([cell, stretch, whole["kind"], whole["group"]])
+        order = np.lexsort((whole["distance"], *key.T))
+        new = np.append(True, (key[order][1:] != key[order][:-1]).any(axis=1))
+        first = np.flatnonzero(new)
+        out = {name: whole[name][order[first]] for name in ("xyz", "distance", "owner", "u", "place", "group", "kind")}
+        out["count"] = np.add.reduceat(whole["count"][order], first)
+        out["first"] = np.minimum.reduceat(whole["first"][order], first)
+        out["last"] = np.maximum.reduceat(whole["last"][order], first)
+        highest = np.lexsort((-whole["top"][:, 2], *key.T))
+        out["top"] = whole["top"][highest[first]]
+        return out
+
+    def finish(self):
+        if not self.parts:
+            return {name: np.empty((0, 3) if name in ("xyz", "place", "top") else 0,
+                                   dtype=np.int64 if name in ("owner", "group", "kind", "count") else np.float64)
+                    for name in self.NAMES}
+        return self.parts[0] if len(self.parts) == 1 else self._joined(self.parts)
+
+
 def split_distance(xyz, place):
     """Horizontal and vertical parts of the distance (positive: the
     conductor is higher), and where the point is: under, beside or above
@@ -494,9 +583,11 @@ class Presence(Cells):
         at = np.minimum(np.searchsorted(self.cells, key), len(self.cells) - 1)
         return self.cells[at] == key
 
-    def near(self, place, distance):
-        """Whether a cell with points lies within ``distance`` of a place."""
-        return self.tree is not None and self.tree.query(np.asarray(place)[:2])[0] <= distance + 0.7 * self.cell
+    def near(self, xyz, distance):
+        """Which places have a cell with points within ``distance``."""
+        if self.tree is None:
+            return np.zeros(len(xyz), dtype=bool)
+        return self.tree.query(xyz[:, :2], distance_upper_bound=distance + 0.7 * self.cell)[0] < np.inf
 
 
 class Highest(Cells):
