@@ -597,10 +597,7 @@ class LineReviewDock(QDockWidget):
         """CRS of the result, from its conductors layer in the project."""
         folder = str(self.review.folder.resolve()).replace("\\", "/").lower()
         for layer in QgsProject.instance().mapLayers().values():
-            try:
-                source = layer.source().split("|")[0].replace("\\", "/").lower()
-            except Exception:
-                continue
+            source = (layer.source() or "").split("|")[0].replace("\\", "/").lower()
             if source.startswith(folder + "/"):
                 return layer.crs()
         return None
@@ -628,9 +625,10 @@ class LineReviewDock(QDockWidget):
                 canvas = self.iface.mapCanvas()
                 extent = canvas.extent()
                 box = QgsRectangle(ends[0], ends[1])
-                if not extent.contains(box):
-                    box.scale(1.6)
-                    box.grow(max(box.width(), box.height()) * 0.1)
+                size = max(box.width(), box.height())
+                # The map moves when the span is out of sight or a small spot of it.
+                if not extent.contains(box) or size < 0.2 * max(extent.width(), extent.height()):
+                    box.grow(0.25 * size)
                     canvas.setExtent(box)
                     canvas.refresh()
         except Exception:

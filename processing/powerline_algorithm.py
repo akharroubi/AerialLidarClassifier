@@ -192,9 +192,10 @@ class _Style(QgsProcessingLayerPostProcessorInterface):
                     (1, f"Closer than {self.near}", {"line_color": _RED, "line_width": "0.6"}),
                     (2, f"Closer than {self.far}", {"line_color": "170,140,0,255", "line_width": "0.6"})), line)
             elif self.kind == "trees":
+                # 3 m on the ground, so that a forest does not cover a small-scale map.
                 layer.setRenderer(QgsSingleSymbolRenderer(marker(
                     {"name": "circle", "color": "255,255,255,0", "outline_color": "18,129,58,255",
-                     "outline_width": "0.5", "size": "2.6"})))
+                     "outline_width": "0.3", "size": "3", "size_unit": "RenderMetersInMapUnits"})))
             layer.triggerRepaint()
         except Exception:
             _LOG.debug("The style of a result layer could not be set", exc_info=True)
@@ -781,7 +782,7 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
                                         if job["trees"] else ""))
         feedback.pushInfo(AS_SURVEYED)
         if summary["own_returns"]:
-            feedback.pushInfo(f"{summary['own_returns']:,} points lie on a conductor but have another class. They "
+            feedback.pushInfo(f"Points that lie on a conductor but have another class: {summary['own_returns']:,}. They "
                               "are returns from the cable and were not counted as objects.")
         if units.get("conflict"):
             feedback.pushWarning(f"Units of the point cloud: {units['conflict']}")
@@ -797,18 +798,18 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
             feedback.pushWarning(NOT_A_RULE.format(near=near, far=far, unit=unit))
         if summary["spans_not"]:
             feedback.pushWarning(
-                f"{summary['spans_not']} of {summary['spans']} spans are not assessed: too little of the conductor "
-                "or of the ground was seen. Nothing listed on such a span does not mean that nothing is close "
+                f"Spans not assessed: {summary['spans_not']} of {summary['spans']}. Too little of the conductor "
+                "or of the ground was seen there. Nothing listed on such a span does not mean that nothing is close "
                 "(field 'note' of the spans).")
         if summary["to_check"]:
             feedback.pushWarning(
-                f"{summary['to_check']} of {summary['conductors']} conductors are to check: few points, a gap or "
-                "scattered points. 'Check conductors' in the tool's panel shows them in profile and in "
+                f"Conductors to check: {summary['to_check']} of {summary['conductors']} (few points, a gap or "
+                "scattered points). 'Check conductors' in the tool's panel shows them in profile and in "
                 "cross-section.")
         if summary["loose"]:
             feedback.pushWarning(
-                f"{summary['loose']} short pieces of wire belong to no span and were not measured. They are in the "
-                "layer 'conductors' (measured: no); approve one in 'Check conductors' to have it measured.")
+                f"Short pieces of wire that belong to no span and were not measured: {summary['loose']}. They are in "
+                "the layer 'conductors' (measured: no); approve one in 'Check conductors' to have it measured.")
         if summary["no_ground"]:
             feedback.pushWarning("No ground point lies under the lines: heights above ground and trees that could "
                                  "fall are not known. Check 'Ground classes' (advanced parameters).")

@@ -492,10 +492,10 @@ class NearWriter:
         with laspy.open(str(survey.files[0]["path"])) as reader:
             header = copy.deepcopy(reader.header)
         header.vlrs = type(header.vlrs)([v for v in header.vlrs if v.user_id != "copc"])
-        try:
+        if getattr(header, "evlrs", None):
+            # Records of the whole file, not of these points; a CRS kept there stays.
+            header.vlrs.extend(v for v in header.evlrs if v.user_id == "LASF_Projection")
             header.evlrs = None
-        except Exception:
-            pass
         have = {d.name for d in header.point_format.extra_dimensions}
         self.names = [(name if name not in have else name + "_m") for name, _ in self.FIELDS]
         header.add_extra_dims([laspy.ExtraBytesParams(name=name, type=np.float32, description=text[:31])
