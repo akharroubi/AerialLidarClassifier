@@ -14,6 +14,10 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 STEP = 0.5                      # length of the straight pieces of a curve, for the search
+# Assumed positions of a conductor are this far apart at most: an object
+# between two of them is at most half of it closer than reported.
+APART = 0.5
+MOST_POSITIONS = 400
 # A point this close to the curve may be a return from the cable itself that
 # has another class.
 OWN_RETURN = 0.25
@@ -21,34 +25,52 @@ UNDER, BESIDE, ABOVE = 0, 1, 2
 WHERE = ("under", "beside", "above")
 
 
+def positions(line, low, high, sag=0.0, swing=0.0, step=STEP):
+    """The places of a conductor, as paths (n, 3): as surveyed first, then
+    every position between that and the largest extra sag (metres at
+    mid-span) and swing (degrees, to both sides) assumed by the user."""
+    count = max(int(math.ceil((high - low) / step)), 1)
+    u = np.linspace(low, high, count + 1)
+    v, z = line.curve.v(u), line.curve.z(u)
+    share = np.linspace(0.0, 1.0, count + 1)
+    chord = z[0] + (z[-1] - z[0]) * share
+    paths = [line.world(u)]
+    if sag <= 0 and swing <= 0:
+        return paths
+    deepest = float(np.max(chord - z)) + sag
+    apart = APART
+    while True:
+        lower = np.linspace(0.0, sag, max(int(math.ceil(sag / apart)), 1) + 1) if sag > 0 else np.zeros(1)
+        sides = max(int(math.ceil(math.radians(swing) * deepest / apart)), 1) if swing > 0 else 0
+        if len(lower) * (2 * sides + 1) <= MOST_POSITIONS:
+            break
+        apart *= 1.25
+    for extra in lower:
+        path_z = z - 4.0 * extra * share * (1.0 - share)
+        depth = np.maximum(chord - path_z, 0.0)
+        for a in np.radians(np.linspace(-swing, swing, 2 * sides + 1)) if sides else (0.0,):
+            if extra == 0.0 and a == 0.0:
+                continue
+            paths.append(line.world(u, v + math.sin(a) * depth, path_z + (1.0 - math.cos(a)) * depth))
+    return paths
+
+
 class Lines:
     """The curves of the conductors, cut into short straight pieces."""
 
     def __init__(self, conductors, drawn, sag=0.0, swing=0.0):
-        """``drawn``: (first, last) of each conductor along its axis. ``sag``
-        (metres at mid-span) and ``swing`` (degrees) make other positions of
-        the conductors, for a user who wants to assume them; the distance is
-        then the smallest over all the positions."""
+        """``drawn``: (first, last) of each conductor along its axis. With
+        ``sag`` and ``swing`` (see ``positions``) the distance is the smallest
+        over the surveyed and the assumed positions."""
         starts, ends, owner, first_u, last_u = [], [], [], [], []
-        shapes = [(0.0, 0.0)]
-        if sag > 0 or swing > 0:
-            shapes += [(sag, angle) for angle in ({0.0, swing, -swing} if swing else {0.0})]
-        self.positions = shapes
+        self.assumed = sag > 0 or swing > 0
+        self.step = 2 * STEP if self.assumed else STEP
         for k, (line, (low, high)) in enumerate(zip(conductors, drawn)):
-            count = max(int(math.ceil((high - low) / STEP)), 1)
-            u = np.linspace(low, high, count + 1)
-            v, z = line.curve.v(u), line.curve.z(u)
-            share = np.linspace(0.0, 1.0, count + 1)
-            chord = z[0] + (z[-1] - z[0]) * share
-            for extra, angle in shapes:
-                lower = z - 4.0 * extra * share * (1.0 - share)
-                depth = np.maximum(chord - lower, 0.0)
-                a = math.radians(angle)
-                path = line.world(u, v + math.sin(a) * depth,
-                                  lower + (1.0 - math.cos(a)) * depth)
+            for path in positions(line, low, high, sag, swing, self.step):
+                u = np.linspace(low, high, len(path))
                 starts.append(path[:-1])
                 ends.append(path[1:])
-                owner.append(np.full(count, k))
+                owner.append(np.full(len(path) - 1, k))
                 first_u.append(u[:-1])
                 last_u.append(u[1:])
         if starts:
@@ -64,7 +86,7 @@ class Lines:
     def __len__(self):
         return len(self.a)
 
-    def nearest(self, xyz, reach, k=8):
+    def nearest(self, xyz, reach, k=None):
         """For each point: distance to the nearest conductor (inf beyond
         ``reach``), the conductor, the place along it and that place."""
         n = len(xyz)
@@ -74,8 +96,10 @@ class Lines:
         place = np.full((n, 3), np.nan)
         if self.tree is None or n == 0:
             return distance, owner, u, place
-        k = min(k, len(self.a))
-        far, index = self.tree.query(xyz, k=k, distance_upper_bound=reach + STEP, workers=-1)
+        # The nearest piece is among the pieces whose middles are nearest; more
+        # of them are looked at where positions lie side by side.
+        k = min(k or (24 if self.assumed else 8), len(self.a))
+        far, index = self.tree.query(xyz, k=k, distance_upper_bound=reach + self.step, workers=-1)
         if k == 1:
             far, index = far[:, None], index[:, None]
         rows = np.flatnonzero(np.isfinite(far[:, 0]))
@@ -126,12 +150,13 @@ class Shortcut:
         inverse = inverse.ravel()
         middle = (np.floor(xyz[first] / self.cell) + 0.5) * self.cell
         lines = self.lines
-        k = min(8, len(lines.a))
-        far, piece = lines.tree.query(middle, k=k, distance_upper_bound=self.reach + self.half + STEP, workers=-1)
+        k = min(24 if lines.assumed else 8, len(lines.a))
+        far, piece = lines.tree.query(middle, k=k, distance_upper_bound=self.reach + self.half + lines.step,
+                                      workers=-1)
         far, piece = far.reshape(len(middle), k), piece.reshape(len(middle), k)
         ok = np.isfinite(far)
         # A piece of a conductor is within half its length of its middle.
-        least = far[:, 0] - 0.5 * STEP - self.half
+        least = far[:, 0] - 0.5 * lines.step - self.half
         table = np.full((len(limits), int(lines.owner.max()) + 1), np.inf)
         for (owner, number), value in best.items():
             table[number, owner] = value
@@ -160,10 +185,11 @@ def keep_closest(best, owner, kind, distance, least):
         best[name] = min(best.get(name, math.inf), float(distance[i]))
 
 
-def returns_of_the_cable(xyz, distance, kind, around=0.8, others=5):
+def returns_of_the_cable(xyz, distance, kind, around=((0.8, 5), (2.0, 3))):
     """The points on a cable that belong to it, whatever their class: no
     object of their kind stands around them. A branch that touches the cable
-    has points beside it as well."""
+    has points beside it as well: at least five within 0.8 m, or three within
+    2 m in a sparse cloud. In doubt the point is an object."""
     own = np.zeros(len(distance), dtype=bool)
     on = np.flatnonzero(distance < OWN_RETURN)
     if len(on) == 0:
@@ -174,8 +200,11 @@ def returns_of_the_cable(xyz, distance, kind, around=0.8, others=5):
         if len(beside) == 0:
             own[mine] = True
             continue
-        count = cKDTree(xyz[beside]).query_ball_point(xyz[mine], around, return_length=True)
-        own[mine[count < others]] = True
+        tree = cKDTree(xyz[beside])
+        alone = np.ones(len(mine), dtype=bool)
+        for radius, others in around:
+            alone &= tree.query_ball_point(xyz[mine], radius, return_length=True) < others
+        own[mine[alone]] = True
     return own
 
 
@@ -230,9 +259,8 @@ class Ground(Cells):
     """Height of the ground: the mean of the ground points of each cell, or
     of the nearest cell that has some."""
 
-    def __init__(self, cell=1.0, farthest=10.0):
+    def __init__(self, cell=1.0):
         super().__init__(cell)
-        self.farthest = farthest
         self.tree = None
 
     def add(self, xyz):
@@ -263,15 +291,16 @@ class Ground(Cells):
         self.parts = []
         return self
 
-    def at(self, x, y):
-        """Height at plan places; nan where no ground is near. The four
-        nearest cells are weighted, so that a slope is followed."""
+    def at(self, x, y, farthest=6.0):
+        """Height at plan places; nan where no ground was seen within
+        ``farthest`` metres (the middle of its cell). The four nearest cells
+        are weighted, so that a slope is followed."""
         out = np.full(len(x), np.nan)
         if self.tree is None or len(x) == 0:
             return out
         k = min(4, len(self.places))
         distance, index = self.tree.query(np.column_stack([x, y]), k=k,
-                                          distance_upper_bound=self.farthest, workers=-1)
+                                          distance_upper_bound=farthest, workers=-1)
         if k == 1:
             distance, index = distance[:, None], index[:, None]
         ok = np.isfinite(distance)
@@ -282,6 +311,31 @@ class Ground(Cells):
         some = ok[:, 0]
         out[some] = (weight * height).sum(1)[some] / weight.sum(1)[some]
         return out
+
+
+class Presence(Cells):
+    """Where there are points at all."""
+
+    def add(self, xyz):
+        if len(xyz):
+            self.parts.append(np.unique(self.key(xyz[:, 0], xyz[:, 1])))
+
+    def finish(self):
+        self.cells = np.unique(np.concatenate(self.parts)) if self.parts else np.empty(0, np.int64)
+        self.parts = []
+        self.tree = cKDTree(self.centres(self.cells)) if len(self.cells) else None
+        return self
+
+    def has(self, xyz):
+        key = self.key(xyz[:, 0], xyz[:, 1])
+        if len(self.cells) == 0:
+            return np.zeros(len(key), dtype=bool)
+        at = np.minimum(np.searchsorted(self.cells, key), len(self.cells) - 1)
+        return self.cells[at] == key
+
+    def near(self, place, distance):
+        """Whether a cell with points lies within ``distance`` of a place."""
+        return self.tree is not None and self.tree.query(np.asarray(place)[:2])[0] <= distance + 0.7 * self.cell
 
 
 class Highest(Cells):
