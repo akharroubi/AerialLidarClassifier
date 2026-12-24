@@ -233,7 +233,10 @@ def test_an_open_span_whose_cables_were_all_rejected(tmp_path):
     # Until the reviewer says that no line is there.
     review = Review(second)
     assert review.is_empty(span) and review.spans_to_check() == [span]
-    review.approve_span(span)
+    review.approve_span(span)                               # a line hangs there: the row stays
+    assert not review.spans_to_check() and review.reasons(span)[0].endswith("nothing is measured (accepted in the review)")
+    review.undo()
+    review.approve_span(span, gone=True)
     assert not review.spans_to_check() and "there is no line here" in review.reasons(span)[0]
     review.save()
     job, second = job_of(tmp_path, paths, near_points=False, review=str(second))
@@ -330,8 +333,7 @@ def test_corrections_that_waited_are_not_lost(review):
     last = Review(review.folder)
     last.set_status(5, "rejected")
     last.put_aside()
-    waiting = [p for p in review.folder.iterdir() if p.is_dir() and (p / review_module.ASIDE).is_file()]
-    assert len(waiting) == 2 and last.aside() is not None
+    assert len(last.waiting()) == 2 and last.aside() is not None and kept in last.waiting()
 
 
 def test_a_fit_on_a_short_box_and_the_next_measure(measured, review):
@@ -355,6 +357,77 @@ def test_a_fit_on_a_short_box_and_the_next_measure(measured, review):
     after = results(second)["spans"][0]
     assert after["status"] == said, (left, after["wire_left"], after["wire_on"], after["reasons"])
     assert abs(after["wire_left"] - left[0]) <= 0.05 * (left[0] + left[1])
+
+
+def test_joined_beside_another_line(tmp_path):
+    """The far half ends 6 m short of its pole, and the poles of another line
+    stand 8 m aside: the cable hangs in the span of its own line."""
+    from test_powerline import measure, plain, scenes_module
+    xs = (0, 150, 320, 470)
+    scene = plain(xs, offsets=((-3, 0.5), (0, 0), (3, 0.5)))
+    other = scenes_module.line_scene([(0, 0.0)], list(xs), [16] * 4, 600.0, seed=5, bends=[8.0] * 4)
+    wire = scene.points(14)
+    scene.parts[14] = [wire[~(((wire[:, 0] > 210) & (wire[:, 0] < 268)) | ((wire[:, 0] > 314) & (wire[:, 0] < 319.7)))]]
+    for code in (14, 15):
+        scene.parts[code] = scene.parts[code] + other.parts[code]
+    _, state, _, paths, work = measure(tmp_path, scene)
+    review = Review(work)
+    done = 0
+    for k in range(len(review.conductors)):
+        if review.conductors[k].get("deleted") or not review.may_continue(k):
+            continue
+        review.join(k, review.may_continue(k)[0])
+        span = review.conductors[k]["span"]
+        ends = review._ends(k)
+        size = float(np.hypot(*(ends[1] - ends[0])[:2]))
+        assert review.frame(span).length > 0.8 * size, review.spans[span]
+        held = [state["supports"][s] for s in review.spans[span]["supports"] if s >= 0]
+        line = review.line(k)
+        assert held and all(abs(float(line.local(np.array([q["x"], q["y"], 0.0]))[1])) < 4.0 for q in held)
+        done += 1
+    assert done == 3
+
+
+def test_an_open_span_that_was_joined_away(tmp_path):
+    """It asks nothing and is not counted: its cables are in another span."""
+    from test_powerline import measure, plain
+    scene = plain((0, 150, 330, 480))
+    wire = scene.points(14)
+    scene.parts[14] = [wire[~((wire[:, 0] > 205) & (wire[:, 0] < 265))]]
+    _, state, _, paths, work = measure(tmp_path, scene)
+    review = Review(work)
+    opened = [i for i, s in enumerate(review.spans) if min(s["supports"]) < 0]
+    assert len(opened) == 2
+    for k in review.members(opened[0]):
+        review.join(k, review.may_continue(k)[0])
+        review.set_status(k, "approved")
+    gone = [i for i in opened if review.is_gone(i)]
+    assert gone and not set(gone) & set(review.order()) and not review.spans_to_check()
+    assert not review.judged()[gone[0]]["questions"]
+
+
+def test_the_points_of_a_rejected_conductor_ask_nothing(tmp_path):
+    """Points scattered by 0.18 m: rejected, they do not come back as wire
+    points without a conductor. The panel says what the next measure says."""
+    from test_powerline import measure, plain
+    scene = plain((0, 150, 300))
+    x = scene.rng.uniform(0, 150, 1800)
+    truth = scene.cables[1][2]
+    scene.add(14, np.column_stack([x, np.full(len(x), 1.5) + scene.rng.normal(0, .18, len(x)),
+                                   np.interp(x, truth[:, 0], truth[:, 2]) + scene.rng.normal(0, .18, len(x))]))
+    _, state, _, paths, work = measure(tmp_path, scene)
+    review = Review(work)
+    k = max(range(len(review.conductors)), key=lambda k: review.conductors[k].get("scatter_z") or 0.0)
+    review.set_status(k, "rejected")
+    said, counts = [review.span_status(i) for i in range(len(review.spans))], review._wire_counts()
+    review.save()
+    job, second = job_of(tmp_path, paths, near_points=False, review=str(work))
+    worker.run(job)
+    after = results(second)["spans"]
+    assert [s["status"] for s in after] == said
+    # (A point on two curves goes to the nearest one.)
+    assert all(abs(s[name] - c[i]) <= 25 for s, c in zip(after, counts) for i, name in enumerate(("wire_left", "wire_on")))
+    assert after[review.conductors[k]["span"]]["wire_left"] < 40
 
 
 def test_a_divided_cable_in_an_open_span_is_one(tmp_path):

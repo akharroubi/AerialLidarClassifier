@@ -1126,19 +1126,34 @@ class AerialLidarClassifierPlugin:
 
     def _update_power_lines(self, folder: str):
         """Measure the result in ``folder`` again with its checked conductors."""
-        from .processing.powerline_algorithm import typed_in_form, update_parameters
+        from .processing.powerline_algorithm import KEPT_CLASSES, typed_in_form, update_parameters
         dock = self.tool_docks.get("powerlines") or self._create_tool_dock("powerlines")
         dock.show()
         dock.raise_()
         form = dock.parameter_values()
         other = typed_in_form(form, folder, dock.form_at_last_run)
-        if other:
+        fixed = [item for item in other if item[0] in KEPT_CLASSES]
+        other = [item for item in other if item[0] not in KEPT_CLASSES]
+        # The conductors of a review were made from the wire and pole classes of the result.
+        stay = ("" if not fixed else "An update keeps the checked conductors, and with them the "
+                + " and ".join(f"{what} of the result ({then}; the form has {now})" for what, now, then in fixed)
+                + ". To use the others, run the tool on the point cloud again.")
+        if fixed and not other:
+            buttons = QMessageBox.StandardButton
+            if QMessageBox.question(dock, "Update distances", f"{stay}\n\nMeasure again with those of the result?",
+                                    buttons.Yes | buttons.Cancel, buttons.Yes) != buttons.Yes:
+                if self.line_review is not None:
+                    self.line_review.not_measured("The distances were not measured again. Your corrections are saved.")
+                return
+            form = None
+        elif other:
             # Distances were typed in the form since: which ones are meant?
             buttons = QMessageBox.StandardButton
             answer = QMessageBox.question(
                 dock, "Update distances",
                 "The form of the tool has other settings than this result:\n"
                 + "\n".join(f"- {what}: {now} in the form, {then} in the result" for what, now, then in other)
+                + (f"\n\n{stay}" if stay else "")
                 + "\n\nYes: measure with those of the form. No: with those of the result.",
                 buttons.Yes | buttons.No | buttons.Cancel, buttons.Yes)
             if answer == buttons.Cancel:

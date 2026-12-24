@@ -139,7 +139,8 @@ def settings_of(folder) -> dict:
     record = _read(folder / RECORD)
     if record.get("tool") == TOOL and isinstance(record.get("parameters"), dict):
         return dict(record["parameters"])
-    known = _read(folder / STATE).get("settings") or {}
+    state = _read(folder / STATE)
+    known = state.get("settings") or {}
     tool, out = PowerLineClearanceAlgorithm, {}
     for name, key in ((tool.NEAR, "near"), (tool.FAR, "far"), (tool.GROUND_LIMIT, "ground_limit"),
                       (tool.SEARCH, "search"), (tool.TREE_MARGIN, "tree_margin"), (tool.EXTRA_SAG, "extra_sag"),
@@ -147,11 +148,19 @@ def settings_of(folder) -> dict:
         if key in known:
             out[name] = known[key]
     if out:
-        out[tool.DISTANCE_UNIT] = 0                 # the state is in metres
+        # (The state is in metres, whatever the unit of the tables.)
+        out[tool.DISTANCE_UNIT] = 1 if state.get("table_unit") == "ft" else 0
+        if state.get("table_unit") == "ft":
+            out.update({name: round(out[name] / 0.3048, 6) for name in (
+                tool.NEAR, tool.FAR, tool.GROUND_LIMIT, tool.SEARCH, tool.TREE_MARGIN, tool.EXTRA_SAG,
+                tool.PLACE_LENGTH) if name in out})
     for key, name, _text, _default in tool.CLASS_PARAMETERS:
         if key in (known.get("classes") or {}):
             out[name] = ", ".join(str(code) for code in known["classes"][key])
     return out
+
+
+KEPT_CLASSES = ("wire classes", "pole and tower classes")     # of the result, when it is measured again from a review
 
 
 def in_words(values) -> dict:
@@ -217,7 +226,7 @@ def update_parameters(folder, form=None) -> dict:
         tool = PowerLineClearanceAlgorithm
         for name in (tool.NEAR, tool.FAR, tool.DISTANCE_UNIT, tool.GROUND_LIMIT, tool.TREE_MARGIN, tool.EXTRA_SAG,
                      tool.SWING, tool.SEARCH, tool.PLACE_LENGTH, tool.TREES,
-                     *(name for _key, name, _text, _default in tool.CLASS_PARAMETERS)):
+                     *(name for key, name, _text, _default in tool.CLASS_PARAMETERS if key not in ("wire", "pole"))):
             if form.get(name) is not None:
                 out[name] = form[name]
     if not out.get(PowerLineClearanceAlgorithm.CRS):
@@ -230,9 +239,13 @@ def update_parameters(folder, form=None) -> dict:
 
 def as_first_measured(parameters, folder) -> dict:
     """``parameters`` with the units and the CRS that were chosen by hand for
-    the result in ``folder``, unless others are given now."""
+    the result in ``folder``, unless others are given now, and with its wire
+    and pole classes: its conductors were made from them."""
     first = settings_of(folder)
     out = dict(parameters)
+    for key, name, _text, _default in PowerLineClearanceAlgorithm.CLASS_PARAMETERS:
+        if key in ("wire", "pole") and first.get(name) is not None:
+            out[name] = first[name]
     if not out.get(PowerLineClearanceAlgorithm.UNITS) and first.get(PowerLineClearanceAlgorithm.UNITS):
         out[PowerLineClearanceAlgorithm.UNITS] = first[PowerLineClearanceAlgorithm.UNITS]
     if not out.get(PowerLineClearanceAlgorithm.CRS) and first.get(PowerLineClearanceAlgorithm.CRS):
@@ -259,7 +272,10 @@ def same_folder(a, b) -> bool:
 
 def result_unit(folder) -> str:
     """"m" or "ft": the unit the tables of a result are in."""
-    return "ft" if _read(Path(folder) / RECORD).get("unit") == "feet" else "m"
+    record = _read(Path(folder) / RECORD)
+    if record.get("tool") == TOOL and record.get("unit"):
+        return "ft" if record["unit"] == "feet" else "m"
+    return "ft" if _read(Path(folder) / STATE).get("table_unit") == "ft" else "m"
 
 
 def starting_values(job, shown) -> list:
@@ -755,7 +771,13 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
         started = time.monotonic()
         review = self._review_folder(parameters, context)
         if review is not None:
-            parameters = as_first_measured(parameters, review)
+            given, parameters = parameters, as_first_measured(parameters, review)
+            for what, asked, kept in differences(self._parameters_to_repeat(given, context),
+                                                 self._parameters_to_repeat(parameters, context)):
+                if what in KEPT_CLASSES:
+                    feedback.pushWarning(
+                        f"The {what} stay those of the checked result ({kept}): its conductors were made from them. To use "
+                        f"{asked}, run the tool on the point cloud without a checked result.")
         before = digest(review) if review is not None else None
         sources = self._sources(parameters, context, feedback, review)
         try:
@@ -1019,7 +1041,8 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
             "counts": {key: summary[key] for key in (
                 "spans", "spans_checked", "spans_part", "spans_to_check", "spans_missing", "spans_not", "spans_empty",
                 "spans_part_cables", "spans_part_below", "spans_rejected", "trees_lost", "trees_guessed", "supports",
-                "conductors", "rejected", "loose", "to_check", "wire_points", "wire_used", "places", "nearer", "ground_places",
+                "conductors", "rejected", "loose", "to_check", "wire_points", "wire_used",
+                "wire_apart", "places", "nearer", "ground_places",
                 "trees", "own_returns", "own_returns_spans", "kinds", "unlisted")},
             "length_of_conductors": places.length(summary["length"], 1), "units_of_the_point_cloud": summary["units"],
             "parameters": self._parameters_to_repeat(parameters, context),
@@ -1097,6 +1120,9 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
                 f"class {code}: {found['points'] + found['at_support']:,} points, the closest at "
                 + text(min(value for value in (found["closest"], found["held"]) if value is not None))
                 for code, found in sorted(others.items(), key=lambda item: int(item[0])))))
+        if summary["wire_apart"] >= max(50, 0.005 * summary["wire_points"]):
+            facts.append(("Wire points on no conductor and along no span",
+                          f"{summary['wire_apart']:,}: a line of which too little was seen may be missing"))
         if job["trees"]:
             facts.append(("Treetops that could reach a conductor by falling", str(summary["trees"])))
         if job["ground_limit"]:
@@ -1134,6 +1160,11 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
             f"{summary['conductors']} conductors ({text(summary['length'], 0)}) in {summary['spans']} spans, "
             f"{summary['supports']} supports. {100.0 * summary['wire_used'] / max(summary['wire_points'], 1):.1f} % "
             f"of the {summary['wire_points']:,} wire points are on a conductor.")
+        if summary["wire_apart"] >= 50:
+            share = 100.0 * summary["wire_apart"] / max(summary["wire_points"], 1)
+            (feedback.pushWarning if share >= 0.5 else feedback.pushInfo)(
+                f"Wire points that lie on no conductor and along no span: {summary['wire_apart']:,} ({share:.1f} %). "
+                "Look at them in a 3D view: a line of which too little was seen is not in the result.")
         feedback.pushInfo(
             f"{summary['places']} places closer than {text(job['far'])}, {summary['nearer']} of them closer than "
             f"{text(job['near'])}. " + (f"{summary['trees']:,} treetops could reach a conductor by falling (a broad crown "

@@ -894,6 +894,92 @@ def test_fewer_cables_from_some_support_on(tmp_path):
     assert {s["status"] for s in state["spans"]} == {"measured"}
 
 
+@pytest.mark.parametrize("offsets, aside", [(((-4.5, 0), (-1.5, 0), (1.5, 0), (4.5, 0)), 3.0),
+                                            (((-0.6, 0), (0, 0), (0.6, 0)), 0.6), (((-1.5, 0), (1.5, 0), (0, 4)), 4.2),
+                                            (((-8.0, 2), (0, 2), (8.0, 2)), 8.0), (((-4, 7), (4, 7), (0, 0)), 8.0)])
+def test_a_cable_in_pieces_beside_several(tmp_path, offsets, aside):
+    """However many points the other cables have, and though its points look
+    like a surface between them: the span says where they are, and how far."""
+    scene = plain((0, 60, 120), offsets=offsets, top=14, constant=900.0)
+    wire = scene.points(14)
+    last = np.array(offsets[-1])
+    own = np.hypot(wire[:, 1] - last[0], 0) < 0.3
+    if last[0] == 0 and last[1]:
+        own &= wire[:, 2] < 14 - 2.5
+    scene.parts[14] = [wire[~own | (wire[:, 0] % 15 < 2.0)]]
+    _, state, _, _, _ = measure(tmp_path, scene)
+    for span in (s for s in state["spans"] if s["conductors"] == len(offsets) - 1):
+        said = [r for r in span["reasons"] if r.startswith("wire points along")]
+        assert span["status"] == "to check" and said, span
+        assert span["wire_far"] == pytest.approx(aside, abs=0.3) and f"up to {span['wire_far']:.1f} m from its cables" in said[0]
+
+
+def test_noise_around_a_cable_asks_nothing(tmp_path):
+    """A few percent of the points of a cable lie up to 0.6 m above and below it."""
+    scene = plain((0, 60, 120), top=14, constant=900.0, per_m=40)
+    wire = scene.points(14)
+    some = scene.rng.random(len(wire)) < 0.03
+    wire[some, 2] += scene.rng.uniform(0.3, 0.6, int(some.sum())) * scene.rng.choice([-1, 1], int(some.sum()))
+    scene.parts[14] = [wire]
+    _, state, _, _, _ = measure(tmp_path, scene)
+    line = [s for s in state["spans"] if s["conductors"] == 3]
+    assert len(line) == 2 and all(s["status"] == "measured" and s["wire_left"] > 100 for s in line), line
+
+
+def test_a_line_that_was_not_found_is_said(tmp_path):
+    """Pieces of wire 14 m beside the line, away from every span."""
+    scene = plain((0, 150, 300), offsets=((0, 0),))
+    other = plain((0, 150, 300), offsets=((14, 0),)).points(14)
+    scene.add(14, other[other[:, 0] % 15 < 2.0])
+    result, state, _, _, _ = measure(tmp_path, scene)
+    assert {s["status"] for s in state["spans"] if s["conductors"]} == {"measured"}
+    assert result["wire_apart"] > 0.8 * (other[:, 0] % 15 < 2.0).sum()
+
+
+def test_two_cables_divided_at_the_same_place(tmp_path):
+    """The half of one is not the other half of the cable beside it."""
+    scene = plain((0, 60, 120), offsets=((-0.6, 0), (0, 0), (0.6, 0)))
+    _, state, _, paths, work = measure(tmp_path, scene)
+    halves, first = [], [k for k, c in enumerate(state["conductors"]) if c["span"] == 0][:2]
+    for k, c in enumerate(state["conductors"]):
+        if k not in first:
+            halves.append(c)
+            continue
+        low, high = c["drawn"]
+        cut = 0.5 * (low + high)
+        halves += [dict(c, drawn=[low, cut]), dict(c, name=f"{c['name']}b", drawn=[cut, high])]
+    for gone, wanted, cables in ((None, {"measured"}, 3), (1, {"to check", "measured"}, 3)):
+        if gone is not None:
+            halves[gone] = dict(halves[gone], status="rejected")
+        (work / worker.STATE).write_text(json.dumps(dict(state, conductors=halves)), encoding="utf-8")
+        job, after = job_of(tmp_path, paths, near_points=False, review=str(work))
+        worker.run(job)
+        spans = results(after)["spans"]
+        assert {s["status"] for s in spans} == wanted and spans[0]["cables"] == cables, spans[0]
+    assert any("is not drawn over" in r for r in spans[0]["reasons"])
+
+
+def test_a_divided_cable_over_a_river(tmp_path):
+    """The share of the span that was seen does not change with a cut."""
+    scene = plain((0, 110, 220))
+    for code in (2, 14):
+        if code == 2:
+            scene.parts[code] = [p[(p[:, 0] < 40) | (p[:, 0] > 73)] for p in scene.parts[code]]
+    _, state, _, paths, work = measure(tmp_path, scene)
+    i = next(i for i, s in enumerate(state["spans"]) if s["cloud_seen"] < 0.9)
+    k = next(k for k, c in enumerate(state["conductors"]) if c["span"] == i)
+    c = state["conductors"][k]
+    cut = 0.5 * sum(c["drawn"])
+    parts = [dict(c, drawn=[c["drawn"][0], cut]), dict(c, name="half", drawn=[cut, c["drawn"][1]])]
+    (work / worker.STATE).write_text(json.dumps(dict(
+        state, conductors=[o for n, o in enumerate(state["conductors"]) if n != k] + parts)), encoding="utf-8")
+    job, after = job_of(tmp_path, paths, near_points=False, review=str(work))
+    worker.run(job)
+    now, then = results(after)["spans"][i], state["spans"][i]
+    assert now["status"] == then["status"] == "partly measured"
+    assert now["cloud_seen"] == pytest.approx(then["cloud_seen"], abs=0.02)
+
+
 @pytest.mark.parametrize("apart", [0.4, 1.2, 3.0])
 def test_cables_that_stop_side_by_side(tmp_path, apart):
     """The end of the cable beside it is not the other half of a cable: all
@@ -926,7 +1012,10 @@ def test_a_cable_in_pieces_far_from_the_others(tmp_path):
     rng = np.random.default_rng(3)
     roof.add(14, np.column_stack([rng.uniform(60, 75, 9000), rng.uniform(6, 14, 9000), 9 + rng.normal(0, .03, 9000)]))
     result, state, _, _, _ = measure(tmp_path, roof, "roof")
-    assert {s["status"] for s in state["spans"]} == {"measured"} and result["spans_missing"] == 0
+    # (Lines made of the edges of the roof are asked about, those of the cables are not.)
+    line = [s for s in state["spans"] if s["conductors"] == 3]
+    assert len(line) == 2 and {(s["status"], s["wire_left"]) for s in line} == {("measured", 0)}
+    assert "measured" not in {s["status"] for s in state["spans"] if s["conductors"] != 3}
 
 
 def test_lamps_behind_the_end_of_a_line(tmp_path):
@@ -939,7 +1028,7 @@ def test_lamps_behind_the_end_of_a_line(tmp_path):
     assert result["spans"] - result["spans_empty"] == 3 and result["spans_empty"] <= 1
     empty = next(s for s in state["spans"] if s["conductors"] == 0)
     assert [q["kind"] for q in empty["open"]] == ["empty"] and result["spans_missing"] == 0
-    empty["accepted"] = [{"kind": "empty"}]
+    empty["accepted"] = [{"kind": "empty", "gone": True}]
     (work / worker.STATE).write_text(json.dumps(state), encoding="utf-8")
     job, second = job_of(tmp_path, paths, near_points=False, review=str(work))
     after = worker.run(job)
@@ -947,11 +1036,21 @@ def test_lamps_behind_the_end_of_a_line(tmp_path):
     assert {s["status"] for s in results(second)["spans"]} == {"measured"}
 
 
-def test_no_cables_missing_next_to_an_invented_span():
-    """A span without any cable tells nothing about the one behind it."""
-    spans = [{"line": "L1", "supports": [0, 1]}, {"line": "L1", "supports": [1, 2]}, {"line": "L1", "supports": [2, 3]}]
-    assert rules.fewer_than_beside(spans, [2, 0, 4]) == {}
-    assert rules.fewer_than_beside(spans, [4, 2, 4]) == {1: 4}
+def test_cables_missing_next_to_a_span_without_wire():
+    """A span without any cable is not known: the spans behind it count."""
+    def asked(*cables):
+        spans = [{"line": "L1", "supports": [i, i + 1]} for i in range(len(cables))]
+        found = rules.fewer_than_beside(spans, cables)
+        return found, rules.fewer_from_here(spans, cables, found)
+
+    assert asked(4, 2, 4) == ({1: 4}, {})
+    assert asked(3, 3, 0, 2) == ({3: 3}, {})
+    assert asked(3, 0, 2, 2, 0, 3) == ({2: 3, 3: 3}, {})
+    assert asked(3, 0, 2, 2, 2) == ({}, {2: 0})              # to the end of the line: the note says so
+    assert asked(3, 3, 2, 2, 2, 0, 3, 3) == ({2: 3, 3: 3, 4: 3}, {})
+    assert asked(2, 0, 0, 2) == asked(0, 3) == asked(0, 0) == ({}, {})
+    # Two lines may meet at an invented span: that one can be put away, and the question goes with it.
+    assert asked(2, 0, 4) == ({0: 4}, {})
 
 
 @pytest.mark.parametrize("way", [1, -1])

@@ -131,7 +131,8 @@ class LineReviewDock(QDockWidget):
 
         first = QHBoxLayout()
         first.setSpacing(5)
-        self.approve_button = self._button("Approve", "The curve follows the cable (A)", self._approve, first)
+        self.approve_button = self._button("Approve", "The curve follows the cable; of a span: it is as it should be (A)",
+                                           self._approve, first)
         self.reject_button = self._button(
             "Reject", "Not a conductor, or a wrong one: it stays in the list and is not measured. For a span without "
             "any: no line hangs there (R)", self._reject, first)
@@ -259,13 +260,22 @@ class LineReviewDock(QDockWidget):
         try:
             review = Review(folder)
         except ReviewError as exc:
-            text = str(exc)
+            text, saved = str(exc), same and self.review.changed
             if same and self.leave_result():
+                if saved and self._closed is None and self._note is None:
+                    # The corrections were saved into this folder just now, and its two files with them.
+                    try:
+                        Review(folder)
+                        return self.open_folder(folder, unit)
+                    except ReviewError:
+                        text = f"The corrections were saved in {folder}. {text}"
                 if self._note is not None:
                     text, self._note = f"{self._note[1]} {text}", None
                 if self._closed is not None:
                     # Its corrections were given up, and it cannot be read again.
                     self._empty()
+            elif self.review is None:
+                self._empty()
             self.tell(text, RED)
             return False
         changed = self.review is not None and self.review.changed
@@ -284,6 +294,7 @@ class LineReviewDock(QDockWidget):
             note = self._note[1] if same_place(self._note[0], folder) else ""
             self._note = None
         note = " ".join(part for part in (note, self._offer_unsaved(review)) if part)
+        waiting = [str(path) for path in review.waiting() if str(path) not in note]
         self.review, self.unit = review, unit
         self.span = self.selected = self.frame = None
         self.on_span = False
@@ -309,6 +320,9 @@ class LineReviewDock(QDockWidget):
             self.tell("The unsaved corrections are back: save them, or click Update distances.", YELLOW)
         else:
             self.tell(self._opening(again=back is not None))
+        if waiting:
+            self.tell(f"{self.message.text()} Corrections of an earlier time that were never saved wait in {', '.join(waiting)}: "
+                      "open that folder with 'Open result...' to take them back.", YELLOW)
         if note:
             self.tell(f"{note} {self.message.text()}", RED)
         return True
@@ -336,7 +350,7 @@ class LineReviewDock(QDockWidget):
         review = self.review
         left, asked, loose = (len(found) for found in (review.left_to_check(), review.spans_to_check(),
                                                        review.loose_to_check()))
-        status = [review.span_status(i) for i in range(len(review.spans))]
+        status = [review.span_status(i) for i in review.order()]
         said = ["Measured again."] if again else []
         if left:
             said.append(f"{left} conductor(s) to check. Does the curve follow the points in both views? Approve it, "
@@ -1062,8 +1076,9 @@ class LineReviewDock(QDockWidget):
         text = rules.in_unit("; ".join(self.review.reasons(span)), self.unit)
         questions = self.review.questions(span)
         if self.review.is_empty(span):
-            text += (". If no line hangs between these supports (a lamp or another pole behind the end of a line), click "
-                     "Reject: the span goes at the next update. A cable that is there can be drawn with 'Add conductor'")
+            text += (". Approve: a line hangs there, and the span stays in the result as not assessed. Reject: no line hangs "
+                     "between these supports (a lamp or another pole behind the end of a line, for example), and the span goes "
+                     "at the next update. A cable can be drawn with 'Add conductor'")
         elif questions:
             text += (". Look for wire points without a curve (the thin grey curves belong to other spans): add the "
                      "conductor with 'Add conductor', or click Approve if none is missing")
@@ -1073,12 +1088,10 @@ class LineReviewDock(QDockWidget):
         if self.on_span:
             if self.review is None or self.span is None or self.span < 0 or not self.review.questions(self.span):
                 return
-            if self.review.is_empty(self.span):
-                self._no_line()
-                return
             span = self.span
             if self._change(lambda: self.review.approve_span(span),
-                            f"{self.review.spans[span]['name']} accepted as it is."):
+                            f"{self.review.spans[span]['name']} accepted as it is."
+                            + (" It stays in the result as not assessed." if self.review.is_empty(span) else "")):
                 self.go_to_next(quiet=True)
             return
         if self.selected is not None and self.review is not None:
@@ -1089,8 +1102,8 @@ class LineReviewDock(QDockWidget):
     def _no_line(self):
         """The span that is asked about is none: no line hangs there."""
         span = self.span
-        if self._change(lambda: self.review.approve_span(span), f"{self.review.spans[span]['name']}: there is no line "
-                        "here. The span goes at the next update."):
+        if self._change(lambda: self.review.approve_span(span, gone=True), f"{self.review.spans[span]['name']}: there is no "
+                        "line here. The span goes at the next update."):
             self.go_to_next(quiet=True)
 
     def _reject(self):

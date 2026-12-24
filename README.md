@@ -1281,20 +1281,21 @@ conductors of other spans. *Open result...* opens the folder of another result.
 
 | Button | What it does |
 |---|---|
-| Approve | You looked, and accept the fit or the remark: it is not *to check* any more, and the remark stays in the tables and the report. On a span, it answers the question asked about it (a missing cable, wire points left over); another question that comes up later is asked again |
+| Approve | You looked, and accept the fit or the remark: it is not *to check* any more, and the remark stays in the tables and the report. On a span, it answers the question asked about it (a missing cable, wire points left over); another question that comes up later is asked again. A span without any conductor stays *not assessed* |
 | Reject | Not a conductor: it stays in the list and is not measured. On a span without any conductor: no line hangs there, and the span goes at the next update |
 | Leave points out, Fit on a box | Draw a box in one of the two views; the conductor is fitted again at once |
 | Move an attachment | Drag the square at the end of the curve |
 | Add conductor | Three clicks on a cable that has no curve; wire points around it are used when there are some, and the panel says when there are none |
 | Divide here, Join with... | Cut a conductor at the cross-section, or make one of two parts of a cable, also when a gap in the points put them in two open spans: click the other part, which is drawn beyond the gap, or its row in the list |
-| Update distances | Saves, then measures again with these conductors and the distances of the result. When the form of the tool holds others that you typed, it asks which ones to use |
+| Update distances | Saves, then measures again with these conductors and the distances of the result. When the form of the tool holds others that you typed, it asks which ones to use. The wire and pole classes stay those of the result: others need a new run |
 
 A change can be undone until it is saved. The list *Close places* goes from
 place to place, the closest first. Corrections that were not saved when QGIS
-closed are offered at the next opening. When the tool runs again into a folder
-that holds conductors checked by hand, they are first copied to a folder
-`checked_<date>` in it; *Measure again with the conductors checked in this
-result folder* (advanced) uses them.
+closed are offered at the next opening (when others were waiting already, the
+older ones are in a folder `checked_<date>` that the panel names). When the
+tool runs again into a folder that holds conductors checked by hand, they are
+first copied to a folder `checked_<date>` in it; *Measure again with the
+conductors checked in this result folder* (advanced) uses them.
 
 **The results**, in the output folder (a new run replaces them):
 
@@ -1337,15 +1338,17 @@ out, and the run says how many of the wire points they are.
 
 **What it needs.** Cables that the scanner saw: two points per metre of cable
 are enough, and about five where cables hang less than half a metre above each
-other; national surveys with one or two points per square metre are usually
-not. Cross-arms wider than about 8 m to each side should be in the pole class.
-Coordinates in metres or feet; a file in degrees must be
+other (stacks of five cables 30 cm apart often need corrections by hand);
+national surveys with one or two points per square metre are usually not.
+Cross-arms wider than about 8 m to each side should be in the pole class, and
+those of the first and last pole of a line from about 1.5 m on: otherwise these
+two spans stay open. Coordinates in metres or feet; a file in degrees must be
 reprojected first. A run takes about 1 to 2 minutes for 50 to 100 million
 points along a few lines, and longer in a town with hundreds of cables or in
 dense vegetation right under them. Only the points near the lines are kept: a
 survey of 71 million points needed about 1 GB of memory, and 12 million points
-of vegetation within 5 m of a line about 2.5 GB. With an assumed sag or swing
-a run takes several times longer: 3 minutes instead of 40 seconds for a line of
+of vegetation within 5 m of a line about 2.5 GB. With an assumed sag or swing a
+run takes several times longer: 3 minutes instead of 40 seconds for a line of
 13 million points.
 
 **Assumed sag and swing at the edge of the cloud.** Where a span leaves the

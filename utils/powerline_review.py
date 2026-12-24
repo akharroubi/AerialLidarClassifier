@@ -125,8 +125,7 @@ class Review:
         self.aside_taken = False
         self.set_apart = None                       # where a save put the unsaved corrections of an earlier time
         self.last = (None, None)                    # (conductor, span) of the last undo or redo
-        # As the last measure left them: the span each wire point is on (-1: none).
-        self._first_on = self._span_numbers()[self.owner]
+        self._first_owner = self.owner              # as the last measure left them
         self._first = list(self.state["conductors"])
         self._forget()
         # Which points lie near which place along x: a span is cut out quickly.
@@ -160,7 +159,7 @@ class Review:
             for span in spans:
                 self._cables.pop(span, None)
         else:
-            self._cables, self._lines = {}, {}
+            self._cables, self._lines, self._ends_held = {}, {}, {}
 
     # -- looking ----------------------------------------------------------
     @property
@@ -241,7 +240,15 @@ class Review:
         return Frame(*self._ends(k))
 
     def _ends(self, k):
-        return self.line(k).world(np.array(self.conductors[k]["drawn"], dtype=float))
+        record = self.conductors[k]
+        held = self._ends_held.get(k)
+        if held is None or held[0] is not record["curve"] or held[1] is not record["drawn"]:
+            held = self._ends_held[k] = (record["curve"], record["drawn"], self._ends_of(record))
+        return held[2]
+
+    @staticmethod
+    def _ends_of(record):
+        return Conductor.from_record(record["curve"]).world(np.array(record["drawn"], dtype=float))
 
     def path(self, k, frame, count=161):
         """The curve of a conductor in a frame: (n, 3) and, for each vertex,
@@ -292,9 +299,12 @@ class Review:
     def order(self):
         """Spans, the ones that need a look first."""
         rank = {rules.TO_CHECK: 0, rules.NOT_ASSESSED: 1, rules.PARTLY: 2, rules.MEASURED: 3}
-        # (An open span whose cables were joined with those of another one is gone.)
-        there = [i for i, span in enumerate(self.spans) if min(span["supports"]) >= 0 or self.members(i)]
+        there = [i for i in range(len(self.spans)) if not self.is_gone(i)]
         return sorted(there, key=lambda i: (rank.get(self.span_status(i), 4), i))
+
+    def is_gone(self, span) -> bool:
+        """An open span whose cables were joined with those of another one."""
+        return min(self.spans[span]["supports"]) < 0 and not self.members(span)
 
     def span_status(self, span):
         """The status of a span with the corrections made so far: the one the
@@ -309,36 +319,84 @@ class Review:
         return [k for k, c in enumerate(self.conductors) if not c.get("deleted") and c["status"] != "rejected"
                 and (c["kind"] == "conductor" or c["status"] == "approved")]
 
-    def _span_numbers(self):
-        """The span of every conductor, and -1 for "no conductor" at the end."""
-        return np.array([c["span"] for c in self.conductors] + [-1], dtype=np.int64)
-
     def _wire_counts(self) -> list:
-        """Per span, how many of its wire points are on no conductor and on
-        one: as the last measure counted them, with those that found a
-        conductor since, and those that lost theirs."""
-        now = self._span_numbers()[self.owner]
-        found = np.bincount(now[(self._first_on < 0) & (now >= 0)], minlength=len(self.spans))
-        lost = np.zeros(len(self.spans), dtype=np.int64)
-        gone = np.flatnonzero((self._first_on >= 0) & (self.owner < 0))
-        measured = self.measured() if len(gone) else ()
-        for i in np.unique(self._first_on[gone]):
-            index = gone[self._first_on[gone] == i]
-            # The next measure gives a point on a curve to it, left out or not.
-            on = np.zeros(len(index), dtype=bool)
-            for k in measured:
-                if self.conductors[k]["span"] == i:
-                    on |= self._on_curve(k, self.wire[index])
-            lost[i] = int(np.count_nonzero(~on))
-        return [(max(span.get("wire_left", 0) - int(found[i]), 0) + int(lost[i]),
-                 max(span.get("wire_on", 0) + int(found[i]) - int(lost[i]), 0)) for i, span in enumerate(self.spans)]
+        """What rules.judge asks of the wire points of each span: as the last
+        measure counted them, or as the next one will."""
+        counts = [rules.wire_of(span) for span in self.spans]
+        changed = {k for k in range(len(self.conductors)) if not self._is_first(k)}
+        if not changed:
+            return counts
+        # Only the spans near a change have other points than before; and
+        # the ones near those can have some of theirs.
+        boxes = self._span_boxes()
+        places = [self._ends(k)[:, :2] for k in changed]
+        places += [self._ends_of(self._first[k])[:, :2] for k in changed
+                   if k < len(self._first) and self._first[k].get("curve") is not None]
+        touched = _meet(boxes, np.array([(*place.min(0), *place.max(0)) for place in places]))
+        around = set(np.flatnonzero(_meet(boxes, boxes[touched])).tolist())
+        changed = {k for k in changed if not self.conductors[k].get("deleted")}
+        # The next measure gives every point to the curve it lies on, not to
+        # the conductor it was fitted for.
+        owner, rejected = self.owner.copy(), {}
+        for k in changed:
+            index, on = self.points_of(k), self._on_curve(k, self.wire[self.points_of(k)])
+            owner[index if self.conductors[k]["status"] == "rejected" else index[~on]] = -1
+            if self.conductors[k]["status"] == "rejected":
+                rejected[k] = index[on]                 # its own, where no other conductor has them
+        lost = np.flatnonzero((owner < 0) & (self._first_owner >= 0))
+        box = (self.wire[lost, :2].min(0) - 1.5, self.wire[lost, :2].max(0) + 1.5) if len(lost) else None
+        for k, record in enumerate(self.conductors):
+            if record["status"] == "rejected" or record.get("deleted") or not (record["span"] < 0 or record["span"] in around):
+                continue
+            if k in changed:
+                index = np.flatnonzero(owner < 0)
+            elif box is not None and self._crosses(k, *box):
+                index = lost[owner[lost] < 0]
+            else:
+                continue
+            owner[index[self._on_curve(k, self.wire[index])]] = k
+        for k, index in rejected.items():
+            owner[index[owner[index] < 0]] = k
+        free = owner < 0
+        surface = self.surface[free] if self.surface is not None else np.zeros(int(free.sum()), dtype=bool)
+        spans = np.array([c["span"] for c in self.conductors] + [-1], dtype=np.int64)[owner]
+        on = np.bincount(spans[spans >= 0], minlength=len(self.spans))
+        found, _apart = rules.left_over(self.state, self.line, self.wire[free], surface, on, around)
+        for i in np.flatnonzero(touched).tolist():
+            counts[i] = (found[i]["left"], int(on[i]), found[i]["along"], found[i]["far"])
+        return counts
+
+    def _span_boxes(self):
+        """(low x, low y, high x, high y) of the corridor of every span."""
+        supports, margin = self.state["supports"], 2.0 * rules.CORRIDOR + 4.0
+        out = np.empty((len(self.spans), 4))
+        for i, span in enumerate(self.spans):
+            places = [(supports[s]["x"], supports[s]["y"]) for s in span["supports"] if s >= 0]
+            for k in self.members(i):
+                places += self._ends(k)[:, :2].tolist()
+            places = np.array(places) if places else np.full((1, 2), np.nan)
+            out[i] = *(places.min(0) - margin), *(places.max(0) + margin)
+        return out
+
+    def _is_first(self, k) -> bool:
+        """Whether a conductor is as the last measure left it."""
+        if k >= len(self._first):
+            return False
+        now, then = self.conductors[k], self._first[k]
+        return now is then or (then.get("curve") is not None and all(
+            now.get(name) == then.get(name) for name in ("curve", "drawn", "span"))
+            and (now["status"] == "rejected") == (then["status"] == "rejected") and not now.get("deleted"))
+
+    def _crosses(self, k, low, high) -> bool:
+        ends = self._ends(k)[:, :2]
+        return bool((ends.max(0) >= low).all() and (ends.min(0) <= high).all())
 
     def _on_curve(self, k, points, near=None):
         """Which of some points lie on the drawn part of a conductor."""
         line = self.line(k)
         u, off = line.aside(points)
         low, high = self.conductors[k]["drawn"]
-        limit = max(4.0 * (line.curve.scatter if math.isfinite(line.curve.scatter) else 0.0), 0.15) if near is None else near
+        limit = rules.reach_of(line) if near is None else near
         return (off < limit) & (u > low - 1.0) & (u < high + 1.0)
 
     def judged(self) -> list:
@@ -356,11 +414,14 @@ class Review:
     def spans_to_check(self):
         return [i for i in range(len(self.spans)) if self.questions(i)]
 
-    def approve_span(self, span):
+    def approve_span(self, span, gone=False):
         """The open questions about the span are answered: it is as it should
-        be. A question that comes up later, or a worse one, is asked again."""
+        be. A question that comes up later, or a worse one, is asked again.
+        ``gone``: no line hangs there, and the span goes at the next measure."""
         answers = [{name: value for name, value in q.items() if name != "text"} for q in self.questions(span)]
-        self._remember("Approve the span", span=span)
+        if gone:
+            answers = [dict(answer, gone=True) if answer["kind"] == rules.EMPTY else answer for answer in answers]
+        self._remember("Reject the span" if gone else "Approve the span", span=span)
         self.spans[span]["accepted"] = list(self.spans[span].get("accepted") or []) + answers
 
     def is_empty(self, span) -> bool:
@@ -675,49 +736,76 @@ class Review:
         return line, max(float(np.median(line.aside(self.wire[self.points_of(n)])[1])) for n in (k, m)
                          if len(self.points_of(n)))
 
+    def _closed(self, span) -> bool:
+        return span >= 0 and min(self.spans[span]["supports"]) >= 0
+
+    def _held_ends(self, k) -> set:
+        """The ends of a conductor (0: its start) that are at a support of its span."""
+        span, held = self.conductors[k]["span"], set()
+        for s in self.spans[span]["supports"] if span >= 0 else ():
+            if s >= 0:
+                side, short = rules.side_of(self.line(k), *self.conductors[k]["drawn"], self.state["supports"][s])
+                if short < EXTEND:
+                    held.add(side)
+        return held
+
     def may_continue(self, k) -> list:
         """Conductors of other spans that may be the other part of the same
         cable: in line with ``k``, beyond an end of it that no support holds,
         and on one curve with it."""
         span, line = self.conductors[k]["span"], self.line(k)
         low, high = self.conductors[k]["drawn"]
-        supports = [self.state["supports"][s] for s in self.spans[span]["supports"] if s >= 0] if span >= 0 else []
-        if len(supports) == 2:
+        held, closed, out = self._held_ends(k), self._closed(span), []
+        if len(held) == 2:
             return []
-        held = {rules.side_of(line, low, high, support)[0] for support in supports}
-        out = []
         for m, record in enumerate(self.conductors):
             other = record["span"]
             if (m == k or record.get("deleted") or record["status"] == "rejected" or (other == span and span >= 0)
-                    or (other >= 0 and min(self.spans[other]["supports"]) >= 0)):
+                    or (closed and self._closed(other))):
                 continue
-            u, across, _z = line.local(self._ends(m))
+            ends = self._ends(m)
+            u, across, _z = line.local(ends)
             for side, gap in ((0, low - float(u.max())), (1, float(u.min()) - high)):
-                if side not in held and -2.0 <= gap <= FAR_PART and float(np.abs(across).max()) <= 3.0 + 0.05 * max(gap, 0.0):
+                facing = int(np.argmax(u)) if side == 0 else int(np.argmin(u))
+                if (side not in held and -2.0 <= gap <= FAR_PART and facing not in self._held_ends(m)
+                        and float(np.abs(across).max()) <= 3.0 + 0.05 * max(gap, 0.0)):
                     out.append((float(np.abs(across).max()), gap, m))
         return [m for _across, _gap, m in sorted(out)[:12] if self._one_curve(k, m)[1] <= ONE_CABLE]
 
     def _span_of(self, ends, a, b):
         """The span of a cable made of a part in span ``a`` and one in ``b``:
-        the one between the two supports its ends are at, else ``a``."""
+        the one between the two supports its two ends are at, else the one of
+        the two that has a support."""
         if min(a, b) < 0:
             return max(a, b)
-        at = []
-        for end in ends:
-            for s, q in enumerate(self.state["supports"]):
-                if math.hypot(q["x"] - end[0], q["y"] - end[1]) < EXTEND:
-                    at.append((math.hypot(q["x"] - end[0], q["y"] - end[1]), s))
-        near = []
-        for _far, s in sorted(at):
-            if s not in near:
-                near.append(s)
-        for i, span in enumerate(self.spans):
-            if len(near) >= 2 and set(span["supports"]) == set(near[:2]):
-                return i
         for i in (a, b):
             if min(self.spans[i]["supports"]) >= 0:
                 return i
-        if len(near) >= 2:
+        apart = np.linalg.norm(ends[:, None, :2] - ends[None, :, :2], axis=2)
+        first, last = np.unravel_index(int(np.argmax(apart)), apart.shape)
+        own = {s for i in (a, b) for s in self.spans[i]["supports"] if s >= 0}
+
+        def beside(end):
+            """Supports an end may hang from: one of the two spans, else
+            those near it that are closest to the line of the cable."""
+            way = (ends[last] - ends[first])[:2] / apart[first, last]
+            out = []
+            for s, q in enumerate(self.state["supports"]):
+                d = np.array([q["x"], q["y"]]) - end[:2]
+                if float(np.hypot(*d)) < EXTEND:
+                    out.append((s not in own, round(abs(float(d[1] * way[0] - d[0] * way[1])), 2), float(np.hypot(*d)), s))
+            out.sort()
+            return [s for other, aside, _far, s in out if other == out[0][0] and aside <= out[0][1] + 1.0]
+
+        starts, stops = beside(ends[first]), beside(ends[last])
+        # A span that is there already, with the supports that fit best.
+        there = {frozenset(span["supports"]): i for i, span in reversed(list(enumerate(self.spans)))
+                 if min(span["supports"]) >= 0}
+        for p, q in sorted(((p, q) for p in range(len(starts)) for q in range(len(stops))), key=sum):
+            if frozenset((starts[p], stops[q])) in there and starts[p] != stops[q]:
+                return there[frozenset((starts[p], stops[q]))]
+        near = [starts[0], stops[0]] if starts and stops and starts[0] != stops[0] else []
+        if near:
             # No span between these two supports yet: this one is it.
             self.state["spans"] = list(self.spans)
             self.state["spans"][a] = dict(self.spans[a], supports=near[:2], name=(
@@ -813,6 +901,13 @@ class Review:
         self._forget()
         self.aside_taken = True
 
+    def waiting(self) -> list:
+        """Folders inside this result with corrections that were never saved."""
+        try:
+            return sorted(path.parent for path in self.folder.glob(f"checked_*/{ASIDE}"))
+        except OSError:
+            return []
+
     def drop_aside(self):
         try:
             (self.folder / ASIDE).unlink()
@@ -850,8 +945,8 @@ class Review:
         if self.replaced():
             raise ReviewError("The result in this folder was replaced since it was opened. Nothing was overwritten.")
         state = copy.deepcopy(self.state)
-        for span, (left, on) in zip(state["spans"], self._wire_counts()):
-            span["wire_left"], span["wire_on"] = left, on
+        for span, counts in zip(state["spans"], self._wire_counts()):
+            span.update(zip(("wire_left", "wire_on", "wire_along", "wire_far"), counts))
         for k, c in enumerate(state["conductors"]):
             # Its distances are those from before the correction, also when
             # the result is opened again.
@@ -893,7 +988,7 @@ class Review:
             raise ReviewError(f"The corrections could not be saved in {self.folder} ({exc}).") from exc
         self._first = [self._first[k] if k < len(self._first) else {"curve": None, "drawn": None} for k in keep]
         self.state, self.owner = state, owner
-        self._first_on = self._span_numbers()[owner]
+        self._first_owner = owner
         self.undo_stack, self.redo_stack = [], []
         self.changed = False
         self._forget()
@@ -902,6 +997,14 @@ class Review:
             self.drop_aside()
             self.aside_taken = False
         return number
+
+
+def _meet(boxes, others):
+    """Which of ``boxes`` overlap one of ``others``."""
+    out = np.zeros(len(boxes), dtype=bool)
+    for low_x, low_y, high_x, high_y in others:
+        out |= (boxes[:, 0] <= high_x) & (boxes[:, 2] >= low_x) & (boxes[:, 1] <= high_y) & (boxes[:, 3] >= low_y)
+    return out
 
 
 def _remove(path):

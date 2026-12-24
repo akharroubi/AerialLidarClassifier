@@ -229,7 +229,8 @@ def write_report(path, review, unit, title, meaning, facts, note="", cancelled=N
     if apart:
         out.append("<h2>Conductors in no span</h2><p class=\"muted\">Approved in the review, and measured.</p><table><tr>"
                    f"<th class=\"text\">Conductor</th><th>Length</th><th>Closest place</th><th>Places closer than {_text(near)}"
-                   f"</th><th>closer than {_text(far)}</th><th class=\"text\">Places</th></tr>")
+                   f"</th><th>closer than {_text(far)}</th>{'<th>Low ground</th>' if state['settings']['ground_limit'] else ''}"
+                   "<th class=\"text\">Places</th></tr>")
         for k in apart:
             own = sorted((p for p in state["places"] if p["conductor"] == k), key=lambda p: p["distance"])
             first = sum(p["level"] == 1 for p in own)
@@ -237,7 +238,8 @@ def write_report(path, review, unit, title, meaning, facts, note="", cancelled=N
             out.append(f"<tr><td class=\"text\">{_text(state['conductors'][k]['name'])}</td>"
                        f"<td>{_number(places.length(state['conductors'][k]['length']), 0)}</td>"
                        f"<td>{_number(places.length(own[0]['distance']) if own else None, 2)}</td>"
-                       f"<td class=\"{'near' if first else ''}\">{first}</td><td>{len(own)}</td>"
+                       f"<td class=\"{'near' if first else ''}\">{first}</td><td>{sum(p['level'] < 3 for p in own)}</td>"
+                       + (f"<td>{sum(bool(p['low']) for p in own)}</td>" if state["settings"]["ground_limit"] else "") +
                        f"<td class=\"text\">{_text(said)}</td></tr>")
         out.append("</table>")
     remarks = [(row["span"], row["note"]) for _i, row in rows if row["note"]]
