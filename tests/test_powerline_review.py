@@ -93,6 +93,17 @@ def test_status_undo_and_redo(review):
     assert review.redo() is None
 
 
+def test_a_span_that_may_lack_a_conductor(review):
+    review.spans[0]["reasons"] = ["2 conductor(s), but 3 in the spans on both sides: one may be missing"]
+    assert review.spans_to_check() == [0] and review.span_status(0) == "to check"
+    review.approve_span(0)
+    assert review.spans_to_check() == [] and review.span_status(0) == "measured" and review.changed
+    assert review.undo() == "Approve the span" and review.spans_to_check() == [0]
+    review.redo()
+    review.save()
+    assert Review(review.folder).spans[0]["approved"] is True
+
+
 def test_leaving_points_out(measured, review):
     """Points of another object that took part in the fit are left out."""
     k = review.members(0)[1]

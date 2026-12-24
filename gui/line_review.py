@@ -74,6 +74,7 @@ class LineReviewDock(QDockWidget):
         self.iface = iface
         self.review = None
         self.span = self.selected = self.frame = None
+        self.on_span = False                        # the question is about the span, not a conductor
         self.station = 0.0
         self.picking = []                           # places clicked for a new conductor
         self.boxing = ""                            # "leave" or "only"
@@ -230,9 +231,12 @@ class LineReviewDock(QDockWidget):
         self.setWindowTitle(f"{TITLE}: {Path(folder).name}")
         self._fill()
         left = len(review.left_to_check())
+        missing = len(review.spans_to_check())
         if review.state.get("review_pending"):
             self.tell("This result holds corrections that were saved but not measured yet: click Update "
                       "distances.", YELLOW)
+        elif missing and not left:
+            self.tell(f"Spans where a conductor may be missing: {missing}.")
         elif left:
             self.tell(f"{left} conductor(s) to check. Does the curve follow the points in both views? Approve it, "
                       "correct it, or reject it.")
@@ -353,6 +357,8 @@ class LineReviewDock(QDockWidget):
         kind, number = item.data(0, _ROLE)
         if kind == "span":
             self.show_span(number)
+            self.on_span = True
+            self._tell_span(number)
         elif kind == "conductor":
             self.select(number)
 
@@ -388,6 +394,7 @@ class LineReviewDock(QDockWidget):
             return
         record = self.review.conductors[k]
         self.selected = k
+        self.on_span = False
         self.show_span(record["span"] if span is None else span, k)
         item = self._item_of(k)
         if item is not None and self.tree.currentItem() is not item:
@@ -654,7 +661,8 @@ class LineReviewDock(QDockWidget):
                        self.divide_button, self.join_button):
             button.setEnabled(have)
         self.add_button.setEnabled(self.review is not None and self.frame is not None)
-        self.next_button.setEnabled(self.review is not None and bool(self.review.left_to_check()))
+        self.next_button.setEnabled(self.review is not None and bool(
+            self.review.left_to_check() or self.review.spans_to_check()))
         self.undo_button.setEnabled(self.review is not None and bool(self.review.undo_stack))
         self.redo_button.setEnabled(self.review is not None and bool(self.review.redo_stack))
         self.save_button.setEnabled(self.review is not None and self.review.changed)
@@ -703,7 +711,22 @@ class LineReviewDock(QDockWidget):
             self.tree.setCurrentItem(item)
             self._busy = False
 
+    def _tell_span(self, span):
+        record = self.review.spans[span]
+        text = "; ".join(record.get("reasons") or [])
+        if self.review.lacks_conductor(span):
+            text += (". Look for wire points without a curve: add the conductor with 'Add conductor', or click Approve "
+                     "if none is missing")
+        self.tell(f"{record['name']}: {text or self.review.span_status(span)}.")
+
     def _approve(self):
+        if self.on_span and self.review is not None and self.span is not None and self.span >= 0 \
+                and self.review.lacks_conductor(self.span):
+            span = self.span
+            if self._change(lambda: self.review.approve_span(span),
+                            f"{self.review.spans[span]['name']}: no conductor is missing."):
+                self.go_to_next(quiet=True)
+            return
         if self.selected is not None and self.review is not None:
             k = self.selected
             if self._change(lambda: self.review.set_status(k, "approved"), f"{self._name(k)} approved."):
@@ -724,6 +747,19 @@ class LineReviewDock(QDockWidget):
             return False
         left = self.review.left_to_check()
         if not left:
+            spans = self.review.spans_to_check()
+            if spans:
+                after = [i for i in spans if self.on_span and self.span is not None and i > self.span]
+                span = (after or spans)[0]
+                self.show_span(span)
+                self.on_span = True
+                for i in range(self.tree.topLevelItemCount()):
+                    if self.tree.topLevelItem(i).data(0, _ROLE) == ("span", span):
+                        self._busy = True
+                        self.tree.setCurrentItem(self.tree.topLevelItem(i))
+                        self._busy = False
+                self._tell_span(span)
+                return True
             if not quiet:
                 self.tell("Nothing is left to check.")
             return False
@@ -864,6 +900,7 @@ class LineReviewDock(QDockWidget):
                 return
             self._stop_modes()
         # A second click at the same place takes the next of them.
+        self.on_span = False
         self.selected = keys[(keys.index(self.selected) + 1) % len(keys)] if self.selected in keys else keys[0]
         self._after_select()
 

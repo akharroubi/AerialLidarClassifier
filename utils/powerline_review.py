@@ -30,6 +30,10 @@ EXTEND = 15.0
 UNDO_LEVELS = 60
 
 
+# What the tool writes when a span seems to lack a conductor.
+MISSING = "may be missing"
+
+
 class ReviewError(Exception):
     """A change that cannot be made; the message says why."""
 
@@ -161,27 +165,45 @@ class Review:
 
     def span_status(self, span):
         members = [self.conductors[k] for k in self.members(span)]
-        if any(c["status"] == "to check" for c in members):
+        if any(c["status"] == "to check" for c in members) or self.lacks_conductor(span):
             return "to check"
         status = self.spans[span]["status"]
         return "measured" if status == "to check" and members else status
+
+    def lacks_conductor(self, span) -> bool:
+        """A conductor may be missing there, and nobody said that none is."""
+        record = self.spans[span]
+        return not record.get("approved") and any(MISSING in reason for reason in record.get("reasons") or [])
+
+    def spans_to_check(self):
+        return [i for i in range(len(self.spans)) if self.lacks_conductor(i)]
+
+    def approve_span(self, span):
+        """No conductor is missing in this span."""
+        self._remember("Approve the span")
+        self.spans[span]["approved"] = True
 
     def left_to_check(self):
         return [k for k, c in enumerate(self.conductors) if c["status"] == "to check" and not c.get("deleted")]
 
     # -- changing ---------------------------------------------------------
     def _remember(self, text):
-        self.undo_stack.append((text, copy.deepcopy(self.conductors), self.owner.copy()))
+        self.undo_stack.append((text, copy.deepcopy(self.conductors), self.owner.copy(), self._approved()))
         del self.undo_stack[:-UNDO_LEVELS]
         self.redo_stack.clear()
         self.changed = True
 
+    def _approved(self):
+        return [bool(span.get("approved")) for span in self.spans]
+
     def _swap(self, take, give):
         if not take:
             return None
-        text, conductors, owner = take.pop()
-        give.append((text, self.state["conductors"], self.owner))
+        text, conductors, owner, approved = take.pop()
+        give.append((text, self.state["conductors"], self.owner, self._approved()))
         self.state["conductors"], self.owner = conductors, owner
+        for span, value in zip(self.spans, approved):
+            span["approved"] = value
         self.changed = True
         return text
 
@@ -301,6 +323,8 @@ class Review:
             if better is not None and better.curve.scatter < 0.2:
                 line, fit = better, "drawn and fitted"
         self._remember("Add conductor")
+        if span >= 0:
+            self.spans[span]["approved"] = True        # the reviewer looked for what was missing
         base = self.spans[span]["name"] if span >= 0 else "added"
         taken = {c["name"] for c in self.conductors}
         number = 1

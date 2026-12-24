@@ -501,6 +501,20 @@ class Panels(unittest.TestCase):
         self.assertEqual(len(dock.section.links), 1)
         self.assertAlmostEqual(dock.station, 90.0, delta=3.0)
 
+    def test_33_a_span_that_may_lack_a_conductor(self):
+        dock = self.dock
+        dock.review.spans[1]["reasons"] = ["2 conductor(s), but 3 in the spans on both sides: one may be missing"]
+        dock._fill()
+        self.assertTrue(dock.next_button.isEnabled())
+        dock.next_button.click()
+        self.assertEqual((dock.span, dock.on_span), (1, True))
+        self.assertIn("add the conductor with 'Add conductor', or click Approve", dock.message.text())
+        status = [c["status"] for c in dock.review.conductors]
+        dock.approve_button.click()
+        self.assertEqual([c["status"] for c in dock.review.conductors], status)
+        self.assertTrue(dock.review.spans[1]["approved"])
+        self.assertFalse(dock.next_button.isEnabled())
+
     # -- correcting -------------------------------------------------------
     def test_40_approve_reject_undo(self):
         dock = self.dock

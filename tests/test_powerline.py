@@ -443,6 +443,37 @@ def test_reviewed_conductors_are_used(tmp_path):
     assert [c["curve"]["h"] for c in after["conductors"]] == [c["curve"]["h"] for c in state["conductors"]]
 
 
+def test_a_missing_conductor_is_said():
+    state = {"spans": [{"line": "L1", "supports": [k, k + 1]} for k in range(4)]
+             + [{"line": "L1", "supports": [4, -1]}, {"line": "L2", "supports": [1, 7]}]}
+    assert worker.missing_conductors(state, {0: 3, 1: 2, 2: 3, 3: 3, 4: 1, 5: 1}) == {1: (2, 3)}
+    assert worker.missing_conductors(state, {0: 3, 1: 3, 2: 3, 3: 3}) == {}
+    assert worker.missing_conductors(state, {0: 3, 1: 2, 2: 4, 3: 4}) == {}
+
+
+def test_wire_points_left_over_are_said(tmp_path):
+    """A cable whose conductor the reviewer deleted: its points are there."""
+    _, paths = survey(tmp_path)
+    job, first = job_of(tmp_path, paths, near_points=False)
+    assert worker.run(job)["spans_missing"] == 0
+    state = results(first)
+    gone = next(k for k, c in enumerate(state["conductors"]) if c["name"].endswith("S1-S2 / 2"))
+    del state["conductors"][gone]
+    # The cables of the scene are 3 m apart: bring its points within sight of the next one.
+    with np.load(first / worker.POINTS) as stored:
+        arrays = {name: stored[name] for name in stored.files}
+    line = conductor.Conductor.from_record(state["conductors"][gone]["curve"])
+    u, off = line.aside(arrays["wire"].astype(float))
+    moved = (off < 0.2) & (np.arange(len(u)) % 3 == 0)
+    arrays["wire"][moved, 2] += 0.9
+    np.savez(first / worker.POINTS, **arrays)
+    (first / worker.STATE).write_text(json.dumps(state), encoding="utf-8")
+    job, second = job_of(tmp_path, paths, near_points=False, review=str(first))
+    assert worker.run(job)["spans_missing"] == 1
+    span = next(s for s in results(second)["spans"] if s["status"] == "to check")
+    assert any("on no conductor" in r for r in span["reasons"])
+
+
 def test_refusals(tmp_path):
     _, paths = survey(tmp_path)
     job, _ = job_of(tmp_path, paths, classes={"wire": [20], "pole": [15], "ground": [2]})

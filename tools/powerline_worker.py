@@ -405,6 +405,13 @@ def run(job, report=None, cancelled=None):
     scatter = np.array([max(line.curve.scatter, 0.02) if math.isfinite(line.curve.scatter) else 0.1
                         for line in lines] + [0.0])
     near_wire = distance < np.maximum(4.0 * scatter[owner], 0.15)
+    # Wire points beside the conductors of a span that belong to none of them.
+    span_number = np.array([c["span"] for c in state["conductors"]] + [-1])
+    beside = span_number[owner[(~near_wire) & (distance < 1.5)]]
+    on_span = span_number[owner[near_wire]]
+    for i, span in enumerate(state["spans"]):
+        span["wire_left"] = int(np.count_nonzero(beside == i))
+        span["wire_on"] = int(np.count_nonzero(on_span == i))
     owner = np.where(near_wire, owner, -1).astype(np.int32)
     order = np.argsort(owner, kind="stable")
     cuts = np.searchsorted(owner[order], np.arange(len(lines) + 1))
@@ -650,6 +657,7 @@ def _surroundings(job, survey, state, lines, measured, classes, values, clearanc
             "near_points": writer.count if writer else 0,
             "kinds": {name: int(kinds_seen[i]) for i, name in enumerate(KINDS)},
             "no_ground": not bool(kinds_seen[2]),
+            "spans_missing": sum(any("may be missing" in r for r in s["reasons"]) for s in state["spans"]),
             "spans_checked": sum(s["status"] == "measured" for s in state["spans"]),
             "spans_to_check": sum(s["status"] == "to check" for s in state["spans"]),
             "spans_not": sum(s["status"] == "not assessed" for s in state["spans"])}
@@ -713,6 +721,27 @@ def _places(close, values, clearance, surveyed, state, lines, measured, span_of,
     return out
 
 
+def missing_conductors(state, count):
+    """Spans with fewer conductors than the spans on both sides of them,
+    which agree: {span: (its number, their number)}. ``count``: conductors
+    that are not rejected, per span."""
+    at = {}
+    for i, span in enumerate(state["spans"]):
+        if min(span["supports"]) >= 0:
+            for s in span["supports"]:
+                at.setdefault((span["line"], s), []).append(i)
+    found = {}
+    for i, span in enumerate(state["spans"]):
+        if min(span["supports"]) < 0:
+            continue
+        beside = []
+        for s in span["supports"]:
+            beside += [count.get(j, 0) for j in at[(span["line"], s)] if j != i][:1]
+        if len(beside) == 2 and beside[0] == beside[1] > count.get(i, 0):
+            found[i] = (count.get(i, 0), beside[0])
+    return found
+
+
 def _spans(state, measured, best, height, values, classes, kinds_seen):
     """One summary per span, and whether it could be assessed."""
     by_span = {}
@@ -724,6 +753,7 @@ def _spans(state, measured, best, height, values, classes, kinds_seen):
     trees = {}
     for tree in state["trees"]:
         trees[tree["span"]] = trees.get(tree["span"], 0) + 1
+    fewer = missing_conductors(state, {i: len(members) for i, members in by_span.items()})
     for i, span in enumerate(state["spans"]):
         members = by_span.get(i, [])
         records = [state["conductors"][measured[n]] for n in members]
@@ -758,6 +788,13 @@ def _spans(state, measured, best, height, values, classes, kinds_seen):
             check = [r for r in records if r["status"] == "to check"]
             if check:
                 reasons.append(f"{len(check)} conductor(s) to check")
+            if i in fewer and not span.get("approved"):
+                reasons.append(f"{fewer[i][0]} conductor(s), but {fewer[i][1]} in the spans on both sides: one may "
+                               "be missing")
+            left, on = span.get("wire_left", 0), span.get("wire_on", 0)
+            if left > max(20, 0.05 * on) and not span.get("approved"):
+                reasons.append(f"{100.0 * left / max(left + on, 1):.0f} % of its wire points are on no conductor: one "
+                               "may be missing")
             if over_ground < 0.9:
                 reasons.append(f"no ground under {100 * (1 - over_ground):.0f} % of the span")
             if values["ground_limit"] and span["lowest"] is not None and span["lowest"] < values["ground_limit"]:

@@ -321,7 +321,8 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
             "a conductor, move its attachments, fit it again without the points that do not belong "
             "to it, or draw a missing one with three clicks, then measure again.</p>"
             "<p><b>Status of a span.</b> <i>Measured</i>: conductors and ground were seen. <i>To "
-            "check</i>: a conductor needs a look, or the ground is missing under a part of it. "
+            "check</i>: a conductor needs a look, one may be missing (the spans on both sides have more, or "
+            "wire points are left over), or the ground is missing under a part of it. "
             "<i>Not assessed</i>: too little was seen. An empty result on such a span says "
             "nothing.</p>"
             "<p><b>Trees that could reach the line.</b> Every treetop is taken with its foot on the "
@@ -801,6 +802,11 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
                 f"Spans not assessed: {summary['spans_not']} of {summary['spans']}. Too little of the conductor "
                 "or of the ground was seen there. Nothing listed on such a span does not mean that nothing is close "
                 "(field 'note' of the spans).")
+        if summary["spans_missing"]:
+            feedback.pushWarning(
+                f"Spans where a conductor may be missing: {summary['spans_missing']} (field 'note' of the spans). What is "
+                "close to a missing conductor is not in the result. Look at them in 'Check conductors' and add the "
+                "conductor with 'Add conductor'.")
         if summary["to_check"]:
             feedback.pushWarning(
                 f"Conductors to check: {summary['to_check']} of {summary['conductors']} (few points, a gap or "

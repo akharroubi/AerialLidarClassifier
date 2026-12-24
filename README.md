@@ -1253,7 +1253,9 @@ along each line, and a span is named by its line and supports, for example
 `L1 S3-S4`. Where a line leaves the point cloud, the span is `open`.
 
 **Status of a span.** *Measured*: conductors and ground were seen. *To check*:
-a conductor needs a look, or the ground is missing under a part of the span.
+a conductor needs a look, one may be missing (the spans on both sides have
+more, or wire points are left over), or the ground is missing under a part of
+the span.
 *Not assessed*: too little was seen. An empty result on such a span says
 nothing.
 
