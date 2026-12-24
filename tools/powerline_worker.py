@@ -551,6 +551,8 @@ def _surroundings(job, survey, state, lines, measured, classes, values, clearanc
     kind_of = np.full(256, -1, dtype=np.int8)
     for number, name in enumerate(KINDS):
         kind_of[classes[name]] = number
+    limits = np.array([values["ground_limit"] if name == "ground" else values["far"] for name in KINDS])
+    shortcut = clearance.Shortcut(curves, values["search"])
     ground, tops = clearance.Ground(), clearance.Highest()
     sample = clearance.Sample()
     close = {name: [] for name in ("xyz", "distance", "owner", "u", "place", "kind")}
@@ -574,8 +576,15 @@ def _surroundings(job, survey, state, lines, measured, classes, values, clearanc
             if trees:
                 tops.add(xyz[kind == 0])
             inner = tight.near(xyz[:, 0], xyz[:, 1])
+            if not inner.any():
+                continue
             index, codes, xyz, kind = index[inner], codes[inner], xyz[inner], kind[inner]
             sample.add(xyz, codes)
+            if writer is None:
+                need = shortcut.needed(xyz, kind, limits, best)
+                xyz, kind, index = xyz[need], kind[need], index[need]
+                if len(xyz) == 0:
+                    continue
             distance, owner, u, place = curves.nearest(xyz, values["search"])
             hit = np.isfinite(distance)
             if writer is not None and hit.any():
@@ -586,8 +595,7 @@ def _surroundings(job, survey, state, lines, measured, classes, values, clearanc
                 continue
             xyz, distance, owner, u, place, kind = (a[hit] for a in (xyz, distance, owner, u, place, kind))
             clearance.keep_closest(best, owner, kind, distance, clearance.OWN_RETURN)
-            limit = np.where(kind == 2, values["ground_limit"], values["far"])
-            under = distance < limit
+            under = distance < limits[kind]
             for name, value in (("xyz", xyz), ("distance", distance), ("owner", owner), ("u", u),
                                 ("place", place), ("kind", kind)):
                 close[name].append(value[under])

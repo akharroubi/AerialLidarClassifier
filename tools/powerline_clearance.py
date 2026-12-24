@@ -102,6 +102,50 @@ class Lines:
         return distance, owner, u, place
 
 
+class Shortcut:
+    """Says which points need their exact distance.
+
+    A point of a cell of half a metre is at most half its diagonal closer to
+    a conductor than the middle of the cell. Points that cannot be closer
+    than the distances asked for, nor closer than what was already found for
+    the conductors near their cell, change nothing in the result. In a dense
+    cloud that is nearly every leaf."""
+
+    def __init__(self, lines, reach, cell=0.5):
+        self.lines, self.reach, self.cell = lines, reach, cell
+        self.half = 0.5 * math.sqrt(3.0) * cell
+
+    def needed(self, xyz, kind, limits, best):
+        """Mask of the points to measure. ``limits``: per kind, the distance
+        under which every point counts. ``best``: see keep_closest."""
+        index = np.floor(xyz / self.cell).astype(np.int64)
+        index -= index.min(axis=0)
+        size = index.max(axis=0) + 1
+        key = (index[:, 0] * size[1] + index[:, 1]) * size[2] + index[:, 2]
+        _, first, inverse = np.unique(key, return_index=True, return_inverse=True)
+        inverse = inverse.ravel()
+        middle = (np.floor(xyz[first] / self.cell) + 0.5) * self.cell
+        lines = self.lines
+        k = min(8, len(lines.a))
+        far, piece = lines.tree.query(middle, k=k, distance_upper_bound=self.reach + self.half + STEP, workers=-1)
+        far, piece = far.reshape(len(middle), k), piece.reshape(len(middle), k)
+        ok = np.isfinite(far)
+        # A piece of a conductor is within half its length of its middle.
+        least = far[:, 0] - 0.5 * STEP - self.half
+        table = np.full((len(limits), int(lines.owner.max()) + 1), np.inf)
+        for (owner, number), value in best.items():
+            table[number, owner] = value
+        owners = lines.owner[np.where(ok, piece, 0)]
+        need = np.zeros(len(xyz), dtype=bool)
+        for number, limit in enumerate(limits):
+            own = kind == number
+            if own.any():
+                found = np.where(ok, table[number][owners], -np.inf).max(axis=1)
+                bound = np.maximum(found, limit)
+                need[own] = (least < bound)[inverse[own]] & ok[:, 0][inverse[own]]
+        return need
+
+
 def keep_closest(best, owner, kind, distance, least):
     """Update {(conductor, kind): smallest distance} with points at ``least`` or more."""
     use = distance >= least
@@ -160,6 +204,21 @@ class Cells:
         return (np.floor(x / self.cell).astype(np.int64) << 32) + (
             np.floor(y / self.cell).astype(np.int64) & 0xFFFFFFFF)
 
+    MOST_CELLS = 40_000_000
+
+    def numbered(self, x, y):
+        """The cells of a block of points as small whole numbers, how many
+        numbers there are, and what turns one back into its key: (None, ...)
+        when the block spans too many cells for a table."""
+        ix = np.floor(x / self.cell).astype(np.int64)
+        iy = np.floor(y / self.cell).astype(np.int64)
+        x0, y0 = int(ix.min()), int(iy.min())
+        nx, ny = int(ix.max()) - x0 + 1, int(iy.max()) - y0 + 1
+        if nx * ny > self.MOST_CELLS:
+            return None, 0, None
+        return ((ix - x0) * ny + (iy - y0), nx * ny,
+                lambda n: ((n // ny + x0) << 32) + ((n % ny + y0) & 0xFFFFFFFF))
+
     def centres(self, key):
         x = (key >> 32).astype(np.float64)
         low = key & 0xFFFFFFFF
@@ -179,9 +238,16 @@ class Ground(Cells):
     def add(self, xyz):
         if len(xyz) == 0:
             return
-        key, inverse, count = np.unique(self.key(xyz[:, 0], xyz[:, 1]), return_inverse=True,
-                                        return_counts=True)
-        self.parts.append((key, np.bincount(inverse.ravel(), weights=xyz[:, 2]), count))
+        number, size, key_of = self.numbered(xyz[:, 0], xyz[:, 1])
+        if number is None:
+            key, inverse, count = np.unique(self.key(xyz[:, 0], xyz[:, 1]), return_inverse=True,
+                                            return_counts=True)
+            self.parts.append((key, np.bincount(inverse.ravel(), weights=xyz[:, 2]), count))
+            return
+        count = np.bincount(number, minlength=size)
+        total = np.bincount(number, weights=xyz[:, 2], minlength=size)
+        some = np.flatnonzero(count)
+        self.parts.append((key_of(some), total[some], count[some]))
 
     def finish(self):
         if not self.parts:
@@ -231,8 +297,18 @@ class Highest(Cells):
         return key[order][last], xyz[order][last]
 
     def add(self, xyz):
-        if len(xyz):
-            self.parts.append(self._top(self.key(xyz[:, 0], xyz[:, 1]), xyz))
+        if len(xyz) == 0:
+            return
+        number, size, key_of = self.numbered(xyz[:, 0], xyz[:, 1])
+        if number is not None:
+            top = np.full(size, -np.inf)
+            np.maximum.at(top, number, xyz[:, 2])
+            # Of the points at the height of their cell, one per cell.
+            index = np.flatnonzero(xyz[:, 2] == top[number])
+            number, first = np.unique(number[index], return_index=True)
+            self.parts.append((key_of(number), xyz[index[first]]))
+            return
+        self.parts.append(self._top(self.key(xyz[:, 0], xyz[:, 1]), xyz))
 
     def finish(self):
         if not self.parts:

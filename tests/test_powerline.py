@@ -188,6 +188,32 @@ def test_distance_is_exact():
             assert not np.isfinite(distance[i])
 
 
+def test_shortcut_changes_nothing():
+    """Block by block, with and without it: the same closest distances and
+    the same points under the limits."""
+    rng = np.random.default_rng(12)
+    lines = [conductor.fit_conductor(scenes_module.catenary((0, y, 20 + z), (150, y, 24 + z), 400.0, n=300))
+             for y, z in ((0, 0), (0.3, 0), (0, 0.4), (6, 1))]
+    curves = clearance.Lines(lines, [(line.curve.start, line.curve.end) for line in lines])
+    shortcut = clearance.Shortcut(curves, 10.0)
+    limits = np.array([5.0, 5.0, 0.0, 5.0])
+    plain, quick = {}, {}
+    count = [0, 0]
+    measured = 0
+    for _block in range(6):
+        xyz = np.column_stack([rng.uniform(-5, 155, 20000), rng.uniform(-14, 18, 20000), rng.uniform(0, 17, 20000)])
+        kind = rng.integers(0, 4, 20000)
+        need = shortcut.needed(xyz, kind, limits, quick)
+        measured += int(need.sum())
+        for turn, (best, mask) in enumerate(((plain, np.ones(20000, bool)), (quick, need))):
+            distance, owner, _u, _place = curves.nearest(xyz[mask], 10.0)
+            hit = np.isfinite(distance)
+            clearance.keep_closest(best, owner[hit], kind[mask][hit], distance[hit], 0.25)
+            count[turn] += int((distance < limits[kind[mask]]).sum())
+    assert plain == quick and count[0] == count[1] > 0
+    assert measured < 0.5 * 120000
+
+
 def test_parts_of_the_distance():
     xyz = np.array([[0, 0, 0], [3, 0, 10], [0, 1, 14.0]])
     place = np.array([[0, 0.5, 10], [0, 0, 10.5], [0, 0, 10.0]])
@@ -216,6 +242,25 @@ def test_ground_follows_a_slope_and_stops():
     at = ground.at(np.array([10.2, 30.0, 200.0]), np.array([10.0, 44.0, 10.0]))
     assert at[0] == pytest.approx(3.06, abs=0.15) and at[1] == pytest.approx(9.0, abs=0.15)
     assert np.isnan(at[2])
+
+
+def test_cells_with_and_without_a_table():
+    """The quick way of the cells and the one for wide blocks say the same."""
+    rng = np.random.default_rng(21)
+    xyz = np.column_stack([rng.uniform(-40, 60, 30000), rng.uniform(-70, 20, 30000), rng.normal(5, 3, 30000)])
+    found = []
+    for most in (clearance.Cells.MOST_CELLS, 0):
+        ground, highest = clearance.Ground(), clearance.Highest()
+        ground.MOST_CELLS = highest.MOST_CELLS = most
+        for part in np.array_split(xyz, 3):
+            ground.add(part)
+            highest.add(part)
+        ground.finish()
+        order = np.lexsort(ground.places.T)
+        found.append((ground.places[order], ground.height[order], highest.finish()))
+    assert np.array_equal(found[0][0], found[1][0]) and np.allclose(found[0][1], found[1][1])
+    key = [np.lexsort(f[2].T) for f in found]
+    assert np.array_equal(found[0][2][key[0]], found[1][2][key[1]])
 
 
 def test_a_tree_that_reaches_the_line():
