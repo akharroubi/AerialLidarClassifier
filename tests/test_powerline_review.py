@@ -259,6 +259,24 @@ def test_the_cut_end_of_a_cable_in_an_open_span(tmp_path):
     assert results(second)["spans"][span]["status"] == said == "partly measured"
 
 
+def test_a_divided_cable_in_an_open_span_is_one(tmp_path):
+    from test_powerline import measure, plain
+    scene = plain((0, 150, 300, 450))
+    for code in scene.parts:
+        scene.parts[code] = [p[p[:, 0] < 410] for p in scene.parts[code]]
+    _, state, _, paths, work = measure(tmp_path, scene)
+    review = Review(work)
+    span = next(i for i, s in enumerate(review.spans) if min(s["supports"]) < 0)
+    review.divide(review.members(span)[1], review.frame(span).world(np.array([50.0, 0, 0])))
+    for k in range(len(review.conductors)):
+        review.set_status(k, "approved")
+    assert [review.span_status(i) for i in range(3)] == ["measured"] * 3 and review.judged()[span]["cables"] == 3
+    review.save()
+    job, second = job_of(tmp_path, paths, near_points=False, review=str(work))
+    worker.run(job)
+    assert {s["status"] for s in results(second)["spans"]} == {"measured"}
+
+
 def test_measured_again_without_a_change(tmp_path):
     """The stored points are single precision: nothing may change."""
     from test_powerline import measure, plain

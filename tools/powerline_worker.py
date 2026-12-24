@@ -32,6 +32,8 @@ files:
                   the review panel (null: find the conductors)
     units         null (read from the files), "metre", "foot", "us_foot"
     epsg_units    as for profile_sections.py
+    crs_units     [plan, height] in metres of the CRS given by the user, for
+                  files that do not say theirs (null: none)
     table_unit    "m" or "ft": the unit of the distances in near_points.laz
 
 Results, in the work folder:
@@ -72,8 +74,8 @@ TREE_REACH = 60.0               # farthest foot of a tree that is looked at
 BELOW, FOOT = 2.0, 6.0
 # Where the cloud is looked for beyond the end of a cable (metres), and how
 # close to a building a cable ends that is fixed to it.
-AHEAD = (4.0, 7.0, 10.0)
-HELD = 3.0
+AHEAD, FARTHER = (4.0, 7.0, 10.0), (15.0, 20.0, 27.0, 35.0)
+HELD = 1.5
 NOISE_CLASSES = (7, 18)
 
 
@@ -133,6 +135,8 @@ class Survey:
                     self.empty.append(path.name)
                     continue
                 units = sections._units_of(header, job, self.units_module)
+                if not units.detected and job.get("crs_units"):
+                    units = self.units_module.LinearUnits(*map(float, job["crs_units"]), "the CRS that was given")
                 self.files.append({
                     "path": path, "points": int(header.point_count),
                     "format": int(header.point_format.id),
@@ -180,12 +184,17 @@ class Survey:
         some = bool(left)
         for entry in self.files:
             same = [f for f in left if (f["name"], int(f["points"])) == (entry["path"].name, entry["points"])]
-            found = next((f for f in same if Path(f["path"]) == entry["path"]), same[0] if same else None)
+            exact = next((f for f in same if Path(f["path"]) == entry["path"]), None)
+            found = exact or (same[0] if same else None)
             if found is None:
                 if some:
                     break
                 continue
             left.remove(found)
+            if exact is None and len(same) > 1:
+                # The survey was moved, and nothing says which of the two this
+                # is: it is read whole.
+                continue
             entry["mins"], entry["maxs"] = np.array(found["mins"], float), np.array(found["maxs"], float)
             entry["known"] = True
         else:
@@ -649,10 +658,10 @@ class Group:
     """The conductors of one span: every span has distances of its own, so
     that a tree at a support, or between two lines, counts for both."""
 
-    def __init__(self, clearance, members, lines, drawn, values, limits, held):
+    def __init__(self, clearance, members, lines, drawn, values, limits, hung):
         self.members = np.array(members, dtype=np.int64)      # places in the list of measured conductors
         self.curves = clearance.curves_of([lines[n] for n in members], [drawn[n] for n in members],
-                                          values["extra_sag"], values["swing"], [held[n] for n in members])
+                                          values["extra_sag"], values["swing"], [hung[n] for n in members])
         self.shortcut = clearance.Shortcut(self.curves, values["search"])
         low, high = self.curves.box()
         self.low, self.high = low - values["search"] - 0.1, high + values["search"] + 0.1
@@ -678,7 +687,7 @@ def _surroundings(job, survey, state, lines, measured, own_u, classes, values, c
     if not measured:
         # Every conductor was rejected: nothing is measured, and it is said.
         for record in records:
-            record["goes_on"] = False
+            record["goes_on"] = record["at_building"] = False
             if record["status"] not in ("approved", "rejected"):
                 record["status"] = "to check" if record["reasons"] else "ok"
         _spans(state, lines, measured, {}, {}, {}, values)
@@ -697,13 +706,13 @@ def _surroundings(job, survey, state, lines, measured, own_u, classes, values, c
     # Straight pieces, and the stretch ahead of the ends (does the cloud go on there?).
     parts = []
     for line, (low, high) in zip(here, drawn):
-        u = np.linspace(low - AHEAD[-1], high + AHEAD[-1], max(int((high - low) / 20), 1) + 3)
+        u = np.linspace(low - FARTHER[-1], high + FARTHER[-1], max(int((high - low) / 20), 1) + 5)
         parts.append(line.world(u, v=line.curve.v(np.clip(u, low, high)))[:, :2])
     segments = np.vstack([np.hstack([p[:-1], p[1:]]) for p in parts])
     # An assumed swing carries the cables aside: the strip is as much wider.
-    pinned = [_pinned(state, k, lines[k]) for k in measured]
+    hung = _hung(state, measured, lines, clearance)
     aside = max(clearance.widest(line, low, high, values["extra_sag"], values["swing"], h)
-                for line, (low, high), h in zip(here, drawn, pinned))
+                for line, (low, high), h in zip(here, drawn, hung))
     mask = sections.CorridorMask(segments, reach + 2.0 + aside)
     tight = sections.CorridorMask(segments, values["search"] + 1.0 + aside)
     beside = sections.CorridorMask(segments, clearance.AROUND_CABLE + 1.0)
@@ -724,7 +733,7 @@ def _surroundings(job, survey, state, lines, measured, own_u, classes, values, c
     for n, k in enumerate(measured):
         span = records[k]["span"]
         by_span.setdefault(span if span >= 0 else f"loose {k}", []).append(n)
-    groups = [Group(clearance, members, here, drawn, values, limits, pinned) for members in by_span.values()]
+    groups = [Group(clearance, members, here, drawn, values, limits, hung) for members in by_span.values()]
     surveyed = clearance.Lines(here, drawn)
     ends = rules().open_ends(state, measured, lines.__getitem__)
     held = np.zeros(len(ends), dtype=bool)
@@ -862,9 +871,9 @@ def _surroundings(job, survey, state, lines, measured, own_u, classes, values, c
     for n, (line, (low, high)) in enumerate(zip(here, drawn)):
         if cancelled():
             raise RuntimeError("Cancelled")
-        paths = clearance.positions(line, low, high, values["extra_sag"], values["swing"], 1.0, pinned[n])
+        paths = clearance.positions(line, low, high, values["extra_sag"], values["swing"], 1.0, hung[n])
         path = np.vstack(paths)
-        over = path[:, 2] - ground.at(path[:, 0], path[:, 1], BELOW)
+        over = path[:, 2] - ground.at(path[:, 0], path[:, 1], BELOW, careful=1)
         height[n] = float(np.nanmin(over)) if np.isfinite(over).any() else None
         step = (high - low) / max(len(paths[0]) - 1, 1)
         for name, missing in (("ground", ~np.isfinite(over[:len(paths[0])])), ("cloud", ~below.near(paths[0], 0.5))):
@@ -873,12 +882,15 @@ def _surroundings(job, survey, state, lines, measured, own_u, classes, values, c
 
     # Cables that stop while the cloud goes on.
     for k in measured:
-        records[k]["goes_on"] = False
+        records[k]["goes_on"] = records[k]["at_building"] = False
     for (k, side, end), fixed in zip(ends, held):
         line, u = lines[k], records[k]["drawn"][side]
         out = -1.0 if side == 0 else 1.0
-        ahead = line.world(np.array([u + out * d for d in AHEAD]), v=np.full(len(AHEAD), float(line.curve.v(u))))
-        if not fixed and np.count_nonzero(present.has(ahead)) >= 2:
+        near, far = (present.has(line.world(np.array([u + out * d for d in some]),
+                                            v=np.full(len(some), float(line.curve.v(u))))) for some in (AHEAD, FARTHER))
+        records[k]["at_building"] = records[k]["at_building"] or bool(fixed)
+        # (A shadow right behind the end does not hide that the cloud goes on.)
+        if not fixed and (np.count_nonzero(near) >= 2 or np.count_nonzero(far) >= 3):
             records[k]["goes_on"] = True
     for k in measured:
         records[k]["reasons"] += (rules().short_of(k, state, lines.__getitem__, measured)
@@ -929,16 +941,34 @@ def _among(values, ordered):
     return ordered[at] == values
 
 
-def _pinned(state, k, line):
-    """Whether the two drawn ends of a conductor are at a support. (A piece
-    of wire in no span is taken as held at both.)"""
-    record = state["conductors"][k]
-    if record["span"] < 0:
-        return True, True
-    low, high = record["drawn"]
-    at = {rules().side_of(line, low, high, state["supports"][s])[0]
-          for s in state["spans"][record["span"]]["supports"] if s >= 0}
-    return 0 in at, 1 in at
+def _hung(state, measured, lines, clearance) -> list:
+    """Per measured conductor, where its cable hangs from, along its own
+    axis: the supports of its span, also for a part of a divided cable. At an
+    open end the support is estimated, from the longest cable of the span."""
+    members, out = {}, []
+    for k in measured:
+        members.setdefault(state["conductors"][k]["span"], []).append(k)
+    for k in measured:
+        record, line = state["conductors"][k], lines[k]
+        low, high = map(float, record["drawn"])
+        if record["span"] < 0:
+            out.append((low, high))
+            continue
+        for m in members[record["span"]]:
+            at = line.local(lines[m].world(np.array(state["conductors"][m]["drawn"], dtype=float)))[0]
+            low, high = min(low, float(at.min())), max(high, float(at.max()))
+        held = [False, False]
+        for s in state["spans"][record["span"]]["supports"]:
+            if s >= 0:
+                q = state["supports"][s]
+                at = float(line.local(np.array([q["x"], q["y"], 0.0]))[0])
+                side = 0 if abs(at - low) < abs(at - high) else 1
+                held[side] = True
+                low, high = (at, high) if side == 0 else (low, at)
+        ends = clearance.attachments(line, low, high, tuple(held))
+        # A cable on a wide arm can be drawn beyond its support.
+        out.append((min(ends[0], float(record["drawn"][0])), max(ends[1], float(record["drawn"][1]))))
+    return out
 
 
 def _counts(state):

@@ -399,13 +399,15 @@ def _turn(at, a, b):
     return float(np.degrees(np.arccos(np.clip(c, -1, 1))))
 
 
-def spans_without_wire(spans, supports, pieces, turn=35.0, longer=1.6, straight=12.0):
+def spans_without_wire(spans, supports, pieces, turn=50.0, longer=1.6, straight=12.0):
     """Two supports where cables end that point at each other: the cables
     between them are not in the wire class. As far apart as a span is long,
     or farther when they lie on one straight line; poles without cables on
     the way divide it. Or a pole without any cable that stands where the next
     support of a line would be, and the ones after it. Such a span has no
-    conductor; it is in the result, as not assessed. Returns their number."""
+    conductor; it is in the result, as not assessed. A branch that leaves a
+    support is not its line going on, and a line can end at the support of
+    another one. Returns the number of such spans."""
     at = {}
     for i, span in enumerate(spans):
         for s in span.supports:
@@ -425,7 +427,7 @@ def spans_without_wire(spans, supports, pieces, turn=35.0, longer=1.6, straight=
         here = np.array([supports[s].x, supports[s].y])
         for i in members:
             came = far_end(i, s)
-            if any(j != i and _turn(here, came, far_end(j, s)) < 100.0 for j in members):
+            if any(j != i and _turn(here, came, far_end(j, s)) < 50.0 for j in members):
                 continue
             d = here - came
             last.append((s, d / max(np.linalg.norm(d), 1e-9), float(np.linalg.norm(d))))
@@ -460,14 +462,17 @@ def spans_without_wire(spans, supports, pieces, turn=35.0, longer=1.6, straight=
         first = s
         for _more in range(40):
             free = [n for n, p in enumerate(alone) if p not in used]
-            if x in taken or not free:
+            if x in taken:
                 break
-            way = place[free] - [supports[s].x, supports[s].y]
+            way = place[free].reshape(-1, 2) - [supports[s].x, supports[s].y]
             far = np.hypot(way[:, 0], way[:, 1])
-            tall = np.array([_height(supports[alone[n]]) for n in free]) >= 0.6 * _height(supports[first])
+            tall = np.array([_height(supports[alone[n]]) for n in free], dtype=float) >= 0.6 * _height(supports[first])
             ahead = np.flatnonzero((way @ d >= math.cos(math.radians(15.0)) * far) & (far > max(0.5 * length, 15.0))
                                    & (far < 1.5 * length) & tall)
             if not len(ahead):
+                other = _line_ahead(s, d, length, supports, at, spans) if s == first else None
+                if other is not None:
+                    spans.append(Span((s, other)))
                 break
             best = int(ahead[np.argmin(far[ahead])])
             found = alone[free[best]]
@@ -475,6 +480,23 @@ def spans_without_wire(spans, supports, pieces, turn=35.0, longer=1.6, straight=
             used.add(found)
             d, length, s = way[best] / far[best], float(far[best]), found
     return len(spans) - count
+
+
+def _line_ahead(s, d, length, supports, at, spans):
+    """The support of another line where a line that ends at ``s`` would
+    begin: straight ahead, as far as its last span is long. None when there
+    is no such support, or a span between the two already."""
+    joined = {t for i in at[s] for t in spans[i].supports} | {
+        t for span in spans if s in span.supports for t in span.supports}
+    best = None
+    for t in at:
+        way = np.array([supports[t].x - supports[s].x, supports[t].y - supports[s].y])
+        far = float(np.linalg.norm(way))
+        if t in joined or not max(0.5 * length, 15.0) < far < 1.5 * length:
+            continue
+        if way @ d >= math.cos(math.radians(8.0)) * far and (best is None or far < best[0]):
+            best = (far, t)
+    return None if best is None else best[1]
 
 
 def _on_the_way(first, way, far, supports, alone, place, aside=6.0):

@@ -209,11 +209,29 @@ def drawn_over(line, drawn, first, last):
     return tuple(sorted((u - a) / (b - a) for u in drawn))
 
 
+def joined_ends(own, state, line_of) -> list:
+    """The conductors of a span as cables: lists of the parts of each, that
+    is of conductors whose ends meet."""
+    ends = [line_of(k).world(np.array(state["conductors"][k]["drawn"], dtype=float)) for k in own]
+    group = list(range(len(own)))
+    for i in range(len(own)):
+        for j in range(i):
+            for a in (0, 1):
+                for b in (0, 1):
+                    # They meet there, and go on in opposite directions.
+                    meet = np.linalg.norm(ends[i][a] - ends[j][b]) <= SHORT_OF_SUPPORT
+                    way = float((ends[i][1 - a] - ends[i][a])[:2] @ (ends[j][1 - b] - ends[j][b])[:2])
+                    if group[i] != group[j] and meet and way < 0:
+                        old, new = group[i], group[j]
+                        group = [new if g == old else g for g in group]
+    return [[k for k, g in zip(own, group) if g == number] for number in sorted(set(group))]
+
+
 def cables_of(parts, length):
     """(number of cables of a span, metres of it where fewer are drawn).
 
-    ``parts``: what drawn_over gives for each conductor. Two halves of one
-    cable count as one; a short overlap of two pieces is not a cable more."""
+    ``parts``: per cable, what drawn_over gives for each of its parts. A
+    short overlap of two pieces is not a cable more."""
     if not parts:
         return 0, 0.0
     if length < 1.0:
@@ -222,9 +240,12 @@ def cables_of(parts, length):
     middle = (np.arange(count) + 0.5) / count
     allowed = SHORT_OF_SUPPORT / length
     drawn = np.zeros(count, dtype=np.int64)
-    for low, high in parts:
+    for cable in parts:
         # A cable that ends close to its support, or to its other half, is whole.
-        drawn += (middle >= low - allowed) & (middle <= high + allowed)
+        there = np.zeros(count, dtype=bool)
+        for low, high in cable:
+            there |= (middle >= low - allowed) & (middle <= high + allowed)
+        drawn += there
     enough = min(max(5.0 / length, 0.1), 0.5)
     most = 0
     for value in range(int(drawn.max()), 0, -1):
@@ -317,11 +338,14 @@ def judge(state, line_of, measured, wire, known=None):
         if a >= 0 and b >= 0:
             if i not in known:
                 p, q = ((supports[s]["x"], supports[s]["y"]) for s in (a, b))
-                known[i] = cables_of([drawn_over(line_of(k), conductors[k]["drawn"], p, q) for k in own],
-                                     math.hypot(p[0] - q[0], p[1] - q[1]))
+                parts = [[drawn_over(line_of(k), conductors[k]["drawn"], p, q) for k in cable]
+                         for cable in joined_ends(own, state, line_of)]
+                known[i] = cables_of(parts, math.hypot(p[0] - q[0], p[1] - q[1]))
             number, bare = known[i]
         else:
-            number = len(own)
+            if i not in known:
+                known[i] = (len(joined_ends(own, state, line_of)), 0.0)
+            number = known[i][0]
         cables.append(number)
         found.append({"cables": number, "bare": bare if bare > 1.0 else 0.0})
     fewer = fewer_than_beside(spans, cables)
@@ -355,17 +379,24 @@ def judge(state, line_of, measured, wire, known=None):
         if goes_on:
             short.append(f"{goes_on} conductor(s) stop inside the point cloud: what lies beyond was not measured")
         if out["bare"]:
-            short.append(f"a cable is not drawn over {out['bare']:.0f} m of the span: what is close to it there was not "
-                        "measured")
+            short.append(f"a cable is not drawn over {out['bare']:.0f} m of the span: what is close to it there was "
+                         "not measured")
         if records and cloud >= CLOUD_LEAST and (cloud < SEEN_FULL or (span.get("cloud_gap") or 0.0) > GAP_BELOW):
             part.append(f"there is no point at all under {100.0 * (1.0 - cloud):.0f} % of the span (longest stretch "
                         f"{span.get('cloud_gap') or 0.0:.0f} m)")
         if records and cloud >= CLOUD_LEAST and (ground < SEEN_FULL or (span.get("ground_gap") or 0.0) > GAP_BELOW):
             part.append(f"the ground was not seen under {100.0 * (1.0 - ground):.0f} % of the span (longest stretch "
                         f"{span.get('ground_gap') or 0.0:.0f} m): the height above ground is not known there")
+        at_wall = sum(bool(r.get("at_building")) for r in records)
+        if at_wall:
+            notes.append(f"{at_wall} conductor(s) end at a building")
         if i in changes:
             notes.append(f"from here on the line has {cables[i]} cable(s), and {changes[i]} before")
-        remarks = [r for r in records if r["status"] == "approved" and r.get("reasons")]
+        approved = [r["reasons"] for r in records if r["status"] == "approved" and r.get("reasons")]
+        remarks = []
+        if approved:
+            said = "; ".join(sorted({reason for reasons in approved for reason in reasons}))
+            remarks.append(f"{len(approved)} conductor(s) approved with a remark: {said}")
         check = sum(r["status"] == TO_CHECK for r in records)
         # An answer is forgotten when its question is gone: asked again
         # later, it is about something else.
@@ -378,8 +409,7 @@ def judge(state, line_of, measured, wire, known=None):
         # Why a span is measured in part: its cables, or what is below them.
         out["part"] = (["cables"] if short else []) + (["below"] if part else [])
         out["reasons"] = (hard + ([f"{check} conductor(s) to check"] if check else []) + short + part + notes
-                          + ([f"{len(remarks)} conductor(s) approved with a remark: " + "; ".join(
-                              sorted({reason for r in remarks for reason in r["reasons"]}))] if remarks else [])
+                          + remarks
                           + [q["text"] + ("" if q in still else " (accepted in the review)") for q in questions])
         out["status"] = NOT_ASSESSED if hard else TO_CHECK if check or still else PARTLY if short or part else MEASURED
     return found

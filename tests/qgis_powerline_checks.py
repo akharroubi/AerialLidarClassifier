@@ -467,7 +467,7 @@ class Clearance(unittest.TestCase):
         result, feedback = run(self.base("crs_feet", INPUT=str(FEET_NO_CRS), CRS="EPSG:2263"))
         a, b = ([r["closest_vegetation"] for r, _g in rows(x["GEOPACKAGE"], "spans")[0]] for x in (plain, result))
         self.assertTrue(np.allclose(a, b, atol=0.03), (a, b))
-        self.assertTrue(any("us foot (from the CRS parameter" in t for t in feedback.infos))
+        self.assertTrue(any("(from the CRS parameter; the file" in t and "f" in t for t in feedback.infos), feedback.infos)
         self.assertFalse(any("metres are assumed" in w for w in feedback.warnings))
         record = json.loads((Path(result["OUTPUT"]) / "run.json").read_text(encoding="utf-8"))
         self.assertAlmostEqual(record["units_of_the_point_cloud"]["xy_to_m"], FOOT, places=9)
@@ -624,6 +624,68 @@ class Clearance(unittest.TestCase):
         again, _ = run(dict(tool.update_parameters(folder, dict(held, VEGETATION_CLASSES="1, 3, 4, 5")), LOAD_RESULTS=False))
         state = json.loads((Path(again["OUTPUT"]) / "powerline_state.json").read_text(encoding="utf-8"))
         self.assertEqual(state["settings"]["classes"]["vegetation"], [1, 3, 4, 5])
+
+    def test_90_what_a_run_keeps_and_what_it_leaves(self):
+        """Files it did not make in a folder that holds a result; the same
+        corrections used twice; and unsaved ones when a run fails."""
+        first, _ = run(self.base("a_result", WRITE_REPORT=False))
+        folder = Path(first["OUTPUT"])
+        (folder / "report.html").write_text("mine", encoding="utf-8")
+        with self.assertRaises(QgsProcessingException) as caught:
+            run(self.base("a_result", WRITE_REPORT=False))
+        self.assertIn("did not make: report.html", str(caught.exception))
+        (folder / "report.html").unlink()
+        review = module("utils.powerline_review").Review(folder)
+        review.set_status(0, "rejected")
+        review.save()
+        for _turn in range(2):
+            second, feedback = run(self.base("b_result", REVIEW=str(folder)))
+            self.assertFalse([w for w in feedback.warnings if "made by hand" in w], feedback.warnings)
+        self.assertEqual([p for p in Path(second["OUTPUT"]).iterdir() if p.is_dir()], [])
+        review = module("utils.powerline_review").Review(folder)
+        review.set_status(1, "rejected")
+        review.put_aside()
+        real = algorithm_module.PowerLineClearanceAlgorithm._publish
+        try:
+            def refuse(*_a):
+                raise QgsProcessingException("in use")
+            algorithm_module.PowerLineClearanceAlgorithm._publish = staticmethod(refuse)
+            with self.assertRaises(QgsProcessingException):
+                run(self.base("a_result"))
+        finally:
+            algorithm_module.PowerLineClearanceAlgorithm._publish = staticmethod(real)
+        self.assertTrue((folder / "powerline_corrections.unsaved.npz").is_file())
+
+    def test_91_the_report_names_what_was_not_measured(self):
+        """Every tree in class 1: the first table says so."""
+        result, _ = run(self.base("not_listed", VEGETATION_CLASSES="3"))
+        page = (Path(result["OUTPUT"]) / "report.html").read_text(encoding="utf-8")
+        self.assertIn("Close to a conductor and not measured, for their class", page)
+        self.assertRegex(page, r"class 5: [\d,]+ points, the closest at 2(\.\d+)? m")
+
+    def test_92_heights_in_the_unit_of_a_compound_crs(self):
+        """Plan in metres, heights in US feet, said by the CRS that is given."""
+        from qgis.core import QgsCoordinateReferenceSystem
+        crs = QgsCoordinateReferenceSystem("EPSG:32631")
+        wkt = crs.toWkt(QgsCoordinateReferenceSystem.WKT1_GDAL) if hasattr(QgsCoordinateReferenceSystem, "WKT1_GDAL") else ""
+        if not wkt:
+            self.skipTest("no WKT 1 in this QGIS")
+        whole = QgsCoordinateReferenceSystem.fromWkt(
+            'COMPD_CS["both",' + wkt + ',VERT_CS["NAVD88 height (ftUS)",VERT_DATUM["North American Vertical Datum 1988",'
+            '2005],UNIT["US survey foot",0.304800609601219],AXIS["Gravity-related height",UP]]]')
+        if not whole.isValid():
+            self.skipTest("this QGIS makes no compound CRS from that text")
+        job = {}
+        tool = algorithm_module.PowerLineClearanceAlgorithm()
+        found = module("utils.las_units").units_from_wkt(tool._wkt(whole))
+        job["crs_units"] = [found.xy_to_m, found.z_to_m]
+        self.assertAlmostEqual(job["crs_units"][0], 1.0, places=9)
+        self.assertAlmostEqual(job["crs_units"][1], FOOT, places=8)
+        make(name="heights_feet")
+        _, feedback = run(self.base("compound", INPUT=str(WORK / "heights_feet_0.las"), CRS=whole))
+        self.assertTrue(any("from the CRS parameter" in t for t in feedback.infos), feedback.infos)
+        state = json.loads((self.out / "compound" / "powerline_state.json").read_text(encoding="utf-8"))
+        self.assertAlmostEqual(state["z_to_m"], FOOT, places=8)
 
     def test_69_unsaved_corrections_and_a_new_run(self):
         """They are kept apart, the message says how to use them, and a run
@@ -1281,6 +1343,9 @@ class Panels(unittest.TestCase):
         state = json.loads((kept[0] / "powerline_state.json").read_text(encoding="utf-8"))
         self.assertEqual(state["conductors"][k]["status"], "rejected")
         self.assertEqual(dock.review.conductors[k]["status"], "ok")
+        # With the settings of the result they belong to, not of the new one.
+        self.assertEqual(algorithm_module.settings_of(kept[0])["NEAR"], 3.0)
+        self.assertEqual(algorithm_module.settings_of(self.folder)["NEAR"], 1.0)
 
     def test_40_approve_reject_undo(self):
         dock = self.dock

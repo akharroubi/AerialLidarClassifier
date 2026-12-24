@@ -161,9 +161,14 @@ def in_words(values) -> dict:
     out = {}
     for name, text in ((tool.NEAR, "closest distance"), (tool.FAR, "second distance"),
                        (tool.GROUND_LIMIT, "lowest height above ground"), (tool.TREE_MARGIN, "margin of the trees"),
-                       (tool.EXTRA_SAG, "extra sag")):
+                       (tool.EXTRA_SAG, "extra sag"), (tool.PLACE_LENGTH, "longest place")):
         value = float(values.get(name) or 0.0)
         out[text] = (round(value * to_m, 4), f"{value:g} {unit}" if value else "none")
+    # (0: 10 m, or the second distance.)
+    search = float(values.get(tool.SEARCH) or 0.0) * to_m or max(10.0, float(values.get(tool.FAR) or 0.0) * to_m)
+    out["distance up to which objects are measured"] = (round(search, 4), f"{search / to_m:.4g} {unit}")
+    trees = values.get(tool.TREES)
+    out["trees that could reach"] = (trees is None or bool(trees), "looked for" if trees is None or trees else "not looked for")
     swing = float(values.get(tool.SWING) or 0.0)
     out["swing"] = (swing, f"{swing:g} degrees" if swing else "none")
     for _key, name, text, default in tool.CLASS_PARAMETERS:
@@ -204,7 +209,8 @@ def update_parameters(folder, form=None) -> dict:
     if form:
         tool = PowerLineClearanceAlgorithm
         for name in (tool.NEAR, tool.FAR, tool.DISTANCE_UNIT, tool.GROUND_LIMIT, tool.TREE_MARGIN, tool.EXTRA_SAG,
-                     tool.SWING, *(name for _key, name, _text, _default in tool.CLASS_PARAMETERS)):
+                     tool.SWING, tool.SEARCH, tool.PLACE_LENGTH, tool.TREES,
+                     *(name for _key, name, _text, _default in tool.CLASS_PARAMETERS)):
             if form.get(name) is not None:
                 out[name] = form[name]
     if not out.get(PowerLineClearanceAlgorithm.CRS):
@@ -702,6 +708,10 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
                      "SUFFIX": suffix, "LOAD_AS_LAYER": False},
                     context=context, feedback=feedback, is_child_algorithm=True)
             except QgsProcessingException as exc:
+                try:
+                    target.rmdir()                          # only when it is empty
+                except OSError:
+                    _LOG.debug("The folder of the classified files is kept", exc_info=True)
                 if feedback.isCanceled():
                     raise QgsProcessingException("Cancelled: no output was written.") from None
                 raise QgsProcessingException(
@@ -827,26 +837,38 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
     def _refuse_other_files(output_folder) -> None:
         """Files with the names of this tool's results that it did not make
         are never replaced."""
-        if (output_folder / STATE).is_file() or _read(output_folder / RECORD).get("tool") == TOOL:
-            return
-        there = [name for name in DELIVERY if (output_folder / name).exists()]
+        record, own = _read(output_folder / RECORD), set()
+        if record.get("tool") == TOOL:
+            own = set(record.get("files") or DELIVERY) | {RECORD}
+        elif (output_folder / STATE).is_file():
+            # Its record is gone, or another tool wrote its own.
+            own = set(DELIVERY) - ({RECORD} if (output_folder / RECORD).exists() else set())
+        there = [name for name in DELIVERY if name not in own and (output_folder / name).exists()]
         if there:
             raise QgsProcessingException(
                 f"The output folder holds files with the names of this tool's results that it did not make: "
                 f"{', '.join(there)}. Choose another output folder, so that they are not replaced. Nothing was run.")
 
     @staticmethod
-    def _keep_corrections(output_folder, feedback) -> None:
+    def _keep_corrections(output_folder, feedback, review=None) -> bool:
         """This run replaces a result that was corrected by hand and does not
-        use its corrections: they are copied to a folder of their own first."""
-        try:
-            state = json.loads((output_folder / STATE).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return
+        use its corrections: they are copied to a folder of their own first.
+        (Not when they are those of ``review``, which it uses.) Returns
+        whether there were unsaved ones, to be removed once the new files
+        are in place."""
+        state = _read(output_folder / STATE)
         unsaved = (output_folder / ASIDE).is_file()
         touched = corrected(state)
+        if touched and review is not None:
+            def answers(state):
+                return ([(c.get("name"), c.get("status"), c.get("fit"), c.get("drawn"), c.get("curve"))
+                         for c in state.get("conductors") or []],
+                        [(s.get("name"), s.get("accepted") or []) for s in state.get("spans") or []])
+
+            if answers(state) == answers(_read(Path(review) / STATE)):
+                touched = 0
         if not touched and not unsaved:
-            return
+            return False
         kept = None
         try:
             kept = kept_folder(output_folder)
@@ -860,11 +882,6 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
                 f"The output folder holds corrections made by hand ({touched}), and they could not be copied to "
                 f"a safe place first ({exc}). Choose another output folder. Nothing was replaced.") from exc
         if unsaved:
-            try:
-                (output_folder / ASIDE).unlink()
-            except OSError:
-                _LOG.debug("The unsaved corrections stay in the folder too", exc_info=True)
-        if unsaved:
             feedback.pushWarning(
                 "The output folder held corrections that were not saved when QGIS closed"
                 + (f", and {touched} that were" if touched else "") + f". This run does not use them; they are kept in {kept}. "
@@ -875,6 +892,7 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
                 f"The output folder held corrections made by hand ({touched}). This run does not use them; they are kept in "
                 f"{kept}. To measure with them, choose that folder in 'Measure again with the conductors checked in this "
                 "result folder' (advanced parameters).")
+        return unsaved
 
     def _run_engine(self, parameters, context, feedback, python, sources, job, classify, output_folder):
         """Probe and run; a file without wire points is classified first when allowed."""
@@ -897,9 +915,16 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
                     units = cloud_units(files[0], job["units"])
                     if job["units"] is None and not units.detected and crs.isValid() and not any(
                             las_header_crs(info).isValid() for info in files):
-                        job["units"] = units_of_crs(crs)
-                        feedback.pushInfo(f"Units of the point cloud: {job['units'].replace('_', ' ')} (from the CRS "
-                                          "parameter; the file does not state them).")
+                        # The heights can have a unit of their own (a compound CRS).
+                        found = las_units.units_from_wkt(self._wkt(crs))
+                        if found is not None and not found.angular:
+                            job["crs_units"] = [found.xy_to_m, found.z_to_m]
+                            said = found.describe()
+                        else:
+                            job["units"] = units_of_crs(crs)
+                            said = job["units"].replace("_", " ")
+                        feedback.pushInfo(f"Units of the point cloud: {said} (from the CRS parameter; the file does not "
+                                          "state them).")
                 except ValueError as exc:
                     raise QgsProcessingException(
                         f"The units of the point cloud could not be read ({exc}). Choose them in 'Units of "
@@ -990,11 +1015,16 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
                 raise QgsProcessingException(
                     "The conductors of this result were corrected while it was measured. Nothing was replaced and the "
                     "corrections are kept: run it again to measure with them.")
-            if (output_folder / ASIDE).is_file():
-                self._keep_corrections(output_folder, feedback)
+            unsaved = (output_folder / ASIDE).is_file() and self._keep_corrections(output_folder, feedback)
         else:
-            self._keep_corrections(output_folder, feedback)
+            unsaved = self._keep_corrections(output_folder, feedback, job["review"])
         self._publish(staging, output_folder, written, [n for n in DELIVERY if n not in written], feedback)
+        if unsaved:
+            # They are in the kept folder, and belong to the result that is gone.
+            try:
+                (output_folder / ASIDE).unlink()
+            except OSError:
+                _LOG.debug("The unsaved corrections stay in the folder too", exc_info=True)
         feedback.pushInfo(f"Written in {output_folder}: {', '.join(written)}.")
         self._classified = []
         if self.parameterAsBoolean(parameters, self.LOAD, context):
@@ -1044,6 +1074,12 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
                  ("Spans", f"{summary['spans_checked']} measured, {summary['spans_part']} partly measured, "
                            f"{summary['spans_to_check']} to check, {summary['spans_not']} not assessed"),
                  ("Position of the conductors", assumed_text(job, unit))]
+        others = {code: found for code, found in summary["unlisted"].items() if found["points"] + found["at_support"]}
+        if others:
+            facts.append(("Close to a conductor and not measured, for their class", "; ".join(
+                f"class {code}: {found['points'] + found['at_support']:,} points, the closest at "
+                + text(min(value for value in (found["closest"], found["held"]) if value is not None))
+                for code, found in sorted(others.items(), key=lambda item: int(item[0])))))
         if job["trees"]:
             facts.append(("Treetops that could reach a conductor by falling", str(summary["trees"])))
         if job["ground_limit"]:

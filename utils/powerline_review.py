@@ -97,6 +97,10 @@ class Review:
         self.folder = Path(folder)
         self.digest = digest(folder)
         try:
+            self._record = (self.folder / RECORD).read_bytes()          # the settings of this result
+        except OSError:
+            self._record = None
+        try:
             self.state = json.loads((self.folder / STATE).read_text(encoding="utf-8"))
             if int(self.state["version"]) > STATE_VERSION:
                 raise ReviewError(f"The result in {self.folder} was made by a newer version of the plugin than this one. "
@@ -745,8 +749,9 @@ class Review:
             raise ReviewError(f"The corrections could not be saved in {self.folder} ({exc}).") from exc
         home, self.folder, self.digest = self.folder, kept, None
         try:
-            if (home / RECORD).is_file():
-                shutil.copy2(home / RECORD, kept / RECORD)
+            # (The one in the folder now is of the result that replaced it.)
+            if self._record is not None:
+                (kept / RECORD).write_bytes(self._record)
             number = self.save()
         except (OSError, ReviewError) as exc:
             self.folder = home

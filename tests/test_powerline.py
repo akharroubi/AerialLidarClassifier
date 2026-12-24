@@ -491,13 +491,16 @@ def test_a_missing_conductor_is_said():
 
 
 def test_cables_of_a_span():
-    whole, halves = (0.0, 1.0), [(0.0, 0.45), (0.45, 1.0)]
+    whole, halves = [(0.0, 1.0)], [(0.0, 0.45), (0.45, 1.0)]
     assert rules.cables_of([whole] * 3, 200.0) == (3, 0.0)
-    assert rules.cables_of([whole] * 2 + halves, 200.0) == (3, 0.0)
-    assert rules.cables_of([whole] * 2 + [(0.0, 0.47), (0.44, 1.0)], 200.0) == (3, 0.0)      # they overlap a little
-    cables, bare = rules.cables_of([whole] * 2 + halves[:1], 200.0)
+    assert rules.cables_of([whole] * 2 + [halves], 200.0) == (3, 0.0)
+    assert rules.cables_of([whole] * 2 + [[(0.0, 0.47)], [(0.44, 1.0)]], 200.0) == (3, 0.0)      # they overlap a little
+    # Two cables of a short span divided at different places.
+    parts = [[(0.0, 0.33), (0.33, 1.0)], [(0.0, 0.66), (0.66, 1.0)], whole]
+    assert rules.cables_of(parts, 45.0) == (3, 0.0)
+    cables, bare = rules.cables_of([whole] * 2 + [halves[:1]], 200.0)
     assert cables == 3 and bare == pytest.approx(110.0, abs=2.5)
-    assert rules.cables_of([(0.004, 0.997)] * 3, 200.0) == (3, 0.0)
+    assert rules.cables_of([[(0.004, 0.997)]] * 3, 200.0) == (3, 0.0)
     assert rules.cables_of([], 200.0) == (0, 0.0)
 
 
@@ -748,6 +751,116 @@ def test_the_last_span_without_any_wire_point(tmp_path):
     other.support(640, 0, height=16.0)                    # too far
     _, state, _, _, _ = measure(tmp_path, other, "lamps")
     assert all(s["conductors"] for s in state["spans"]) and len(state["supports"]) == 3
+
+
+def bent(points, offsets=((-3, 0.5), (0, 0), (3, 0.5)), top=16):
+    """A line over supports anywhere, with ground."""
+    xs, ys = zip(*points)
+    scene = scenes_module.line_scene(list(offsets), list(xs), [top] * len(xs), 600.0, seed=8, bends=list(ys))
+    scene.ground((min(xs) - 25, min(ys) - 40), (max(xs) + 25, max(ys) + 40), 1.0)
+    return scene
+
+
+def unseen(scene, *cables):
+    """Take the wire points of these cables of the scene away."""
+    wire = scene.points(14)
+    for n in cables:
+        truth = scene.cables[n][2]
+        s = np.linspace(0, 1, 2000)
+        dense = np.column_stack([np.interp(s, np.linspace(0, 1, len(truth)), truth[:, i]) for i in range(3)])
+        from scipy.spatial import cKDTree
+        wire = wire[cKDTree(dense).query(wire)[0] > 0.4]
+    scene.parts[14] = [wire]
+    return scene
+
+
+def test_a_lost_span_at_corners_and_branches(tmp_path):
+    """The line turns by 45 degrees at both ends of the span without wire; a
+    branch leaves where the line should go on; and the first span of a
+    branch is lost."""
+    r = 150 / math.sqrt(2)
+    line = bent([(0, 0), (150, 0), (150 + r, r), (300 + r, r)])
+    _, state, _, _, _ = measure(tmp_path, unseen(line, 3, 4, 5), "corner")
+    assert [round(s["length"], -1) for s in state["spans"] if not s["conductors"]] == [150], [s["name"] for s in state["spans"]]
+
+    def branched(*lost):
+        scene = bent([(0, 0), (150, 0), (300, 0), (450, 0)])
+        branch = scenes_module.line_scene([(-1, 0.5), (1, 0.5)], [150, 151, 152], [16] * 3, 600.0, seed=4, bends=[0, 140, 280])
+        for code, parts in branch.parts.items():
+            scene.parts[code] += parts
+        scene.ground((100, 40), (200, 300), 1.0)
+        scene.cables += branch.cables
+        return unseen(scene, *lost)
+
+    for name, lost in (("main", (3, 4, 5)), ("branch", (9, 10))):
+        _, state, _, _, _ = measure(tmp_path, branched(*lost), name)
+        empty = [s for s in state["spans"] if not s["conductors"]]
+        assert len(empty) == 1 and empty[0]["status"] == "not assessed", (name, [s["name"] for s in state["spans"]])
+    _, state, _, _, _ = measure(tmp_path, branched(), "all")
+    assert all(s["conductors"] for s in state["spans"])
+
+
+def test_cables_that_stop_before_a_shadow(tmp_path):
+    """No point at all right behind the end, and the cloud goes on farther
+    out; and a building metres below the end holds nothing."""
+    scene = plain((0, 150, 350))
+    scene.parts[14] = [scene.points(14)[scene.points(14)[:, 0] < 240]]
+    for code in (2,):
+        p = scene.points(code)
+        scene.parts[code] = [p[~((p[:, 0] > 240) & (p[:, 0] < 253))]]
+    _, state, _, _, _ = measure(tmp_path, scene, "shadow")
+    assert [s["status"] for s in state["spans"] if min(s["supports"]) < 0] == ["partly measured"]
+    scene = plain((0, 150, 350))
+    scene.parts[14] = [scene.points(14)[scene.points(14)[:, 0] < 240]]
+    end = scene.cables[4][2][np.argmin(np.abs(scene.cables[4][2][:, 0] - 240))]
+    x, y = np.meshgrid(np.arange(236, 244, 0.3), np.arange(-6, 6, 0.3))
+    scene.add(6, np.column_stack([x.ravel(), y.ravel(), np.full(x.size, end[2] - 1.9)]))
+    _, state, _, _, _ = measure(tmp_path, scene, "building")
+    assert [s["status"] for s in state["spans"] if min(s["supports"]) < 0] == ["partly measured"]
+
+
+def test_a_divided_cable_keeps_its_assumed_positions(tmp_path):
+    """Divided in the middle on all three cables, and measured again: the
+    same distances with an extra sag."""
+    scene = plain((0, 180, 360))
+    ball(scene, scene.cables[1][2][200] - [0, 0, 3.5 + 0.8])
+    _, state, _, paths, work = measure(tmp_path, scene, extra_sag=3.0)
+    before = state["spans"][0]
+    records = []
+    for record in state["conductors"]:
+        if record["span"] == 0:
+            low, high = record["drawn"]
+            cut = 0.5 * (low + high)
+            records += [dict(record, drawn=[low, cut], curve=dict(record["curve"], end=cut), status="approved"),
+                        dict(record, name=record["name"] + "b", drawn=[cut, high], curve=dict(record["curve"], start=cut),
+                             status="approved")]
+        else:
+            records.append(record)
+    (work / worker.STATE).write_text(json.dumps(dict(state, conductors=records)), encoding="utf-8")
+    job, second = job_of(tmp_path, paths, near_points=False, review=str(work), extra_sag=3.0)
+    worker.run(job)
+    after = results(second)["spans"][0]
+    assert before["closest_vegetation"] == pytest.approx(0.5, abs=0.1)
+    assert after["closest_vegetation"] == pytest.approx(before["closest_vegetation"], abs=0.02)
+    assert after["lowest"] == pytest.approx(before["lowest"], abs=0.02) and after["status"] == "measured"
+
+
+def test_a_tree_behind_a_cutting(tmp_path):
+    """A road in a cutting, and forest behind the edge of its bank without a
+    ground point: the bank does not go on rising under the trees."""
+    scene = plain((0, 150, 300), ground=False)
+    x, y = np.meshgrid(np.arange(-20, 320, 1.0), np.arange(-12, 22.1, 0.5))
+    height = np.clip((np.abs(y) - 12.0) / 1.5, 0, 6.0)
+    scene.add(2, np.column_stack([x.ravel(), y.ravel(), height.ravel()]))
+    top = scene.cables[2][2][200]
+    foot = np.array([top[0], 26.6, 6.0])
+    reach = float(np.linalg.norm(top - foot))
+    rng = scene.rng
+    scene.add(5, np.column_stack([rng.normal(foot[0], .2, 200), rng.normal(foot[1], .2, 200),
+                                  rng.uniform(9, 6.0 + reach + 1.0, 200)]))
+    _, state, _, _, _ = measure(tmp_path, scene)
+    mine = [t for t in state["trees"] if abs(t["y"] + state["origin"][1] - 4000000 - 26.6) < 1.5]
+    assert mine and not mine[0]["ground_seen"]
 
 
 def test_spans_lost_in_a_row(tmp_path):
