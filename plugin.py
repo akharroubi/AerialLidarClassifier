@@ -69,6 +69,10 @@ TOOLS = (
      "Separate the individual trees of a forest point cloud (a number per tree) and give "
      "every point the class ground, wood or leaf, with tree tops and crown outlines as "
      "layers. For terrestrial, mobile, handheld or drone scans of forest plots."),
+    ("powerlines", "Power line clearance", "powerlines", "aeriallidar:powerlineclearance",
+     "Find the conductors, supports and spans of overhead lines in a classified point cloud "
+     "and measure how close trees, buildings and the ground are to them. Check and correct "
+     "each conductor in profile and in cross-section."),
 )
 
 

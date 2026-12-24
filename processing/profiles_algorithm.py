@@ -370,6 +370,7 @@ class ProfilesAlgorithm(QgsProcessingAlgorithm):
     COMPLETE = "COMPLETE"
     PARTIAL = "PARTIAL"
     EMPTY = "EMPTY"
+    engine_file = ENGINE
 
     def __init__(self):
         super().__init__()
@@ -715,7 +716,7 @@ class ProfilesAlgorithm(QgsProcessingAlgorithm):
                 state["result"] = message["result"]
 
         try:
-            code = run_tool([python, str(ENGINE), mode, str(job_path)], on_line,
+            code = run_tool([python, str(self.engine_file), mode, str(job_path)], on_line,
                             feedback.isCanceled, cwd=str(work), warn=feedback.pushWarning)
         except ToolCancelled:
             raise QgsProcessingException("Cancelled: no output was written.") from None

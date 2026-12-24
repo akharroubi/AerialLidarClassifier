@@ -297,6 +297,7 @@ DEFAULT_OUTPUTS = {
     "aeriallidar:woodleafseparation": {"OUTPUT": ("INPUT", "{stem}_wood_leaf.laz")},
     "aeriallidar:profiles": {"OUTPUT": ("INPUT", "{stem}_profiles")},
     "aeriallidar:treesegmentation": {"OUTPUT": ("INPUT", "{stem}_trees.laz")},
+    "aeriallidar:powerlineclearance": {"OUTPUT": ("INPUT", "{stem}_powerlines")},
 }
 
 # Files a tool writes next to its output file, named after it: a proposed
