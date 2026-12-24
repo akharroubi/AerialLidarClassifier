@@ -27,8 +27,9 @@ A new tool, Power line clearance.
   three clicks, divide, join, undo. *Update distances* measures again with the
   corrections.
 - Every conductor says how good its fit is (scatter, share seen, longest gap,
-  uncertainty of its height), and a span that was not seen well enough is
-  marked as not assessed.
+  uncertainty of its height). Every span has a status: measured, partly
+  measured, to check or not assessed. An empty result is only shown as
+  measured where cables and ground were seen.
 
 ## [1.7.0] - 2026-12-22
 

@@ -10,6 +10,7 @@ Coordinates are metres, heights up.
 """
 from __future__ import annotations
 
+import math
 import sys
 from dataclasses import dataclass, field
 
@@ -398,6 +399,52 @@ def _turn(at, a, b):
     return float(np.degrees(np.arccos(np.clip(c, -1, 1))))
 
 
+def spans_without_wire(spans, supports, pieces, turn=35.0, longer=1.6):
+    """Two supports where cables end that point at each other, at the
+    distance of a span: the cables between them are not in the wire class.
+    Such a span has no conductor; it is in the result, as not assessed."""
+    at = {}
+    for i, span in enumerate(spans):
+        for s in span.supports:
+            if s >= 0:
+                at.setdefault(s, []).append(i)
+
+    def far_end(i, s):
+        a, b = spans[i].supports
+        other = b if s == a else a
+        if other >= 0:
+            return np.array([supports[other].x, supports[other].y])
+        ends = np.vstack([pieces[k].ends() for k in spans[i].members])[:, :2]
+        return ends[np.argmax(np.hypot(ends[:, 0] - supports[s].x, ends[:, 1] - supports[s].y))]
+
+    last = []                                   # (support, direction of the line there, length of its span)
+    for s, members in at.items():
+        here = np.array([supports[s].x, supports[s].y])
+        for i in members:
+            came = far_end(i, s)
+            if any(j != i and _turn(here, came, far_end(j, s)) < 100.0 for j in members):
+                continue
+            d = here - came
+            last.append((s, d / max(np.linalg.norm(d), 1e-9), float(np.linalg.norm(d))))
+    options = []
+    for x, (s, d, length) in enumerate(last):
+        for y in range(x):
+            t, e, other = last[y]
+            way = np.array([supports[t].x - supports[s].x, supports[t].y - supports[s].y])
+            far = float(np.linalg.norm(way))
+            if s == t or far < 5.0 or far > longer * max(length, other) + 10.0:
+                continue
+            way = way / far
+            if min(way @ d, -way @ e) >= math.cos(math.radians(turn)):
+                options.append((far, x, y))
+    taken = set()
+    for _far, x, y in sorted(options):
+        if x not in taken and y not in taken:
+            taken |= {x, y}
+            spans.append(Span((last[x][0], last[y][0])))
+    return len(taken) // 2
+
+
 def name_lines(spans, supports, pieces):
     """Chains of spans make lines; supports are numbered along them (S1, S2...)
     and spans are named by their line and supports (L1 S3-S4)."""
@@ -460,7 +507,7 @@ def name_lines(spans, supports, pieces):
             continue
         chain, passed = walk(i, s)
         chains.append((chain, [s] + passed))
-    size = [sum(max(pieces[k].length for k in spans[i].members) for i in chain)
+    size = [sum(max((pieces[k].length for k in spans[i].members), default=0.0) for i in chain)
             for chain, _ in chains]
     number = 0
     for line, c in enumerate(sorted(range(len(chains)), key=lambda c: -size[c])):
@@ -520,4 +567,5 @@ def build(pieces, pole_points):
             loose.update({k: "short" for k in span.members})
         else:
             kept.append(span)
+    spans_without_wire(kept, supports, pieces)
     return pieces, supports, ends, kept, loose

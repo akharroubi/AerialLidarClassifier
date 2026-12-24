@@ -394,6 +394,79 @@ class Clearance(unittest.TestCase):
         again, _ = run(self.base("from_kept", NEAR=1.5, FAR=2.5, REVIEW=str(kept[0])))
         self.assertEqual(again["CONDUCTORS"], 5)
 
+    def test_24_measuring_from_checked_conductors_keeps_newer_ones(self):
+        """REVIEW is a kept folder and OUTPUT the result, corrected since."""
+        first, _ = run(self.base("newer", NEAR=1.5, FAR=2.5))
+        folder = Path(first["OUTPUT"])
+        kept = folder / "checked_before"
+        kept.mkdir()
+        for name in ("powerline_state.json", "powerline_points.npz", "run.json"):
+            shutil.copy2(folder / name, kept / name)
+        state = json.loads((folder / "powerline_state.json").read_text(encoding="utf-8"))
+        for record in state["conductors"][:4]:
+            record["status"] = "rejected"
+        (folder / "powerline_state.json").write_text(json.dumps(state), encoding="utf-8")
+        _, feedback = run(self.base("newer", NEAR=1.5, FAR=2.5, REVIEW=str(kept)))
+        copies = [p for p in folder.iterdir() if p.is_dir() and p != kept]
+        self.assertEqual(len(copies), 1)
+        self.assertTrue(any(str(copies[0]) in w for w in feedback.warnings))
+        saved = json.loads((copies[0] / "powerline_state.json").read_text(encoding="utf-8"))
+        self.assertEqual([c["status"] for c in saved["conductors"]].count("rejected"), 4)
+
+    def test_25_corrected_while_it_was_measured(self):
+        """Corrections saved during the run are never written over."""
+        first, _ = run(self.base("during", NEAR=1.5, FAR=2.5))
+        folder = Path(first["OUTPUT"])
+        path = folder / "powerline_state.json"
+
+        class Meanwhile(Feedback):
+            def pushInfo(self, text):  # noqa: N802
+                super().pushInfo(text)
+                if "Conductors taken from the review" in str(text):
+                    state = json.loads(path.read_text(encoding="utf-8"))
+                    state["conductors"][0]["status"] = "rejected"
+                    path.write_text(json.dumps(state), encoding="utf-8")
+
+        with self.assertRaises(QgsProcessingException) as caught:
+            run(dict(algorithm_module.update_parameters(folder), LOAD_RESULTS=False), Meanwhile())
+        self.assertIn("corrected while it was measured", str(caught.exception))
+        state = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(state["conductors"][0]["status"], "rejected")
+
+    def test_26_units_and_crs_stay_with_a_review(self):
+        """Typed once: every later measure of the result uses them, also
+        when it was started from the toolbox without them."""
+        first, _ = run(self.base("typed", INPUT=str(NO_CRS), UNITS=1, CRS="EPSG:32631"))
+        folder = first["OUTPUT"]
+        for _turn in range(2):
+            run({"REVIEW": folder, "OUTPUT": folder, "LOAD_RESULTS": False})
+            again, _ = run(dict(algorithm_module.update_parameters(folder), LOAD_RESULTS=False))
+            self.assertEqual(rows(again["GEOPACKAGE"], "spans")[1], "32631")
+        record = json.loads((Path(folder) / "run.json").read_text(encoding="utf-8"))
+        self.assertEqual(record["parameters"]["UNITS"], 1)
+
+    def test_27_feet_left_at_three_and_five(self):
+        _, feedback = run(self.base("starting_feet", INPUT=str(FEET), DISTANCE_UNIT=1))
+        said = [w for w in feedback.warnings if "starting values" in w]
+        self.assertEqual(len(said), 1)
+        self.assertIn("3 and 5 ft (0.91 and 1.52 m)", said[0])
+        _, feedback = run(self.base("own_feet", INPUT=str(FEET), DISTANCE_UNIT=1, NEAR=10, FAR=15))
+        self.assertFalse([w for w in feedback.warnings if "starting values" in w])
+
+    def test_28_every_conductor_rejected(self):
+        """With the points near the lines asked for: a result, and it says so."""
+        first, _ = run(self.base("rejected", WRITE_POINTS=True))
+        folder = Path(first["OUTPUT"])
+        state = json.loads((folder / "powerline_state.json").read_text(encoding="utf-8"))
+        for record in state["conductors"]:
+            record["status"] = "rejected"
+        (folder / "powerline_state.json").write_text(json.dumps(state), encoding="utf-8")
+        result, feedback = run(dict(algorithm_module.update_parameters(folder), LOAD_RESULTS=False))
+        self.assertEqual((result["CONDUCTORS"], result["PLACES"]), (0, 0))
+        self.assertTrue(any("every one was rejected" in w for w in feedback.warnings))
+        self.assertTrue((folder / "near_points.laz").is_file())
+        self.assertEqual({r["status"] for r, _g in rows(result["GEOPACKAGE"], "spans")[0]}, {"not assessed"})
+
     def test_22_the_point_cloud_was_moved(self):
         copy = self.out / "moved.las"
         shutil.copyfile(CLOUD, copy)
@@ -572,17 +645,27 @@ class Panels(unittest.TestCase):
 
     def test_33_a_span_that_may_lack_a_conductor(self):
         dock = self.dock
-        dock.review.spans[1]["reasons"] = ["2 conductor(s), but 3 in the spans on both sides: one may be missing"]
-        dock._fill()
-        self.assertTrue(dock.next_button.isEnabled())
-        dock.next_button.click()
+        # One cable of the second span is no conductor: the first one has more.
+        dock.select(dock.review.members(1)[0])
+        dock.reject_button.click()
         self.assertEqual((dock.span, dock.on_span), (1, True))
+        self.assertIn("2 conductor(s), but 3 in the span next to it", dock.message.text())
         self.assertIn("add the conductor with 'Add conductor', or click Approve", dock.message.text())
+        # The question is about the span: no button acts on one of its conductors.
+        for button in (dock.reject_button, dock.leave_button, dock.only_button, dock.divide_button, dock.join_button):
+            self.assertFalse(button.isEnabled())
         status = [c["status"] for c in dock.review.conductors]
+        dock._reject()
         dock.approve_button.click()
         self.assertEqual([c["status"] for c in dock.review.conductors], status)
-        self.assertTrue(dock.review.spans[1]["approved"])
+        self.assertEqual(dock.review.spans[1]["accepted"], [{"kind": "missing", "have": 2, "want": 3}])
         self.assertFalse(dock.next_button.isEnabled())
+        self.assertEqual(dock.review.span_status(1), "measured")
+        # One more is gone: that was not accepted.
+        dock.select(dock.review.members(1)[1])
+        self.assertTrue(dock.reject_button.isEnabled())
+        dock.reject_button.click()
+        self.assertEqual(dock.review.span_status(1), "to check")
 
     # -- correcting -------------------------------------------------------
     def test_34_the_axis_shows_elevations(self):
@@ -605,6 +688,78 @@ class Panels(unittest.TestCase):
         self.assertEqual(dock.review.conductors[k]["status"], "rejected")
         self.assertTrue(dock.save_button.isEnabled())
         self.assertIn("unsaved corrections are back", dock.message.text())
+
+    def answer(self, button):
+        """Open the result again, answering its question; returns the question."""
+        buttons, asked = review_module.QMessageBox.StandardButton, []
+        real = review_module.QMessageBox.question
+        try:
+            review_module.QMessageBox.question = staticmethod(
+                lambda *a: asked.append(a[2]) or getattr(buttons, button))
+            self.assertTrue(self.dock.open_folder(str(self.folder)))
+        finally:
+            review_module.QMessageBox.question = real
+        return asked
+
+    def test_36_unsaved_corrections_can_wait(self):
+        """Esc in the question deletes nothing; what does not fit any more is
+        said last and kept; No deletes."""
+        dock = self.dock
+        aside = self.folder / "powerline_corrections.unsaved.npz"
+        dock.reject_button.click()
+        dock.shutdown()
+        self.assertEqual(len(self.answer("Cancel")), 1)
+        self.assertTrue(aside.is_file() and not dock.review.changed)
+        self.assertIn("offered again", dock.message.text())
+        # Take them back, then discard: they are not offered a third time.
+        self.answer("Yes")
+        self.assertTrue(dock.review.changed)
+        self.assertEqual(len(self.answer("Discard")), 1)
+        self.assertFalse(aside.is_file())
+        dock.reject_button.click()
+        dock.shutdown()
+        state = json.loads((self.folder / "powerline_state.json").read_text(encoding="utf-8"))
+        state["seconds"] = 1
+        (self.folder / "powerline_state.json").write_text(json.dumps(state), encoding="utf-8")
+        self.answer("Yes")
+        self.assertIn("belong to an earlier result", dock.message.text())
+        self.assertTrue(aside.is_file() and not dock.review.changed)
+        self.answer("No")
+        self.assertFalse(aside.is_file())
+
+    def test_37_nothing_is_corrected_while_it_is_measured(self):
+        dock = self.dock
+        dock.set_measuring(True)
+        for button in (dock.approve_button, dock.reject_button, dock.add_button, dock.save_button, dock.update_button,
+                       dock.undo_button, dock.divide_button):
+            self.assertFalse(button.isEnabled())
+        before = json.dumps(dock.review.conductors, default=str)
+        dock._reject()
+        dock._on_handle(0, 1.0, 30.0)
+        asked = []
+        dock.update_requested.connect(asked.append)
+        dock._update_distances()
+        self.assertEqual(json.dumps(dock.review.conductors, default=str), before)
+        self.assertEqual(asked, [])
+        dock.set_measuring(False, "It failed.")
+        self.assertTrue(dock.reject_button.isEnabled() and dock.message.text() == "It failed.")
+
+    def test_38_a_result_replaced_while_it_was_open(self):
+        """The tool ran into the folder that is open with unsaved corrections:
+        they are saved apart, and the new result stays as it is."""
+        dock = self.dock
+        k = dock.selected
+        dock.reject_button.click()
+        run({"INPUT": str(CLOUD), "OUTPUT": str(self.folder), "LOAD_RESULTS": False, "NEAR": 1.0, "FAR": 2.5})
+        new = (self.folder / "powerline_state.json").read_bytes()
+        self.assertEqual(len(self.answer("Save")), 1)
+        self.assertEqual((self.folder / "powerline_state.json").read_bytes(), new)
+        kept = [p for p in self.folder.iterdir() if p.is_dir()]
+        self.assertEqual(len(kept), 1)
+        self.assertIn(str(kept[0]), dock.message.text())
+        state = json.loads((kept[0] / "powerline_state.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["conductors"][k]["status"], "rejected")
+        self.assertEqual(dock.review.conductors[k]["status"], "ok")
 
     def test_40_approve_reject_undo(self):
         dock = self.dock
@@ -718,7 +873,68 @@ class Panels(unittest.TestCase):
         self.assertEqual([c["status"] for c in state["conductors"]].count("rejected"), 1)
         self.assertTrue(state["review_pending"])
 
+    def test_47_the_status_follows_the_corrections(self):
+        """A cable divided and one half rejected is not a measured span."""
+        dock = self.dock
+        dock.set_station(80.0)
+        dock.divide_button.click()
+        self.assertEqual(dock.review.span_status(dock.span), "measured")
+        dock.reject_button.click()
+        self.assertEqual(dock.review.span_status(0), "to check")
+        self.assertIn("before the support", dock.message.text())
+        dock.approve_button.click()
+        self.assertEqual(dock.review.span_status(0), "partly measured")
+        self.assertEqual(dock.tree.topLevelItem(0).text(1), "partly measured")
+        self.assertIn("is not drawn over", dock.tree.topLevelItem(0).text(2))
+
     # -- the panel of the tool ------------------------------------------------
+    def test_51_update_through_the_plugin(self):
+        """The button of the review, the run and the new result, connected as
+        in the plugin; and a run that fails gives the review back."""
+        import types
+        plugin = plugin_module.AerialLidarClassifierPlugin
+        _key, title, icon, algorithm_id, summary = next(t for t in plugin_module.TOOLS if t[0] == "powerlines")
+        panel = panel_module.ToolDock(self.iface, algorithm_id, title, summary, icons.tool_icon(icon),
+                                      self.iface.window)
+        dock = self.dock
+
+        class Held:                                        # what these methods use of the plugin
+            tool_docks, line_review, iface = {"powerlines": panel}, dock, self.iface
+
+        held = Held()
+        held.open_line_review = types.MethodType(plugin.open_line_review, held)
+        dock.update_requested.connect(types.MethodType(plugin._update_power_lines, held))
+        panel.completed.connect(types.MethodType(plugin._on_power_lines_measured, held))
+        ended = []
+        panel.completed.connect(lambda ok, _folder: ended.append(ok))
+        try:
+            dock.select(0)
+            dock.reject_button.click()
+            dock.update_button.click()
+            self.assertTrue(dock._measuring and not dock.reject_button.isEnabled())
+            self.assertIn("Measuring again", dock.message.text())
+            self.assertTrue(wait_for(lambda: bool(ended), 240), "the run did not end")
+            self.assertEqual(ended, [True], panel.log.toPlainText())
+            self.assertFalse(dock._measuring)
+            self.assertFalse(dock.review.state.get("review_pending"))
+            self.assertEqual(dock.review.conductors[0]["status"], "rejected")
+            # A run that fails: the corrections are saved and can go on.
+            state = json.loads((self.folder / "powerline_state.json").read_text(encoding="utf-8"))
+            state["inputs"] = [str(self.folder / "gone.las")]
+            (self.folder / "powerline_state.json").write_text(json.dumps(state), encoding="utf-8")
+            self.assertTrue(dock.open_folder(str(self.folder)))
+            dock.select(1)
+            dock.reject_button.click()
+            dock.update_button.click()
+            self.assertTrue(wait_for(lambda: len(ended) == 2, 60))
+            self.assertEqual(ended[1], False)
+            self.assertFalse(dock._measuring)
+            self.assertIn("were not measured again", dock.message.text())
+            self.assertEqual(dock.review.conductors[1]["status"], "rejected")
+        finally:
+            panel.shutdown()
+            panel.deleteLater()
+
     def test_50_update_distances_from_the_review(self):
         """Reject the cable above the tree, save, measure again from the panel."""
         _key, title, icon, algorithm_id, summary = next(t for t in plugin_module.TOOLS if t[0] == "powerlines")

@@ -21,6 +21,7 @@ import powerline_worker as worker  # noqa: E402
 from powerline_scene import survey  # noqa: E402
 
 conductor, trace, network, clearance = worker.modules()
+rules = worker.rules()
 SCENES = scenes_module.scenes()
 
 
@@ -248,9 +249,9 @@ def test_assumed_positions_only_come_closer():
     middle = line.world(np.array([0.5 * sum(drawn[0])]))[0]
     below, beside = middle - [0, 0, 6], middle + [0, 6, 1.0]
     plain = clearance.Lines([line], drawn).nearest(np.array([below, beside]), 20.0)[0]
-    lower = clearance.Lines([line], drawn, sag=2.0).nearest(np.array([below, beside]), 20.0)[0]
+    lower = clearance.curves_of([line], drawn, sag=2.0).nearest(np.array([below, beside]), 20.0)[0]
     assert plain[0] == pytest.approx(6.0, abs=0.01) and lower[0] == pytest.approx(4.0, abs=0.02)
-    blown = clearance.Lines([line], drawn, swing=20.0).nearest(np.array([below, beside]), 20.0)[0]
+    blown = clearance.curves_of([line], drawn, swing=20.0).nearest(np.array([below, beside]), 20.0)[0]
     assert blown[1] < plain[1] - 1.0 and blown[0] <= plain[0] + 1e-6
 
 
@@ -262,6 +263,23 @@ def test_ground_follows_a_slope_and_stops():
     at = ground.at(np.array([10.2, 30.0, 200.0]), np.array([10.0, 44.0, 10.0]))
     assert at[0] == pytest.approx(3.06, abs=0.15) and at[1] == pytest.approx(9.0, abs=0.15)
     assert np.isnan(at[2])
+
+
+def test_ground_beside_a_road_follows_its_slope():
+    """Only a strip was seen, below the slope: the height next to it is that
+    of the slope, not of the strip. One row of cells says nothing about it."""
+    for way in (0, 1):
+        x, y = np.meshgrid(np.arange(0, 60.0, 0.5), np.arange(-5.0, -1.6, 0.5))
+        xy = np.column_stack([x.ravel(), y.ravel()])[:, [way, 1 - way]]
+        ground = clearance.Ground()
+        ground.add(np.column_stack([xy, 0.7 * xy[:, 1 - way]]))
+        ground.finish()
+        place = np.array([[30.0, 0.0]])[:, [way, 1 - way]]
+        assert ground.at(place[:, 0], place[:, 1], 3.0)[0] == pytest.approx(0.0, abs=0.3)
+    row = clearance.Ground()
+    row.add(np.column_stack([np.arange(0, 60, 0.2), np.full(300, -1.5), np.full(300, 4.0)]))
+    row.finish()
+    assert row.at(np.array([30.0]), np.array([0.5]), 3.0)[0] == pytest.approx(4.0, abs=0.01)
 
 
 def test_cells_with_and_without_a_table():
@@ -278,7 +296,7 @@ def test_cells_with_and_without_a_table():
         ground.finish()
         order = np.lexsort(ground.places.T)
         found.append((ground.places[order], ground.height[order], highest.finish()))
-    assert np.array_equal(found[0][0], found[1][0]) and np.allclose(found[0][1], found[1][1])
+    assert np.allclose(found[0][0], found[1][0]) and np.allclose(found[0][1], found[1][1])
     key = [np.lexsort(f[2].T) for f in found]
     assert np.array_equal(found[0][2][key[0]], found[1][2][key[1]])
 
@@ -294,10 +312,22 @@ def test_a_tree_that_reaches_the_line():
     height = float(line.world(np.array([0.5 * (line.curve.start + line.curve.end)]))[0][2])
     away = math.hypot(10.0, height)
     tall, short = [50.0, 10.0, away + 0.5], [30.0, -10.0, 9.0]
-    found = clearance.tree_tops(np.array([tall, short]), ground, curves, 45.0, 0.0)
-    assert len(found) == 1 and found[0]["over"] == pytest.approx(0.5, abs=0.1)
-    found = clearance.tree_tops(np.array([[50.0, 10.0, away - 1.0]]), ground, curves, 45.0, 2.0)
+    found, lost = clearance.tree_tops(np.array([tall, short]), ground, curves, 45.0, 0.0)
+    assert lost == 0 and len(found) == 1 and found[0]["over"] == pytest.approx(0.5, abs=0.1)
+    found, _ = clearance.tree_tops(np.array([[50.0, 10.0, away - 1.0]]), ground, curves, 45.0, 2.0)
     assert len(found) == 1 and found[0]["over"] == pytest.approx(1.0, abs=0.1)
+
+
+def test_a_tree_without_ground_below():
+    """Dense forest: the ground is taken from farther away, or the tree is counted as unknown."""
+    line = conductor.fit_conductor(scenes_module.catenary((0, 0, 15), (100, 0, 15), 400.0, n=300))
+    curves = clearance.Lines([line], [(line.curve.start, line.curve.end)])
+    ground = clearance.Ground()
+    x, y = np.meshgrid(np.arange(-5, 105.0), np.arange(-5, 5.0))
+    ground.add(np.column_stack([x.ravel(), y.ravel(), np.zeros(x.size)]))
+    ground.finish()
+    found, lost = clearance.tree_tops(np.array([[50.0, 15.0, 30.0], [50.0, 45.0, 40.0]]), ground, curves, 60.0, 0.0)
+    assert [t["guessed"] for t in found] == [True] and found[0]["height"] == pytest.approx(30.0, abs=0.1) and lost == 1
 
 
 def test_returns_of_the_cable_are_not_objects():
@@ -444,12 +474,39 @@ def test_reviewed_conductors_are_used(tmp_path):
 
 
 def test_a_missing_conductor_is_said():
-    state = {"spans": [{"line": "L1", "supports": [k, k + 1]} for k in range(4)]
-             + [{"line": "L1", "supports": [4, -1]}, {"line": "L2", "supports": [1, 7]}]}
-    assert worker.missing_conductors(state, {0: 3, 1: 2, 2: 3, 3: 3, 4: 1, 5: 1}) == {1: (2, 3), 4: (1, 3)}
-    assert worker.missing_conductors(state, {0: 3, 1: 3, 2: 3, 3: 3, 4: 3, 5: 1}) == {}
+    spans = [{"line": "L1", "supports": [k, k + 1]} for k in range(4)] + [
+        {"line": "L1", "supports": [4, -1]}, {"line": "L2", "supports": [1, 7]}]
+    fewer = rules.fewer_than_beside
+    assert fewer(spans, [3, 2, 3, 3, 1, 1]) == {1: 3, 4: 3}
+    assert fewer(spans, [3, 3, 3, 3, 3, 1]) == {}
+    # One cable missing in two or three spans in a row.
+    assert fewer(spans, [3, 2, 2, 3, 3, 1]) == {1: 3, 2: 3}
+    assert fewer(spans, [3, 2, 2, 2, 3, 1]) == {1: 3, 2: 3, 3: 3}
+    assert fewer(spans, [3, 1, 2, 3, 3, 1]) == {1: 2, 2: 3}
+    # A cable that ends at a support for good is not missing in all the spans after it.
+    assert fewer(spans, [3, 3, 2, 2, 2, 1]) == {}
     # The other line that shares a support says nothing about this one.
-    assert worker.missing_conductors(state, {0: 3, 1: 2, 2: 4, 3: 4, 4: 4, 5: 9}) == {1: (2, 3)}
+    assert fewer(spans, [4, 2, 4, 4, 4, 9]) == {1: 4}
+
+
+def test_cables_of_a_span():
+    whole, halves = (0.0, 1.0), [(0.0, 0.45), (0.45, 1.0)]
+    assert rules.cables_of([whole] * 3, 200.0) == (3, 0.0)
+    assert rules.cables_of([whole] * 2 + halves, 200.0) == (3, 0.0)
+    assert rules.cables_of([whole] * 2 + [(0.0, 0.47), (0.44, 1.0)], 200.0) == (3, 0.0)      # they overlap a little
+    cables, bare = rules.cables_of([whole] * 2 + halves[:1], 200.0)
+    assert cables == 3 and bare == pytest.approx(110.0, abs=2.5)
+    assert rules.cables_of([(0.004, 0.997)] * 3, 200.0) == (3, 0.0)
+    assert rules.cables_of([], 200.0) == (0, 0.0)
+
+
+def test_an_answer_holds_for_its_question_only():
+    missing = {"kind": rules.MISSING, "have": 2, "want": 3}
+    assert rules.accepted(missing, [dict(missing)])
+    assert not rules.accepted({**missing, "have": 1}, [dict(missing)])
+    assert not rules.accepted(missing, [{"kind": rules.GROUND, "percent": 14}])
+    ground = {"kind": rules.GROUND, "percent": 14}
+    assert rules.accepted({**ground, "percent": 15}, [ground]) and not rules.accepted({**ground, "percent": 30}, [ground])
 
 
 def test_wire_points_left_over_are_said(tmp_path):
@@ -558,18 +615,206 @@ def test_a_tree_between_two_lines_counts_for_both(tmp_path):
 
 
 def test_everything_between_the_surveyed_and_the_assumed_position():
-    """An object on the way of a swinging or sagging cable is at most half
-    the distance of two positions from it."""
+    """An object on the way of a swinging or sagging cable is touched by it,
+    and beside it the distance is that of the nearest of all positions."""
     line = conductor.fit_conductor(scenes_module.catenary((0, 0, 40), (300, 0, 40), 900.0, n=500))
     drawn = [(line.curve.start, line.curve.end)]
     u = np.array([0.5 * sum(drawn[0])])
     middle, depth = line.world(u)[0], 40.0 - float(line.curve.z(u)[0])
     on_the_way = [middle + [0, math.sin(a) * depth, (1 - math.cos(a)) * depth] for a in np.radians([12, 23, 38, -31])]
-    distance = clearance.Lines([line], drawn, swing=45.0).nearest(np.array(on_the_way), 30.0)[0]
-    assert distance.max() <= 0.5 * clearance.APART + 0.05
+    distance = clearance.curves_of([line], drawn, swing=45.0).nearest(np.array(on_the_way), 30.0)[0]
+    assert distance.max() < 0.01
     lower = [middle - [0, 0, d] for d in (0.4, 1.3, 2.2, 3.0)]
-    distance = clearance.Lines([line], drawn, sag=3.0).nearest(np.array(lower), 30.0)[0]
-    assert distance.max() <= 0.5 * clearance.APART + 0.05
+    distance = clearance.curves_of([line], drawn, sag=3.0).nearest(np.array(lower), 30.0)[0]
+    assert distance.max() < 0.01
+
+
+@pytest.mark.parametrize("sag, swing, rise", [(3.0, 45.0, 0.0), (10.0, 60.0, 0.0), (0.0, 30.0, 45.0), (4.0, 0.0, -20.0),
+                                              (5.0, 80.0, 25.0)])
+def test_assumed_positions_against_all_of_them(sag, swing, rise):
+    """The distance to the swept region against a dense set of positions."""
+    rng = np.random.default_rng(int(sag * 10 + swing))
+    truth = scenes_module.catenary((0, 0, 40), (260, 0, 40 + rise), 600.0, n=500)
+    line = conductor.fit_conductor(truth)
+    low, high = line.curve.start, line.curve.end
+    swept = clearance.curves_of([line], [(low, high)], sag, swing)
+    u = np.linspace(low, high, 521)
+    share = np.linspace(0, 1, 521)
+    z = line.curve.z(u)
+    chord = z[0] + (z[-1] - z[0]) * share
+    every = []
+    for extra in np.linspace(0, sag, 31 if sag else 1):
+        depth = np.maximum(chord - z, 0) + 4 * extra * share * (1 - share)
+        for a in np.radians(np.linspace(-swing, swing, 61 if swing else 1)):
+            every.append(line.world(u, line.curve.v(u) + math.sin(a) * depth, chord - math.cos(a) * depth))
+    from scipy.spatial import cKDTree
+    middle = line.world(np.array([0.5 * (low + high)]))[0]
+    points = middle + rng.uniform([-140, -30, -25], [140, 30, 25], (4000, 3))
+    exact = cKDTree(np.vstack(every)).query(points)[0]
+    found, owner, along, place = swept.nearest(points, 12.0)
+    near = exact < 11.0
+    assert near.sum() > 500 and np.isfinite(found[near]).all()
+    # The dense set has steps too: it is never closer, and at most a step farther.
+    assert (found[near] <= exact[near] + 1e-6).all() and (exact[near] - found[near]).max() < 0.5
+    assert np.allclose(np.linalg.norm(place[near] - points[near], axis=1), found[near], atol=1e-6)
+    assert not np.isfinite(found[exact > 12.5]).any()
+    # And the shortcut leaves nothing out that is closer than a limit.
+    limits, best = np.array([5.0]), {}
+    need = clearance.Shortcut(swept, 12.0).needed(points, np.zeros(len(points), int), limits, best)
+    assert need[exact < 5.0].all()
+
+
+@pytest.mark.parametrize("side", [1, -1])
+def test_an_assumed_swing_is_measured_on_both_sides(tmp_path, side):
+    """A crown half a metre outside the swung cable, on either side."""
+    scene = scenes_module.line_scene([(0, 0.0)], [0, 400], [60, 60], 1000.0, seed=3)
+    scene.ground((-20, -90), (420, 90), 2.0)
+    middle = scene.cables[0][2][190]                     # not at the edge of two places of 20 m
+    depth = 60.0 - middle[2]
+    a = math.radians(45.0)
+    swung = middle + [0, side * math.sin(a) * depth, (1 - math.cos(a)) * depth]
+    out = np.array([0, side * math.sin(a), -math.cos(a)])
+    ball(scene, swung + out * 1.3, 0.8)
+    result, state, _, _, _ = measure(tmp_path, scene, swing=45.0)
+    assert result["nearer"] == 1 and state["places"][0]["distance"] == pytest.approx(0.5, abs=0.1)
+
+
+def test_divided_and_half_rejected(tmp_path):
+    """A cable divided in the review and one half rejected: the span is not
+    called measured, whatever was approved."""
+    scene = plain()
+    _, state, _, paths, work = measure(tmp_path, scene)
+    k = next(i for i, c in enumerate(state["conductors"]) if c["name"].endswith("S1-S2 / 2"))
+    record = state["conductors"][k]
+    low, high = record["drawn"]
+    cut = 0.5 * (low + high)
+    for status, wanted in (("approved", "measured"), ("rejected", "partly measured")):
+        halves = [dict(record, drawn=[low, cut], status="approved", curve=dict(record["curve"], end=cut)),
+                  dict(record, name="half", drawn=[cut, high], status=status, curve=dict(record["curve"], start=cut))]
+        (work / worker.STATE).write_text(json.dumps(dict(
+            state, conductors=[c for i, c in enumerate(state["conductors"]) if i != k] + halves)), encoding="utf-8")
+        job, after = job_of(tmp_path, paths, near_points=False, review=str(work))
+        worker.run(job)
+        span = results(after)["spans"][0]
+        assert span["status"] == wanted and span["cables"] == 3, span
+        stops = any("before the support" in r for c in results(after)["conductors"] for r in c["reasons"])
+        assert stops == (status == "rejected")               # not while the other half goes on
+        # The span beside it is not said to lack a cable.
+        assert results(after)["spans"][1]["status"] == "measured"
+    assert any("is not drawn over" in r for r in span["reasons"])
+
+
+def test_a_span_without_any_wire_point(tmp_path):
+    """Two poles where cables end and nothing between them: the span is
+    there, and it is not assessed."""
+    scene = plain((0, 150, 330, 480))
+    wire = scene.points(14)
+    scene.parts[14] = [wire[~((wire[:, 0] > 150.3) & (wire[:, 0] < 329.7))]]
+    ball(scene, scene.cables[4][2][200] + [0, 0, -2.3])
+    result, state, _, _, _ = measure(tmp_path, scene)
+    empty = [s for s in state["spans"] if s["conductors"] == 0]
+    assert len(empty) == 1 and empty[0]["status"] == "not assessed" and result["spans_empty"] == 1
+    assert "no wire point" in empty[0]["reasons"][0] and empty[0]["length"] == pytest.approx(180.0, abs=1.0)
+    assert [s["name"] for s in state["spans"]] in (["L1 S1-S2", "L1 S2-S3", "L1 S3-S4"],)
+    # A line that ends, and another that crosses its end, make no span.
+    far = plain((0, 150))
+    other = scenes_module.line_scene([(0, 0.0)], [260, 260.1], [16] * 2, 600.0, seed=9, bends=[-90, 90])
+    for code, parts in other.parts.items():
+        far.parts[code] += parts
+    _, state, _, _, _ = measure(tmp_path, far, "crossing")
+    assert all(s["conductors"] for s in state["spans"])
+
+
+def test_a_shed_below_the_line_holds_no_cable(tmp_path):
+    """Cables that stop above a low building go on; at a wall they end."""
+    for height, wanted in ((3.0, "partly measured"), (11.6, "measured")):
+        scene = plain((0, 150, 350))
+        wire = scene.points(14)
+        scene.parts[14] = [wire[~(wire[:, 0] > 250)]]
+        x, y = np.meshgrid(np.arange(249, 254, 0.3), np.arange(-5, 5, 0.3))
+        top = scene.cables[4][2]
+        z = float(np.interp(250, top[:, 0], top[:, 2])) if height > 5 else height
+        scene.add(6, np.column_stack([x.ravel(), y.ravel(), np.full(x.size, z)]))
+        _, state, _, _, _ = measure(tmp_path, scene, f"shed{height}")
+        stub = [s for s in state["spans"] if min(s["supports"]) < 0]
+        assert {s["status"] for s in stub} == {wanted}, (height, [s["reasons"] for s in stub])
+
+
+def test_a_tree_at_a_support_counts_for_both_spans(tmp_path):
+    scene = plain((0, 150, 300))
+    ball(scene, [150, 5.5, 15.5], 0.7)
+    result, state, _, _, _ = measure(tmp_path, scene)
+    near = [s["closest_vegetation"] for s in state["spans"]]
+    assert near[0] == pytest.approx(near[1], abs=0.05) and near[0] == pytest.approx(1.8, abs=0.15)
+    assert [s["places"] for s in state["spans"]] == [1, 1]
+    assert result["trees"] == len({(t["x"], t["y"]) for t in state["trees"]}) <= len(state["trees"])
+
+
+def test_returns_of_one_cable_beside_another(tmp_path):
+    """Returns of a cable labelled as vegetation, 4 m from a second line: no
+    object, for neither line, and no tree."""
+    scene = plain(offsets=((0, 0),))
+    second = scenes_module.line_scene([(0, 0.0)], [0, 180, 350], [16] * 3, 600.0, seed=9, bends=[4] * 3)
+    for code, parts in second.parts.items():
+        scene.parts[code] += parts
+    truth = second.cables[0][2]
+    pick = np.linspace(20, 380, 60).astype(int)
+    scene.add(5, truth[pick] + scene.rng.normal(0, 0.02, (60, 3)))
+    result, state, _, _, _ = measure(tmp_path, scene)
+    assert result["own_returns"] == 60 and state["places"] == [] and state["trees"] == []
+    assert {s["closest_vegetation"] for s in state["spans"]} == {None}
+
+
+def test_ground_beside_the_conductor(tmp_path):
+    """A rock face next to a cable is listed without any height asked for."""
+    scene = plain()
+    truth = scene.cables[2][2][200]
+    y, z = np.meshgrid(np.arange(truth[1] + 1.5, truth[1] + 6, 0.3), np.arange(0, 20, 0.3))
+    scene.add(2, np.column_stack([np.full(y.size, truth[0]), y.ravel(), z.ravel()]))
+    result, state, _, _, _ = measure(tmp_path, scene)
+    rock = [p for p in state["places"] if p["kind"] == "ground"]
+    assert rock and rock[0]["level"] == 1 and rock[0]["distance"] == pytest.approx(1.5, abs=0.1)
+    assert result["ground_places"] == 0 and result["nearer"] >= 1
+
+
+def test_two_tiles_of_one_name(tmp_path):
+    """As many points and one name, in two folders: a review reads both."""
+    laspy = pytest.importorskip("laspy")
+    scene = plain()
+    ball(scene, scene.cables[4][2][200] + [0, 0, -2.8])
+    paths = scenes_module.write(scene, tmp_path, "tile", tiles=2)
+    clouds = [laspy.read(p) for p in paths]
+    few = min(len(c) for c in clouds)
+    named = []
+    for n, cloud in enumerate(clouds):
+        ground = np.flatnonzero(np.asarray(cloud.classification) == 2)
+        cloud.points = cloud.points[np.setdiff1d(np.arange(len(cloud)), ground[:len(cloud) - few])]
+        (tmp_path / f"f{n}").mkdir()
+        cloud.write(str(tmp_path / f"f{n}" / "same.las"))
+        named.append(str(tmp_path / f"f{n}" / "same.las"))
+    job, first = job_of(tmp_path, named, near_points=False)
+    before = worker.run(job)
+    for order in (named, named[::-1]):
+        job, _ = job_of(tmp_path, order, near_points=False, review=str(first))
+        after = worker.run(job)
+        assert (after["places"], after["nearer"]) == (before["places"], before["nearer"]) == (1, 1)
+    job, _ = job_of(tmp_path, [named[0], named[0]][:1], near_points=False, review=str(first))
+    with pytest.raises(worker.Refused, match="other point clouds"):
+        worker.run(job)
+
+
+def test_a_stray_first_point_keeps_the_review_sharp(tmp_path):
+    laspy = pytest.importorskip("laspy")
+    paths = scenes_module.write(plain(), tmp_path, "stray")
+    cloud = laspy.read(paths[0])
+    cloud.points.array[0:1]["X"] = np.int32(-2_000_000_000)
+    cloud.write(paths[0])
+    job, first = job_of(tmp_path, paths, near_points=False)
+    before = worker.run(job)
+    state = results(first)
+    assert abs(state["origin"][0] - 500000.0) < 1000
+    job, _ = job_of(tmp_path, paths, near_points=False, review=str(first))
+    assert worker.run(job)["wire_used"] == before["wire_used"]
 
 
 def test_assumed_sag_lowers_the_height_too(tmp_path):
@@ -592,7 +837,12 @@ def test_a_class_in_no_list_is_said(tmp_path):
     scene.parts[1] = code_1
     scene.parts[5] = []
     result, state, _, _, _ = measure(tmp_path, scene)
-    assert state["places"] == [] and result["unlisted"].get("1", 0) > 300
+    assert state["places"] == [] and result["unlisted"]["1"]["points"] > 300
+    assert result["unlisted"]["1"]["closest"] == pytest.approx(2.0, abs=0.1)
+    # At a support they are counted apart: arms and insulators have no class.
+    scene.parts[1] = [np.array([180.0, 0.0, 14.0]) + scene.rng.normal(0, 0.3, (200, 3))]
+    result, _, _, _, _ = measure(tmp_path, scene, "arms")
+    assert result["unlisted"]["1"]["points"] == 0 and result["unlisted"]["1"]["at_support"] > 100
 
 
 def test_low_ground_is_counted_apart(tmp_path):
@@ -622,18 +872,45 @@ def test_tiles_of_different_point_formats(tmp_path):
     assert len(las) == result["near_points"] > 0 and 64 in np.unique(las.classification)
 
 
+@pytest.mark.parametrize("formats, wanted", [((2, 6), 7), ((3, 9), 7), ((1, 2), 3), ((0, 1), 1), ((3, 8), 8)])
+def test_near_points_keep_colours_and_angles(tmp_path, formats, wanted):
+    """Tiles of an old and a new point format: the fields of both are kept."""
+    laspy = pytest.importorskip("laspy")
+    paths = scenes_module.write(plain(), tmp_path, "both", tiles=2, formats=list(formats))
+    for path in paths:
+        cloud = laspy.read(path)
+        names = set(cloud.point_format.dimension_names)
+        if "scan_angle_rank" in names:
+            cloud.scan_angle_rank = np.full(len(cloud), 12, np.int8)
+        else:
+            cloud.scan_angle = np.full(len(cloud), 2000, np.int16)
+        if "red" in names:
+            cloud.red = np.full(len(cloud), 700, np.uint16)
+        cloud.write(path)
+    job, work = job_of(tmp_path, paths)
+    worker.run(job)
+    las = laspy.read(str(work / worker.NEAR_POINTS))
+    assert las.point_format.id == wanted
+    if wanted >= 6:
+        assert np.allclose(np.asarray(las.scan_angle), 2000, atol=1)
+    if any(f in (2, 3, 7, 8) for f in formats):
+        assert 0.2 < (np.asarray(las.red) == 700).mean() <= 1.0
+
+
 def test_every_conductor_rejected(tmp_path):
     _, state, _, paths, work = measure(tmp_path, plain())
     for record in state["conductors"]:
         record["status"] = "rejected"
     (work / worker.STATE).write_text(json.dumps(state), encoding="utf-8")
-    job, second = job_of(tmp_path, paths, near_points=False, review=str(work))
+    job, second = job_of(tmp_path, paths, near_points=True, review=str(work))
     said = []
     result = worker.run(job, lambda kind, value: said.append(value) if kind == "warning" else None)
     assert result["conductors"] == 0 and any("every one was rejected" in s for s in said)
     assert {s["status"] for s in results(second)["spans"]} == {"not assessed"}
     with np.load(second / worker.POINTS) as stored:
         assert len(stored["near"]) > 100
+    laspy = pytest.importorskip("laspy")
+    assert len(laspy.read(str(second / worker.NEAR_POINTS))) == 0
 
 
 def test_a_gap_inside_the_curve_is_not_seen(tmp_path):

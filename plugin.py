@@ -1130,15 +1130,24 @@ class AerialLidarClassifierPlugin:
         dock = self.tool_docks.get("powerlines") or self._create_tool_dock("powerlines")
         dock.show()
         dock.raise_()
-        dock.run_with(update_parameters(folder))
+        started = dock.run_with(update_parameters(folder))
+        if self.line_review is not None:
+            self.line_review.set_measuring(
+                started, "" if started else "The distances were not measured again: the panel of the tool says why. "
+                                            "Your corrections are saved.")
 
     def _on_power_lines_measured(self, succeeded: bool, folder: str):
         """The result that is open for review was replaced: show the new one."""
         review = self.line_review
-        if review is None or not succeeded or review.review is None or not folder:
+        if review is None or review.review is None or not folder:
             return
-        if os.path.normcase(os.path.abspath(folder)) == os.path.normcase(str(review.review.folder.resolve())):
+        if os.path.normcase(os.path.abspath(folder)) != os.path.normcase(str(review.review.folder.resolve())):
+            return
+        if succeeded:
             self.open_line_review(folder)
+        else:
+            review.set_measuring(False, "The distances were not measured again: the panel of the tool says why. The "
+                                        "result is the one from before, and your saved corrections are kept.")
 
     def _on_tool_visibility_changed(self, key: str, visible: bool):
         action = self.tool_actions.get(key)

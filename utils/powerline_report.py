@@ -193,7 +193,7 @@ def write_report(path, review, unit, title, meaning, facts, note="", cancelled=N
     out.append(f"<h2>Spans</h2><p class=\"muted\">Conductors {_text(position_text(state))}. "
                f"Lengths and distances in {_text('feet' if unit == 'ft' else 'metres')}. "
                "A span that is not assessed was not seen well enough: an empty cell says nothing there. Of a span "
-               "that is partly measured, only the part with cables was seen. In the "
+               "that is partly measured, only the part where its cables are drawn was measured. In the "
                "drawings, dark green stands under the conductors and pale green beside them.</p><table><tr>"
                "<th>Span</th><th>Status</th><th>Length</th><th>Conductors</th><th>Lowest height</th><th>Vegetation</th>"
                f"<th>Building</th><th>Places closer than {_text(near)}</th><th>closer than {_text(far)}</th>"
@@ -209,7 +209,7 @@ def write_report(path, review, unit, title, meaning, facts, note="", cancelled=N
                    + (f"<td>{row['low_ground']}</td>" if state["settings"]["ground_limit"] else "")
                    + f"<td>{row['tall_trees']}</td></tr>")
     out.append("</table>")
-    wanted = [i for i, row in rows if row["places"] or row["status"] != "measured"]
+    wanted = [i for i, row in rows if row["places"] or row["low_ground"] or row["status"] != "measured"]
     closest = {i: min((p["distance"] for p in review.places_of(i)), default=1e9) for i in wanted}
     drawn = sorted(sorted(wanted, key=lambda i: closest[i])[:MOST_DRAWN])
     if len(wanted) > len(drawn):
