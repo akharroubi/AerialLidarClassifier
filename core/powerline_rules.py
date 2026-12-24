@@ -57,7 +57,8 @@ def coverage_of(u, low, high):
     """(share of the drawn length with points, longest gap, length without
     any point beyond the seen part) for points at the places ``u``."""
     length = max(high - low, 1e-6)
-    inside = np.sort(u[(u >= low) & (u <= high)])
+    # (The ends of a cable are its first and last point, to a few micrometres.)
+    inside = np.sort(np.clip(u[(u >= low - 0.01) & (u <= high + 0.01)], low, high))
     if len(inside) == 0:
         return 0.0, length, length
     count = max(int(math.ceil(length)), 1)
@@ -94,6 +95,15 @@ def quality_of(curve, low, high, seen, gap, beyond):
 STOPS, CROSSES, LOOSER = "stops ", "crosses ", "points scattered more than"     # how the reasons of the ends and
 #                                                                                 of the neighbours begin
 CLOSE_TOGETHER = 3.0            # cables of a span this close can be mixed up by the tracing
+TOUCHING = 0.12                 # real cables that change places keep farther from each other
+
+
+def assumed_text(settings, unit="m") -> str:
+    """The positions of the conductors a result stands for."""
+    size = 0.3048 if unit == "ft" else 1.0
+    sag, swing = float(settings.get("extra_sag") or 0.0), float(settings.get("swing") or 0.0)
+    more = ([f"{sag / size:.2f} {unit} more sag"] if sag else []) + ([f"a swing of {swing:g} degrees"] if swing else [])
+    return "as surveyed" + (f", and assumed with up to {' and '.join(more)}" if more else "")
 
 
 def side_of(line, low, high, support):
@@ -126,6 +136,28 @@ def short_of(k, state, line_of, measured):
     return reasons
 
 
+def open_ends(state, measured, line_of) -> list:
+    """(conductor, side, place) of the ends that no support holds and where
+    no other piece of the same cable goes on."""
+    members, out = {}, []
+    for k in measured:
+        members.setdefault(state["conductors"][k]["span"], []).append(k)
+    for span, own in members.items():
+        if span < 0 or min(state["spans"][span]["supports"]) >= 0:
+            continue
+        ends = {k: line_of(k).world(np.array(state["conductors"][k]["drawn"], dtype=float)) for k in own}
+        for k in own:
+            low, high = state["conductors"][k]["drawn"]
+            held = {side_of(line_of(k), low, high, state["supports"][s])[0]
+                    for s in state["spans"][span]["supports"] if s >= 0}
+            for side in {0, 1} - held:
+                goes_on = any(float(np.linalg.norm(ends[m] - ends[k][side], axis=1).min()) <= SHORT_OF_SUPPORT
+                              for m in own if m != k)
+                if not goes_on:
+                    out.append((k, side, ends[k][side]))
+    return out
+
+
 def among_others(k, state, line_of, measured):
     """Why a conductor needs a look for what the others of its span do: the
     cables of a span do not cross, and are seen equally sharp. A curve that
@@ -136,7 +168,7 @@ def among_others(k, state, line_of, measured):
         return []
     low, high = record["drawn"]
     size = high - low
-    path = line.world(np.linspace(low + 0.05 * size, high - 0.05 * size, 25))
+    path = line.world(np.linspace(low + 0.05 * size, high - 0.05 * size, 49))
     reasons, crossed, scatter = [], [], []
     for m in others:
         other, (first, last) = line_of(m), state["conductors"][m]["drawn"]
@@ -154,7 +186,7 @@ def among_others(k, state, line_of, measured):
         far = np.linalg.norm(apart, axis=1)
         if far.max() > CLOSE_TOGETHER or far[0] < 0.1 or far[-1] < 0.1:
             continue
-        if float(apart[0] @ apart[-1]) < 0:
+        if float(apart[0] @ apart[-1]) < 0 and float(far.min()) < TOUCHING:
             crossed.append(state["conductors"][m]["name"].rsplit(" / ", 1)[-1])
     if crossed:
         reasons.append(f"{CROSSES}conductor {', '.join(crossed)} of this span: it may follow two cables")
@@ -231,6 +263,23 @@ def fewer_than_beside(spans, cables):
     return found
 
 
+def fewer_from_here(spans, cables, asked):
+    """Where a line carries fewer cables from some support to its end:
+    {span: number of cables before it}, for the spans fewer_than_beside does
+    not ask about."""
+    at, found = {}, {}
+    for i, span in enumerate(spans):
+        for s in span["supports"]:
+            if s >= 0:
+                at.setdefault((span["line"], s), []).append(i)
+    for own in at.values():
+        for i in own:
+            more = [cables[j] for j in own if j != i and cables[j] > cables[i]]
+            if more and cables[i] and i not in asked:
+                found[i] = min(more)
+    return found
+
+
 def accepted(question, answers):
     """Whether the reviewer accepted this question, as it was or worse."""
     for answer in answers or ():
@@ -276,17 +325,20 @@ def judge(state, line_of, measured, wire, known=None):
         cables.append(number)
         found.append({"cables": number, "bare": bare if bare > 1.0 else 0.0})
     fewer = fewer_than_beside(spans, cables)
+    changes = fewer_from_here(spans, cables, fewer)
     named = {c["span"] for c in conductors}
     for i, (span, out) in enumerate(zip(spans, found)):
         records = [conductors[k] for k in members.get(i, [])]
-        hard, questions, part = [], [], []
+        hard, questions, part, short, notes = [], [], [], [], []
         if not records:
-            hard.append("no conductor is measured" if i in named
+            hard.append("every conductor was rejected: nothing is measured" if i in named
                         else "no wire point lies between these supports: nothing was measured")
+        elif span.get("cloud_seen") is None:
+            hard.append("it was not measured yet")
         elif min(r.get("seen") or 0.0 for r in records) < MOSTLY_UNSEEN:
             hard.append("a conductor is mostly without points")
         cloud, ground = span.get("cloud_seen") or 0.0, span.get("ground_seen") or 0.0
-        if records and cloud < CLOUD_LEAST:
+        if records and span.get("cloud_seen") is not None and cloud < CLOUD_LEAST:
             hard.append("there is no point of any object or of the ground under most of the span")
         if i in fewer and records:
             questions.append({"kind": MISSING, "have": cables[i], "want": fewer[i],
@@ -301,9 +353,9 @@ def judge(state, line_of, measured, wire, known=None):
         if records and min(span["supports"]) < 0 and state.get("assumes"):
             part.append("the support at its open end was not seen: the assumed sag and swing are estimated there")
         if goes_on:
-            part.append(f"{goes_on} conductor(s) stop inside the point cloud: what lies beyond was not measured")
+            short.append(f"{goes_on} conductor(s) stop inside the point cloud: what lies beyond was not measured")
         if out["bare"]:
-            part.append(f"a cable is not drawn over {out['bare']:.0f} m of the span: what is close to it there was not "
+            short.append(f"a cable is not drawn over {out['bare']:.0f} m of the span: what is close to it there was not "
                         "measured")
         if records and cloud >= CLOUD_LEAST and (cloud < SEEN_FULL or (span.get("cloud_gap") or 0.0) > GAP_BELOW):
             part.append(f"there is no point at all under {100.0 * (1.0 - cloud):.0f} % of the span (longest stretch "
@@ -311,14 +363,23 @@ def judge(state, line_of, measured, wire, known=None):
         if records and cloud >= CLOUD_LEAST and (ground < SEEN_FULL or (span.get("ground_gap") or 0.0) > GAP_BELOW):
             part.append(f"the ground was not seen under {100.0 * (1.0 - ground):.0f} % of the span (longest stretch "
                         f"{span.get('ground_gap') or 0.0:.0f} m): the height above ground is not known there")
+        if i in changes:
+            notes.append(f"from here on the line has {cables[i]} cable(s), and {changes[i]} before")
         remarks = [r for r in records if r["status"] == "approved" and r.get("reasons")]
         check = sum(r["status"] == TO_CHECK for r in records)
+        # An answer is forgotten when its question is gone: asked again
+        # later, it is about something else.
+        kinds = {q["kind"] for q in questions}
+        if any(answer.get("kind") not in kinds for answer in span.get("accepted") or ()):
+            span["accepted"] = [answer for answer in span["accepted"] if answer.get("kind") in kinds]
         still = [q for q in questions if not accepted(q, span.get("accepted"))]
         out["questions"] = questions
         out["open"] = still
-        out["reasons"] = (hard + ([f"{check} conductor(s) to check"] if check else []) + part
-                          + ([f"{len(remarks)} conductor(s) approved with a remark: "
-                              + "; ".join(sorted({reason for r in remarks for reason in r["reasons"]}))] if remarks else [])
+        # Why a span is measured in part: its cables, or what is below them.
+        out["part"] = (["cables"] if short else []) + (["below"] if part else [])
+        out["reasons"] = (hard + ([f"{check} conductor(s) to check"] if check else []) + short + part + notes
+                          + ([f"{len(remarks)} conductor(s) approved with a remark: " + "; ".join(
+                              sorted({reason for r in remarks for reason in r["reasons"]}))] if remarks else [])
                           + [q["text"] + ("" if q in still else " (accepted in the review)") for q in questions])
-        out["status"] = NOT_ASSESSED if hard else TO_CHECK if check or still else PARTLY if part else MEASURED
+        out["status"] = NOT_ASSESSED if hard else TO_CHECK if check or still else PARTLY if short or part else MEASURED
     return found

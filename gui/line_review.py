@@ -49,7 +49,7 @@ from ..core import powerline_rules as rules
 from ..utils.compat import scoped_enum
 from ..utils.powerline_review import BESIDE_CURVE, STATE, Review, ReviewError
 from . import theme
-from .section_view import BOX, LOOK, PICK, Curve, SectionView
+from .section_view import BOX, LOOK, PICK, Curve, SectionView, shown_colours
 
 _LOG = logging.getLogger(__name__)
 try:
@@ -100,8 +100,8 @@ class LineReviewDock(QDockWidget):
         self.boxing = ""                            # "leave" or "only"
         self._profile = self._near = None
         self._busy = False
-        self._measuring = False                     # the distances are being measured again
-        self._note = ""                             # said when the next result is open
+        self._measuring = None                      # the folder whose distances are being measured again
+        self._note = None                           # (folder, text) said when that result is open again
         self._closed = None                         # (folder, unit) to open again when the panel is shown
         self._instruction = False                   # the message says what to click next
         self._place = None                          # the close place that is shown
@@ -252,21 +252,30 @@ class LineReviewDock(QDockWidget):
 
     def open_folder(self, folder, unit="m") -> bool:
         """Show the result in ``folder``. False when it holds none."""
-        if not self.leave_result():
-            return False
-        # Measured again: go on where the user was.
-        back = None
-        if self.review is not None and self.span is not None and same_place(folder, self.review.folder):
-            back = (self.review.spans[self.span]["name"] if self.span >= 0 else None,
-                    self._name(self.selected) if self.selected is not None else None, self.station)
-        self._closed = None
+        # A result that cannot be opened leaves the one that is open as it is.
+        same = self.review is not None and same_place(folder, self.review.folder)
         try:
             review = Review(folder)
         except ReviewError as exc:
+            if same:
+                self.leave_result()
             self.tell(str(exc), RED)
             return False
-        self._measuring = False
-        note, self._note = self._note, ""
+        changed = self.review is not None and self.review.changed
+        if not self.leave_result():
+            return False
+        if same and changed:
+            review = Review(folder)                 # with what was saved just now
+        # Measured again: go on where the user was.
+        back = None
+        if same and self.span is not None and self.review is not None:
+            back = (self.review.spans[self.span]["name"] if self.span >= 0 else None,
+                    self._name(self.selected) if self.selected is not None else None, self.station)
+        self._closed = None
+        note = ""
+        if self._note is not None:
+            note = self._note[1] if same_place(self._note[0], folder) else ""
+            self._note = None
         note = " ".join(part for part in (note, self._offer_unsaved(review)) if part)
         self.review, self.unit = review, unit
         self.span = self.selected = self.frame = None
@@ -283,7 +292,10 @@ class LineReviewDock(QDockWidget):
         self._fill()
         if not (back is not None and self._go_back(*back)) and not self.go_to_next(quiet=True) and review.spans:
             self.show_span(review.order()[0])
-        if review.state.get("review_pending"):
+        if self._locked():
+            self.tell("The distances of this result are being measured again: corrections can be made when that is "
+                      "finished.", YELLOW)
+        elif review.state.get("review_pending"):
             self.tell("This result holds corrections that were saved but not measured yet: click Update "
                       "distances.", YELLOW)
         elif review.changed:
@@ -312,13 +324,17 @@ class LineReviewDock(QDockWidget):
             said.append(f"Spans: {status.count(rules.MEASURED)} measured, {', '.join(unseen)} (the reason is in the list). "
                         "Nothing listed there does not mean that nothing is close.")
         remarks = sum(c["status"] == "approved" and bool(c.get("reasons")) for c in review.conductors)
+        rejected = sum(c["status"] == "rejected" and not c.get("deleted") for c in review.conductors)
         if remarks:
             said.append(f"Approved with a remark: {remarks} conductor(s).")
+        if rejected:
+            said.append(f"Rejected and not measured: {rejected} conductor(s).")
         if loose:
             said.append(f"Short pieces of wire in no span: {loose}.")
         if not left and not asked:
             said.append("Every conductor was fitted without a remark. Look at some of them all the same, above all where "
-                        "something is close." if not remarks and not unseen else "Nothing is left to answer.")
+                        "something is close." if not remarks and not unseen and not rejected and not loose
+                        else "Nothing is left to answer.")
         return " ".join(said)
 
     def _go_back(self, span, conductor, station) -> bool:
@@ -352,7 +368,7 @@ class LineReviewDock(QDockWidget):
         parts = []
         for kind, colour in KIND_COLOURS.items():
             if named.get(kind) or kind == "other":
-                shade = theme.tone(QColor(*colour), minimum=3.0) if theme.luminance(paper) < 0.2 else QColor(*colour)
+                shade = QColor(*(int(v) for v in shown_colours([colour], paper)[0]))
                 parts.append(f'<span style="color:{shade.name()}">\u25A0</span>&nbsp;{html.escape(kind)}')
         self.legend.setText(" ".join(parts))
 
@@ -379,10 +395,14 @@ class LineReviewDock(QDockWidget):
                 return str(exc)
         return ""
 
+    def _locked(self) -> bool:
+        """Whether the result that is open is being measured again."""
+        return self._measuring is not None and self.review is not None and same_place(self._measuring, self.review.folder)
+
     def set_measuring(self, on, failed=""):
         """While the distances are measured again nothing can be corrected:
         the run replaces the result with the conductors it started with."""
-        self._measuring = bool(on)
+        self._measuring = str(self.review.folder) if on and self.review is not None else None
         if self.review is None:
             return
         self._stop_modes()
@@ -541,6 +561,11 @@ class LineReviewDock(QDockWidget):
         elif kind == "conductor":
             self.select(number)
             self._tell_conductor(number)
+        else:
+            # The heading of the loose wires stands for none of them.
+            self.on_span, self.selected = False, None
+            self._refresh_buttons()
+            self.tell("Pieces of wire in no span: choose one to see it.")
 
     def _on_place(self):
         if self._busy or self.review is None:
@@ -555,19 +580,22 @@ class LineReviewDock(QDockWidget):
 
     def show_place(self, place):
         self._place = place["id"]
-        self.select(place["conductor"], place["span"])
+        if self.review.conductors[place["conductor"]].get("deleted"):
+            self.show_span(place["span"])
+        else:
+            self.select(place["conductor"], self.review.conductors[place["conductor"]]["span"])
         at = self.frame.local(np.array(place["point"]))
         self.set_station(float(at[0]))
         x, y = float(at[1]), float(at[2])
         size = max(2.5 * place["distance"], 6.0)
         self.section.show_range(x - size, x + size, y - size, y + size, 0.0)
-        assumed = self.review.state["settings"].get("assumed") or "as surveyed"
+        assumed = rules.assumed_text(self.review.state["settings"], self.unit)
         self.tell(f"Place {place['id']}: {place['kind']} {place['distance'] * self._factor():.2f} {self.unit} from the "
                   f"conductor ({place['where']}); horizontal {place['horizontal'] * self._factor():.2f}, vertical "
                   f"{place['vertical'] * self._factor():.2f} {self.unit}."
                   + ("" if place["seen"] else " The conductor has no points here: its position is extended.")
                   + ("" if assumed == "as surveyed" else " This is the distance to the nearest position of the conductor "
-                     f"({rules.in_unit(assumed, self.unit)}); the curve is drawn as surveyed.")
+                     f"({assumed}); the curve is drawn as surveyed.")
                   + ("" if self.review.holds(place) else " The conductor was corrected since: click Update distances."))
 
     # ------------------------------------------------------------------
@@ -909,7 +937,7 @@ class LineReviewDock(QDockWidget):
     # Corrections
     # ------------------------------------------------------------------
     def _refresh_buttons(self):
-        some = self.review is not None and not self._measuring
+        some = self.review is not None and not self._locked()
         # The row of a span is chosen: the question is about the span, and no
         # button may act on a conductor the user did not choose.
         have = some and self.selected is not None and not self.on_span
@@ -919,7 +947,7 @@ class LineReviewDock(QDockWidget):
                                                 and bool(self.review.questions(self.span))))
         self.add_button.setEnabled(some and self.frame is not None)
         self.next_button.setEnabled(self.review is not None and bool(
-            self.review.left_to_check() or self.review.spans_to_check()))
+            self.review.left_to_check() or self.review.spans_to_check() or self.review.loose_to_check()))
         self.undo_button.setEnabled(some and bool(self.review.undo_stack))
         self.redo_button.setEnabled(some and bool(self.review.redo_stack))
         self.save_button.setEnabled(some and self.review.changed)
@@ -941,7 +969,7 @@ class LineReviewDock(QDockWidget):
 
     def _change(self, action, done):
         """Make one change; refused ones say why and change nothing."""
-        if self._measuring:
+        if self._locked():
             self._stop_modes()
             self.tell("The distances are being measured again: wait until it is finished.", YELLOW)
             return False
@@ -949,7 +977,7 @@ class LineReviewDock(QDockWidget):
             result = action()
         except ReviewError as exc:
             self._stop_modes()
-            self.tell(str(exc), RED)
+            self.tell(rules.in_unit(str(exc), self.unit), RED)
             return False
         if isinstance(result, int) and not isinstance(result, bool):
             self.selected, self.on_span = result, False
@@ -1049,13 +1077,13 @@ class LineReviewDock(QDockWidget):
                      if record["span"] < 0 and record["status"] == "to check" else ""))
 
     def _undo(self):
-        if self.review is not None and not self._measuring:
+        if self.review is not None and not self._locked():
             text = self.review.undo()
             if text:
                 self._show_step(f"Undone: {text.lower()}")
 
     def _redo(self):
-        if self.review is not None and not self._measuring:
+        if self.review is not None and not self._locked():
             text = self.review.redo()
             if text:
                 self._show_step(f"Done again: {text.lower()}")
@@ -1159,7 +1187,6 @@ class LineReviewDock(QDockWidget):
         self.add_button.blockSignals(True)
         self.add_button.setChecked(True)
         self.add_button.blockSignals(False)
-        self.on_span = False
         for view in (self.profile, self.section):
             view.set_mode(PICK)
         self.tell("New conductor: click a place of the cable near its first end (1 of 3). In the profile, a click "
@@ -1182,8 +1209,10 @@ class LineReviewDock(QDockWidget):
         if not self._change(lambda: self.review.add(span, places), "Conductor added."):
             return
         said, record = ["Conductor added."], self.review.conductors[self.selected]
+        there = len(self.review.points_of(self.selected))
         if record["fit"] == "drawn":
-            said.append("It follows your three places only: no wire point supports it.")
+            said.append("It follows your three places only: " + (
+                "no wire point lies on it." if not there else f"{there} wire points lie on it, too few to fit it."))
         elif record["reasons"]:
             said.append(rules.in_unit(f"{'; '.join(record['reasons'])}.", self.unit).capitalize())
         if guessed and record["fit"] == "drawn":
@@ -1233,7 +1262,7 @@ class LineReviewDock(QDockWidget):
         own = set(self._shown())
         if self._second is not None:
             first, self._second = self._second, None
-            others = [k for k in keys if k != first and k in own]
+            others = [k for k in keys if k != first]            # also a thin one, of another open span
             if others:
                 self._change(lambda: self._join_one_of(first, others), "Joined.")
                 return
@@ -1288,34 +1317,39 @@ class LineReviewDock(QDockWidget):
     # Keeping
     # ------------------------------------------------------------------
     def save(self, *_args) -> bool:
-        if self.review is None or self._measuring:
+        if self.review is None or self._locked():
             return False
         try:
             if self.review.replaced():
-                kept = self.review.save_apart()
-                self._note = (f"The result in this folder was replaced since it was opened. Your corrections are saved "
-                              f"with the result they belong to, in {kept}: choose that folder in 'Measure again with "
-                              "the conductors checked in this result folder' (advanced parameters) to use them.")
-                self.tell(self._note, RED)
-                self._refresh_buttons()
+                kept, number = self.review.save_apart()
+                text = ("The result in this folder was replaced since it was opened. Your corrections are saved with "
+                        f"the result they belong to, in {kept}: choose that folder in 'Measure again with the conductors "
+                        "checked in this result folder' (advanced parameters) to use them.")
+                self._note = (str(Path(kept).parent), text)
+                self._renumber(number)
+                self.tell(text, RED)
                 return True
             number = self.review.save()
         except ReviewError as exc:
             self.tell(str(exc), RED)
             return False
-        # Deleted conductors are gone: the others have new numbers.
+        self._renumber(number)
+        self.tell("Corrections saved (they cannot be undone any more). The layers and the distances still show the "
+                  "result before them: click Update distances.", YELLOW)
+        return True
+
+    def _renumber(self, number):
+        """After a save: deleted conductors are gone, the others have new
+        numbers."""
         self.selected = number.get(self.selected)
         if self.selected is None and self.span is not None and self.span >= 0:
             self.selected = next(iter(self.review.members(self.span)), None)
         self._after_change()
         self.review.changed = False
         self._refresh_buttons()
-        self.tell("Corrections saved (they cannot be undone any more). The layers and the distances still show the "
-                  "result before them: click Update distances.", YELLOW)
-        return True
 
     def _update_distances(self):
-        if self.review is None or self._measuring:
+        if self.review is None or self._locked():
             return
         if self.review.changed and not self.save():
             return

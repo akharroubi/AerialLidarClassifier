@@ -21,6 +21,15 @@ LOOK, PICK, BOX = "look", "pick", "box"
 STATION = "#1A73E8"                                 # the movable line and the box
 
 
+def shown_colours(colours, paper):
+    """Colours of the points (n, 3) as they are drawn on this paper: they are
+    made for white, and are lighter on a dark one."""
+    colours = np.asarray(colours, dtype=float).reshape(-1, 3)
+    if theme.luminance(paper) <= 0.2:
+        colours = 0.62 * colours + 0.38 * 255
+    return colours.astype(np.uint8)
+
+
 class Curve:
     """One line of the view. ``seen``: per vertex, whether points support it
     (the rest is dashed). ``band``: half height of its uncertainty."""
@@ -286,9 +295,7 @@ class SectionView(QWidget):
             px = ((1.0 - share if self.mirror else share) * width).astype(np.int64)
             py = ((y1 - self.points[:, 1]) / (y1 - y0) * height).astype(np.int64)
             size = max(int(round(ratio)), 1) if len(self.points) > 60000 else max(int(round(1.6 * ratio)), 2)
-            # The colours are made for white paper: on a dark one they are lighter.
-            shown = (self.colours if theme.luminance(paper) > 0.2
-                     else (0.62 * self.colours + 0.38 * 255).astype(np.uint8))
+            shown = shown_colours(self.colours, paper)
             for strong in (False, True):
                 own = self.strong == strong
                 side = size + (1 if strong else 0)

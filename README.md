@@ -1234,7 +1234,7 @@ classified by any other program works as well.
 | Closest distance, Second distance | The two levels of the result. The second one can hold the growth until the next cut |
 | Unit | Metres or feet, for the distances typed here and for the tables, whatever the unit of the point cloud |
 | Look for treetops that could reach a conductor by falling | Takes every highest point of the vegetation within 3 m, from 3 m of height, as a treetop with its foot on the ground below it, up to 60 m from a line (a broad crown can give several): listed when its height, plus the margin (advanced), is at least the distance from its foot to the conductor. Where no ground was seen within 6 m of the tree, its height is taken from the nearest ground up to 30 m away, and the table says so |
-| Lowest height above ground (advanced) | 0 only reports the height; a value also lists the places where the ground is lower than that below a conductor. Ground closer to a conductor than your two distances, such as a rock face beside it, is listed in any case |
+| Lowest height above ground (advanced) | 0 only reports the height; a value also lists the places where the ground is closer than that to a conductor, in any direction. Ground closer to a conductor than your two distances, such as a rock face beside it, is listed in any case |
 | Assumed extra sag, assumed swing (advanced) | Positions of the conductors that you assume. Distances and heights are then the smallest over the surveyed position and all positions up to the assumed ones. The tables, the layers and the report name the assumption. The tool does not compute it: that takes the data of the cable, its load and the weather of the survey |
 | Measure objects up to this distance (advanced) | How far the closest vegetation, building and other object of each span are looked for: 10 m unless changed. An empty cell means none within it |
 | Longest place (advanced) | Divides long places, along the line, into pieces of at most this length |
@@ -1262,8 +1262,8 @@ leaves the point cloud there, or its cables end inside it (then the span is
 |---|---|
 | Measured | The cables, and the ground below them, were seen |
 | Partly measured | Something is not known: the cables stop inside the point cloud, one is drawn over a part of the span only, or no ground (or no point at all) was seen under more than a tenth of the span or 10 m of it |
-| To check | A conductor needs a look, or one may be missing (the span next to it has more, or wire points are left over) |
-| Not assessed | Too little was seen, or no wire point lies between two supports where cables end. An empty result on such a span says nothing |
+| To check | A conductor needs a look, or one may be missing (the span next to it has more, or wire points are left over). When a line carries fewer cables on three or more of its last spans, the note says so and the span is not *to check* |
+| Not assessed | Too little was seen, or no wire point lies between two supports where a line goes on (found from the poles and the direction of the line: one can be missed). An empty result on such a span says nothing |
 
 
 **Check conductors** opens a result span by span, the ones to check first,
@@ -1281,7 +1281,7 @@ conductors of other spans. *Open result...* opens the folder of another result.
 | Leave points out, Fit on a box | Draw a box in one of the two views; the conductor is fitted again at once |
 | Move an attachment | Drag the square at the end of the curve |
 | Add conductor | Three clicks on a cable that has no curve; wire points around it are used when there are some, and the panel says when there are none |
-| Divide here, Join with... | Cut a conductor at the cross-section, or make one of two parts |
+| Divide here, Join with... | Cut a conductor at the cross-section, or make one of two parts of a cable, also when a gap in the points put them in two open spans (the other part is a thin curve then) |
 | Update distances | Saves, then measures again with these conductors and the distances of the result. When others were typed in the form of the tool since, it asks which ones to use |
 
 A change can be undone until it is saved. The list *Close places* goes from
@@ -1298,7 +1298,7 @@ result folder* (advanced) uses them.
 | `powerlines.gpkg` | `spans` (status, lowest height above ground, closest vegetation, building and ground, number of places, share seen), `supports`, `conductors` (3D, with the quality of each fit), `close_places` (outlines of what is closer than your distances, with the 3D, horizontal and vertical distance and the position under, beside or above the conductor), `distance_lines` (from the closest point of each place to the conductor) and `treetops` |
 | `report.html` | A page to read or print: the settings, the table of the spans with every remark, and the drawn profile of every span where something is close or that needs a look, with all places closer than the closest distance and the closest of the others |
 | `spans.csv`, `close_places.csv` | The same tables for a spreadsheet |
-| `near_points.laz` | When ticked: the points near the lines, with their distance as a field, in the unit of the tables |
+| `near_points.laz` | When ticked: the points near the lines, with their distance as a field, in the unit of the tables (the description of the field names it, and says when it is the distance to assumed positions) |
 | `powerlines_3d.dxf` | When ticked: conductors, supports and distances in 3D for CAD, heights in the unit of the plan coordinates |
 | `classified` | A folder with the classified point cloud, when the tool classified it first |
 | `powerline_state.json`, `powerline_points.npz` | What *Check conductors* opens |
@@ -1336,9 +1336,10 @@ other; national surveys with one or two points per square metre are usually
 not. Cross-arms wider than about 8 m to each side should be in the pole class.
 Coordinates in metres or feet; a file in degrees must be
 reprojected first. A run takes about 1 to 2 minutes for 50 to 100 million
-points along a few lines, and longer in a town with hundreds of cables. Only
-the points near the lines are kept: a survey of 71 million points needed about
-1 GB of memory.
+points along a few lines, and longer in a town with hundreds of cables or in
+dense vegetation right under them. Only the points near the lines are kept: a
+survey of 71 million points needed about 1 GB of memory, and 12 million points
+of vegetation within 5 m of a line about 2.5 GB.
 
 **What it does not do.** It does not predict the sag of a hot, loaded or iced
 conductor, does not know the voltage or the type of a line, and does not tell

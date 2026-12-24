@@ -17,7 +17,7 @@ import math
 from pathlib import Path
 
 from ..core.conductor import Conductor
-from ..core.powerline_rules import in_unit
+from ..core.powerline_rules import assumed_text, in_unit
 from .profile_outputs import OutputError, _ogr, write_dxf
 
 FEET = 0.3048
@@ -103,7 +103,7 @@ def distance_text(settings, place, places) -> str:
 
 def position_text(state, unit="m") -> str:
     """The positions of the conductors the distances stand for."""
-    return in_unit(state["settings"].get("assumed") or "as surveyed", unit)
+    return assumed_text(state["settings"], unit)
 
 
 # ---------------------------------------------------------------------------

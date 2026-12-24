@@ -312,9 +312,9 @@ def test_a_tree_that_reaches_the_line():
     height = float(line.world(np.array([0.5 * (line.curve.start + line.curve.end)]))[0][2])
     away = math.hypot(10.0, height)
     tall, short = [50.0, 10.0, away + 0.5], [30.0, -10.0, 9.0]
-    found, lost = clearance.tree_tops(np.array([tall, short]), ground, curves, 45.0, 0.0)
-    assert lost == 0 and len(found) == 1 and found[0]["over"] == pytest.approx(0.5, abs=0.1)
-    found, _ = clearance.tree_tops(np.array([[50.0, 10.0, away - 1.0]]), ground, curves, 45.0, 2.0)
+    found = clearance.Treetops(np.array([tall, short]), ground).reaching(curves, 45.0, 0.0)
+    assert len(found) == 1 and found[0]["over"] == pytest.approx(0.5, abs=0.1)
+    found = clearance.Treetops(np.array([[50.0, 10.0, away - 1.0]]), ground).reaching(curves, 45.0, 2.0)
     assert len(found) == 1 and found[0]["over"] == pytest.approx(1.0, abs=0.1)
 
 
@@ -326,7 +326,8 @@ def test_a_tree_without_ground_below():
     x, y = np.meshgrid(np.arange(-5, 105.0), np.arange(-5, 5.0))
     ground.add(np.column_stack([x.ravel(), y.ravel(), np.zeros(x.size)]))
     ground.finish()
-    found, lost = clearance.tree_tops(np.array([[50.0, 15.0, 30.0], [50.0, 45.0, 40.0]]), ground, curves, 60.0, 0.0)
+    trees = clearance.Treetops(np.array([[50.0, 15.0, 30.0], [50.0, 45.0, 40.0]]), ground)
+    found, lost = trees.reaching(curves, 60.0, 0.0), len(trees.lost(curves, 60.0))
     assert [t["guessed"] for t in found] == [True] and found[0]["height"] == pytest.approx(30.0, abs=0.1) and lost == 1
 
 
@@ -749,6 +750,36 @@ def test_the_last_span_without_any_wire_point(tmp_path):
     assert all(s["conductors"] for s in state["spans"]) and len(state["supports"]) == 3
 
 
+def test_spans_lost_in_a_row(tmp_path):
+    """Two spans without wire, with their pole; one long span; and the last
+    two of a line: each is a row, and none is measured."""
+    def without(xs, low, high):
+        scene = plain(xs)
+        wire = scene.points(14)
+        scene.parts[14] = [wire[~((wire[:, 0] > low + 0.3) & (wire[:, 0] < high - 0.3))]]
+        return scene
+
+    for name, scene, lengths in (("two", without((0, 160, 320, 480, 640), 160, 480), [160, 160]),
+                                 ("long", without((0, 100, 400, 500), 100, 400), [300]),
+                                 ("last", without((0, 150, 300, 450, 600), 300, 700), [150, 150])):
+        result, state, _, _, _ = measure(tmp_path, scene, name)
+        empty = [s for s in state["spans"] if s["conductors"] == 0]
+        assert [round(s["length"], -1) for s in empty] == lengths, name
+        assert {s["status"] for s in empty} == {"not assessed"} and result["spans_empty"] == len(empty)
+
+
+def test_fewer_cables_from_some_support_on(tmp_path):
+    """The first three spans of six have one cable less: it may end there,
+    and the row says so."""
+    scene = plain((0, 150, 300, 450, 600, 750, 900))
+    wire = scene.points(14)
+    scene.parts[14] = [wire[~((wire[:, 1] > 1.5) & (wire[:, 0] < 450))]]
+    _, state, _, _, _ = measure(tmp_path, scene)
+    said = [s["name"] for s in state["spans"] if any("from here on the line has 2 cable(s), and 3 before" in r
+                                                     for r in s["reasons"])]
+    assert len(said) == 1 and {s["status"] for s in state["spans"]} == {"measured"}
+
+
 @pytest.mark.parametrize("turn", [0, 90, 180, 270, 25])
 def test_a_corner_in_every_direction(tmp_path, turn):
     """Cables on 7 m arms at a corner of 60 degrees end metres beyond the
@@ -967,6 +998,7 @@ def test_a_class_in_no_list_is_said(tmp_path):
     scene.parts[1] = [np.array([180.0, 0.0, 14.0]) + scene.rng.normal(0, 0.3, (200, 3))]
     result, _, _, _, _ = measure(tmp_path, scene, "arms")
     assert result["unlisted"]["1"]["points"] == 0 and result["unlisted"]["1"]["at_support"] > 100
+    assert 0 < result["unlisted"]["1"]["held"] < 2.5
 
 
 def test_low_ground_is_counted_apart(tmp_path):

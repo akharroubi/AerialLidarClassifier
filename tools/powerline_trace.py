@@ -543,21 +543,22 @@ def join(pieces, gap=GAP, scatter=JOIN):
     return pieces
 
 
-def nearest(xyz, lines, beyond=0.5):
+def nearest(xyz, lines, beyond=0.5, drawn=None):
     """Distance of each point to the nearest of ``lines`` (Conductors), and
-    which one it is (-1: none passes there)."""
+    which one it is (-1: none passes there). ``drawn``: how far each goes
+    (None: from its first to its last fitted point)."""
     best = np.full(len(xyz), np.inf)
     which = np.full(len(xyz), -1, dtype=np.int64)
     order = np.argsort(xyz[:, 0])
     x = xyz[order, 0]
     for k, line in enumerate(lines):
-        curve = line.curve
-        path = line.world(np.linspace(curve.start - beyond, curve.end + beyond, 20))
+        start, end = (line.curve.start, line.curve.end) if drawn is None else drawn[k]
+        path = line.world(np.linspace(start - beyond, end + beyond, 20))
         low, high = path.min(axis=0) - 1.0, path.max(axis=0) + 1.0
         i = order[np.searchsorted(x, low[0]):np.searchsorted(x, high[0], "right")]
         i = i[np.all((xyz[i, 1:] >= low[1:]) & (xyz[i, 1:] <= high[1:]), axis=1)]
         u, distance = line.aside(xyz[i])
-        distance = np.where((u > curve.start - beyond) & (u < curve.end + beyond), distance, np.inf)
+        distance = np.where((u > start - beyond) & (u < end + beyond), distance, np.inf)
         closer = distance < best[i]
         best[i[closer]] = distance[closer]
         which[i[closer]] = k

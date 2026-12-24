@@ -685,42 +685,56 @@ class Sample:
         return self.xyz[0], self.code[0]
 
 
-def tree_tops(tops, ground, lines, reach, margin, least=3.0, apart=3.0, farther=30.0):
-    """Vegetation tall enough to reach a conductor if it fell.
+class Treetops:
+    """The highest points of the vegetation as treetops, each with its foot
+    on the ground below it. Where no ground was seen within 6 m, as in dense
+    forest, the foot is at the height of the nearest ground up to ``farther``
+    metres away, and the entry says so."""
 
-    Each highest point of a cell is taken as a treetop whose foot is on the
-    ground below it. A tree of height h whose foot is at the distance d from
-    the conductor (in space) reaches it when h + margin >= d: that is a tree
-    turning about its foot. Where no ground was seen within 6 m, as in dense
-    forest, the foot is at the height of the nearest ground up to
-    ``farther`` metres away, and the entry says so.
+    def __init__(self, tops, ground, least=3.0, farther=30.0):
+        order = np.argsort(tops[:, 0]) if len(tops) else np.empty(0, np.int64)
+        tops = np.asarray(tops, dtype=np.float64).reshape(-1, 3)[order]
+        foot = ground.at(tops[:, 0], tops[:, 1])
+        guessed = ~np.isfinite(foot)
+        if guessed.any():
+            foot[guessed] = ground.at(tops[guessed, 0], tops[guessed, 1], farther)
+        known = np.isfinite(foot)
+        self.unknown = tops[~known]
+        ok = known & (np.where(known, tops[:, 2] - foot, 0.0) >= least)
+        self.tops, self.foot, self.guessed = tops[ok], foot[ok], guessed[ok]
 
-    Returns (entries, number of treetops near the lines without any ground):
-    one entry per top that is the highest within ``apart`` metres."""
-    if len(tops) == 0 or not len(lines):
-        return [], 0
-    foot = ground.at(tops[:, 0], tops[:, 1])
-    guessed = ~np.isfinite(foot)
-    if guessed.any():
-        foot[guessed] = ground.at(tops[guessed, 0], tops[guessed, 1], farther)
-    unknown = np.flatnonzero(~np.isfinite(foot))
-    lost = 0
-    if len(unknown):
-        # Their height is not known: how many stand near a line, by their tops.
-        near = tops[unknown[np.isfinite(lines.nearest(tops[unknown], reach)[0])]]
-        lost = len(_apart(near, apart))
-    height = tops[:, 2] - foot
-    ok = np.isfinite(height) & (height >= least)
-    tops, foot, height, guessed = tops[ok], foot[ok], height[ok], guessed[ok]
-    if len(tops) == 0:
-        return [], lost
-    base = np.column_stack([tops[:, :2], foot])
-    distance, owner, u, _ = lines.nearest(base, reach)
-    hit = np.flatnonzero(height + margin >= distance)
-    kept = hit[_apart(tops[hit], apart)] if len(hit) else hit
-    return [{"xyz": tops[i], "height": float(height[i]), "foot": float(distance[i]),
-             "over": float(height[i] + margin - distance[i]), "conductor": int(owner[i]),
-             "u": float(u[i]), "guessed": bool(guessed[i])} for i in kept], lost
+    @staticmethod
+    def _around(tops, lines, reach):
+        """Numbers of the tops in the box around the conductors."""
+        low, high = lines.box()
+        first, last = np.searchsorted(tops[:, 0], [low[0] - reach, high[0] + reach])
+        y = tops[first:last, 1]
+        return first + np.flatnonzero((y >= low[1] - reach) & (y <= high[1] + reach))
+
+    def reaching(self, lines, reach, margin, apart=3.0):
+        """The trees tall enough to reach a conductor if they fell: a tree of
+        height h whose foot is at the distance d from the conductor (in
+        space) reaches it when h + margin >= d, that is a tree turning about
+        its foot. One entry per top that is the highest within ``apart``."""
+        if not len(lines) or not len(self.tops):
+            return []
+        index = self._around(self.tops, lines, reach)
+        if len(index) == 0:
+            return []
+        tops, foot = self.tops[index], self.foot[index]
+        height = tops[:, 2] - foot
+        distance, owner, u, _ = lines.nearest(np.column_stack([tops[:, :2], foot]), reach)
+        hit = np.flatnonzero(height + margin >= distance)
+        return [{"xyz": tops[i], "height": float(height[i]), "foot": float(distance[i]),
+                 "over": float(height[i] + margin - distance[i]), "conductor": int(owner[i]),
+                 "u": float(u[i]), "guessed": bool(self.guessed[index[i]])} for i in hit[_apart(tops[hit], apart)]]
+
+    def lost(self, lines, reach):
+        """Numbers of the tops near the conductors whose height is not known."""
+        if not len(lines) or not len(self.unknown):
+            return np.empty(0, dtype=np.int64)
+        index = self._around(self.unknown, lines, reach)
+        return index[np.isfinite(lines.nearest(self.unknown[index], reach)[0])] if len(index) else index
 
 
 def _apart(tops, apart):

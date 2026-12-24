@@ -1131,7 +1131,7 @@ class AerialLidarClassifierPlugin:
         dock.show()
         dock.raise_()
         form = dock.parameter_values()
-        other = typed_in_form(form, folder)
+        other = typed_in_form(form, folder, dock.form_at_last_run)
         if other:
             # Distances were typed in the form since: which ones are meant?
             buttons = QMessageBox.StandardButton
@@ -1158,16 +1158,15 @@ class AerialLidarClassifierPlugin:
     def _on_power_lines_measured(self, succeeded: bool, folder: str):
         """The result that is open for review was replaced: show the new one."""
         review = self.line_review
-        if review is None or review.review is None or not folder:
+        if review is None or not folder:
             return
         from .gui.line_review import same_place
-        if not same_place(folder, review.review.folder):
-            return
-        if succeeded:
+        shown = review.review is not None and same_place(folder, review.review.folder)
+        review.set_measuring(False, "" if succeeded or not shown else (
+            "The distances were not measured again: the panel of the tool says why. The result is the one from before, "
+            "and your saved corrections are kept."))
+        if succeeded and shown:
             self.open_line_review(folder)
-        else:
-            review.set_measuring(False, "The distances were not measured again: the panel of the tool says why. The "
-                                        "result is the one from before, and your saved corrections are kept.")
 
     def _on_tool_visibility_changed(self, key: str, visible: bool):
         action = self.tool_actions.get(key)

@@ -403,6 +403,7 @@ class ToolDock(QDockWidget):
         self._warnings = []
         self._errors = []
         self._proposed = {}
+        self.form_at_last_run = None               # what the form held then
         self._started = 0.0
         self._output_folder = ""
         self._once = {}                 # values of a single run (run_with)
@@ -829,6 +830,7 @@ class ToolDock(QDockWidget):
             notes = []
         else:
             notes = self._propose_outputs(values)
+            self.form_at_last_run = dict(values)
         algorithm = self.algorithm.create()
         context = QgsProcessingContext()
         context.setProject(QgsProject.instance())

@@ -553,7 +553,8 @@ class Clearance(unittest.TestCase):
         finally:
             algorithm._power_lines, processing_module.run = kept, real
         said = str(caught.exception)
-        self.assertIn("the result is kept", said)
+        self.assertIn("found no wire in it. The classified point cloud is kept", said)
+        self.assertNotIn("without classifying again", said)
         self.assertIn("plain_0_powerlines.las", said)
 
     def test_67_the_legend_follows_the_distances(self):
@@ -607,11 +608,52 @@ class Clearance(unittest.TestCase):
         record = json.loads((Path(folder) / "run.json").read_text(encoding="utf-8"))
         self.assertEqual(record["parameters"]["UNITS"], 1)
 
+    def test_68_what_was_typed_in_the_form(self):
+        """Compared with what the form held at its last run, and with the
+        result; classes count as well."""
+        first, _ = run(self.base("typed_in", NEAR=4.5, FAR=7.0))
+        folder, tool = first["OUTPUT"], algorithm_module
+        base = {"NEAR": 3.0, "FAR": 5.0, "DISTANCE_UNIT": 0, "VEGETATION_CLASSES": "3, 4, 5"}
+        self.assertEqual(tool.typed_in_form(base, folder), [])              # an untouched form
+        held = dict(base, NEAR=4.5, FAR=7.0)
+        self.assertEqual(tool.typed_in_form(held, folder, held), [])
+        said = tool.typed_in_form(base, folder, held)                       # typed back to 3 and 5
+        self.assertEqual([what for what, _now, _then in said], ["closest distance", "second distance"])
+        said = tool.typed_in_form(dict(held, VEGETATION_CLASSES="1, 3,4,5"), folder, held)
+        self.assertEqual(said, [("vegetation classes", "1, 3, 4, 5", "3, 4, 5")])
+        again, _ = run(dict(tool.update_parameters(folder, dict(held, VEGETATION_CLASSES="1, 3, 4, 5")), LOAD_RESULTS=False))
+        state = json.loads((Path(again["OUTPUT"]) / "powerline_state.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["settings"]["classes"]["vegetation"], [1, 3, 4, 5])
+
+    def test_69_unsaved_corrections_and_a_new_run(self):
+        """They are kept apart, the message says how to use them, and a run
+        with that folder says that they are not in it."""
+        first, _ = run(self.base("unsaved"))
+        folder = Path(first["OUTPUT"])
+        review = module("utils.powerline_review").Review(folder)
+        review.set_status(0, "rejected")
+        review.put_aside()
+        _, feedback = run(self.base("unsaved"))
+        said = [w for w in feedback.warnings if "not saved when QGIS closed" in w]
+        self.assertEqual(len(said), 1)
+        self.assertIn("Open result...", said[0])
+        kept = next(p for p in folder.iterdir() if p.is_dir())
+        self.assertFalse((folder / "powerline_corrections.unsaved.npz").exists())
+        _, feedback = run(self.base("unsaved_two", REVIEW=str(kept)))
+        self.assertTrue(any("they are not used" in w for w in feedback.warnings), feedback.warnings)
+        again = module("utils.powerline_review").Review(kept)
+        again.take_aside()
+        self.assertEqual(again.conductors[0]["status"], "rejected")
+
     def test_27_feet_left_at_three_and_five(self):
         _, feedback = run(self.base("starting_feet", INPUT=str(FEET), DISTANCE_UNIT=1))
         said = [w for w in feedback.warnings if "starting values" in w]
         self.assertEqual(len(said), 1)
         self.assertIn("3 and 5 ft (0.91 and 1.52 m)", said[0])
+        _, feedback = run(self.base("one_kept", FAR=8.0))
+        said = [w for w in feedback.warnings if "is the starting value" in w]
+        self.assertEqual(len(said), 1)
+        self.assertIn("The closest distance used, 3 m, is the starting value", said[0])
         _, feedback = run(self.base("own_feet", INPUT=str(FEET), DISTANCE_UNIT=1, NEAR=10, FAR=15))
         self.assertFalse([w for w in feedback.warnings if "starting values" in w])
 
@@ -898,6 +940,113 @@ class Panels(unittest.TestCase):
                 wanted = ("span", dock.span) if dock.on_span else ("conductor", dock.selected)
                 self.assertEqual(item.data(0, role), wanted)
 
+    def test_81_a_span_row_stays_the_target(self):
+        """The question of a span, then Add conductor given up or refused:
+        Approve is still the answer to the question, and no key acts on a
+        conductor. The heading of the loose wires stands for none."""
+        dock = self.dock
+        dock.select(dock.review.members(1)[0])
+        dock.reject_button.click()
+        self.assertTrue(dock.on_span)
+        before = [c["status"] for c in dock.review.conductors]
+        dock.add_button.click()
+        dock._stop_modes()
+        dock._reject()
+        self.assertEqual([c["status"] for c in dock.review.conductors], before)
+        dock.add_button.click()
+        for u, z in ((12.0, 20.0), (85.0, 26.0), (165.0, 20.0)):
+            dock.set_station(u)
+            dock._on_section_click(5.0, z)
+        self.assertIn("No cable passes", dock.message.text())
+        self.assertTrue(dock.on_span)
+        dock.approve_button.click()
+        self.assertEqual([c["status"] for c in dock.review.conductors], before)
+        self.assertEqual(len(dock.review.spans[1]["accepted"]), 1)
+        # A piece of wire in no span.
+        dock.review._remember("test")
+        dock.review._edit(0).update({"span": -1, "kind": "short", "status": "to check"})
+        dock.review._forget()
+        dock._fill()
+        heading = dock.tree.topLevelItem(dock.tree.topLevelItemCount() - 1)
+        self.assertEqual(heading.text(0), "Loose wires")
+        dock.tree.setCurrentItem(heading)
+        for button in (dock.approve_button, dock.reject_button, dock.leave_button):
+            self.assertFalse(button.isEnabled())
+        self.assertTrue(dock.next_button.isEnabled())
+        dock.next_button.click()
+        self.assertEqual(dock.selected, 0)
+        self.assertIn("Approve has it measured", dock.message.text())
+
+    def test_82_another_result_that_cannot_be_opened(self):
+        """The one that is open stays as it is, with its corrections."""
+        dock = self.dock
+        dock.reject_button.click()
+        broken = self.out / "broken"
+        broken.mkdir(exist_ok=True)
+        (broken / "powerline_state.json").write_text("{", encoding="utf-8")
+        (broken / "powerline_points.npz").write_bytes(b"")
+        asked = []
+        real = review_module.QMessageBox.question
+        try:
+            review_module.QMessageBox.question = staticmethod(lambda *a: asked.append(a[2]))
+            self.assertFalse(dock.open_folder(str(broken)))
+        finally:
+            review_module.QMessageBox.question = real
+        self.assertEqual(asked, [])
+        self.assertTrue(dock.review.changed and dock.save_button.isEnabled())
+        self.assertIn("could not be opened", dock.message.text())
+
+    def test_83_saved_apart_with_new_numbers(self):
+        """After a join, a save in another place: every row still stands for
+        its own conductor."""
+        dock = self.dock
+        dock.set_station(80.0)
+        dock.divide_button.click()
+        k = dock.selected
+        other = next(c for c in dock.review.members(0) if c != k and dock.review.conductors[c]["fit"] == "divided")
+        self.assertTrue(dock._change(lambda: dock.review.join(max(k, other), min(k, other)), "Joined."))
+        state = json.loads((self.folder / "powerline_state.json").read_text(encoding="utf-8"))
+        state["seconds"] = 1
+        (self.folder / "powerline_state.json").write_text(json.dumps(state), encoding="utf-8")
+        self.assertTrue(dock.save())
+        self.assertIn("saved with the result they belong to", dock.message.text())
+        names = [c["name"] for c in dock.review.conductors]
+        self.assertEqual(len(names), 6)
+        for i in range(dock.tree.topLevelItemCount()):
+            top = dock.tree.topLevelItem(i)
+            for j in range(top.childCount()):
+                kind, number = top.child(j).data(0, review_module._ROLE)
+                self.assertEqual((kind, names[number]), ("conductor", f"{top.text(0)} / {top.child(j).text(0)}"))
+        # Another result is opened without that message.
+        self.assertTrue(dock.open_folder(str(self.result)))
+        self.assertNotIn("was replaced", dock.message.text())
+
+    def test_84_the_lock_holds_for_the_folder(self):
+        dock = self.dock
+        dock.set_measuring(True)
+        self.assertTrue(dock.open_folder(str(self.folder)))         # "Check conductors" of the tool, during the run
+        self.assertFalse(dock.reject_button.isEnabled() or dock.update_button.isEnabled())
+        self.assertIn("being measured again", dock.message.text())
+        self.assertTrue(dock.open_folder(str(self.result)))
+        self.assertTrue(dock.reject_button.isEnabled())
+        dock.set_measuring(False)
+        self.assertTrue(dock.open_folder(str(self.folder)))
+        self.assertTrue(dock.reject_button.isEnabled())
+
+    def test_85_the_legend_has_the_colours_of_the_points(self):
+        from qgis.PyQt.QtGui import QColor
+        theme = module("gui.theme")
+        real = theme.surface
+        try:
+            for ink, paper in (("#0e0e0e", "#727272"), ("#dddddd", "#222222"), ("#000000", "#f0f0f0")):
+                theme.surface = lambda ink=ink, paper=paper: (QColor(ink), QColor(paper))
+                self.dock._show_legend()
+                drawn = module("gui.section_view").shown_colours(
+                    [review_module.KIND_COLOURS["vegetation"]], self.dock.section._colours_of_theme()[1])[0]
+                self.assertIn(QColor(*(int(v) for v in drawn)).name(), self.dock.legend.text())
+        finally:
+            theme.surface = real
+
     def test_73_a_box_takes_what_is_drawn_in_it(self):
         """Near a support the cable slants: its points are drawn moved to the
         station, and a box around the drawing takes all of them."""
@@ -938,7 +1087,7 @@ class Panels(unittest.TestCase):
             dock._on_profile_click(u, 40.0 + (u - 85.0) ** 2 / 2000.0)
             if len(dock.picking):
                 self.assertIn("a guess", dock.message.text())
-        self.assertIn("three places only: no wire point supports it", dock.message.text())
+        self.assertIn("three places only: no wire point lies on it", dock.message.text())
         self.assertIn("across the line is a guess", dock.message.text())
         # Near a point, the place is that of the point.
         dock.add_button.click()

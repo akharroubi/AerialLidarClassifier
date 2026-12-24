@@ -201,9 +201,12 @@ class Review:
         """Whether a close place still says what it said: its conductor was
         neither moved nor rejected since the last measure."""
         k = place["conductor"]
-        if k >= len(self._first):
-            return False
+        return k < len(self._first) and self._same_as_first(k)
+
+    def _same_as_first(self, k) -> bool:
         now, then = self.conductors[k], self._first[k]
+        if then.get("corrected") or then.get("curve") is None:
+            return False
         return (now["curve"] is then["curve"] or now["curve"] == then["curve"]) and now["drawn"] == then["drawn"] and (
             now["status"] != "rejected" and not now.get("deleted"))
 
@@ -280,7 +283,9 @@ class Review:
     def order(self):
         """Spans, the ones that need a look first."""
         rank = {rules.TO_CHECK: 0, rules.NOT_ASSESSED: 1, rules.PARTLY: 2, rules.MEASURED: 3}
-        return sorted(range(len(self.spans)), key=lambda i: (rank.get(self.span_status(i), 4), i))
+        # (An open span whose cables were joined with those of another one is gone.)
+        there = [i for i, span in enumerate(self.spans) if min(span["supports"]) >= 0 or self.members(i)]
+        return sorted(there, key=lambda i: (rank.get(self.span_status(i), 4), i))
 
     def span_status(self, span):
         """The status of a span with the corrections made so far: the one the
@@ -339,7 +344,7 @@ class Review:
         if span is None:
             span = self.conductors[k]["span"] if k is not None else None
         self.undo_stack.append((text, (k, span), self.state["conductors"], self.owner, self._accepted(),
-                                self.state.get("places"), self.state.get("trees")))
+                                self.state.get("places"), self.state.get("trees"), self.state["spans"]))
         del self.undo_stack[:-UNDO_LEVELS]
         self.redo_stack.clear()
         self.state["conductors"] = list(self.state["conductors"])
@@ -367,10 +372,10 @@ class Review:
     def _swap(self, take, give):
         if not take:
             return None
-        text, where, conductors, owner, accepted, places, trees = take.pop()
+        text, where, conductors, owner, accepted, places, trees, spans = take.pop()
         give.append((text, where, self.state["conductors"], self.owner, self._accepted(), self.state.get("places"),
-                     self.state.get("trees")))
-        self.state["conductors"], self.owner = conductors, owner
+                     self.state.get("trees"), self.state["spans"]))
+        self.state["conductors"], self.owner, self.state["spans"] = conductors, owner, spans
         self.state["places"], self.state["trees"] = places, trees
         self._accept(accepted)
         self.changed, self.last = True, where
@@ -397,6 +402,7 @@ class Review:
         if span < 0:
             return
         measured = self.measured()
+        self._ends_in(span, measured)
         for k in self.members(span):
             record = self.conductors[k]
             if record["kind"] != "conductor" or record["status"] in ("approved", "rejected"):
@@ -407,6 +413,29 @@ class Review:
                        + rules.among_others(k, self.state, self.line, measured))
             if reasons != before:
                 self._edit(k).update({"reasons": reasons, "status": rules.TO_CHECK if reasons else "ok"})
+
+    def _ends_in(self, span, measured):
+        """Whether the cables of an open span go on beyond their ends: as the
+        last measure found for an end that is where it was, and yes for one
+        that was moved or cut (until the next measure looks)."""
+        if min(self.spans[span]["supports"]) >= 0:
+            return
+        before = []
+        for k, c in enumerate(self._first):
+            if c.get("curve") is not None and c.get("span") == span:
+                for end in Conductor.from_record(c["curve"]).world(np.array(c["drawn"], dtype=float)):
+                    before.append((end, bool(c.get("goes_on"))))
+        own = [k for k in measured if self.conductors[k]["span"] == span]
+        ends = rules.open_ends(self.state, own, self.line)
+        for k in own:
+            goes_on = False
+            for m, _side, end in ends:
+                if m != k:
+                    continue
+                same = [was for place, was in before if np.linalg.norm(place - end) <= rules.SHORT_OF_SUPPORT]
+                goes_on = goes_on or not same or any(same)
+            if goes_on != bool(self.conductors[k].get("goes_on")):
+                self._edit(k)["goes_on"] = goes_on
 
     def _put(self, k, line, fit, ends=(), to_supports=False, status=None):
         """Give conductor ``k`` a new curve. ``ends``: places (world) it is
@@ -470,7 +499,12 @@ class Review:
         self._remember("Fit again", k)
         self._give(self.points_of(k), -1)
         self._give(index, k)
-        self._put(k, line, "on chosen points" if (len(leave_out) or only is not None) else "again", ends)
+        fit = "on chosen points" if (len(leave_out) or only is not None) else "again"
+        self._put(k, line, fit, ends)
+        if only is not None:
+            # The points on the curve are its points, whichever made the fit.
+            self._claim(k)
+            self._put(k, line, fit, self._ends(k))
         self._settle(self.conductors[k]["span"])
         return line
 
@@ -562,19 +596,27 @@ class Review:
         return k
 
     def join(self, k, m):
-        """One conductor from two; ``m`` disappears."""
-        if k == m or self.conductors[k]["span"] != self.conductors[m]["span"]:
-            raise ReviewError("Choose two different conductors of one span.")
+        """One conductor from two; ``m`` disappears. They are parts of one
+        cable: in one span, or in an open span each (a gap in the points can
+        make two spans of one)."""
+        if k == m:
+            raise ReviewError("Choose two different conductors.")
+        a, b = self.conductors[k]["span"], self.conductors[m]["span"]
+        if a != b and min(a, b) >= 0 and min(self.spans[a]["supports"]) >= 0 and min(self.spans[b]["supports"]) >= 0:
+            raise ReviewError("These two conductors hang between different supports: they are not one cable.")
         index = np.concatenate([self.points_of(k), self.points_of(m)])
         line = fit_conductor(self.wire[index]) if len(index) >= MIN_POINTS else None
         if line is None:
             raise ReviewError("The points of the two conductors do not make one curve.")
         off = [float(np.median(line.aside(self.wire[self.points_of(n)])[1])) for n in (k, m) if len(self.points_of(n))]
         if max(off) > 0.3:
-            raise ReviewError(f"One curve does not fit both conductors (half of the points of one are more than "
-                              f"{max(off):.2f} m away from it). They are two cables.")
+            raise ReviewError("One curve does not fit both conductors: half of the points of one are more than "
+                              f"{max(off):.2f} m away from it. They are two cables.")
         ends = np.vstack([self._ends(k), self._ends(m)])
         self._remember("Join", k)
+        if a != b:
+            self._forget()
+            self._edit(k)["span"] = self._span_of(ends, a, b)
         self._give(self.points_of(m), k)
         self._put(k, line, "joined", ends)
         self._edit(m).update({"deleted": True, "status": "rejected", "measured": False})
@@ -582,8 +624,37 @@ class Review:
         for table in ("places", "trees"):
             self.state[table] = [dict(item, conductor=k) if item["conductor"] == m else item
                                  for item in self.state.get(table) or []]
-        self._settle(self.conductors[k]["span"])
+        for span in {a, b, self.conductors[k]["span"]}:
+            self._settle(span)
         return k
+
+    def _span_of(self, ends, a, b):
+        """The span of a cable made of a part in span ``a`` and one in ``b``:
+        the one between the two supports its ends are at, else ``a``."""
+        if min(a, b) < 0:
+            return max(a, b)
+        at = []
+        for end in ends:
+            for s, q in enumerate(self.state["supports"]):
+                if math.hypot(q["x"] - end[0], q["y"] - end[1]) < EXTEND:
+                    at.append((math.hypot(q["x"] - end[0], q["y"] - end[1]), s))
+        near = []
+        for _far, s in sorted(at):
+            if s not in near:
+                near.append(s)
+        for i, span in enumerate(self.spans):
+            if len(near) >= 2 and set(span["supports"]) == set(near[:2]):
+                return i
+        for i in (a, b):
+            if min(self.spans[i]["supports"]) >= 0:
+                return i
+        if len(near) >= 2:
+            # No span between these two supports yet: this one is it.
+            self.state["spans"] = list(self.spans)
+            self.state["spans"][a] = dict(self.spans[a], supports=near[:2], name=(
+                f"{self.spans[a]['line']} {self.state['supports'][near[0]]['name']}-"
+                f"{self.state['supports'][near[1]]['name']}"))
+        return a
 
     def divide(self, k, place):
         """Cut conductor ``k`` at the plan position of ``place`` (world)."""
@@ -616,7 +687,8 @@ class Review:
     # -- keeping ----------------------------------------------------------
     def put_aside(self):
         """Keep unsaved corrections in a file of their own (QGIS is closing)."""
-        content = {"conductors": self.conductors, "accepted": self._accepted(), "state": self.digest}
+        content = {"conductors": self.conductors, "accepted": self._accepted(), "state": self.digest,
+                   "spans": self.spans, "places": self.state.get("places") or [], "trees": self.state.get("trees") or []}
         target, temporary = self.folder / ASIDE, self.folder / (ASIDE + ".partial")
         with open(temporary, "wb") as handle:
             np.savez(handle, owner=self.owner, content=np.array(json.dumps(_plain(content))),
@@ -645,6 +717,9 @@ class Review:
                               f"measured again since. They were not used, and stay in {ASIDE}.")
         self._remember("Unsaved corrections")
         self.state["conductors"], self.owner = content["conductors"], owner
+        for table in ("spans", "places", "trees"):
+            if table in content:
+                self.state[table] = content[table]
         self._accept(content["accepted"])
         self._forget()
         self.aside_taken = True
@@ -660,9 +735,10 @@ class Review:
         measured again, or somebody else saved corrections."""
         return digest(self.folder) != self.digest
 
-    def save_apart(self) -> Path:
+    def save_apart(self):
         """Save the corrections with the result they belong to in a folder of
-        their own (the result in the folder was replaced meanwhile)."""
+        their own (the result in the folder was replaced meanwhile). Returns
+        the folder and what ``save`` returns."""
         try:
             kept = kept_folder(self.folder)
         except OSError as exc:
@@ -671,12 +747,12 @@ class Review:
         try:
             if (home / RECORD).is_file():
                 shutil.copy2(home / RECORD, kept / RECORD)
-            self.save()
+            number = self.save()
         except (OSError, ReviewError) as exc:
             self.folder = home
             shutil.rmtree(kept, ignore_errors=True)
             raise ReviewError(f"The corrections could not be saved in {home} ({exc}).") from exc
-        return kept
+        return kept, number
 
     def save(self) -> dict:
         """Write the corrections into the result folder (all or nothing).
@@ -684,6 +760,11 @@ class Review:
         if self.replaced():
             raise ReviewError("The result in this folder was replaced since it was opened. Nothing was overwritten.")
         state = copy.deepcopy(self.state)
+        for k, c in enumerate(state["conductors"]):
+            # Its distances are those from before the correction, also when
+            # the result is opened again.
+            if k >= len(self._first) or not self._same_as_first(k):
+                c["corrected"] = True
         keep = [k for k, c in enumerate(state["conductors"]) if not c.get("deleted")]
         number = {k: i for i, k in enumerate(keep)}
         state["conductors"] = [state["conductors"][k] for k in keep]
