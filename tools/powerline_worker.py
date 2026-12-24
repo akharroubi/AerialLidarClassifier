@@ -54,6 +54,7 @@ import time
 from pathlib import Path
 
 import numpy as np
+from scipy.spatial import cKDTree
 
 HERE = Path(__file__).resolve().parent
 PLUGIN = HERE.parent
@@ -658,13 +659,9 @@ class Group:
         self.limits = limits
         self.best = {}
 
-    def around(self, xyz, order, sorted_axis, axis):
-        """Numbers of the points in the box around the span; ``order`` sorts
-        them along ``axis``, where their places are ``sorted_axis``."""
-        first, last = np.searchsorted(sorted_axis, [self.low[axis], self.high[axis]])
-        index = order[first:last]
-        p = xyz[index]
-        return np.sort(index[np.all((p >= self.low) & (p <= self.high), axis=1)])
+    def around(self, tiles):
+        """Numbers of the points in the box around the span."""
+        return tiles.inside(self.low, self.high)
 
 
 def _surroundings(job, survey, state, lines, measured, own_u, classes, values, clearance, work, stored_near,
@@ -728,11 +725,10 @@ def _surroundings(job, survey, state, lines, measured, own_u, classes, values, c
         span = records[k]["span"]
         by_span.setdefault(span if span >= 0 else f"loose {k}", []).append(n)
     groups = [Group(clearance, members, here, drawn, values, limits, pinned) for members in by_span.values()]
-    middle = np.array([0.5 * (g.low + g.high) for g in groups])
-    axis = int(np.argmax(np.ptp(middle[:, :2], axis=0)))         # the way the spans follow each other
     surveyed = clearance.Lines(here, drawn)
     ends = rules().open_ends(state, measured, lines.__getitem__)
     held = np.zeros(len(ends), dtype=bool)
+    ends_tree = cKDTree(np.array([end for _k, _side, end in ends])) if ends else None
     ground, tops = clearance.Ground(), clearance.Highest()
     present, below = clearance.Presence(2.0), clearance.Presence(2.0)
     sample = clearance.Sample()
@@ -743,8 +739,8 @@ def _surroundings(job, survey, state, lines, measured, own_u, classes, values, c
     names = ("group", "xyz", "distance", "owner", "u", "place", "kind", "code", "number")
     unsure = {name: [] for name in names}
     unlisted = Unlisted(state["supports"])
-    writer = NearWriter(survey, work / NEAR_POINTS, job.get("table_unit") or "m",
-                       bool(values["extra_sag"] or values["swing"])) if job.get("near_points") else None
+    assumes = bool(values["extra_sag"] or values["swing"])
+    writer = NearWriter(survey, work / NEAR_POINTS, job.get("table_unit") or "m", assumes) if job.get("near_points") else None
     kinds_seen = np.zeros(len(KINDS) + 1, np.int64)
     codes_seen = np.ones(256, dtype=bool)            # what tells that the scanner saw below a cable
     codes_seen[classes["wire"] + classes["pole"] + list(NOISE_CLASSES)] = False
@@ -766,7 +762,11 @@ def _surroundings(job, survey, state, lines, measured, own_u, classes, values, c
             ground.add(xyz[kind == KINDS.index("ground")])
             present.add(xyz)
             below.add(xyz[codes_seen[codes]])
-            _hold(held, ends, xyz[kind == KINDS.index("building")])
+            if ends_tree is not None and not held.all():
+                # The ends of cables that are fixed to a building.
+                walls = xyz[kind == KINDS.index("building")]
+                if len(walls):
+                    held |= np.isfinite(cKDTree(walls).query(ends_tree.data, distance_upper_bound=HELD)[0])
             # Points on a cable that have another class: whether they are
             # returns from it is decided when all points around are known.
             on_cable = np.zeros(len(xyz), dtype=bool)
@@ -785,11 +785,10 @@ def _surroundings(job, survey, state, lines, measured, own_u, classes, values, c
             sample.add(xyz, codes)
             nearest = np.full(len(xyz), np.inf) if writer is not None else None
             nearest_place = np.full((len(xyz), 3), np.nan) if writer is not None else None
-            order = np.argsort(xyz[:, axis], kind="stable")
-            sorted_axis = xyz[order, axis]
+            tiles = clearance.Tiles(xyz)
             strange = np.full(len(xyz), np.inf)                    # distance of the points of no listed class
             for number, group in enumerate(groups):
-                own = group.around(xyz, order, sorted_axis, axis)
+                own = group.around(tiles)
                 if len(own) == 0:
                     continue
                 if writer is None:
@@ -942,16 +941,6 @@ def _pinned(state, k, line):
     return 0 in at, 1 in at
 
 
-def _hold(held, ends, xyz):
-    """Mark the ends of cables that are fixed to a building."""
-    if len(ends) == 0 or len(xyz) == 0 or held.all():
-        return
-    for i, (_k, _side, end) in enumerate(ends):
-        if not held[i]:
-            near = np.all(np.abs(xyz - end) <= HELD, axis=1)
-            held[i] = bool(near.any()) and bool((np.linalg.norm(xyz[near] - end, axis=1) <= HELD).any())
-
-
 def _counts(state):
     """What the summary says about places and spans."""
     levels = [p["level"] for p in state["places"]]
@@ -981,7 +970,6 @@ class Unlisted:
     counted apart: its insulators and arms often have no class of their own."""
 
     def __init__(self, supports, apart=5.0):
-        from scipy.spatial import cKDTree
         self.tree = cKDTree(np.array([[s["x"], s["y"]] for s in supports])) if supports else None
         self.apart, self.found = apart, {}                # "held": the closest of those at a support
 
@@ -1045,6 +1033,7 @@ def _places(close, values, clearance, state, lines, measured, own_u, span_of, wa
         return []
     owner = close["owner"]
     station = np.array([ways[n](u) for n, u in zip(owner, close["u"])])
+    above = close["top"][:, 2] - ground.at(close["top"][:, 0], close["top"][:, 1], FOOT)
     groups = clearance.places(close["xyz"], close["distance"], close["group"], station, close["kind"],
                               longest=values["place_length"])
     out = []
@@ -1056,8 +1045,7 @@ def _places(close, values, clearance, state, lines, measured, own_u, span_of, wa
         record, line = state["conductors"][k], lines[k]
         horizontal, vertical, where = clearance.split_distance(close["xyz"][i:i + 1], close["place"][i:i + 1])
         kind = int(close["kind"][i])
-        xyz, top = close["xyz"][group], close["top"][group]
-        height = top[:, 2] - ground.at(top[:, 0], top[:, 1], FOOT)
+        xyz, height = close["xyz"][group], above[group]
         u = float(close["u"][i])
         shape = clearance.outline(xyz[:, :2])
         distance = float(close["distance"][i])

@@ -43,6 +43,41 @@ def attachments(line, low, high, held=(True, True)):
     return lowest - half, lowest + half
 
 
+def _workers(count) -> int:
+    """Threads for a search of ``count`` points: starting them takes longer
+    than a small search."""
+    return -1 if count >= 20_000 else 1
+
+
+class Tiles:
+    """Points of a block sorted into square tiles: the ones in a box are
+    found without looking at all of them."""
+
+    def __init__(self, xyz, size=20.0):
+        self.xyz, self.size = xyz, size
+        ij = np.floor(xyz[:, :2] / size).astype(np.int64)
+        self.first = ij.min(axis=0)
+        self.count = ij.max(axis=0) - self.first + 1
+        key = (ij[:, 0] - self.first[0]) * self.count[1] + (ij[:, 1] - self.first[1])
+        self.order = np.argsort(key, kind="stable")
+        self.key = key[self.order]
+
+    def inside(self, low, high):
+        """Numbers of the points in a box, in their order."""
+        a = np.maximum(np.floor(low[:2] / self.size).astype(np.int64) - self.first, 0)
+        b = np.minimum(np.floor(high[:2] / self.size).astype(np.int64) - self.first, self.count - 1)
+        if (a > b).any():
+            return np.empty(0, dtype=np.int64)
+        rows = np.arange(a[0], b[0] + 1) * self.count[1]
+        starts, ends = np.searchsorted(self.key, rows + a[1]), np.searchsorted(self.key, rows + b[1], "right")
+        parts = [self.order[i:j] for i, j in zip(starts, ends) if j > i]
+        if not parts:
+            return np.empty(0, dtype=np.int64)
+        index = np.concatenate(parts)
+        p = self.xyz[index]
+        return np.sort(index[np.all((p >= low) & (p <= high), axis=1)])
+
+
 def positions(line, low, high, sag=0.0, swing=0.0, step=STEP, held=(True, True)):
     """The places of a conductor, as paths (n, 3): as surveyed first, then
     every position between that and the largest extra sag (metres at
@@ -125,7 +160,7 @@ class Lines:
         """For each point: distances not larger than the true ones to the
         nearest conductors (inf beyond ``reach``), and which these are."""
         k = min(k, len(self.a))
-        far, piece = self.tree.query(xyz, k=k, distance_upper_bound=reach + STEP, workers=-1)
+        far, piece = self.tree.query(xyz, k=k, distance_upper_bound=reach + STEP, workers=_workers(len(xyz)))
         far, piece = far.reshape(len(xyz), k), piece.reshape(len(xyz), k)
         ok = np.isfinite(far)
         # A piece of a conductor is within half its length of its middle.
@@ -143,7 +178,7 @@ class Lines:
             return distance, owner, u, place
         # The nearest piece is among the pieces whose middles are nearest.
         k = min(k, len(self.a))
-        far, index = self.tree.query(xyz, k=k, distance_upper_bound=reach + STEP, workers=-1)
+        far, index = self.tree.query(xyz, k=k, distance_upper_bound=reach + STEP, workers=_workers(len(xyz)))
         if k == 1:
             far, index = far[:, None], index[:, None]
         rows = np.flatnonzero(np.isfinite(far[:, 0]))
@@ -546,7 +581,7 @@ class Ground(Cells):
             return out
         xy = np.column_stack([x, y])
         k = min(4, len(self.places))
-        distance, index = self.tree.query(xy, k=k, distance_upper_bound=farthest, workers=-1)
+        distance, index = self.tree.query(xy, k=k, distance_upper_bound=farthest, workers=_workers(len(xy)))
         if k == 1:
             distance, index = distance[:, None], index[:, None]
         ok = np.isfinite(distance)
@@ -568,7 +603,7 @@ class Ground(Cells):
         """Rise of the ground by x and y near plan places, from the cells
         within ``around`` metres; 0 across a direction they do not show."""
         k = min(24, len(self.places))
-        distance, index = self.tree.query(xy, k=k, distance_upper_bound=around, workers=-1)
+        distance, index = self.tree.query(xy, k=k, distance_upper_bound=around, workers=_workers(len(xy)))
         distance, index = distance.reshape(len(xy), k), index.reshape(len(xy), k)
         ok = np.isfinite(distance)
         count = np.maximum(ok.sum(1), 1)

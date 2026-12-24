@@ -980,7 +980,9 @@ def test_assumed_sag_lowers_the_height_too(tmp_path):
     after = results(work)
     for a, b in zip(before["spans"], after["spans"]):
         assert b["lowest"] == pytest.approx(a["lowest"] - 3.0, abs=0.15)
-    assert "3.00 m more sag" in result["assumed"] and before["settings"]["assumed"] == "as surveyed"
+    assert result["conductors"] == 6 and rules.assumed_text(before["settings"]) == "as surveyed"
+    assert rules.assumed_text(after["settings"]) == "as surveyed, and assumed with up to 3.00 m more sag"
+    assert rules.assumed_text({"extra_sag": 8 * 0.3048, "swing": 0}, "ft").endswith("8.00 ft more sag")
 
 
 def test_a_class_in_no_list_is_said(tmp_path):
