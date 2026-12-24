@@ -165,7 +165,8 @@ def support_rows(state, places):
                   "source": s["source"], "points": s["points"], "unit": places.unit}
 
 
-INTEGERS = {"conductors", "places", "places_nearer", "low_ground", "tall_trees", "points", "seen_percent", "place", "level", "tree"}
+INTEGERS = {"conductors", "places", "places_nearer", "low_ground", "tall_trees", "points", "seen_percent",
+            "place", "level", "tree"}
 TEXTS = {"span", "line", "from_support", "to_support", "status", "note", "unit", "conductor", "kind", "measured",
          "fit", "distance_set", "conductor_position", "object", "position", "conductor_seen", "support", "source"}
 

@@ -457,6 +457,8 @@ class Clearance(unittest.TestCase):
                      "not a rule", "under the conductor"):
             self.assertIn(part, page)
         self.assertEqual(page.count("<svg"), 2)
+        self.assertIn("Conductors as surveyed. Lengths and distances in metres.", page)
+        self.assertNotIn("{", page.split("</style>")[1])
         # Heights are elevations: the ground of the scene is at 100 m.
         self.assertIn(">100<", page.replace(".0<", "<"))
         for word in ("http", "<script", "\u2014", "nan"):

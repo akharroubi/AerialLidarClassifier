@@ -15,6 +15,7 @@ import numpy as np
 
 from .powerline_outputs import Places, place_rows, position_text, span_rows
 
+
 def nice_step(span, pixels, apart=70):
     """A round distance between grid lines about ``apart`` pixels from each other."""
     raw = span * apart / max(pixels, 1)
@@ -189,7 +190,8 @@ def write_report(path, review, unit, title, meaning, facts, note="", cancelled=N
         out.append(f"<p><b>Survey:</b> {_text(note)}</p>")
     out.append("<table>" + "".join(f"<tr><td class=\"text\">{_text(name)}</td><td class=\"text\">{_text(value)}</td></tr>"
                                    for name, value in facts) + "</table>")
-    out.append(f"<h2>Spans</h2><p class=\"muted\">Conductors {_text(position_text(state))}. Lengths and distances in {_text('feet' if unit == 'ft' else 'metres')}. "
+    out.append(f"<h2>Spans</h2><p class=\"muted\">Conductors {_text(position_text(state))}. "
+               f"Lengths and distances in {_text('feet' if unit == 'ft' else 'metres')}. "
                "A span that is not assessed was not seen well enough: an empty cell says nothing there. Of a span "
                "that is partly measured, only the part with cables was seen. In the "
                "drawings, dark green stands under the conductors and pale green beside them.</p><table><tr>"

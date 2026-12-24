@@ -71,12 +71,13 @@ def even(xyz, cell=0.5, most=6, seed=0):
     return np.sort(order[by_cell[rank < most]])
 
 
-def directions(p, reach, radius, near=0.6, candidates=20, most=96, chunk=8000, at=None):
+def directions(p, reach, radius, near=0.6, candidates=20, most=96, chunk=8000, at=None, stop=None):
     """Direction of the cable at each point, the number of points on that
     line within ``reach``, the length of the line they cover, and how well
     the best line in another direction does against it: near 0 on a cable,
     near 1 on a roof, a wall or a tree, where every direction has points.
-    ``at``: the numbers of the points to look at (None: all of them)."""
+    ``at``: the numbers of the points to look at (None: all of them).
+    ``stop()``: called often; it raises to end the work."""
     tree = cKDTree(p)
     here = p if at is None else p[at]
     n = len(here)
@@ -88,6 +89,8 @@ def directions(p, reach, radius, near=0.6, candidates=20, most=96, chunk=8000, a
     if most < 2:
         return axis, votes, spread, rival
     for start in range(0, n, chunk):
+        if stop is not None:
+            stop()
         q = here[start:start + chunk]
         distance, index = tree.query(q, k=most, distance_upper_bound=reach, workers=-1)
         ok = np.isfinite(distance)
@@ -570,20 +573,24 @@ def trace(xyz, report=None, cancelled=None, facts=None):
     "surface": how many points lie on roofs, walls and the like."""
     pieces, left = [], np.asarray(xyz, dtype=np.float64)
     on_surfaces = 0
+
+    def stop():
+        if cancelled is not None and cancelled():
+            raise RuntimeError("Cancelled")
+
     for turn, (radius, reach) in enumerate(PASSES):
         if len(left) < 6:
             break
-        if cancelled is not None and cancelled():
-            raise RuntimeError("Cancelled")
+        stop()
         p, weight = thin(left, THIN)
         some = even(p)
         p, weight = p[some], weight[some]
-        axis, votes, spread, rival = directions(p, reach, radius)
+        axis, votes, spread, rival = directions(p, reach, radius, stop=stop)
         # A stack of many cables fills the first look with near points and
         # passes for a wall: those points are looked at again, farther out.
         again = np.flatnonzero(rival >= RIVAL)
         if len(again):
-            wider = directions(p, reach, radius, most=180, chunk=5000, at=again)
+            wider = directions(p, reach, radius, most=180, chunk=5000, at=again, stop=stop)
             for old, new in zip((axis, votes, spread, rival), wider):
                 old[again] = new
         usable = ((np.abs(axis[:, 2]) < np.sin(np.radians(STEEPEST))) & (votes >= 4)

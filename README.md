@@ -1232,9 +1232,9 @@ classified by any other program works as well.
 |---|---|
 | Closest distance, Second distance | The two levels of the result. The second one can hold the growth until the next cut |
 | Unit | Metres or feet, for the distances typed here and for the tables, whatever the unit of the point cloud |
-| Look for trees that could reach a conductor by falling | Takes every treetop with its foot on the ground below it: listed when its height, plus the margin (advanced), is at least the distance from its foot to the conductor |
-| Lowest height above ground (advanced) | 0 only reports the height; a value also lists the ground that is closer |
-| Assumed extra sag, assumed swing (advanced) | Other positions of the conductors that you assume. The distances are then the smallest over the surveyed and the assumed positions, and every result says so. The tool does not compute them: that takes the data of the cable, its load and the weather of the survey |
+| Look for trees that could reach a conductor by falling | Takes every treetop with its foot on the ground below it, up to 60 m from a line: listed when its height, plus the margin (advanced), is at least the distance from its foot to the conductor |
+| Lowest height above ground (advanced) | 0 only reports the height; a value also lists the places where the ground is lower than that below a conductor, apart from the two distances |
+| Assumed extra sag, assumed swing (advanced) | Positions of the conductors that you assume. Distances and heights are then the smallest over the surveyed position and all positions up to the assumed ones (an object between two of them is at most 0.25 m closer than reported). The tables, the layers and the report name the assumption. The tool does not compute it: that takes the data of the cable, its load and the weather of the survey |
 | Longest place (advanced) | Divides long places, along the line, into pieces of at most this length |
 | Points near the lines, CAD drawing (advanced) | Two more files, see below |
 
@@ -1252,17 +1252,19 @@ placed where the conductors change spans side by side. Supports are numbered
 along each line, and a span is named by its line and supports, for example
 `L1 S3-S4`. Where a line leaves the point cloud, the span is `open`.
 
-**Status of a span.** *Measured*: conductors and ground were seen. *To check*:
-a conductor needs a look, one may be missing (the spans on both sides have
-more, or wire points are left over), or the ground is missing under a part of
-the span.
+**Status of a span.** *Measured*: conductors and ground were seen. *Partly
+measured*: the cables stop inside the point cloud, and what lies beyond was
+not measured. *To check*: a conductor needs a look, one may be missing (the
+span next to it has more, or wire points are left over), or the ground was not
+seen under a part of the span.
 *Not assessed*: too little was seen. An empty result on such a span says
 nothing.
 
 **Check conductors** opens a result span by span, the ones to check first,
 with the profile along the span and the cross-section at any place of it. The
-points have the colour of their class, the parts of a curve without points
-are dashed, and the shown span and cross-section are marked on the map.
+points have the colour of their class, heights are elevations, the parts of a
+curve without points are dashed, and the shown span and cross-section are
+marked on the map.
 
 | Button | What it does |
 |---|---|
@@ -1274,7 +1276,11 @@ are dashed, and the shown span and cross-section are marked on the map.
 | Update distances | Saves, then measures again with these conductors |
 
 Every change can be undone. The list *Close places* goes from place to place,
-the closest first.
+the closest first. Corrections that were not saved when QGIS closed are
+offered at the next opening. When the tool runs again into a folder that holds
+conductors checked by hand, they are first copied to a folder `checked_<date>`
+in it; *Measure again with the conductors checked in this result folder*
+(advanced) uses them.
 
 **The results**, in the output folder (a new run replaces them):
 
@@ -1291,15 +1297,19 @@ the closest first.
 Distances are measured from each point to the curve of the conductor, not to
 the nearest wire point, so they are right also where the scanner got few
 returns from the cable. Points that lie on a cable but have another class are
-returns from the cable itself: they are not counted as objects, and the log
-says how many there are.
+returns from the cable itself, unless other points of that class stand around
+them: they are not counted as objects, and the log says how many there are.
+Each line has distances of its own, so a tree between two lines counts for
+both. Points close to a conductor whose class is in none of the lists are not
+measured, and the run warns with their class numbers.
 
 **How well it works.** On 16 synthetic lines with known cables (long and steep
 spans, bundles, stacks of cables 28 to 32 cm apart, wind, gaps, sparse and
 noisy points, corners, crossings, branches, missing and false poles), every cable is
 found as one conductor, with a height error of 1 to 16 mm. On five real surveys, from a distribution line and a town
 to transmission lines with spans of 390 m, about 99 % of the wire points or more
-lie on a conductor.
+lie on a conductor. Roofs, walls and trees that a classifier labelled as wire
+are left out, and the run says how many of the wire points they are.
 
 **What it needs.** Cables that the scanner saw: two points per metre of cable
 are enough, national surveys with one or two points per square metre are
