@@ -148,6 +148,12 @@ def scenes():
     for x in (-1, 0, 1):
         scene.cable(1, far, (75 + x, 0.6, 10.0), (78 + x, 62, 10.6), 260.0)
     out["branch"] = scene
+    # A tight cable over a middle pole, and trees that were classified as poles.
+    scene = line_scene([(-1, 0.1), (0, 0), (1, 0.1)], [0, 45, 90, 180], [9, 9, 9, 9], 900.0, per_m=25)
+    for x in (22, 130, 150):
+        rng = np.random.default_rng(x)
+        scene.add(POLE, np.column_stack([x + rng.normal(0, .15, 200), rng.normal(0, .15, 200), rng.uniform(2, 9, 200)]))
+    out["false_poles"] = scene
     # What a classifier also calls wire: insulators, jumpers, stray points.
     scene = line_scene(three, [0, 320, 640], [34, 34, 34], 900.0)
     rng = np.random.default_rng(5)

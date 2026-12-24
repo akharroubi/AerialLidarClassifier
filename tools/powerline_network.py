@@ -85,9 +85,11 @@ def poles(points):
 
 
 def split_at_poles(pieces, p, owner, near=0.7, clear=5.0):
-    """A conductor that runs through the points of a pole is held by it: it
-    is cut there. (A tight cable crosses a pole with almost no change of
-    slope, and the cut of the strands cannot see it.)"""
+    """A conductor that runs through the points of a pole may be held by it:
+    it is cut there when the two sides are two curves. (A tight cable crosses
+    a pole with a small change of slope, which the cut of the strands does
+    not see. A tree under the line that was classified as a pole changes
+    nothing in the cable, and does not cut it.)"""
     held = owner >= 0
     if not held.any():
         return pieces
@@ -117,7 +119,18 @@ def split_at_poles(pieces, p, owner, near=0.7, clear=5.0):
                 part = trace.piece(piece.xyz[inside], piece.weight[inside])
                 if part is not None:
                     parts.append(part)
-        out += parts if len(parts) == len(bounds) - 1 else [piece]
+        if len(parts) != len(bounds) - 1 or not trace.bends(piece):
+            out.append(piece)
+            continue
+        joined = parts[:1]
+        for part in parts[1:]:
+            both = trace.piece(np.vstack([joined[-1].xyz, part.xyz]),
+                               np.concatenate([joined[-1].weight, part.weight]))
+            if both is not None and not trace.bends(both):
+                joined[-1] = both
+            else:
+                joined.append(part)
+        out += joined
     return out
 
 
@@ -315,7 +328,7 @@ def tidy(spans, pieces, supports, joined=0.12):
                 if both is None:
                     continue
                 limit = max(joined, 1.5 * max(whole.curve.scatter, part.curve.scatter))
-                if (both.curve.scatter < limit and
+                if (both.curve.scatter < limit and not trace.bends(both) and
                         max(np.median(both.line.aside(q.xyz)[1]) for q in (whole, part)) < limit):
                     pieces[m] = both
                     absorbed = True

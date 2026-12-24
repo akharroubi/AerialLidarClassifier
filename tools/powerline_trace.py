@@ -459,6 +459,25 @@ def _one_parabola(a, b, scatter):
             and qz[2] > -0.05 * size)
 
 
+def bends(piece, least=0.05):
+    """Whether the points leave the curve of the piece together by more than
+    ``least`` somewhere: one catenary does not hold them all, and the cable
+    is held in between."""
+    curve = piece.curve
+    least = max(least, 0.7 * curve.scatter_z)
+    u, v, z = piece.line.local(piece.xyz)
+    size = max(3.0, piece.length / 20.0)
+    column = np.floor((u - u.min()) / size).astype(np.int64)
+    order = np.argsort(column, kind="stable")
+    _, first = np.unique(column[order], return_index=True)
+    # (Sideways a scanner's streak moves with its passes: only a clear bend counts.)
+    off = np.column_stack([z - curve.z(u), (v - curve.v(u)) / 3.0])
+    for part in np.split(order, first[1:]):
+        if len(part) >= 5 and np.abs(np.median(off[part], axis=0)).max() > least:
+            return True
+    return False
+
+
 def join(pieces, gap=GAP, scatter=JOIN):
     """Join the pieces of one cable over the gaps between them."""
     pieces = sorted(pieces, key=lambda q: -q.length)
@@ -499,6 +518,8 @@ def join(pieces, gap=GAP, scatter=JOIN):
                 if both.curve.scatter > max(scatter, 1.6 * max(a.curve.scatter, b.curve.scatter)):
                     continue
                 if max(np.median(both.line.aside(part.xyz)[1]) for part in (a, b)) > scatter:
+                    continue
+                if bends(both) and not (bends(a) or bends(b)):
                     continue
                 pieces[i] = a = both
                 pieces[j] = None
