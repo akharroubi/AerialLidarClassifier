@@ -1331,9 +1331,9 @@ spans, bundles, stacks of cables 28 to 32 cm apart, wind, gaps, sparse and
 noisy points, corners, crossings, branches, missing and false poles), every
 cable is found as one conductor, with a height error of 1 to 16 mm. On five
 real surveys, from a distribution line and a town to transmission lines with
-spans of 390 m, about 99 % of the wire points or more lie on a conductor.
-Roofs, walls and trees that a classifier labelled as wire are left out, and the
-run says how many of the wire points they are.
+spans of 390 m, between 98 and 99.9 % of the wire points lie on a measured
+conductor. Roofs, walls and trees that a classifier labelled as wire are left
+out, and the run says how many of the wire points they are.
 
 **What it needs.** Cables that the scanner saw: two points per metre of cable
 are enough, and about five where cables hang less than half a metre above each
