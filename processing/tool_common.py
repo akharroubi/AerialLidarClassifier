@@ -172,6 +172,19 @@ def point_cloud_crs(path, layer, declared, info, label="point cloud"):
     return QgsCoordinateReferenceSystem(), ""
 
 
+def refuse_unwritable(folder) -> None:
+    """Refuse a folder in which no file can be made. (On Windows,
+    tempfile.mkdtemp tries such a folder two thousand million times.)"""
+    probe = Path(folder) / f".alc_write_test_{os.getpid()}"
+    try:
+        probe.write_bytes(b"")
+        probe.unlink()
+    except OSError as exc:
+        raise QgsProcessingException(
+            f"The output folder {folder} cannot be written ({exc}). Choose another output folder. Nothing was "
+            "written.") from exc
+
+
 def force_layer_name(details) -> None:
     """Keep the name given to a result layer even when the Processing option
     "Use filename as layer name" is on (four layers of one GeoPackage would

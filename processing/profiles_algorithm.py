@@ -67,7 +67,7 @@ from .footprints_algorithm import _entries, file_stem, same_file_key, tile_file
 from .forest_algorithm import _Layers, replaceable
 from .tool_common import (
     POINT_CLOUD_FILTER, force_layer_name, geopackage_layers, las_header_crs, place_in_group,
-    point_cloud_file, prepare_tools, tool_output_lock,
+    point_cloud_file, prepare_tools, refuse_unwritable, tool_output_lock,
 )
 
 _LOG = logging.getLogger(__name__)
@@ -991,6 +991,7 @@ class ProfilesAlgorithm(QgsProcessingAlgorithm):
             name = name.split(".")[0]
         staging = None
         try:
+            refuse_unwritable(output_folder)
             self._release(feedback, output_folder, targets)
             staging = Path(tempfile.mkdtemp(prefix=".profiles_staging_",
                                             dir=str(output_folder)))
@@ -1132,6 +1133,11 @@ class ProfilesAlgorithm(QgsProcessingAlgorithm):
                     "results of the previous run are unchanged.") from exc
         finally:
             if backup is not None:
+                for name in moved_old:
+                    try:
+                        (backup / name).chmod(0o666)            # a read-only file cannot be removed on Windows
+                    except OSError:
+                        _LOG.debug("Ignored non-fatal error", exc_info=True)
                 shutil.rmtree(backup, ignore_errors=True)
         removed = [name for name in stale if name in moved_old]
         if removed:

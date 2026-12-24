@@ -14,18 +14,21 @@ from qgis.PyQt.QtGui import QColor, QImage, QPainter, QPalette, QPen, QPolygonF
 from qgis.PyQt.QtWidgets import QSizePolicy, QWidget
 
 from ..utils.powerline_report import nice_step
+from . import theme
 
 LEFT, RIGHT, TOP, BOTTOM = 52, 10, 22, 24          # margins of the drawing, in pixels
 LOOK, PICK, BOX = "look", "pick", "box"
+STATION = "#1A73E8"                                 # the movable line and the box
 
 
 class Curve:
     """One line of the view. ``seen``: per vertex, whether points support it
     (the rest is dashed). ``band``: half height of its uncertainty."""
 
-    def __init__(self, key, xy, colour, seen=None, width=1.6, band=None, bold=False):
+    def __init__(self, key, xy, colour, seen=None, width=1.6, band=None, bold=False, size=6.0):
         self.key, self.xy = key, np.asarray(xy, dtype=float)
         self.colour, self.seen, self.width, self.band, self.bold = colour, seen, width, band, bold
+        self.size = size                            # of the circle, when the curve is one place
 
 
 class SectionView(QWidget):
@@ -36,8 +39,12 @@ class SectionView(QWidget):
     curve_clicked = pyqtSignal(object)              # the keys of the curves there, nearest first
     station_moved = pyqtSignal(float)
 
-    def __init__(self, title, equal=False, unit="m", factor=1.0, parent=None):
+    def __init__(self, title, equal=False, unit="m", factor=1.0, parent=None, mirror=False):
+        """``mirror``: x grows to the left (places across a line are positive
+        on its left), and the axis is labelled growing to the right."""
         super().__init__(parent)
+        self.mirror = mirror
+        self.sides = ()                             # words at the left and right end of the axis
         self.title, self.equal, self.unit, self.factor = title, equal, unit, factor
         self.points, self.colours = np.empty((0, 2)), np.empty((0, 3), np.uint8)
         self.strong = np.empty(0, bool)             # points drawn larger
@@ -110,13 +117,15 @@ class SectionView(QWidget):
     def to_pixel(self, x, y):
         area = self.area()
         x0, x1, y0, y1 = self.range
-        return (area.left() + (x - x0) / (x1 - x0) * area.width(),
+        share = (x - x0) / (x1 - x0)
+        return (area.left() + (1.0 - share if self.mirror else share) * area.width(),
                 area.top() + (y1 - y) / (y1 - y0) * area.height())
 
     def to_value(self, px, py):
         area = self.area()
         x0, x1, y0, y1 = self.range
-        return (x0 + (px - area.left()) / area.width() * (x1 - x0),
+        share = (px - area.left()) / area.width()
+        return (x0 + (1.0 - share if self.mirror else share) * (x1 - x0),
                 y1 - (py - area.top()) / area.height() * (y1 - y0))
 
     def scale(self):
@@ -226,7 +235,7 @@ class SectionView(QWidget):
             self.station_moved.emit(x)
         else:
             sx, sy = self.scale()
-            dx, dy = (px - self._press[0]) * sx, (py - self._press[1]) * sy
+            dx, dy = (px - self._press[0]) * (-sx if self.mirror else sx), (py - self._press[1]) * sy
             x0, x1, y0, y1 = self._press[2]
             self.range = [x0 - dx, x1 - dx, y0 + dy, y1 + dy]
             self._image = None
@@ -273,13 +282,17 @@ class SectionView(QWidget):
         image[:] = (paper.blue(), paper.green(), paper.red(), 255)
         if len(self.points):
             x0, x1, y0, y1 = self.range
-            px = ((self.points[:, 0] - x0) / (x1 - x0) * width).astype(np.int64)
+            share = (self.points[:, 0] - x0) / (x1 - x0)
+            px = ((1.0 - share if self.mirror else share) * width).astype(np.int64)
             py = ((y1 - self.points[:, 1]) / (y1 - y0) * height).astype(np.int64)
             size = max(int(round(ratio)), 1) if len(self.points) > 60000 else max(int(round(1.6 * ratio)), 2)
+            # The colours are made for white paper: on a dark one they are lighter.
+            shown = (self.colours if theme.luminance(paper) > 0.2
+                     else (0.62 * self.colours + 0.38 * 255).astype(np.uint8))
             for strong in (False, True):
                 own = self.strong == strong
                 side = size + (1 if strong else 0)
-                ox, oy, colour = px[own], py[own], self.colours[own][:, ::-1]
+                ox, oy, colour = px[own], py[own], shown[own][:, ::-1]
                 for i in range(side):
                     for j in range(side):
                         x, y = ox + i, oy + j
@@ -293,11 +306,21 @@ class SectionView(QWidget):
         painter.setPen(pen)
         painter.drawPolyline(QPolygonF([QPointF(*self.to_pixel(x, y)) for x, y in xy]))
 
+    def _colours_of_theme(self):
+        """(ink, paper of the drawing, colour around it), all opaque. A QGIS
+        theme with a style sheet leaves the palette without a background."""
+        ink, frame = theme.surface()
+        paper = self.palette().color(QPalette.ColorRole.Base)
+        if paper.alpha() < 255 or theme.contrast(ink, paper) < 4.5:
+            paper = QColor(frame)
+        for colour in (ink, paper, frame):
+            colour.setAlpha(255)
+        return ink, paper, frame
+
     def paintEvent(self, event):  # noqa: N802
         painter = QPainter(self)
-        palette = self.palette()
-        paper, ink = palette.color(QPalette.ColorRole.Base), palette.color(QPalette.ColorRole.Text)
-        frame = palette.color(QPalette.ColorRole.Window)
+        ink, paper, frame = self._colours_of_theme()
+        self._ink, self._paper = ink, paper
         painter.fillRect(self.rect(), frame)
         area = self.area()
         if self._image is None or self._image[1] != paper.rgb():
@@ -308,29 +331,29 @@ class SectionView(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         for x, y0, y1, colour, text in self.verticals:
             top, bottom = self.to_pixel(x, y1), self.to_pixel(x, y0)
-            painter.setPen(QPen(QColor(colour), 2.0))
+            painter.setPen(QPen(self._shade(colour), 2.0))
             painter.drawLine(QPointF(*top), QPointF(*bottom))
             if text:
-                painter.drawText(QPointF(top[0] + 4, max(top[1] - 4, area.top() + 12)), text)
+                self._label(painter, top[0] + 4, max(top[1] - 4, area.top() + 12), text)
         for curve in self.curves:
             self._curve(painter, curve)
         for x0, y0, x1, y1, colour, text in self.links:
             a, b = self.to_pixel(x0, y0), self.to_pixel(x1, y1)
-            painter.setPen(QPen(QColor(colour), 2.0))
+            painter.setPen(QPen(self._shade(colour), 2.0))
             painter.drawLine(QPointF(*a), QPointF(*b))
             if text:
-                painter.drawText(QPointF(0.5 * (a[0] + b[0]) + 6, 0.5 * (a[1] + b[1])), text)
+                self._label(painter, 0.5 * (a[0] + b[0]) + 6, 0.5 * (a[1] + b[1]), text)
         if self.station is not None:
             px = self.to_pixel(self.station, 0)[0]
-            painter.setPen(QPen(palette.color(QPalette.ColorRole.Highlight), 1.6))
+            painter.setPen(QPen(self._shade(STATION), 1.6))
             painter.drawLine(QPointF(px, area.top()), QPointF(px, area.bottom()))
         for x, y, colour, text in self.marks:
             p = QPointF(*self.to_pixel(x, y))
-            painter.setPen(QPen(QColor(colour), 2.0))
+            painter.setPen(QPen(self._shade(colour), 2.0))
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawEllipse(p, 5.0, 5.0)
             if text:
-                painter.drawText(QPointF(p.x() + 8, p.y() - 6), text)
+                self._label(painter, p.x() + 8, p.y() - 6, text)
         painter.setBrush(QColor(paper))
         for _key, x, y in self.handles:
             p = QPointF(*self.to_pixel(x, y))
@@ -338,27 +361,43 @@ class SectionView(QWidget):
             painter.drawRect(QRectF(p.x() - 4.5, p.y() - 4.5, 9, 9))
         if self._box is not None:
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.setPen(QPen(palette.color(QPalette.ColorRole.Highlight), 1.2, Qt.PenStyle.DashLine))
+            painter.setPen(QPen(self._shade(STATION), 1.2, Qt.PenStyle.DashLine))
             x0, y0, x1, y1 = self._box
             painter.drawRect(QRectF(min(x0, x1), min(y0, y1), abs(x1 - x0), abs(y1 - y0)))
         painter.setClipping(False)
         painter.setPen(ink)
         painter.drawText(QRect(LEFT, 2, area.width(), TOP - 4),
                          int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), self.title)
+        for text, x in zip(self.sides, (area.left() + 6, area.right() + 1)):
+            self._label(painter, x, area.top() + 16, text)
         if self.empty_text:
             painter.drawText(area, int(Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap), self.empty_text)
         painter.end()
 
+    def _label(self, painter, x, y, text):
+        """Words on the drawing, inside its frame and on paper of their own:
+        points must not run through them."""
+        area, box = self.area(), painter.fontMetrics().boundingRect(text)
+        x = min(max(x, area.left() + 3), area.right() - box.width() - 5)
+        y = min(max(y, area.top() + box.height()), area.bottom() - 4)
+        paper = QColor(self._paper)
+        paper.setAlpha(205)
+        painter.fillRect(QRectF(x - 2, y + box.top(), box.width() + 6, box.height()), paper)
+        painter.drawText(QPointF(x, y), text)
+
+    def _shade(self, colour):
+        """A colour as it can be seen on the paper of the theme."""
+        return theme.tone(colour, self._ink, self._paper, 3.0)
+
     def _curve(self, painter, curve):
         if len(curve.xy) == 0:
             return
-        colour = (QColor(curve.colour) if curve.colour
-                  else self.palette().color(QPalette.ColorRole.Text))
+        colour = self._shade(curve.colour) if curve.colour else QColor(self._ink)
         if len(curve.xy) == 1:                       # a conductor cut by the section
             p = QPointF(*self.to_pixel(*curve.xy[0]))
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.setPen(QPen(colour, 3.0 if curve.bold else 1.8))
-            painter.drawEllipse(p, 6.0, 6.0)
+            painter.setPen(QPen(colour, 3.0 if curve.bold else curve.width))
+            painter.drawEllipse(p, curve.size, curve.size)
             return
         if curve.band is not None and np.isfinite(curve.band).all():
             up = curve.xy + np.column_stack([np.zeros(len(curve.xy)), curve.band])
@@ -385,13 +424,16 @@ class SectionView(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
         x0, x1 = (value * self.factor for value in self.range[:2])
         y0, y1 = ((value + self.base) * self.factor for value in self.range[2:])
+        if self.mirror:
+            x0, x1 = -x1, -x0
+        way = -1.0 if self.mirror else 1.0
         for low, high, pixels, flat in ((x0, x1, area.width(), True), (y0, y1, area.height(), False)):
             step = nice_step(high - low, pixels, 80 if flat else 45)
             digits = max(0, -int(math.floor(math.log10(step) + 1e-9)))
             value = math.ceil(low / step) * step
             while value <= high + 1e-9:
                 if flat:
-                    p = int(self.to_pixel(value / self.factor, 0)[0])
+                    p = int(self.to_pixel(way * value / self.factor, 0)[0])
                     painter.setPen(faint)
                     painter.drawLine(p, area.top(), p, area.bottom())
                     painter.setPen(ink)

@@ -26,6 +26,7 @@ def nice_step(span, pixels, apart=70):
 
 
 WIDTH, HEIGHT, LEFT, RIGHT, TOP, BOTTOM = 960, 300, 52, 16, 18, 34
+MOST_LISTED = 8                 # places of a span, besides those closer than the closest distance
 MOST_DRAWN = 150                # spans with a drawing; the rest is in the table and the layers
 STYLE = """
 body{font:14px/1.45 "Segoe UI",Arial,sans-serif;color:#1f2937;max-width:1040px;margin:24px auto;padding:0 16px}
@@ -160,7 +161,7 @@ def profile_svg(review, span, places) -> str:
             dash = "" if seen[part[0]] else ' stroke-dasharray="5 4"'
             out.append(f'<polyline points="{line(path[index][:, [0, 2]])}" fill="none" stroke="{colour}" '
                        f'stroke-width="1.6"{dash}/>')
-    for place in sorted(review.places_of(span), key=lambda p: p["distance"])[:12]:
+    for place in listed(review.places_of(span), lambda p: p["distance"], lambda p: p["level"])[0]:
         a, b = frame.local(np.array(place["point"])), frame.local(np.array(place["place"]))
         colour = {1: "#c81e1e", 2: "#8a7200"}.get(place["level"], "#7d6a55")
         out.append(f'<line x1="{x(a[0]):.1f}" y1="{y(a[2]):.1f}" x2="{x(b[0]):.1f}" y2="{y(b[2]):.1f}" '
@@ -168,6 +169,16 @@ def profile_svg(review, span, places) -> str:
                    f'fill="{colour}">{_number(place["distance"] * f)}</text>')
     out.append("</svg>")
     return "".join(out)
+
+
+def listed(places, distance, level):
+    """(the places shown for a span, how many are left out): every one closer
+    than the closest distance, and the closest of the others."""
+    places = sorted(places, key=distance)
+    first = [p for p in places if level(p) == 1]
+    others = [p for p in places if level(p) != 1]
+    shown = first + others[:max(MOST_LISTED - len(first), 0)]
+    return sorted(shown, key=distance), len(places) - len(shown)
 
 
 def write_report(path, review, unit, title, meaning, facts, note="", cancelled=None) -> int:
@@ -180,6 +191,7 @@ def write_report(path, review, unit, title, meaning, facts, note="", cancelled=N
     close = {}
     for _i, row in place_rows(state, places):
         close.setdefault(row["span"], []).append(row)
+    others = bool(state["settings"]["classes"].get("other"))
     near = f"{places.length(state['settings']['near']):g} {unit}"
     far = f"{places.length(state['settings']['far']):g} {unit}"
     out = ["<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>", _text(title),
@@ -190,25 +202,34 @@ def write_report(path, review, unit, title, meaning, facts, note="", cancelled=N
         out.append(f"<p><b>Survey:</b> {_text(note)}</p>")
     out.append("<table>" + "".join(f"<tr><td class=\"text\">{_text(name)}</td><td class=\"text\">{_text(value)}</td></tr>"
                                    for name, value in facts) + "</table>")
-    out.append(f"<h2>Spans</h2><p class=\"muted\">Conductors {_text(position_text(state))}. "
-               f"Lengths and distances in {_text('feet' if unit == 'ft' else 'metres')}. "
-               "A span that is not assessed was not seen well enough: an empty cell says nothing there. Of a span "
-               "that is partly measured, only the part where its cables are drawn was measured. In the "
+    searched = f"{places.length(state['settings']['search']):g} {unit}"
+    out.append(f"<h2>Spans</h2><p class=\"muted\">Conductors {_text(position_text(state, unit))}. "
+               f"Lengths and distances in {_text('feet' if unit == 'ft' else 'metres')}. An empty distance means none "
+               f"within {_text(searched)}, except for a span that is not assessed: too little was seen there, and an empty "
+               "cell says nothing. Of a span that is partly measured, the remark below the table says what is missing. In the "
                "drawings, dark green stands under the conductors and pale green beside them.</p><table><tr>"
                "<th>Span</th><th>Status</th><th>Length</th><th>Conductors</th><th>Lowest height</th><th>Vegetation</th>"
-               f"<th>Building</th><th>Places closer than {_text(near)}</th><th>closer than {_text(far)}</th>"
+               f"<th>Building</th>{'<th>Other</th>' if others else ''}"
+               f"<th>Places closer than {_text(near)}</th><th>closer than {_text(far)}</th>"
                + ("<th>Low ground</th>" if state["settings"]["ground_limit"] else "") +
-               "<th>Trees that reach</th></tr>")
+               "<th>Treetops that reach</th></tr>")
     for _i, row in rows:
         out.append(f"<tr><td>{_text(row['span'])}</td><td class=\"{'near' if row['status'] != 'measured' else ''}\">"
                    f"{_text(row['status'])}</td><td>{_number(row['length'], 0)}</td><td>{row['conductors']}</td>"
                    f"<td>{_number(row['lowest_height'])}</td><td>{_number(row['closest_vegetation'])}</td>"
                    f"<td>{_number(row['closest_building'])}</td>"
+                   + (f"<td>{_number(row['closest_other'])}</td>" if others else "") +
                    f"<td class=\"{'near' if row['places_nearer'] else ''}\">{row['places_nearer']}</td>"
                    f"<td>{row['places']}</td>"
-                   + (f"<td>{row['low_ground']}</td>" if state["settings"]["ground_limit"] else "")
-                   + f"<td>{row['tall_trees']}</td></tr>")
+                   + (f"<td class=\"{'near' if row['low_ground'] else ''}\">{row['low_ground']}</td>"
+                      if state["settings"]["ground_limit"] else "")
+                   + f"<td>{row['treetops']}</td></tr>")
     out.append("</table>")
+    remarks = [(row["span"], row["note"]) for _i, row in rows if row["note"]]
+    if remarks:
+        out.append("<h2>Remarks</h2><table>" + "".join(
+            f"<tr><td class=\"text\">{_text(name)}</td><td class=\"text\">{_text(note)}</td></tr>"
+            for name, note in remarks) + "</table>")
     wanted = [i for i, row in rows if row["places"] or row["low_ground"] or row["status"] != "measured"]
     closest = {i: min((p["distance"] for p in review.places_of(i)), default=1e9) for i in wanted}
     drawn = sorted(sorted(wanted, key=lambda i: closest[i])[:MOST_DRAWN])
@@ -219,11 +240,14 @@ def write_report(path, review, unit, title, meaning, facts, note="", cancelled=N
         if cancelled():
             break
         row = rows[i][1]
-        found = sorted(close.get(row["span"], []), key=lambda r: r["distance"])[:8]
+        found, more = listed(close.get(row["span"], []), lambda r: r["distance"], lambda r: r["level"])
         out.append(f"<div class=\"sheet\"><h2>{_text(row['span'])}</h2>")
         if row["note"]:
             out.append(f"<p class=\"near\">{_text(row['note'])}</p>")
         out.append(profile_svg(review, i, places))
+        if more:
+            out.append(f"<p class=\"near\">The {len(found)} closest of {len(found) + more} places; all of them are in "
+                       "close_places.csv and in the layers.</p>")
         if found:
             out.append("<table><tr><th>Object</th><th>Distance</th><th>Horizontal</th><th>Vertical</th><th class=\"text\">"
                        "Position</th><th>Along the span</th><th class=\"text\">Conductor</th></tr>")

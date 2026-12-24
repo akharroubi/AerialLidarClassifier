@@ -9,20 +9,25 @@ parts, divide one. "Update distances" measures again with the corrections.
 
 The changes themselves are made by utils/powerline_review.py.
 """
+import html
 import logging
+import os
 import time
 from pathlib import Path
 
 import numpy as np
-from qgis.core import QgsGeometry, QgsPointXY, QgsProject, QgsRectangle, QgsWkbTypes
+from qgis.core import (
+    QgsCoordinateReferenceSystem, QgsGeometry, QgsPointXY, QgsProject, QgsRectangle, QgsWkbTypes,
+)
 from qgis.gui import QgsRubberBand
-from qgis.PyQt.QtCore import QEvent, Qt, pyqtSignal
+from qgis.PyQt.QtCore import QEvent, Qt, QTimer, pyqtSignal
 from qgis.PyQt.QtGui import QColor, QKeySequence
 from qgis.PyQt.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
     QDockWidget,
     QDoubleSpinBox,
+    QFileDialog,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -42,7 +47,8 @@ from qgis.PyQt.QtWidgets import (
 
 from ..core import powerline_rules as rules
 from ..utils.compat import scoped_enum
-from ..utils.powerline_review import STATE, Review, ReviewError
+from ..utils.powerline_review import BESIDE_CURVE, STATE, Review, ReviewError
+from . import theme
 from .section_view import BOX, LOOK, PICK, Curve, SectionView
 
 _LOG = logging.getLogger(__name__)
@@ -63,6 +69,15 @@ STATUS_TEXT = {"to check": "to check", "approved": "approved", "ok": "fitted", "
 KIND_COLOURS = {"wire": (26, 115, 232), "pole": (90, 80, 160), "vegetation": (70, 150, 80),
                 "building": (176, 60, 60), "ground": (150, 132, 110), "other": (125, 130, 140)}
 SAVE_FIRST = "Save"
+THICKNESS = {"m": 3.0, "ft": 10.0}                  # of the cross-section, as it starts
+
+
+def same_place(a, b) -> bool:
+    """Whether two paths are one folder, also through a link or a mapped drive."""
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
 
 
 class LineReviewDock(QDockWidget):
@@ -80,11 +95,16 @@ class LineReviewDock(QDockWidget):
         self.on_span = False                        # the question is about the span, not a conductor
         self.station = 0.0
         self.picking = []                           # places clicked for a new conductor
+        self._cut = (np.empty(0, np.int64), np.empty((0, 3)))
+        self._crs_of = None
         self.boxing = ""                            # "leave" or "only"
         self._profile = self._near = None
         self._busy = False
         self._measuring = False                     # the distances are being measured again
         self._note = ""                             # said when the next result is open
+        self._closed = None                         # (folder, unit) to open again when the panel is shown
+        self._instruction = False                   # the message says what to click next
+        self._place = None                          # the close place that is shown
         self._second = None
         self._bands = []
         self._build()
@@ -153,10 +173,14 @@ class LineReviewDock(QDockWidget):
         self.places.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.places.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.places.itemSelectionChanged.connect(self._on_place)
+        # The row that is marked already can be chosen again.
+        self.places.cellClicked.connect(lambda *_cell: self._on_place())
+        self.tree.itemClicked.connect(lambda item, _column: self._on_tree(item))
         self.tabs.addTab(self.places, "Close places")
         self.split.addWidget(self.tabs)
         self.profile = SectionView("Profile along the span")
-        self.section = SectionView("Cross-section", equal=True)
+        self.section = SectionView("Cross-section", equal=True, mirror=True)
+        self.section.sides = ("left", "right")
         self.split.addWidget(self.profile)
         self.split.addWidget(self.section)
         self.split.setStretchFactor(0, 2)
@@ -180,7 +204,7 @@ class LineReviewDock(QDockWidget):
         last.addWidget(self.slider, 1)
         last.addWidget(QLabel("Thickness"))
         self.thickness_spin = QDoubleSpinBox()
-        self.thickness_spin.setRange(0.2, 50.0)
+        self.thickness_spin.setRange(0.2, 160.0)
         self.thickness_spin.setSingleStep(0.5)
         self.thickness_spin.setDecimals(1)
         self.thickness_spin.setValue(3.0)
@@ -190,10 +214,18 @@ class LineReviewDock(QDockWidget):
         self.follow_check.setToolTip("Centre the map on the span that is shown")
         self.follow_check.setChecked(True)
         last.addWidget(self.follow_check)
+        self.open_button = self._button("Open result...", "Check another result: choose its output folder",
+                                        self._choose_result, last)
         box.addLayout(last)
+        below = QHBoxLayout()
         self.message = QLabel("")
         self.message.setWordWrap(True)
-        box.addWidget(self.message)
+        below.addWidget(self.message, 1)
+        self.legend = QLabel("")
+        self.legend.setToolTip("Colours of the points. The curves: black or white fitted, blue approved, red to check, "
+                               "grey rejected; dashed where the cable has no points, thin when they belong to another span")
+        below.addWidget(self.legend)
+        box.addLayout(below)
         self.setWidget(body)
 
         self.profile.station_moved.connect(self.set_station)
@@ -222,6 +254,12 @@ class LineReviewDock(QDockWidget):
         """Show the result in ``folder``. False when it holds none."""
         if not self.leave_result():
             return False
+        # Measured again: go on where the user was.
+        back = None
+        if self.review is not None and self.span is not None and same_place(folder, self.review.folder):
+            back = (self.review.spans[self.span]["name"] if self.span >= 0 else None,
+                    self._name(self.selected) if self.selected is not None else None, self.station)
+        self._closed = None
         try:
             review = Review(folder)
         except ReviewError as exc:
@@ -236,30 +274,87 @@ class LineReviewDock(QDockWidget):
         for view in (self.profile, self.section):
             view.unit, view.factor, view.base = unit, self._factor(), review.base
         self.station_spin.setSuffix(f" {unit}")
-        self.thickness_spin.setSuffix(" m")
+        if self.thickness_spin.suffix() != f" {unit}":
+            self.thickness_spin.setSuffix(f" {unit}")
+            self.thickness_spin.setValue(THICKNESS[unit])
+        self._place = None
+        self._show_legend()
         self.setWindowTitle(f"{TITLE}: {Path(folder).name}")
         self._fill()
-        left, asked = len(review.left_to_check()), len(review.spans_to_check())
-        if not self.go_to_next(quiet=True) and review.spans:
+        if not (back is not None and self._go_back(*back)) and not self.go_to_next(quiet=True) and review.spans:
             self.show_span(review.order()[0])
         if review.state.get("review_pending"):
             self.tell("This result holds corrections that were saved but not measured yet: click Update "
                       "distances.", YELLOW)
         elif review.changed:
             self.tell("The unsaved corrections are back: save them, or click Update distances.", YELLOW)
-        elif asked and not left:
-            self.tell(f"{self.message.text()} (Spans with a question: {asked}.)")
-        elif left:
-            self.tell(f"{left} conductor(s) to check. Does the curve follow the points in both views? Approve it, "
-                      "correct it, or reject it.")
         else:
-            unseen = sum(review.span_status(i) in (rules.NOT_ASSESSED, rules.PARTLY) for i in range(len(review.spans)))
-            self.tell("Every conductor was fitted without a remark. Look at some of them all the same, above all "
-                      "where something is close."
-                      + (f" Spans that were not seen in full: {unseen}, at the top of the list." if unseen else ""))
+            self.tell(self._opening(again=back is not None))
         if note:
             self.tell(f"{note} {self.message.text()}", RED)
         return True
+
+    def _opening(self, again=False) -> str:
+        """The first sentence about a result: what is left to do, and what
+        an empty list does not mean."""
+        review = self.review
+        left, asked, loose = (len(found) for found in (review.left_to_check(), review.spans_to_check(),
+                                                       review.loose_to_check()))
+        status = [review.span_status(i) for i in range(len(review.spans))]
+        said = ["Measured again."] if again else []
+        if left:
+            said.append(f"{left} conductor(s) to check. Does the curve follow the points in both views? Approve it, "
+                        "correct it, or reject it.")
+        if asked:
+            said.append(f"Spans with a question: {asked}.")
+        unseen = [f"{status.count(name)} {name}" for name in (rules.PARTLY, rules.NOT_ASSESSED) if name in status]
+        if unseen:
+            said.append(f"Spans: {status.count(rules.MEASURED)} measured, {', '.join(unseen)} (the reason is in the list). "
+                        "Nothing listed there does not mean that nothing is close.")
+        remarks = sum(c["status"] == "approved" and bool(c.get("reasons")) for c in review.conductors)
+        if remarks:
+            said.append(f"Approved with a remark: {remarks} conductor(s).")
+        if loose:
+            said.append(f"Short pieces of wire in no span: {loose}.")
+        if not left and not asked:
+            said.append("Every conductor was fitted without a remark. Look at some of them all the same, above all where "
+                        "something is close." if not remarks and not unseen else "Nothing is left to answer.")
+        return " ".join(said)
+
+    def _go_back(self, span, conductor, station) -> bool:
+        """The place where the user was in the result before this one."""
+        number = next((i for i, s in enumerate(self.review.spans) if s["name"] == span), None)
+        k = next((k for k, c in enumerate(self.review.conductors) if c["name"] == conductor), None)
+        if number is None and (k is None or self.review.conductors[k]["span"] >= 0):
+            return False
+        if k is not None and (number is None or self.review.conductors[k]["span"] == number):
+            self.select(k)
+        else:
+            self.show_span(number)
+        self.set_station(station)
+        return True
+
+    def _choose_result(self):
+        """Another result than the one the tool's panel has at hand."""
+        start = str(self.review.folder.parent) if self.review is not None else ""
+        folder = QFileDialog.getExistingDirectory(self, "Folder of a result", start)
+        if not folder:
+            return
+        if not self.has_result(folder):
+            self.tell(f"{folder} holds no result of Power line clearance.", RED)
+            return
+        from ..processing.powerline_algorithm import result_unit
+        self.open_folder(folder, result_unit(folder))
+
+    def _show_legend(self):
+        named = self.review.state["settings"].get("classes") or {}
+        paper = self.section._colours_of_theme()[1]
+        parts = []
+        for kind, colour in KIND_COLOURS.items():
+            if named.get(kind) or kind == "other":
+                shade = theme.tone(QColor(*colour), minimum=3.0) if theme.luminance(paper) < 0.2 else QColor(*colour)
+                parts.append(f'<span style="color:{shade.name()}">\u25A0</span>&nbsp;{html.escape(kind)}')
+        self.legend.setText(" ".join(parts))
 
     def _offer_unsaved(self, review) -> str:
         """Corrections that were not saved when QGIS closed. Returns what
@@ -311,6 +406,9 @@ class LineReviewDock(QDockWidget):
             return self.save()
         if self.review.aside_taken:
             self.review.drop_aside()
+        # What is on the screen is not the result any more: it is read again
+        # when the panel is shown again.
+        self._closed = (str(self.review.folder), self.unit)
         self.review.changed = False
         return True
 
@@ -319,8 +417,22 @@ class LineReviewDock(QDockWidget):
             event.ignore()
             return
         self.clear_map()
+        if self._closed is not None:
+            self.review = None
         super().closeEvent(event)
         self.closed.emit()
+
+    def showEvent(self, event):  # noqa: N802
+        super().showEvent(event)
+        if self.review is None and self._closed is not None:
+            QTimer.singleShot(0, self._open_again)
+        elif self.review is not None and self.frame is not None and not self._bands:
+            self._draw_map()
+
+    def _open_again(self):
+        """After corrections were discarded and the panel closed and shown."""
+        if self.review is None and self._closed is not None:
+            self.open_folder(*self._closed)
 
     def shutdown(self):
         """The plugin is being unloaded, or QGIS closes: nothing stays on the
@@ -339,8 +451,8 @@ class LineReviewDock(QDockWidget):
             self.section.update()
         super().changeEvent(event)
 
-    def tell(self, text, colour=None):
-        from . import theme
+    def tell(self, text, colour=None, instruction=False):
+        self._instruction = instruction
         self.message.setText(text)
         if colour:
             theme.set_tone(self.message, colour)
@@ -359,13 +471,13 @@ class LineReviewDock(QDockWidget):
             groups = [(i, review.spans[i]["name"], review.span_status(i)) for i in review.order()]
             loose = [k for k, c in enumerate(review.conductors) if c["span"] < 0 and not c.get("deleted")]
             for i, name, status in groups:
-                item = QTreeWidgetItem([name, status, "; ".join(review.reasons(i))])
+                item = self._row(name, status, "; ".join(review.reasons(i)))
                 item.setData(0, _ROLE, ("span", i))
                 self.tree.addTopLevelItem(item)
                 self._children(item, review.members(i))
                 item.setExpanded(status != "measured")
             if loose:
-                item = QTreeWidgetItem(["Loose wires", "", "in no span, not measured unless approved"])
+                item = self._row("Loose wires", "", "in no span, not measured unless approved")
                 item.setData(0, _ROLE, ("loose", -1))
                 self.tree.addTopLevelItem(item)
                 self._children(item, loose)
@@ -381,7 +493,7 @@ class LineReviewDock(QDockWidget):
                     cell = QTableWidgetItem(text)
                     if column == 0:
                         cell.setData(_ROLE, place["id"])
-                        cell.setForeground(QColor({1: RED, 2: YELLOW}.get(place["level"], BROWN)))
+                        cell.setForeground(theme.tone({1: RED, 2: YELLOW}.get(place["level"], BROWN)))
                     self.places.setItem(row, column, cell)
             self.places.resizeColumnsToContents()
             self.tabs.setTabText(1, f"Close places ({len(table)})")
@@ -389,17 +501,26 @@ class LineReviewDock(QDockWidget):
             self._busy = False
         self._refresh_buttons()
 
+    def _row(self, name, status, reason):
+        """A row of the list; its reason is whole in the tooltip."""
+        reason = rules.in_unit(reason, self.unit)
+        item = QTreeWidgetItem([name, status, reason])
+        if reason:
+            for column in range(3):
+                item.setToolTip(column, f"{name}: {reason}")
+        return item
+
     def _children(self, item, members):
         for k in members:
             record = self.review.conductors[k]
-            child = QTreeWidgetItem([record["name"].rsplit(" / ", 1)[-1] if item.data(0, _ROLE)[0] == "span"
-                                     else record["name"], STATUS_TEXT.get(record["status"], record["status"]),
-                                     "; ".join(record.get("reasons") or []) or
-                                     ("" if record["fit"] == "automatic" else f"fit: {record['fit']}")])
+            child = self._row(record["name"].rsplit(" / ", 1)[-1] if item.data(0, _ROLE)[0] == "span"
+                              else record["name"], STATUS_TEXT.get(record["status"], record["status"]),
+                              "; ".join(record.get("reasons") or []) or
+                              ("" if record["fit"] == "automatic" else f"fit: {record['fit']}"))
             child.setData(0, _ROLE, ("conductor", k))
             colour = STATUS_COLOURS.get(record["status"], GREY)
             if colour:
-                child.setForeground(1, QColor(colour))
+                child.setForeground(1, theme.tone(colour))
             item.addChild(child)
 
     def _item_of(self, k):
@@ -419,6 +540,7 @@ class LineReviewDock(QDockWidget):
             self._ask_about(number)
         elif kind == "conductor":
             self.select(number)
+            self._tell_conductor(number)
 
     def _on_place(self):
         if self._busy or self.review is None:
@@ -432,16 +554,21 @@ class LineReviewDock(QDockWidget):
             self.show_place(place)
 
     def show_place(self, place):
+        self._place = place["id"]
         self.select(place["conductor"], place["span"])
         at = self.frame.local(np.array(place["point"]))
         self.set_station(float(at[0]))
         x, y = float(at[1]), float(at[2])
         size = max(2.5 * place["distance"], 6.0)
         self.section.show_range(x - size, x + size, y - size, y + size, 0.0)
+        assumed = self.review.state["settings"].get("assumed") or "as surveyed"
         self.tell(f"Place {place['id']}: {place['kind']} {place['distance'] * self._factor():.2f} {self.unit} from the "
                   f"conductor ({place['where']}); horizontal {place['horizontal'] * self._factor():.2f}, vertical "
                   f"{place['vertical'] * self._factor():.2f} {self.unit}."
-                  + ("" if place["seen"] else " The conductor has no points here: its position is extended."))
+                  + ("" if place["seen"] else " The conductor has no points here: its position is extended.")
+                  + ("" if assumed == "as surveyed" else " This is the distance to the nearest position of the conductor "
+                     f"({rules.in_unit(assumed, self.unit)}); the curve is drawn as surveyed.")
+                  + ("" if self.review.holds(place) else " The conductor was corrected since: click Update distances."))
 
     # ------------------------------------------------------------------
     # Showing a span
@@ -454,11 +581,25 @@ class LineReviewDock(QDockWidget):
         self.selected = k
         self.on_span = False
         self.show_span(record["span"] if span is None else span, k)
-        item = self._item_of(k)
-        if item is not None and self.tree.currentItem() is not item:
+
+    def _mark_row(self):
+        """The marked row is what the buttons act on: a span or a conductor."""
+        wanted = ("span", self.span) if self.on_span else ("conductor", self.selected)
+        item = None
+        for i in range(self.tree.topLevelItemCount()):
+            top = self.tree.topLevelItem(i)
+            for row in [top] + [top.child(j) for j in range(top.childCount())]:
+                if row.data(0, _ROLE) == wanted:
+                    item = row
+                    break
+            if item is not None:
+                break
+        if item is not self.tree.currentItem():
             self._busy = True
-            self.tree.setCurrentItem(item)
-            self._busy = False
+            try:
+                self.tree.setCurrentItem(item)
+            finally:
+                self._busy = False
 
     def show_span(self, span, conductor=None):
         review = self.review
@@ -479,6 +620,7 @@ class LineReviewDock(QDockWidget):
         self._draw_section(keep=same)
         self._draw_map()
         self._refresh_buttons()
+        self._mark_row()
 
     def _colours(self, codes):
         table = np.full((256, 3), KIND_COLOURS["other"], np.uint8)
@@ -499,9 +641,21 @@ class LineReviewDock(QDockWidget):
         return self.review.members(self.span) if self.span >= 0 else [self.selected]
 
     def _strip(self):
-        """How far across the line the profile looks: a little beyond the cables."""
+        """How far across the line the profile looks: beyond the cables as far
+        as objects are listed."""
         across = [abs(self.review.path(k, self.frame, 5)[0][:, 1]).max() for k in self._shown() if k is not None]
-        return max([4.0] + [min(a + 3.0, 25.0) for a in across])
+        beside = max(3.0, float(self.review.state["settings"].get("far") or 0.0) + 0.5)
+        return max([4.0] + [min(a + beside, 25.0) for a in across])
+
+    def _others(self, wire, owner):
+        """Conductors of other spans whose points are in the view: they are
+        drawn thin, so that their points are not taken for a missing cable."""
+        shown = set(self._shown())
+        # (Beyond the supports begin the cables of the next spans.)
+        near = owner[(np.abs(wire[:, 1]) <= self._strip()) & (wire[:, 0] > 2.0) & (wire[:, 0] < self.frame.length - 2.0)]
+        numbers, count = np.unique(near[near >= 0], return_counts=True)
+        return [int(k) for k, n in zip(numbers, count) if n >= 5 and int(k) not in shown
+                and not self.review.conductors[int(k)].get("deleted")]
 
     def _draw_profile(self, keep=False):
         review, frame = self.review, self.frame
@@ -529,6 +683,9 @@ class LineReviewDock(QDockWidget):
             low.append(path[:, 2].min())
             high.append(path[:, 2].max())
         curves.sort(key=lambda c: c.bold)
+        for k in self._others(wire, owner):
+            path, seen = review.path(k, frame)
+            curves.insert(0, Curve(k, path[:, [0, 2]], GREY, seen, width=0.8))
         self.profile.set_curves(curves)
         self._overlays()
         self.profile.empty_text = "" if curves or len(wire) else "No conductor in this span"
@@ -546,28 +703,40 @@ class LineReviewDock(QDockWidget):
                     q = review.state["supports"][s]
                     u = float(frame.local(np.array([q["x"], q["y"], 0.0]))[0])
                     verticals.append((u, q["base"] if q["base"] is not None else q["top"] - 8.0, q["top"], ink, q["name"]))
-        links, across = [], []
-        for place in (review.places_of(self.span) if not review.changed else []):
+        links, across, objects = [], [], []
+        # The one that was chosen comes last, over the others.
+        for place in sorted((p for p in review.places_of(self.span) if review.holds(p)),
+                            key=lambda p: p["id"] == self._place):
+            chosen = place["id"] == self._place
             a, b = frame.local(np.array(place["point"])), frame.local(np.array(place["place"]))
             colour = {1: RED, 2: YELLOW}.get(place["level"], BROWN)
-            text = f"{place['distance'] * self._factor():.1f}"
+            text = f"{place['distance'] * self._factor():.{2 if chosen else 1}f}"
+            if chosen:
+                objects.append((a, colour))
             links.append((a[0], a[2], b[0], b[2], colour, text))
-            if abs(a[0] - self.station) <= 0.5 * self.thickness_spin.value() + 0.5:
+            if abs(a[0] - self.station) <= 0.5 * self._thickness() + 0.5:
                 across.append((a[1], a[2], b[1], b[2], colour, text))
         handles = []
         if self.selected is not None and not self.picking and not self.boxing:
             path, _seen = review.path(self.selected, frame, 3)
             handles = [(side, float(path[i][0]), float(path[i][2])) for side, i in ((0, 0), (1, 2))]
         marks = [(p[0], p[2], BLUE, str(n + 1)) for n, p in enumerate(self.picking)]
+        marks += [(a[0], a[2], colour, "") for a, colour in objects]
         self.profile.set_overlays(marks, links, handles, verticals)
         self.section.set_overlays([(p[1], p[2], BLUE, str(n + 1)) for n, p in enumerate(self.picking)
-                                   if abs(p[0] - self.station) < 0.5 * self.thickness_spin.value() + 0.5], across)
+                                   if abs(p[0] - self.station) < 0.5 * self._thickness() + 0.5]
+                                  + [(a[1], a[2], colour, "") for a, colour in objects
+                                     if abs(a[0] - self.station) < 0.5 * self._thickness() + 0.5], across)
+
+    def _thickness(self):
+        """Of the cross-section, in metres."""
+        return self.thickness_spin.value() / self._factor()
 
     def _draw_section(self, keep=False):
         if self.review is None or self.frame is None:
             return
         review, frame = self.review, self.frame
-        half = 0.5 * self.thickness_spin.value()
+        half = 0.5 * self._thickness()
         near, codes = self._near
         wires = (review.state["settings"].get("classes") or {}).get("wire") or []
         inside = (np.abs(near[:, 0] - self.station) <= half) & ~np.isin(codes, wires)
@@ -577,7 +746,8 @@ class LineReviewDock(QDockWidget):
         # curve to the station, so that a thick slice stays sharp.
         moved = wire[on].copy()
         curves, heights, sides = [], [], []
-        for k in self._shown():
+        others = self._others(wire[on], owner[on])
+        for k in self._shown() + others:
             if k is None:
                 continue
             path, _seen = review.path(k, frame)
@@ -589,8 +759,12 @@ class LineReviewDock(QDockWidget):
             own = owner[on] == k
             for i, at in ((1, v), (2, z)):
                 moved[own, i] += at - np.interp(moved[own, 0], u, path[order, i])
+            if k in others:
+                curves.insert(0, Curve(k, [[v, z]], GREY, width=0.8, size=4.0))
+                continue
             record = review.conductors[k]
-            curves.append(Curve(k, [[v, z]], STATUS_COLOURS.get(record["status"], GREY), bold=k == self.selected))
+            curves.append(Curve(k, [[v, z]], STATUS_COLOURS.get(record["status"], GREY), width=1.8,
+                                bold=k == self.selected))
             heights.append(z)
             sides.append(v)
         strong = owner[on] == self.selected if self.selected is not None else np.zeros(int(on.sum()), bool)
@@ -599,7 +773,9 @@ class LineReviewDock(QDockWidget):
                                            np.tile(np.array(KIND_COLOURS["wire"], np.uint8), (int(on.sum()), 1))]),
                                 np.concatenate([np.zeros(int(inside.sum()), bool), strong]))
         self.section.set_curves(curves)
-        self.section.title = f"Cross-section at {self.station * self._factor():.1f} {self.unit}"
+        self._cut = (index[on], moved)              # what a box in this view chooses from
+        self.section.title = (f"Cross-section at {self.station * self._factor():.1f} {self.unit}, looking "
+                              + self._looking())
         self._overlays()
         if not keep:
             if curves:
@@ -609,6 +785,15 @@ class LineReviewDock(QDockWidget):
             elif inside.any():
                 p = near[inside]
                 self.section.show_range(-10.0, 10.0, float(p[:, 2].min()), float(p[:, 2].max()))
+
+    def _looking(self):
+        """The way the cross-section is seen: as somebody walking the span
+        from its first support sees it."""
+        supports = self.review.spans[self.span]["supports"] if self.span is not None and self.span >= 0 else (-1, -1)
+        names = [self.review.state["supports"][s]["name"] if s >= 0 else "" for s in supports]
+        if names[0] and names[1]:
+            return f"from {names[0]} to {names[1]}"
+        return f"from {names[0]} along the line" if names[0] else "along the line"
 
     def set_station(self, u, redraw=True):
         """Move the cross-section to ``u`` metres along the span."""
@@ -645,7 +830,7 @@ class LineReviewDock(QDockWidget):
         self._bands = []
 
     def _map_points(self, uvz):
-        """Places of the span frame in the CRS of the map (None: unknown CRS)."""
+        """Places of the span frame in the CRS of the map."""
         from qgis.core import QgsCoordinateTransform
         state = self.review.state
         world = self.frame.world(np.atleast_2d(uvz))
@@ -653,19 +838,28 @@ class LineReviewDock(QDockWidget):
                   for p in world]
         crs = self._crs()
         target = self.iface.mapCanvas().mapSettings().destinationCrs()
-        if crs is not None and crs.isValid() and target.isValid() and crs != target:
+        if crs.isValid() and target.isValid() and crs != target:
             transform = QgsCoordinateTransform(crs, target, QgsProject.instance())
             points = [transform.transform(p) for p in points]
         return points
 
     def _crs(self):
-        """CRS of the result, from its conductors layer in the project."""
-        folder = str(self.review.folder.resolve()).replace("\\", "/").lower()
-        for layer in QgsProject.instance().mapLayers().values():
-            source = (layer.source() or "").split("|")[0].replace("\\", "/").lower()
-            if source.startswith(folder + "/"):
-                return layer.crs()
-        return None
+        """CRS of the result: as its run wrote it, else of one of its layers
+        in the project (not valid: it has none, and neither have its layers)."""
+        if self._crs_of is None or self._crs_of[0] is not self.review:
+            text = self.review.crs()
+            crs = QgsCoordinateReferenceSystem()
+            if text:
+                crs = QgsCoordinateReferenceSystem.fromWkt(text)
+                if not crs.isValid():
+                    crs = QgsCoordinateReferenceSystem(text)
+            else:
+                for layer in QgsProject.instance().mapLayers().values():
+                    source = (layer.source() or "").split("|")[0]
+                    if source.lower().endswith(".gpkg") and same_place(Path(source).parent, self.review.folder):
+                        crs = layer.crs()
+            self._crs_of = (self.review, crs)
+        return self._crs_of[1]
 
     def _band(self, points, colour, width):
         band = QgsRubberBand(self.iface.mapCanvas(), _LINE)
@@ -739,6 +933,8 @@ class LineReviewDock(QDockWidget):
             button.blockSignals(False)
         for view in (self.profile, self.section):
             view.set_mode(LOOK)
+        if self._instruction:
+            self.tell("")
         if self.review is not None and self.frame is not None:
             self._overlays()
 
@@ -771,27 +967,22 @@ class LineReviewDock(QDockWidget):
         self._draw_section(keep=True)
         self._draw_map()
         self._refresh_buttons()
-        item = self._item_of(keep) if keep is not None else None
-        if item is not None:
-            self._busy = True
-            self.tree.setCurrentItem(item)
-            self._busy = False
+        self._mark_row()
 
     def _ask_about(self, span):
         """The row of a span is chosen, not one of its conductors."""
         self.on_span = True
         self._refresh_buttons()
+        self._mark_row()
         self._tell_span(span)
 
     def _tell_span(self, span):
         record = self.review.spans[span]
-        text = "; ".join(self.review.reasons(span))
+        text = rules.in_unit("; ".join(self.review.reasons(span)), self.unit)
         questions = self.review.questions(span)
-        if any(question["kind"] != rules.GROUND for question in questions):
-            text += (". Look for wire points without a curve: add the conductor with 'Add conductor', or click Approve "
-                     "if none is missing")
-        elif questions:
-            text += ". Click Approve to accept the span as it is"
+        if questions:
+            text += (". Look for wire points without a curve (the thin grey curves belong to other spans): add the "
+                     "conductor with 'Add conductor', or click Approve if none is missing")
         self.tell(f"{record['name']}: {text or self.review.span_status(span)}.")
 
     def _approve(self):
@@ -828,35 +1019,62 @@ class LineReviewDock(QDockWidget):
                 after = [i for i in spans if self.on_span and self.span is not None and i > self.span]
                 span = (after or spans)[0]
                 self.show_span(span)
-                for i in range(self.tree.topLevelItemCount()):
-                    if self.tree.topLevelItem(i).data(0, _ROLE) == ("span", span):
-                        self._busy = True
-                        self.tree.setCurrentItem(self.tree.topLevelItem(i))
-                        self._busy = False
                 self._ask_about(span)
+                return True
+            loose = self.review.loose_to_check()
+            if loose and not quiet:
+                after = [k for k in loose if self.selected is not None and k > self.selected]
+                self.select((after or loose)[0])
+                self._tell_conductor(self.selected)
                 return True
             if not quiet:
                 self.tell("Nothing is left to check.")
             return False
         after = [k for k in left if self.selected is not None and k > self.selected]
         self.select((after or left)[0])
-        record = self.review.conductors[self.selected]
-        self.tell(f"{record['name']}: {'; '.join(record.get('reasons') or ['to check'])}.")
+        self._tell_conductor(self.selected)
         return True
+
+    def _tell_conductor(self, k):
+        """What is known of a conductor, in full."""
+        record = self.review.conductors[k]
+        text = rules.in_unit("; ".join(record.get("reasons") or []), self.unit)
+        scatter = record.get("scatter_z")
+        size = "" if not scatter else (f", points scattered by {scatter * 100:.0f} cm in height" if self.unit == "m"
+                                       else f", points scattered by {scatter / 0.0254:.1f} in in height")
+        self.tell(f"{record['name']}: {STATUS_TEXT.get(record['status'], record['status'])}" + size
+                  + (f". {text[0].upper()}{text[1:]}" if text else "") + "."
+                  + (" It belongs to no span: Approve has it measured, Reject leaves it out."
+                     if record["span"] < 0 and record["status"] == "to check" else ""))
 
     def _undo(self):
         if self.review is not None and not self._measuring:
             text = self.review.undo()
             if text:
-                self._after_change()
-                self.tell(f"Undone: {text.lower()}.")
+                self._show_step(f"Undone: {text.lower()}")
 
     def _redo(self):
         if self.review is not None and not self._measuring:
             text = self.review.redo()
             if text:
-                self._after_change()
-                self.tell(f"Done again: {text.lower()}.")
+                self._show_step(f"Done again: {text.lower()}")
+
+    def _show_step(self, text):
+        """Go to what an undo or redo changed, and name it."""
+        k, span = self.review.last
+        if k is not None and (k >= len(self.review.conductors) or self.review.conductors[k].get("deleted")):
+            k = None
+        if k is not None:
+            self.selected, self.on_span = k, False
+            text += f", {self._name(k)}"
+        elif span is not None and span >= 0:
+            text += f", {self.review.spans[span]['name']}"
+        if span is not None and (k is not None or span >= 0):
+            self._fill()
+            self.show_span(self.review.conductors[k]["span"] if k is not None else span, k)
+        else:
+            self._after_change()
+        self.tell(f"{text}.")
 
     def _start_box(self, what, on):
         self._stop_modes()
@@ -872,17 +1090,18 @@ class LineReviewDock(QDockWidget):
         self._overlays()
         self.tell("Draw a box in the profile or in the cross-section around the "
                   + ("points that do not belong to this cable." if what == "leave" else "wire points of this cable.")
-                  + " Esc: give up.")
+                  + " Esc: give up.", instruction=True)
 
     def _on_box(self, view, x0, y0, x1, y1):
-        index, points, owner = self._wire()
+        k, what = self.selected, self.boxing
         if view == "profile":
+            index, points, owner = self._wire()
             inside = (points[:, 0] >= x0) & (points[:, 0] <= x1) & (points[:, 2] >= y0) & (points[:, 2] <= y1)
         else:
-            half = 0.5 * self.thickness_spin.value()
-            inside = ((np.abs(points[:, 0] - self.station) <= half) & (points[:, 1] >= x0) & (points[:, 1] <= x1)
-                      & (points[:, 2] >= y0) & (points[:, 2] <= y1))
-        k, what = self.selected, self.boxing
+            # The points as they are drawn: moved along their curve to the station.
+            index, points = self._cut
+            owner = self.review.owner[index]
+            inside = (points[:, 1] >= x0) & (points[:, 1] <= x1) & (points[:, 2] >= y0) & (points[:, 2] <= y1)
         if what == "leave":
             chosen = index[inside & (owner == k)]
             if len(chosen) == 0:
@@ -892,10 +1111,23 @@ class LineReviewDock(QDockWidget):
                             f"Fitted again without {len(chosen)} points."):
                 self._tell_sureness(k)
         elif what == "only":
-            chosen = index[inside & ((owner == k) | (owner < 0))]
+            free = self.review.free()[index] & (owner != k)
+            if view == "profile":
+                # Cables side by side lie on each other here: a free point
+                # counts when it is close to this one across the line too.
+                path, _seen = self.review.path(k, self.frame)
+                order = np.argsort(path[:, 0])
+                free &= np.abs(points[:, 1] - np.interp(points[:, 0], path[order, 0], path[order, 1])) <= BESIDE_CURVE
+            chosen = index[inside & ((owner == k) | free)]
+            before = self.review.conductors[k].get("scatter_v") or 0.0
             if self._change(lambda: self.review.fit_again(k, only=chosen) and None,
                             f"Fitted on the {len(chosen)} wire points of the box."):
-                self._tell_sureness(k)
+                after = self.review.conductors[k].get("scatter_v") or 0.0
+                if after > max(0.2, 3.0 * before):
+                    self.tell(f"{self.message.text()} They are spread by {after * self._factor():.1f} {self.unit} across the "
+                              "line: the box probably holds two cables. Undo, and draw it in the cross-section.", RED)
+                else:
+                    self._tell_sureness(k)
 
     def _tell_sureness(self, k):
         """After a fit on fewer points: how well the rest of the cable is known."""
@@ -905,8 +1137,9 @@ class LineReviewDock(QDockWidget):
                       f"{unsure * self._factor():.1f} {self.unit} where it has no points: move its attachment there, or "
                       "fit it on points along its whole length.", RED)
         elif record["status"] == rules.TO_CHECK:
-            self.tell(f"{self.message.text()} Still to check: {'; '.join(record['reasons'])}. Click Approve when the "
-                      "curve follows the cable.")
+            self.tell(f"{self.message.text()} Still to check: "
+                      f"{rules.in_unit('; '.join(record['reasons']), self.unit)}. Click Approve when the curve follows the "
+                      "cable.")
 
     def _on_handle(self, side, x, y):
         k = self.selected
@@ -929,22 +1162,36 @@ class LineReviewDock(QDockWidget):
         for view in (self.profile, self.section):
             view.set_mode(PICK)
         self.tell("New conductor: click a place of the cable near its first end (1 of 3). In the profile, a click "
-                  "takes the nearest point; in the cross-section it is exact. Esc: give up.")
+                  "takes the nearest point; in the cross-section it is exact. Esc: give up.", instruction=True)
 
-    def _pick(self, place):
+    def _pick(self, place, guessed=False):
+        """``guessed``: no point was near the click in the profile, so that its
+        place across the line is that of the place before."""
         self.picking = self.picking + [np.asarray(place, dtype=float)]
+        self._guessed = guessed or (len(self.picking) > 1 and self._guessed)
         if len(self.picking) < 3:
             self._overlays()
             self.tell(f"New conductor: click place {len(self.picking) + 1} of 3 "
-                      + ("(in the middle of the cable)." if len(self.picking) == 1 else "(near its other end)."))
+                      + ("(in the middle of the cable)." if len(self.picking) == 1 else "(near its other end).")
+                      + (" No point was near the last click: its place across the line is a guess; click in the "
+                         "cross-section to be exact." if guessed else ""), YELLOW if guessed else None, instruction=True)
             return
-        places = [self.frame.world(p) for p in self.picking]
+        places, guessed = [self.frame.world(p) for p in self.picking], self._guessed
         span = self.span if self.span is not None else -1
-        if self._change(lambda: self.review.add(span, places), "Conductor added.") and span >= 0:
-            still = [q for q in self.review.questions(span) if q["kind"] == rules.MISSING]
-            if still:
-                self.tell(f"Conductor added. This span has {still[0]['have']} now, the one next to it {still[0]['want']}: "
-                          "another one may be missing.")
+        if not self._change(lambda: self.review.add(span, places), "Conductor added."):
+            return
+        said, record = ["Conductor added."], self.review.conductors[self.selected]
+        if record["fit"] == "drawn":
+            said.append("It follows your three places only: no wire point supports it.")
+        elif record["reasons"]:
+            said.append(rules.in_unit(f"{'; '.join(record['reasons'])}.", self.unit).capitalize())
+        if guessed and record["fit"] == "drawn":
+            said.append("Its place across the line is a guess: check it in the cross-section.")
+        still = [q for q in self.review.questions(span) if q["kind"] == rules.MISSING] if span >= 0 else []
+        if still:
+            said.append(f"This span has {still[0]['have']} now, the one next to it {still[0]['want']}: another one may be "
+                        "missing.")
+        self.tell(" ".join(said), RED if record["fit"] == "drawn" else None)
 
     def _on_profile_click(self, x, y):
         if self.review is None or self.frame is None:
@@ -964,8 +1211,7 @@ class LineReviewDock(QDockWidget):
             self.profile.nearest_point(x, y, 9, np.concatenate([other, np.ones(len(wire), bool)])),
             self.profile.nearest_point(x, y, 9)) if found is not None), None)
         if i is not None:
-            place = near[inside[i]] if i < len(inside) else wire[i - len(inside)]
-            self._pick([x, float(place[1]), y])
+            self._pick(near[inside[i]] if i < len(inside) else wire[i - len(inside)])
             return
         # No point there: across the line, as the place before, or the chosen conductor.
         if self.picking:
@@ -975,9 +1221,7 @@ class LineReviewDock(QDockWidget):
             across = float(np.interp(x, *path[np.argsort(path[:, 0])][:, :2].T))
         else:
             across = 0.0
-        self.tell("No point is near this click: its place across the line was taken from the place before. Check it "
-                  "in the cross-section.")
-        self._pick([x, across, y])
+        self._pick([x, across, y], guessed=True)
 
     def _on_section_click(self, x, y):
         if self.review is not None and self.section.mode == PICK:
@@ -985,13 +1229,20 @@ class LineReviewDock(QDockWidget):
 
     def _on_curve(self, keys):
         """A click on one or several curves that lie on each other."""
+        own = set(self._shown())
         if self._second is not None:
             first, self._second = self._second, None
-            others = [k for k in keys if k != first]
+            others = [k for k in keys if k != first and k in own]
             if others:
                 self._change(lambda: self._join_one_of(first, others), "Joined.")
                 return
             self._stop_modes()
+        if not any(k in own for k in keys):
+            # A thin curve: a conductor of another span, which is shown then.
+            self.select(keys[0])
+            self._tell_conductor(keys[0])
+            return
+        keys = [k for k in keys if k in own]
         # A second click at the same place takes the next of them.
         self.on_span = False
         self.selected = keys[(keys.index(self.selected) + 1) % len(keys)] if self.selected in keys else keys[0]
@@ -1012,17 +1263,8 @@ class LineReviewDock(QDockWidget):
         self._draw_section(keep=True)
         self._draw_map()
         self._refresh_buttons()
-        item = self._item_of(self.selected)
-        if item is not None:
-            self._busy = True
-            self.tree.setCurrentItem(item)
-            self._busy = False
-        record = self.review.conductors[self.selected]
-        text = "; ".join(record.get("reasons") or [])
-        scatter = record.get("scatter_z")
-        self.tell(f"{record['name']}: {STATUS_TEXT.get(record['status'], record['status'])}"
-                  + (f", points scattered by {scatter * 100:.0f} cm in height" if scatter else "")
-                  + (f". {text}" if text else "") + ".")
+        self._mark_row()
+        self._tell_conductor(self.selected)
 
     def _start_join(self, on):
         first = self.selected
@@ -1033,7 +1275,8 @@ class LineReviewDock(QDockWidget):
         self.join_button.blockSignals(True)
         self.join_button.setChecked(True)
         self.join_button.blockSignals(False)
-        self.tell(f"Join {self._name(first)}: click the curve of the other part of this cable. Esc: give up.")
+        self.tell(f"Join {self._name(first)}: click the curve of the other part of this cable. Esc: give up.",
+                  instruction=True)
 
     def _divide(self):
         k = self.selected
@@ -1066,8 +1309,8 @@ class LineReviewDock(QDockWidget):
         self._after_change()
         self.review.changed = False
         self._refresh_buttons()
-        self.tell("Corrections saved. The layers and the distances still show the result before them: click Update "
-                  "distances.", YELLOW)
+        self.tell("Corrections saved (they cannot be undone any more). The layers and the distances still show the "
+                  "result before them: click Update distances.", YELLOW)
         return True
 
     def _update_distances(self):

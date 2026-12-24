@@ -40,11 +40,13 @@ from qgis.core import (
     QgsProcessingParameterString,
     QgsRendererCategory,
     QgsSingleSymbolRenderer,
+    QgsUnitTypes,
     QgsVectorLayer,
     QgsVectorLayerSimpleLabeling,
 )
 
 from ..config import PLUGIN_NAME, PLUGIN_VERSION
+from ..core.powerline_rules import in_unit
 from ..utils import powerline_outputs as outputs
 from ..utils import powerline_report
 from ..utils import profile_plan
@@ -53,14 +55,14 @@ from ..utils.powerline_review import ASIDE, Review, ReviewError, corrected, dige
 from ..utils.profile_outputs import (
     INSUNITS_FEET, INSUNITS_METRES, INSUNITS_NONE, OutputError, geopackage_counts,
 )
-from .footprints_algorithm import file_stem
+from .footprints_algorithm import file_stem, same_file_key
 from .profiles_algorithm import (
     _FILE, _FLAG_ADVANCED, _NUMBER_DOUBLE, _POINT_CLOUD, UNITS, ProfilesAlgorithm, _name,
     cloud_units,
 )
 from .tool_common import (
-    POINT_CLOUD_FILTER, force_layer_name, geopackage_layers, place_in_group, prepare_tools,
-    tool_output_lock,
+    POINT_CLOUD_FILTER, force_layer_name, geopackage_layers, las_header_crs, place_in_group, prepare_tools,
+    refuse_unwritable, tool_output_lock,
 )
 
 _LOG = logging.getLogger(__name__)
@@ -95,21 +97,102 @@ AS_SURVEYED = (
     "Distances are measured to the conductors as they hung when the point cloud was recorded. "
     "Other temperatures, loads, ice and wind are not modelled, and the real distances can be "
     "smaller. This is a screening result, not evidence that a rule is met.")
+AS_ASSUMED = (
+    "Distances are the smallest to the conductors as they hung when the point cloud was recorded "
+    "and to all the positions you assumed ({assumed}). The tool did not compute these positions, "
+    "and in others the real distances can be smaller. This is a screening result, not evidence "
+    "that a rule is met.")
+
+try:
+    from qgis.core import Qgis as _Qgis
+    _METRES = _Qgis.DistanceUnit.Meters
+except AttributeError:
+    _METRES = scoped_enum(QgsUnitTypes, "DistanceUnit", "DistanceMeters")
 
 # Red, yellow, blue and grey, on the plugin's ink.
 _INK, _RED, _YELLOW, _BLUE, _GREY = "55,65,81,255", "200,30,30,255", "240,200,20,255", "26,115,232,255", "150,155,165,255"
 _KEPT = []
 
 
-def update_parameters(folder) -> dict:
-    """The parameters that measure the result in ``folder`` again, with the
-    conductors checked there and the settings of its run."""
-    folder = Path(folder)
-    out = {}
+def meaning(summary, unit) -> str:
+    """What the distances of a run are, and are not."""
+    assumed = in_unit(summary["assumed"], unit)
+    return AS_SURVEYED if assumed == "as surveyed" else AS_ASSUMED.format(assumed=assumed)
+
+
+def _read(path) -> dict:
+    """A JSON object of a result ({}: there is none that can be read)."""
     try:
-        out = dict(json.loads((folder / RECORD).read_text(encoding="utf-8")).get("parameters") or {})
+        found = json.loads(Path(path).read_text(encoding="utf-8"))
+        return found if isinstance(found, dict) else {}
     except (OSError, ValueError):
-        _LOG.debug("No record of the settings of this result", exc_info=True)
+        return {}
+
+
+def settings_of(folder) -> dict:
+    """The parameters a result was measured with: from its run.json, or from
+    its state when that file is gone or is of another tool."""
+    folder = Path(folder)
+    record = _read(folder / RECORD)
+    if record.get("tool") == TOOL and isinstance(record.get("parameters"), dict):
+        return dict(record["parameters"])
+    known = _read(folder / STATE).get("settings") or {}
+    tool, out = PowerLineClearanceAlgorithm, {}
+    for name, key in ((tool.NEAR, "near"), (tool.FAR, "far"), (tool.GROUND_LIMIT, "ground_limit"),
+                      (tool.SEARCH, "search"), (tool.TREE_MARGIN, "tree_margin"), (tool.EXTRA_SAG, "extra_sag"),
+                      (tool.SWING, "swing"), (tool.PLACE_LENGTH, "place_length"), (tool.TREES, "trees")):
+        if key in known:
+            out[name] = known[key]
+    if out:
+        out[tool.DISTANCE_UNIT] = 0                 # the state is in metres
+    for key, name, _text, _default in tool.CLASS_PARAMETERS:
+        if key in (known.get("classes") or {}):
+            out[name] = ", ".join(str(code) for code in known["classes"][key])
+    return out
+
+
+def in_words(values) -> dict:
+    """{what: how much} of the settings that decide which places are listed."""
+    tool = PowerLineClearanceAlgorithm
+    unit, _label, to_m = DISTANCE_UNITS[int(values.get(tool.DISTANCE_UNIT) or 0)]
+    out = {}
+    for name, text in ((tool.NEAR, "closest distance"), (tool.FAR, "second distance"),
+                       (tool.GROUND_LIMIT, "lowest height above ground"), (tool.TREE_MARGIN, "margin of the trees"),
+                       (tool.EXTRA_SAG, "extra sag")):
+        value = float(values.get(name) or 0.0)
+        out[text] = (round(value * to_m, 4), f"{value:g} {unit}" if value else "none")
+    swing = float(values.get(tool.SWING) or 0.0)
+    out["swing"] = (swing, f"{swing:g} degrees" if swing else "none")
+    return out
+
+
+def differences(now, then) -> list:
+    """What differs between two sets of parameters: [(what, now, then)]."""
+    a, b = in_words(now), in_words(then)
+    return [(what, a[what][1], b[what][1]) for what in a if abs(a[what][0] - b[what][0]) > 1e-3]
+
+
+def typed_in_form(form, folder) -> list:
+    """The settings typed in the form of the tool that are neither its
+    starting values nor those of the result: [(what, form, result)]."""
+    tool = PowerLineClearanceAlgorithm
+    start = {tool.NEAR: START_NEAR, tool.FAR: START_FAR}
+    if not differences(form, start):
+        return []
+    return differences(form, settings_of(folder))
+
+
+def update_parameters(folder, form=None) -> dict:
+    """The parameters that measure the result in ``folder`` again, with the
+    conductors checked there and the settings of its run (``form``: with
+    those of these settings that the user typed since)."""
+    folder = Path(folder)
+    out = settings_of(folder)
+    if form:
+        tool = PowerLineClearanceAlgorithm
+        for name in (tool.NEAR, tool.FAR, tool.DISTANCE_UNIT, tool.GROUND_LIMIT, tool.TREE_MARGIN, tool.EXTRA_SAG,
+                     tool.SWING):
+            out[name] = form.get(name)
     if not out.get(PowerLineClearanceAlgorithm.CRS):
         out[PowerLineClearanceAlgorithm.CRS] = None
     out.update({PowerLineClearanceAlgorithm.INPUT: None, PowerLineClearanceAlgorithm.TILES: [],
@@ -121,16 +204,23 @@ def update_parameters(folder) -> dict:
 def as_first_measured(parameters, folder) -> dict:
     """``parameters`` with the units and the CRS that were chosen by hand for
     the result in ``folder``, unless others are given now."""
-    try:
-        first = json.loads((Path(folder) / RECORD).read_text(encoding="utf-8")).get("parameters") or {}
-    except (OSError, ValueError):
-        return parameters
+    first = settings_of(folder)
     out = dict(parameters)
     if not out.get(PowerLineClearanceAlgorithm.UNITS) and first.get(PowerLineClearanceAlgorithm.UNITS):
         out[PowerLineClearanceAlgorithm.UNITS] = first[PowerLineClearanceAlgorithm.UNITS]
     if not out.get(PowerLineClearanceAlgorithm.CRS) and first.get(PowerLineClearanceAlgorithm.CRS):
         out[PowerLineClearanceAlgorithm.CRS] = first[PowerLineClearanceAlgorithm.CRS]
     return out
+
+
+def units_of_crs(crs) -> str:
+    """The unit of the coordinates of a CRS, as the engine names it."""
+    metres = QgsUnitTypes.fromUnitToUnitFactor(crs.mapUnits(), _METRES)
+    if abs(metres - 1.0) < 1e-9:
+        return "metre"
+    if abs(metres - 0.3048) < 1e-5:
+        return "us_foot" if "us-ft" in crs.toProj() or abs(metres - 1200.0 / 3937.0) < 1e-9 else "foot"
+    raise ValueError(f"the unit of {_name(crs)} is neither metres nor feet")
 
 
 def same_folder(a, b) -> bool:
@@ -142,11 +232,7 @@ def same_folder(a, b) -> bool:
 
 def result_unit(folder) -> str:
     """"m" or "ft": the unit the tables of a result are in."""
-    try:
-        record = json.loads((Path(folder) / RECORD).read_text(encoding="utf-8"))
-        return "ft" if record.get("unit") == "feet" else "m"
-    except (OSError, ValueError):
-        return "m"
+    return "ft" if _read(Path(folder) / RECORD).get("unit") == "feet" else "m"
 
 
 def starting_values(job, shown) -> bool:
@@ -198,7 +284,7 @@ class _Style(QgsProcessingLayerPostProcessorInterface):
                 self._labels(layer, '"span"', along=True)
             elif self.kind == "conductors":
                 self._by(layer, "status", (
-                    ("ok", "Fitted", {"line_color": _INK, "line_width": "0.3"}),
+                    ("fitted", "Fitted, not checked by anyone", {"line_color": _INK, "line_width": "0.3"}),
                     ("approved", "Approved", {"line_color": _BLUE, "line_width": "0.3"}),
                     ("to check", "To check", {"line_color": _RED, "line_width": "0.5"}),
                     ("rejected", "Rejected (not measured)",
@@ -216,14 +302,14 @@ class _Style(QgsProcessingLayerPostProcessorInterface):
                                                      "outline_width": "0.4"}),
                     (2, f"Closer than {self.far}", {"color": "240,200,20,110", "outline_color": "170,140,0,255",
                                                     "outline_width": "0.4"}),
-                    (3, "Ground lower than asked for", {"color": "125,106,85,90", "outline_color": "125,106,85,255",
-                                                        "outline_width": "0.4"})), fill)
+                    (3, "Ground closer than the height asked for",
+                     {"color": "125,106,85,90", "outline_color": "125,106,85,255", "outline_width": "0.4"})), fill)
                 self._labels(layer, 'format_number("distance", 1) || \' \' || "unit"')
             elif self.kind == "distances":
                 self._by(layer, "level", (
                     (1, f"Closer than {self.near}", {"line_color": _RED, "line_width": "0.6"}),
                     (2, f"Closer than {self.far}", {"line_color": "170,140,0,255", "line_width": "0.6"}),
-                    (3, "Ground lower than asked for", {"line_color": "125,106,85,255", "line_width": "0.4"})), line)
+                    (3, "Ground closer than the height asked for", {"line_color": "125,106,85,255", "line_width": "0.4"})), line)
             elif self.kind == "trees":
                 # 3 m on the ground, so that a forest does not cover a small-scale map.
                 layer.setRenderer(QgsSingleSymbolRenderer(marker(
@@ -269,6 +355,7 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
     PLACES = "PLACES"
     NEARER = "PLACES_NEARER"
     TO_CHECK = "TO_CHECK"
+    LOW_GROUND = "LOW_GROUND"
 
     # What this tool shares with the profile tool: the list of tiles, the
     # CRS of the files, and results that replace those of an earlier run
@@ -298,6 +385,7 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
     def __init__(self):
         super().__init__()
         self._layers = None
+        self._classified = []                       # files made by _classify_first
 
     def createInstance(self):  # noqa: N802
         return type(self)()
@@ -340,7 +428,8 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
             "what they include: some distances are flashover minimums and are far too small for "
             "trimming, some already contain the sag and the swing of the cable and others ask to "
             "add them.</p>"
-            "<p><b>Classes.</b> The file needs a wire class; pole, vegetation, building and ground "
+            "<p><b>Classes.</b> The file needs a wire class (14; earth wires are sometimes in class 13: "
+            "write 13, 14 then); pole, vegetation, building and ground "
             "classes make the result complete. A file without wire points is classified first with "
             "the Power lines classifier of this plugin, when it is unlocked on this computer. The "
             "class numbers are in the advanced parameters.</p>"
@@ -353,17 +442,21 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
             "<p><b>Check the conductors.</b> The button <i>Check conductors</i> of the panel opens "
             "the result span by span, in profile and in cross-section. There you approve or reject "
             "a conductor, move its attachments, fit it again without the points that do not belong "
-            "to it, or draw a missing one with three clicks, then measure again.</p>"
-            "<p><b>Status of a span.</b> <i>Measured</i>: conductors and ground were seen. <i>Partly "
-            "measured</i>: the cables stop inside the point cloud, or one is drawn over a part of the span only; "
-            "what is close to the rest was not measured. <i>To "
-            "check</i>: a conductor needs a look, one may be missing (the span next to it has more, or "
-            "wire points are left over), or the ground is missing under a part of it. "
-            "<i>Not assessed</i>: too little was seen. An empty result on such a span says "
-            "nothing.</p>"
-            "<p><b>Trees that could reach the line.</b> Every treetop is taken with its foot on the "
-            "ground below it. It is listed when its height, plus the margin you give, is at least "
-            "the distance from its foot to the conductor (feet up to 60 m from a line are looked at). This "
+            "to it, or draw a missing one with three clicks, then measure again. <i>Approve</i> says that you looked "
+            "and accept the fit or the remark: the span is not marked <i>to check</i> any more, and the remark stays in the "
+            "tables and the report.</p>"
+            "<p><b>Status of a span.</b> <i>Measured</i>: the cables, and the ground below them, were seen. "
+            "<i>Partly measured</i>: something is not known, and the note says what: the cables stop inside the point "
+            "cloud, one is drawn over a part of the span only, or no ground (or no point at all) was seen under more "
+            "than a tenth of the span or 10 m of it. <i>To "
+            "check</i>: a conductor needs a look, or one may be missing (the span next to it has more, or "
+            "wire points are left over). "
+            "<i>Not assessed</i>: too little was seen, or no wire point lies between two supports. An empty "
+            "result on such a span says nothing.</p>"
+            "<p><b>Trees that could reach the line.</b> Every highest point of the vegetation within 3 m, "
+            "from 3 m of height, is taken as a treetop with its foot on the "
+            "ground below it: a broad crown can give several. It is listed when its height, plus the margin you give, "
+            "is at least the distance from its foot to the conductor (feet up to 60 m from a line are looked at). This "
             "is geometry only: it says nothing "
             "about the health or the lean of a tree.</p>"
             "<p><b>Assumed positions</b> (advanced). An extra sag at mid-span and a swing to both "
@@ -375,18 +468,24 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
             "closest vegetation and building), <i>supports</i>, <i>conductors</i>, "
             "<i>close_places</i> (outlines of what is closer than your distances), "
             "<i>distance_lines</i> (from the closest point of each place to the conductor) and "
-            "<i>tall_trees</i>;</li>"
+            "<i>treetops</i>;</li>"
             f"<li><code>{REPORT}</code>: a page to read or print, with the table of the spans and the "
             "profile of every span where something is close or that needs a look;</li>"
             f"<li><code>{SPANS_CSV}</code> and <code>{PLACES_CSV}</code>: the same tables for a "
             "spreadsheet;</li>"
             f"<li><code>{NEAR_POINTS}</code> (when ticked): the points near the lines with their "
-            "distance, horizontal and vertical parts as fields;</li>"
+            "distance, horizontal and vertical parts as fields, in the unit of the tables;</li>"
             f"<li><code>{DRAWING}</code> (when ticked): conductors, supports and distances in 3D "
-            "for CAD;</li>"
+            "for CAD, heights in the unit of the plan coordinates;</li>"
+            "<li><code>classified</code>: a folder with the classified point cloud, when the tool classified it "
+            "first;</li>"
             f"<li><code>{STATE}</code>, <code>{POINTS}</code>: what <i>Check conductors</i> opens; "
             f"<code>{RECORD}</code>: settings and counts.</li></ul>"
-            "<p>A new run replaces these files; nothing else in the folder is touched.</p>"
+            "<p>In the tables, <i>vertical</i> is how much higher the conductor is than the object (negative: the "
+            "object is higher), <i>station</i> is counted along the span from its first support, and "
+            "<i>height_uncertainty</i> is one standard deviation of the fit.</p>"
+            "<p>A new run replaces these files; nothing else in the folder is touched. Conductors checked by hand are "
+            "first copied to a folder <code>checked_</code> with the date.</p>"
             "<p><b>What it needs.</b> Cables seen by the scanner: a few points per metre of cable "
             "are enough, national surveys with one or two points per square metre are not. "
             "Coordinates in metres or feet; a file in degrees must be reprojected first.</p>"
@@ -413,7 +512,7 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
             self.DISTANCE_UNIT, "Unit of the distances typed here and of the tables",
             options=[label for _key, label, _m in DISTANCE_UNITS], defaultValue=0))
         self.addParameter(QgsProcessingParameterBoolean(
-            self.TREES, "Look for trees that could reach a conductor by falling", defaultValue=True))
+            self.TREES, "Look for treetops that could reach a conductor by falling", defaultValue=True))
         self.addParameter(QgsProcessingParameterBoolean(
             self.WRITE_REPORT, f"Write a report with the profile of the spans ({REPORT})", defaultValue=True))
         self.addParameter(QgsProcessingParameterFolderDestination(self.OUTPUT, "Output folder"))
@@ -456,6 +555,7 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
         for name, text in ((self.SPANS, "Spans"), (self.CONDUCTORS, "Conductors"),
                            (self.PLACES, "Places closer than the second distance"),
                            (self.NEARER, "Places closer than the closest distance"),
+                           (self.LOW_GROUND, "Places where the ground is closer than the height asked for"),
                            (self.TO_CHECK, "Conductors to check")):
             self.addOutput(QgsProcessingOutputNumber(name, text))
 
@@ -512,9 +612,18 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
 
     def processAlgorithm(self, parameters, context, feedback):  # noqa: N802
         output_folder = Path(self.parameterAsString(parameters, self.OUTPUT, context))
+        self._classified = []
         try:
             with tool_output_lock(output_folder, TOOL, "into this output folder", feedback):
-                results = self._process(parameters, context, feedback, output_folder)
+                try:
+                    results = self._process(parameters, context, feedback, output_folder)
+                except QgsProcessingException as exc:
+                    if not self._classified:
+                        raise
+                    raise QgsProcessingException(
+                        f"{exc}\nThe point cloud was classified before that, and the result is kept: "
+                        f"{', '.join(str(path) for path in self._classified)}. Choose it as 'Point cloud' to go on without "
+                        "classifying again.") from exc
         except BaseException:
             layers, self._layers = self._layers, None
             if layers is not None:
@@ -572,19 +681,25 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
                 if feedback.isCanceled():
                     raise QgsProcessingException("Cancelled: no output was written.") from None
                 raise QgsProcessingException(
-                    f"{source.name} could not be classified first: {exc}\nClassify it with the Power "
-                    "lines classifier, then run this tool on the classified file.") from exc
+                    f"{source.name} could not be classified first: {exc}\nThe Power lines classifier needs a computer "
+                    "with an NVIDIA GPU. A point cloud classified on another computer, or by another program, works "
+                    "here as well: it needs a class for the wires.") from exc
             path = Path(str(result.get("OUTPUT_FILE") or ""))
             if not path.is_file():
                 raise QgsProcessingException(f"The Power lines classifier returned no file for {source.name}. "
                                              "Nothing was measured.")
             out.append(path)
+            self._classified.append(path)
         return out
 
     def _sources(self, parameters, context, feedback, review):
         if self._input_text(parameters, context) or self._tile_entries(parameters, context):
             return self.point_clouds(parameters, context, feedback)
-        state = json.loads((review / STATE).read_text(encoding="utf-8"))
+        state = _read(review / STATE)
+        if not state.get("conductors"):
+            raise QgsProcessingException(
+                f"The checked result in {review} could not be read: {STATE} is damaged. Run the tool on the point cloud "
+                "again. Nothing was written.")
         files = [Path(name) for name in state.get("inputs") or []]
         missing = [path.name for path in files if not path.is_file()]
         if missing or not files:
@@ -611,6 +726,19 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
         def metres(name):
             return self.parameterAsDouble(parameters, name, context) * to_m
 
+        if review is not None:
+            changed = differences({name: parameters.get(name) for name in (
+                self.NEAR, self.FAR, self.DISTANCE_UNIT, self.GROUND_LIMIT, self.TREE_MARGIN, self.EXTRA_SAG, self.SWING)
+                if parameters.get(name) is not None} | {
+                    self.NEAR: self.parameterAsDouble(parameters, self.NEAR, context),
+                    self.FAR: self.parameterAsDouble(parameters, self.FAR, context),
+                    self.DISTANCE_UNIT: self.parameterAsEnum(parameters, self.DISTANCE_UNIT, context)},
+                settings_of(review))
+            if changed:
+                feedback.pushWarning(
+                    "This run uses other settings than the checked result: "
+                    + "; ".join(f"{what} {now} (it was {then})" for what, now, then in changed) + ".")
+        self._refuse_own_files(sources, output_folder)
         near, far = metres(self.NEAR), metres(self.FAR)
         python = prepare_tools(feedback, self._packages(), "the packages of the power line tool")
         self._check_cancel(feedback)
@@ -623,6 +751,8 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
                 "folder. Nothing was written.") from exc
         staging = None
         try:
+            refuse_unwritable(output_folder)
+            self._refuse_other_files(output_folder)
             self._release(feedback, output_folder, DELIVERY)
             classify = self.parameterAsEnum(parameters, self.CLASSIFY, context)
             if classify == CLASSIFY_FIRST and review is None:
@@ -636,6 +766,7 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
                 "swing": self.parameterAsDouble(parameters, self.SWING, context),
                 "place_length": metres(self.PLACE_LENGTH) or 0.0,
                 "near_points": self.parameterAsBoolean(parameters, self.WRITE_POINTS, context),
+                "table_unit": unit,
                 "review": str(review) if review is not None else None,
                 "units": UNITS[self.parameterAsEnum(parameters, self.UNITS, context)][0],
             }
@@ -657,6 +788,29 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
                     output_folder.rmdir()
                 except OSError:
                     _LOG.debug("The output folder is kept (it holds files)", exc_info=True)
+
+    @staticmethod
+    def _refuse_own_files(sources, output_folder) -> None:
+        """The point cloud must not be a file this run replaces or removes."""
+        own = {same_file_key(output_folder / name): name for name in DELIVERY}
+        for source in sources:
+            name = own.get(same_file_key(source))
+            if name:
+                raise QgsProcessingException(
+                    f"The point cloud is {name} of the output folder, which this run would replace. Choose another output "
+                    "folder, or the point cloud of the survey itself. Nothing was run.")
+
+    @staticmethod
+    def _refuse_other_files(output_folder) -> None:
+        """Files with the names of this tool's results that it did not make
+        are never replaced."""
+        if (output_folder / STATE).is_file() or _read(output_folder / RECORD).get("tool") == TOOL:
+            return
+        there = [name for name in DELIVERY if (output_folder / name).exists()]
+        if there:
+            raise QgsProcessingException(
+                f"The output folder holds files with the names of this tool's results that it did not make: "
+                f"{', '.join(there)}. Choose another output folder, so that they are not replaced. Nothing was run.")
 
     @staticmethod
     def _keep_corrections(output_folder, feedback) -> None:
@@ -711,7 +865,12 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
                 job["epsg_units"] = {str(code): list(las_units.epsg_units(int(code)))
                                      for info in files for code in info.get("epsg_codes") or []}
                 try:
-                    cloud_units(files[0], job["units"])
+                    units = cloud_units(files[0], job["units"])
+                    if job["units"] is None and not units.detected and crs.isValid() and not any(
+                            las_header_crs(info).isValid() for info in files):
+                        job["units"] = units_of_crs(crs)
+                        feedback.pushInfo(f"Units of the point cloud: {job['units'].replace('_', ' ')} (from the CRS "
+                                          "parameter; the file does not state them).")
                 except ValueError as exc:
                     raise QgsProcessingException(
                         f"The units of the point cloud could not be read ({exc}). Choose them in 'Units of "
@@ -751,8 +910,8 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
         read_back = geopackage_counts(staging / GEOPACKAGE)
         if any(read_back.get(layer, 0) != number for layer, number in counts.items() if number):
             raise OutputError(f"{GEOPACKAGE} does not read back as written")
-        outputs.write_csv(staging / SPANS_CSV, outputs.span_rows(state, places))
-        outputs.write_csv(staging / PLACES_CSV, outputs.place_rows(state, places))
+        outputs.write_csv(staging / SPANS_CSV, outputs.span_rows, state, places)
+        outputs.write_csv(staging / PLACES_CSV, outputs.place_rows, state, places)
         feedback.setProgress(95)
         if self.parameterAsBoolean(parameters, self.WRITE_DXF, context):
             xy = abs(float(state["xy_to_m"]))
@@ -762,12 +921,14 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
             written.append(DRAWING)
         if job["near_points"]:
             written.append(NEAR_POINTS)
-        name = file_stem(sources[0]).split(".")[0]
+        name = file_stem(sources[0])
+        if ".qgis-view" in name:
+            name = name.split(".")[0]
         note = (self.parameterAsString(parameters, self.SURVEY_NOTE, context) or "").strip()
         if self.parameterAsBoolean(parameters, self.WRITE_REPORT, context):
             try:
                 powerline_report.write_report(
-                    staging / REPORT, Review(staging), unit, f"{name}: power line clearance", AS_SURVEYED,
+                    staging / REPORT, Review(staging), unit, f"{name}: power line clearance", meaning(summary, unit),
                     self._facts(summary, job, places, sources, crs), note, feedback.isCanceled)
             except ReviewError as exc:
                 raise OutputError(str(exc)) from exc
@@ -775,11 +936,11 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
         record = {
             "tool": TOOL, "plugin": PLUGIN_NAME, "version": PLUGIN_VERSION,
             "inputs": [path.name for path in sources], "crs": crs.authid() or crs.description() or None,
-            "meaning": AS_SURVEYED, "survey": note, "unit": outputs.UNIT_NAMES[unit],
+            "crs_wkt": self._wkt(crs), "meaning": meaning(summary, unit), "survey": note, "unit": outputs.UNIT_NAMES[unit],
             "settings": {
                 "closest_distance": places.length(job["near"], 3), "second_distance": places.length(job["far"], 3),
                 "lowest_height_above_ground": places.length(job["ground_limit"], 3),
-                "measured_up_to": places.length(job["search"], 3), "trees_that_could_reach": job["trees"],
+                "measured_up_to": places.length(state["settings"]["search"], 3), "trees_that_could_reach": job["trees"],
                 "tree_margin": places.length(job["tree_margin"], 3),
                 "assumed_extra_sag": places.length(job["extra_sag"], 3), "assumed_swing_degrees": job["swing"],
                 "longest_place": places.length(job["place_length"], 3), "classes": job["classes"],
@@ -788,7 +949,7 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
                 "spans", "spans_checked", "spans_part", "spans_to_check", "spans_missing", "spans_not", "spans_empty",
                 "trees_lost", "trees_guessed", "supports",
                 "conductors", "loose", "to_check", "wire_points", "wire_used", "places", "nearer", "ground_places",
-                "trees", "own_returns", "kinds", "unlisted")},
+                "trees", "own_returns", "own_returns_spans", "kinds", "unlisted")},
             "length_of_conductors": places.length(summary["length"], 1), "units_of_the_point_cloud": summary["units"],
             "parameters": self._parameters_to_repeat(parameters, context),
             "files": written + [RECORD], "seconds": round(time.monotonic() - started, 1)}
@@ -806,13 +967,34 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
             self._keep_corrections(output_folder, feedback)
         self._publish(staging, output_folder, written, [n for n in DELIVERY if n not in written], feedback)
         feedback.pushInfo(f"Written in {output_folder}: {', '.join(written)}.")
+        self._classified = []
         if self.parameterAsBoolean(parameters, self.LOAD, context):
             self._load(context, output_folder / GEOPACKAGE, name, state, places)
+        else:
+            self._relabel(state, places)
         feedback.setProgress(100)
         return {self.OUTPUT: str(output_folder), self.GEOPACKAGE_FILE: str(output_folder / GEOPACKAGE),
                 self.SPANS: int(summary["spans"]), self.CONDUCTORS: int(summary["conductors"]),
                 self.PLACES: int(summary["places"]), self.NEARER: int(summary["nearer"]),
+                self.LOW_GROUND: int(summary["ground_places"]),
                 self.TO_CHECK: int(summary["to_check"])}
+
+    def _relabel(self, state, places) -> None:
+        """The layers of the run before come back with the new results: their
+        legend names the distances of this run."""
+        if self._layers is None:
+            return
+        words = {str(level): f"Closer than {places.length(state['settings'][key]):g} {places.unit}"
+                 for level, key in ((1, "near"), (2, "far"))}
+        for kept in self._layers.removed:
+            if kept.get("xml") is None or not str(kept.get("source") or "").split("layername=")[-1].startswith(
+                    ("close_places", "distance_lines")):
+                continue
+            entries = kept["xml"].elementsByTagName("category")
+            for i in range(entries.count()):
+                entry = entries.at(i).toElement()
+                if entry.attribute("value") in words and entry.attribute("label").startswith("Closer than "):
+                    entry.setAttribute("label", words[entry.attribute("value")])
 
     @staticmethod
     def _facts(summary, job, places, sources, crs) -> list:
@@ -831,12 +1013,13 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
                  ("Close places", f"{summary['places']}, of which {summary['nearer']} closer than {text(job['near'])}"),
                  ("Spans", f"{summary['spans_checked']} measured, {summary['spans_part']} partly measured, "
                            f"{summary['spans_to_check']} to check, {summary['spans_not']} not assessed"),
-                 ("Position of the conductors", summary["assumed"])]
+                 ("Position of the conductors", in_unit(summary["assumed"], unit))]
         if job["trees"]:
-            facts.append(("Trees that could reach a conductor by falling", str(summary["trees"])))
+            facts.append(("Treetops that could reach a conductor by falling", str(summary["trees"])))
         if job["ground_limit"]:
             facts.append(("Lowest height above ground asked for",
-                          f"{text(job['ground_limit'])}, lower in {summary['ground_places']} place(s)"))
+                          f"{text(job['ground_limit'])}; the ground is closer than that in "
+                          f"{summary['ground_places']} place(s)"))
         return facts
 
     def _parameters_to_repeat(self, parameters, context) -> dict:
@@ -870,15 +1053,21 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
             f"of the {summary['wire_points']:,} wire points are on a conductor.")
         feedback.pushInfo(
             f"{summary['places']} places closer than {text(job['far'])}, {summary['nearer']} of them closer than "
-            f"{text(job['near'])}. " + (f"{summary['trees']} trees could reach a conductor by falling."
-                                        if job["trees"] else ""))
-        if job["ground_limit"]:
-            feedback.pushInfo(f"The ground is lower than {text(job['ground_limit'])} below a conductor in "
-                              f"{summary['ground_places']} more place(s).")
-        feedback.pushInfo(AS_SURVEYED)
+            f"{text(job['near'])}. " + (f"{summary['trees']:,} treetops could reach a conductor by falling (a broad crown "
+                                        "can give several)." if job["trees"] else ""))
+        if summary["ground_places"]:
+            feedback.pushWarning(f"The ground is closer than {text(job['ground_limit'])} to a conductor, the lowest height "
+                                 f"you asked for, in {summary['ground_places']} place(s).")
+        elif job["ground_limit"]:
+            feedback.pushInfo(f"No ground point is closer than {text(job['ground_limit'])} to a conductor.")
+        feedback.pushInfo(meaning(summary, unit))
         if summary["own_returns"]:
-            feedback.pushInfo(f"Points that lie on a conductor but have another class: {summary['own_returns']:,}. They "
-                              "are returns from the cable and were not counted as objects.")
+            named = summary["own_returns_spans"]
+            feedback.pushInfo(
+                f"Points that lie on a conductor but have another class: {summary['own_returns']:,}. They were taken for "
+                "returns from the cable, because no other points of their class stand around them, and were not counted as "
+                "objects." + (f" Those of vegetation or building classes are on: {', '.join(named[:12])}"
+                              f"{', ...' if len(named) > 12 else ''}." if named else ""))
         if units.get("conflict"):
             feedback.pushWarning(f"Units of the point cloud: {units['conflict']}")
         if not units.get("detected"):
@@ -920,6 +1109,8 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
             feedback.pushWarning(
                 f"Short pieces of wire that belong to no span and were not measured: {summary['loose']}. They are in "
                 "the layer 'conductors' (measured: no); approve one in 'Check conductors' to have it measured.")
+        if not summary["conductors"]:
+            return
         if summary["no_ground"]:
             feedback.pushWarning("No ground point lies under the lines: heights above ground and trees that could "
                                  "fall are not known. Check 'Ground classes' (advanced parameters).")
@@ -957,7 +1148,7 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
             feedback.pushWarning(
                 f"Points closer than {far} to a conductor whose class is in none of the lists were not measured: {words}. "
                 "If they are vegetation, buildings or other objects, add their class numbers in the advanced "
-                "parameters and run again.")
+                "parameters and run again; if they are cables, such as earth wires in class 13, add it to 'Wire classes'.")
         elif total:
             feedback.pushInfo(f"A few points close to a conductor were not measured, because their class is in none of "
                               f"the lists: {words}.")
@@ -978,7 +1169,7 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
         group = f"{name}: power lines"
         near, far = (f"{places.length(state['settings'][key]):g} {places.unit}" for key in ("near", "far"))
         for order, (layer, title, kind) in enumerate((
-                ("spans", "spans", "spans"), ("tall_trees", "trees that could reach the line", "trees"),
+                ("spans", "spans", "spans"), ("treetops", "treetops that could reach the line", "trees"),
                 ("close_places", "places close to a conductor", "places"),
                 ("distance_lines", "closest distances", "distances"), ("conductors", "conductors", "conductors"),
                 ("supports", "supports", "supports")), 1):

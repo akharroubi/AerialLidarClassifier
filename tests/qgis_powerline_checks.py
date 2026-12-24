@@ -81,7 +81,8 @@ SCENE_TOOL = Path(__file__).resolve().parent / "powerline_scene.py"
 UTM = [[1024, 1], [1025, 1], [3072, 32631], [3076, 9001]]
 NEW_YORK = [[1024, 1], [1025, 1], [3072, 2263]]        # US survey feet, known by its code
 FOOT = 1200.0 / 3937.0
-CLOUD, FEET, NO_CRS, UNCLASSIFIED = (WORK / f"{name}_0.las" for name in ("line", "feet", "nocrs", "plain"))
+CLOUD, FEET, NO_CRS, UNCLASSIFIED, FEET_NO_CRS, DATED = (WORK / f"{name}_0.las" for name in (
+    "line", "feet", "nocrs", "plain", "feetnocrs", "2026.03.07_line"))
 TILES = [WORK / f"tile_{i}.las" for i in range(3)]
 
 
@@ -98,13 +99,15 @@ def make(**job):
 def write_surveys():
     tools_env.ensure(tuple(tools_env.BASE_PACKAGES) + tuple(algorithm_module.PACKAGES),
                      "the packages of the power line tool", print, lambda: False)
-    if UNCLASSIFIED.is_file():
+    if DATED.is_file():
         return
     make(name="line", keys=UTM)
     make(name="feet", keys=NEW_YORK, unit=FOOT, origin=[1000000.0, 200000.0])
     make(name="tile", keys=UTM, tiles=3)
     make(name="nocrs")
     make(name="plain", keys=UTM, classes=1)
+    make(name="feetnocrs", unit=FOOT, origin=[1000000.0, 200000.0])
+    make(name="2026.03.07_line", keys=UTM)
 
 
 class Feedback(QgsProcessingFeedback):
@@ -245,7 +248,8 @@ class Clearance(unittest.TestCase):
         for r, geometry in links:
             a, b = (np.array([geometry.GetX(i), geometry.GetY(i), geometry.GetZ(i)]) for i in (0, 1))
             self.assertAlmostEqual(float(np.linalg.norm(a - b)), r["distance"], delta=0.02)
-        trees, _ = rows(result["GEOPACKAGE"], "tall_trees")
+        self.assertEqual({r["status"] for r, _g in conductors}, {"fitted"})
+        trees, _ = rows(result["GEOPACKAGE"], "treetops")
         self.assertTrue(any(abs(g.GetX() - 500090) < 3 and abs(g.GetY() - 3999983) < 3 for _r, g in trees))
         self.assertFalse(any(abs(g.GetX() - 500060) < 3 and abs(g.GetY() - 3999983) < 3 for _r, g in trees))
         with open(folder / "spans.csv", encoding="utf-8-sig", newline="") as handle:
@@ -358,7 +362,12 @@ class Clearance(unittest.TestCase):
         self.assertEqual((folder / "notes.txt").read_text(encoding="utf-8"), "mine")
         places, _ = rows(result["GEOPACKAGE"], "close_places")
         self.assertIn("ground", {r["object"] for r, _g in places})
-        self.assertEqual({r["distance_set"] for r, _g in places if r["object"] == "ground"}, {"ground lower than 9.5 m"})
+        self.assertEqual({r["distance_set"] for r, _g in places if r["object"] == "ground"}, {"ground closer than 9.5 m"})
+        self.assertEqual(result["LOW_GROUND"], sum(r["object"] == "ground" for r, _g in places))
+        self.assertTrue(any("closer than 9.5 m to a conductor" in w for w in feedback.warnings), feedback.warnings)
+        said = [t for t in feedback.infos if "all the positions you assumed" in t]
+        self.assertEqual(len(said), 1)
+        self.assertFalse(any(algorithm_module.AS_SURVEYED in t for t in feedback.infos))
         self.assertEqual({r["conductor_position"] for r, _g in places},
                          {"as surveyed, and assumed with up to 1.00 m more sag and a swing of 10 degrees"})
         spans, _ = rows(result["GEOPACKAGE"], "spans")
@@ -412,6 +421,159 @@ class Clearance(unittest.TestCase):
         self.assertTrue(any(str(copies[0]) in w for w in feedback.warnings))
         saved = json.loads((copies[0] / "powerline_state.json").read_text(encoding="utf-8"))
         self.assertEqual([c["status"] for c in saved["conductors"]].count("rejected"), 4)
+
+    def test_60_its_own_files_and_those_of_others(self):
+        """The point cloud is never one of the files a run replaces, and
+        files it did not make are left alone."""
+        first, _ = run(self.base("own_input", WRITE_POINTS=True))
+        folder = Path(first["OUTPUT"])
+        near = folder / "near_points.laz"
+        size = near.stat().st_size
+        with self.assertRaises(QgsProcessingException) as caught:
+            run(self.base("own_input", INPUT=str(near)))
+        self.assertIn("near_points.laz of the output folder", str(caught.exception))
+        self.assertEqual(near.stat().st_size, size)
+        other = self.out / "other"
+        other.mkdir()
+        (other / "report.html").write_text("mine", encoding="utf-8")
+        (other / "run.json").write_text('{"tool": "Profiles and cross-sections"}', encoding="utf-8")
+        with self.assertRaises(QgsProcessingException) as caught:
+            run(self.base("other", WRITE_REPORT=False))
+        self.assertIn("report.html, run.json", str(caught.exception))
+        self.assertEqual((other / "report.html").read_text(encoding="utf-8"), "mine")
+        self.assertEqual({p.name for p in other.iterdir()}, {"report.html", "run.json"})
+
+    def test_61_a_folder_that_cannot_be_written(self):
+        common = module("processing.tool_common")
+        with self.assertRaises(QgsProcessingException) as caught:
+            common.refuse_unwritable(self.out / "not" / "there")
+        self.assertIn("cannot be written", str(caught.exception))
+        common.refuse_unwritable(self.out)
+        real, algorithm = common.refuse_unwritable, algorithm_module
+        folder = self.out / "closed"
+        folder.mkdir()
+        try:
+            algorithm.refuse_unwritable = lambda _folder: real(self.out / "not" / "there")
+            with self.assertRaises(QgsProcessingException) as caught:
+                run(self.base("closed"))
+        finally:
+            algorithm.refuse_unwritable = real
+        self.assertIn("cannot be written", str(caught.exception))
+        self.assertEqual(list(folder.iterdir()), [])
+
+    def test_62_units_from_the_crs_that_was_typed(self):
+        """A cloud in feet without a CRS: the CRS given for it says so."""
+        plain, _ = run(self.base("crs_metres"))
+        result, feedback = run(self.base("crs_feet", INPUT=str(FEET_NO_CRS), CRS="EPSG:2263"))
+        a, b = ([r["closest_vegetation"] for r, _g in rows(x["GEOPACKAGE"], "spans")[0]] for x in (plain, result))
+        self.assertTrue(np.allclose(a, b, atol=0.03), (a, b))
+        self.assertTrue(any("us foot (from the CRS parameter" in t for t in feedback.infos))
+        self.assertFalse(any("metres are assumed" in w for w in feedback.warnings))
+        record = json.loads((Path(result["OUTPUT"]) / "run.json").read_text(encoding="utf-8"))
+        self.assertAlmostEqual(record["units_of_the_point_cloud"]["xy_to_m"], FOOT, places=9)
+
+    def test_63_tables_without_a_row_have_their_header(self):
+        result, _ = run(self.base("nothing", NEAR=0.3, FAR=0.4, TREES=False))
+        self.assertEqual(result["PLACES"], 0)
+        folder = Path(result["OUTPUT"])
+        full, _ = run(self.base("something"))
+        for name in ("spans.csv", "close_places.csv"):
+            a, b = ((Path(x["OUTPUT"]) / name).read_text(encoding="utf-8-sig").splitlines()[0] for x in (result, full))
+            self.assertEqual(a, b)
+        for layer in ("close_places", "distance_lines", "treetops"):
+            source = ogr.Open(str(folder / "powerlines.gpkg"))
+            other = ogr.Open(full["GEOPACKAGE"])
+            a, b = ([f.GetName() for f in s.GetLayerByName(layer).schema] for s in (source, other))
+            self.assertEqual(a, b)
+            self.assertEqual(source.GetLayerByName(layer).GetFeatureCount(), 0)
+            source = other = None
+
+    def test_64_names_with_dots_and_heights_in_another_unit(self):
+        result, _ = run(self.base("dated", INPUT=str(DATED), WRITE_DXF=True))
+        folder = Path(result["OUTPUT"])
+        self.assertIn("2026.03.07_line_0: power line clearance", (folder / "report.html").read_text(encoding="utf-8"))
+        # Plan in metres, heights in feet: the drawing has one unit.
+        outputs = module("utils.powerline_outputs")
+        state = json.loads((folder / "powerline_state.json").read_text(encoding="utf-8"))
+        state["z_to_m"], state["origin"][2] = 0.3048, state["origin"][2] / 0.3048
+        outputs.write_drawing(folder / "mixed.dxf", state, 6)
+        lines = {}
+        for name in ("powerlines_3d.dxf", "mixed.dxf"):
+            source = ogr.Open(str(folder / name))
+            found = [f.GetGeometryRef().Clone() for f in source.GetLayer(0) if str(f.GetField("Layer")).startswith("DIST")]
+            lines[name] = [[(g.GetX(i), g.GetY(i), g.GetZ(i)) for i in (0, 1)] for g in found]
+            source = None
+        self.assertTrue(len(lines["mixed.dxf"]) and np.allclose(lines["mixed.dxf"], lines["powerlines_3d.dxf"], atol=1e-3))
+
+    def test_65_settings_of_a_result(self):
+        """From run.json, else from the state; and what a run does differently."""
+        first, _ = run(self.base("settings", NEAR=1.5, FAR=8.0, GROUND_LIMIT=9.5, VEGETATION_CLASSES="5"))
+        folder = Path(first["OUTPUT"])
+        before = algorithm_module.settings_of(folder)
+        (folder / "run.json").write_text('{"tool": "Profiles and cross-sections", "parameters": {"NEAR": 99}}',
+                                         encoding="utf-8")
+        after = algorithm_module.settings_of(folder)
+        self.assertEqual(algorithm_module.differences(before, after), [])
+        self.assertEqual((after["FAR"], after["VEGETATION_CLASSES"], after["DISTANCE_UNIT"]), (8.0, "5", 0))
+        (folder / "run.json").unlink()
+        again, feedback = run(dict(algorithm_module.update_parameters(folder), LOAD_RESULTS=False))
+        self.assertEqual((again["PLACES"], again["LOW_GROUND"]), (first["PLACES"], first["LOW_GROUND"]))
+        self.assertFalse([w for w in feedback.warnings if "other settings" in w])
+        _, feedback = run({"REVIEW": str(folder), "OUTPUT": str(self.out / "settings_two"), "LOAD_RESULTS": False})
+        said = [w for w in feedback.warnings if "other settings" in w]
+        self.assertEqual(len(said), 1)
+        self.assertIn("closest distance 3 m (it was 1.5 m)", said[0])
+        # In feet, the same distances are no difference.
+        same = dict(before, NEAR=1.5 / 0.3048, FAR=8.0 / 0.3048, GROUND_LIMIT=9.5 / 0.3048, DISTANCE_UNIT=1)
+        self.assertEqual(algorithm_module.differences(same, before), [])
+        (folder / "powerline_state.json").write_text("[]", encoding="utf-8")
+        with self.assertRaises(QgsProcessingException) as caught:
+            run({"REVIEW": str(folder), "OUTPUT": str(folder), "LOAD_RESULTS": False})
+        self.assertIn("damaged", str(caught.exception))
+
+    def test_66_classified_first_and_then_refused(self):
+        """What the classification made is named, not denied."""
+        import processing as processing_module
+        algorithm = algorithm_module.PowerLineClearanceAlgorithm
+        kept, real = algorithm._power_lines, processing_module.run
+
+        def classify(name, parameters, **more):
+            if name != "aeriallidar:classify_point_cloud":
+                return real(name, parameters, **more)
+            made = Path(parameters["OUTPUT_FOLDER"]) / "plain_0_powerlines.las"
+            made.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(UNCLASSIFIED, made)
+            return {"OUTPUT_FILE": str(made)}
+
+        try:
+            algorithm._power_lines = staticmethod(lambda: (3, True))
+            processing_module.run = classify
+            with self.assertRaises(QgsProcessingException) as caught:
+                real(ALGORITHM, self.base("refused", INPUT=str(UNCLASSIFIED)), feedback=Feedback())
+        finally:
+            algorithm._power_lines, processing_module.run = kept, real
+        said = str(caught.exception)
+        self.assertIn("the result is kept", said)
+        self.assertIn("plain_0_powerlines.las", said)
+
+    def test_67_the_legend_follows_the_distances(self):
+        """Loaded with 8 and 12 m, run again with 3 and 5 without loading:
+        the layers that come back say 3 and 5."""
+        project = QgsProject.instance()
+        qgis_layers.clear_project()
+        first, _ = run(self.base("legend", NEAR=8.0, FAR=12.0))
+        layer = QgsVectorLayer(f"{first['GEOPACKAGE']}|layername=close_places", "mine", "ogr")
+        style = algorithm_module._Style("places", "8 m", "12 m")
+        style.postProcessLayer(layer, None, None)
+        project.addMapLayer(layer)
+        layer = None
+        run(self.base("legend", NEAR=3.0, FAR=5.0))
+        found = [lay for lay in project.mapLayers().values() if lay.name() == "mine"]
+        self.assertEqual(len(found), 1)
+        labels = [c.label() for c in found[0].renderer().categories()]
+        self.assertEqual(labels[:2], ["Closer than 3 m", "Closer than 5 m"])
+        found = None
+        qgis_layers.clear_project()
 
     def test_25_corrected_while_it_was_measured(self):
         """Corrections saved during the run are never written over."""
@@ -667,6 +829,216 @@ class Panels(unittest.TestCase):
         dock.reject_button.click()
         self.assertEqual(dock.review.span_status(1), "to check")
 
+    def test_70_the_section_is_seen_along_the_line(self):
+        """What is on the right of somebody walking from S1 to S2 is drawn on
+        the right, and labelled growing to the right."""
+        dock = self.dock
+        view = dock.section
+        self.assertIn("looking from S1 to S2", view.title)
+        left, right = view.to_pixel(3.0, 0.0)[0], view.to_pixel(-3.0, 0.0)[0]
+        self.assertLess(left, right)
+        for x, y in ((3.0, 12.0), (-2.0, 9.0)):
+            back = view.to_value(*view.to_pixel(x, y))
+            self.assertAlmostEqual(back[0], x, delta=1e-9)
+            self.assertAlmostEqual(back[1], y, delta=1e-9)
+        self.assertEqual(view.sides, ("left", "right"))
+        # Dragging moves the drawing with the mouse.
+        x0 = view.range[0]
+        a = self.at(view, *view.to_value(view.width() * 0.5, view.height() * 0.3))
+        self.mouse(view, "press", a)
+        self.mouse(view, "move", QPointF(a.x() + 40, a.y()))
+        self.mouse(view, "release", QPointF(a.x() + 40, a.y()))
+        self.assertGreater(view.range[0], x0)
+
+    def test_71_undo_shows_what_it_undid(self):
+        dock = self.dock
+        k = dock.review.members(1)[2]
+        dock.select(k)
+        dock.reject_button.click()
+        dock.show_span(0)
+        dock.undo_button.click()
+        self.assertEqual((dock.span, dock.selected, dock.on_span), (1, k, False))
+        self.assertIn(dock.review.conductors[k]["name"], dock.message.text())
+        self.assertEqual(dock.tree.currentItem().data(0, review_module._ROLE), ("conductor", k))
+        dock.redo_button.click()
+        self.assertEqual(dock.review.conductors[k]["status"], "rejected")
+        self.assertEqual(dock.selected, k)
+
+    def test_72_the_marked_row_is_what_the_buttons_act_on(self):
+        """In any order of clicks (300 of them, always the same)."""
+        import random
+        dock, chance = self.dock, random.Random(11)
+        role = review_module._ROLE
+
+        def row():
+            found = []
+            for i in range(dock.tree.topLevelItemCount()):
+                top = dock.tree.topLevelItem(i)
+                found += [top] + [top.child(j) for j in range(top.childCount())]
+            dock.tree.setCurrentItem(chance.choice(found))
+
+        actions = [row, row, dock.approve_button.click, dock.reject_button.click, dock.next_button.click,
+                   dock.undo_button.click, dock.redo_button.click, dock.divide_button.click,
+                   lambda: dock.set_station(chance.uniform(20, 150)), lambda: dock.places.selectRow(chance.randrange(2))]
+        for _ in range(300):
+            before = [(c["status"], c["drawn"]) for c in dock.review.conductors]
+            marked = dock.tree.currentItem().data(0, role) if dock.tree.currentItem() is not None else None
+            action = chance.choice(actions)
+            action()
+            if action in (dock.approve_button.click, dock.reject_button.click) and marked is not None:
+                after = [(c["status"], c["drawn"]) for c in dock.review.conductors]
+                changed = [i for i, (a, b) in enumerate(zip(before, after)) if a[0] != b[0]]
+                if marked[0] == "span":
+                    self.assertEqual(changed, [])
+                else:
+                    self.assertLessEqual(len([i for i in changed if i != marked[1]
+                                              and after[i][0] in ("approved", "rejected")]), 0, (marked, changed))
+            item = dock.tree.currentItem()
+            if item is not None and dock.selected is not None:
+                wanted = ("span", dock.span) if dock.on_span else ("conductor", dock.selected)
+                self.assertEqual(item.data(0, role), wanted)
+
+    def test_73_a_box_takes_what_is_drawn_in_it(self):
+        """Near a support the cable slants: its points are drawn moved to the
+        station, and a box around the drawing takes all of them."""
+        dock = self.dock
+        dock.thickness_spin.setValue(10.0)
+        dock.set_station(12.0)
+        k = dock.selected
+        index, moved = dock._cut
+        own = dock.review.owner[index] == k
+        v, z = moved[own][:, 1], moved[own][:, 2]
+        self.assertLess(float(np.ptp(z)), 0.4)
+        before = len(dock.review.points_of(k))
+        dock.leave_button.click()
+        dock._on_box("section", v.min() - 0.1, z.min() - 0.1, v.max() + 0.1, z.max() + 0.1)
+        self.assertEqual(before - len(dock.review.points_of(k)), int(own.sum()))
+
+    def test_74_a_box_in_the_profile_takes_one_cable(self):
+        """Cables side by side lie on each other in the profile: the free
+        points of the other one stay where they are."""
+        dock = self.dock
+        k, other = dock.review.members(0)[:2]
+        dock.review._remember("test")
+        dock.review._give(dock.review.points_of(other), -1)
+        dock.review._edit(other).update({"deleted": True, "status": "rejected"})
+        dock.review._forget()
+        dock.select(k)
+        before = len(dock.review.points_of(k))
+        across = self.height(k, 90.0)[0]
+        dock.only_button.click()
+        dock._on_box("profile", -5.0, 0.0, 200.0, 60.0)
+        self.assertAlmostEqual(len(dock.review.points_of(k)), before, delta=60)
+        self.assertAlmostEqual(self.height(k, 90.0)[0], across, delta=0.05)
+
+    def test_75_a_click_far_from_points_is_a_guess(self):
+        dock = self.dock
+        dock.add_button.click()
+        for u in (12.0, 85.0, 165.0):
+            dock._on_profile_click(u, 40.0 + (u - 85.0) ** 2 / 2000.0)
+            if len(dock.picking):
+                self.assertIn("a guess", dock.message.text())
+        self.assertIn("three places only: no wire point supports it", dock.message.text())
+        self.assertIn("across the line is a guess", dock.message.text())
+        # Near a point, the place is that of the point.
+        dock.add_button.click()
+        _index, wire, _owner = dock._wire()
+        i = int(np.argmin(np.abs(wire[:, 0] - 60.0)))
+        dock._on_profile_click(float(wire[i, 0]), float(wire[i, 2]) + 0.05)
+        self.assertLess(float(np.min(np.linalg.norm(wire - dock.picking[0], axis=1))), 1e-9)
+
+    def test_76_reasons_can_be_read(self):
+        dock = self.dock
+        dock.review._remember("test")
+        dock.review._edit(0).update({"reasons": ["40 m without points", "drawn 12 m beyond its points"], "status": "to check"})
+        dock.review._forget()
+        dock._fill()
+        dock.select(1)
+        dock.next_button.click()
+        self.assertIn("40 m without points; drawn 12 m beyond its points", dock.message.text())
+        self.assertIn("40 m without points", dock.tree.currentItem().toolTip(2))
+        dock.unit = "ft"
+        dock._fill()
+        dock._tell_conductor(0)
+        self.assertIn("131 ft without points", dock.message.text().replace("131 Ft", "131 ft"))
+        # An instruction goes when its mode ends.
+        dock.join_button.click()
+        self.assertIn("click the curve of the other part", dock.message.text())
+        dock._stop_modes()
+        self.assertEqual(dock.message.text(), "")
+
+    def test_77_the_map_without_the_layers(self):
+        """The CRS comes from the result: the marks are where the line is."""
+        from qgis.core import QgsCoordinateReferenceSystem
+        canvas = self.iface.canvas
+        canvas.setDestinationCrs(QgsCoordinateReferenceSystem("EPSG:3857"))
+        self.dock.show_span(1)
+        x = self.dock._bands[0].getPoint(0, 0).x()
+        self.assertTrue(334000 - 1000 < x < 334000 + 1000, x)
+        # A result without a CRS is drawn as its layers are: in its own coordinates.
+        record = json.loads((self.folder / "run.json").read_text(encoding="utf-8"))
+        record.update(crs=None, crs_wkt="")
+        (self.folder / "run.json").write_text(json.dumps(record), encoding="utf-8")
+        self.dock._crs_of = None
+        self.dock.show_span(1)
+        self.assertGreater(self.dock._bands[0].getPoint(0, 0).x(), 499000)
+
+    def test_78_every_theme_has_an_opaque_paper(self):
+        """Themes with a style sheet leave the palette transparent: nothing of
+        an earlier drawing may stay, and curves must be seen."""
+        from qgis.PyQt.QtGui import QColor, QImage, QPainter
+        theme = module("gui.theme")
+        view, real = self.dock.section, theme.surface
+        try:
+            for ink, paper in (("#dddddd", "#1e1e2e"), ("#0e0e0e", "#6a6a6a"), ("#000000", "#f0f0f0")):
+                theme.surface = lambda ink=ink, paper=paper: (QColor(ink), QColor(paper))
+                view._image = None
+                first = view.grab().toImage()
+                again = QImage(first)
+                painter = QPainter(again)
+                view.render(painter)
+                painter.end()
+                self.assertEqual(first, again)
+                got_ink, got_paper, frame = view._colours_of_theme()
+                self.assertEqual({c.alpha() for c in (got_ink, got_paper, frame)}, {255})
+                self.assertGreaterEqual(theme.contrast(got_ink, got_paper), 3.0)
+        finally:
+            theme.surface = real
+            view._image = None
+
+    def test_79_after_discard_the_result_is_read_again(self):
+        dock = self.dock
+        dock.reject_button.click()
+        k = next(i for i, c in enumerate(dock.review.conductors) if c["status"] == "rejected")
+        real = review_module.QMessageBox.question
+        try:
+            review_module.QMessageBox.question = staticmethod(
+                lambda *a: review_module.QMessageBox.StandardButton.Discard)
+            dock.close()
+        finally:
+            review_module.QMessageBox.question = real
+        self.assertIsNone(dock.review)
+        dock.show()
+        self.assertTrue(wait_for(lambda: dock.review is not None, 10))
+        self.assertEqual(dock.review.conductors[k]["status"], "ok")
+        self.assertFalse(dock.save_button.isEnabled())
+
+    def test_80_the_opening_sentence_is_true(self):
+        """Without ground, or with approved remarks, it does not say that all is well."""
+        dock = self.dock
+        self.assertIn("without a remark", dock.message.text())
+        state = json.loads((self.folder / "powerline_state.json").read_text(encoding="utf-8"))
+        for span in state["spans"]:
+            span["ground_seen"], span["ground_gap"] = 0.0, 100.0
+        state["conductors"][0].update(status="approved", reasons=["40 m without points"])
+        (self.folder / "powerline_state.json").write_text(json.dumps(state), encoding="utf-8")
+        self.assertTrue(dock.open_folder(str(self.folder)))
+        said = dock.message.text()
+        self.assertNotIn("without a remark.", said)
+        self.assertIn("2 partly measured", said)
+        self.assertIn("Approved with a remark: 1", said)
+        self.assertIn("does not mean that nothing is close", said)
+
     # -- correcting -------------------------------------------------------
     def test_34_the_axis_shows_elevations(self):
         self.assertAlmostEqual(self.dock.profile.base, self.dock.review.state["origin"][2], delta=1e-6)
@@ -807,8 +1179,9 @@ class Panels(unittest.TestCase):
         v0, z0 = self.height(k, 10.0)
         places = [(u, self.height(k, u)[1]) for u in (12.0, 85.0, 165.0)]
         dock.review._remember("test")
-        dock.review.conductors[k].update({"deleted": True, "status": "rejected"})
-        dock.review.owner[dock.review.owner == k] = -1
+        dock.review._give(dock.review.points_of(k), -1)
+        dock.review._edit(k).update({"deleted": True, "status": "rejected"})
+        dock.review._forget()
         dock._after_change()
         self.assertEqual(len(dock.profile.curves), 2)
         dock.add_button.click()
@@ -916,6 +1289,31 @@ class Panels(unittest.TestCase):
             self.assertTrue(wait_for(lambda: bool(ended), 240), "the run did not end")
             self.assertEqual(ended, [True], panel.log.toPlainText())
             self.assertFalse(dock._measuring)
+            # Distances typed in the form since: the user says which ones count.
+            panel.set_value("NEAR", 4.5)
+            asked, real = [], plugin_module.QMessageBox.question
+            buttons = plugin_module.QMessageBox.StandardButton
+            try:
+                for answer, near in ((buttons.Cancel, None), (buttons.No, 3.0), (buttons.Yes, 4.5)):
+                    plugin_module.QMessageBox.question = staticmethod(lambda *a, answer=answer: asked.append(a[2]) or answer)
+                    count = len(ended)
+                    span, station = 1, 44.0
+                    dock.show_span(span)
+                    dock.set_station(station)
+                    dock.update_button.click()
+                    if near is None:
+                        self.assertFalse(dock._measuring)
+                        continue
+                    self.assertTrue(wait_for(lambda count=count: len(ended) > count, 240))
+                    self.assertEqual(dock.review.state["settings"]["near"], near)
+                    # The panel is where the user was.
+                    self.assertEqual((dock.span, round(dock.station, 3)), (span, station))
+            finally:
+                plugin_module.QMessageBox.question = real
+            self.assertEqual(len(asked), 3)
+            self.assertIn("closest distance: 4.5 m in the form, 3 m in the result", asked[0])
+            panel.set_value("NEAR", 3.0)
+            ended[:] = [True]
             self.assertFalse(dock.review.state.get("review_pending"))
             self.assertEqual(dock.review.conductors[0]["status"], "rejected")
             # A run that fails: the corrections are saved and can go on.

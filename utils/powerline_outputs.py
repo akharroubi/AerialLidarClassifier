@@ -10,19 +10,20 @@ powerlines.gpkg holds:
     conductors      one 3D line per cable and span, with the quality of its fit
     close_places    outlines of what is closer than the distances set
     distance_lines  from the closest point of each place to the conductor (3D)
-    tall_trees      vegetation that could reach a conductor by falling
+    treetops        vegetation that could reach a conductor by falling
 """
 import csv
 import math
 from pathlib import Path
 
 from ..core.conductor import Conductor
+from ..core.powerline_rules import in_unit
 from .profile_outputs import OutputError, _ogr, write_dxf
 
 FEET = 0.3048
 UNIT_NAMES = {"m": "metres", "ft": "feet"}
 STEP = 1.0                      # metres between the vertices of a conductor
-STATUS_TEXT = {"ok": "ok", "to check": "to check", "approved": "approved", "rejected": "rejected"}
+STATUS_TEXT = {"ok": "fitted", "to check": "to check", "approved": "approved", "rejected": "rejected"}
 
 
 class Places:
@@ -88,15 +89,21 @@ def span_ends(state, index):
 
 def level_text(settings, level, places):
     """What a level means, in the words of the user's own distances."""
-    if level == 3:
-        return f"ground lower than {places.length(settings['ground_limit']):g} {places.unit}"
-    value = settings["near"] if level == 1 else settings["far"]
-    return f"closer than {places.length(value):g} {places.unit}"
+    value = {1: settings["near"], 2: settings["far"], 3: settings["ground_limit"]}[level]
+    return ("ground " if level == 3 else "") + f"closer than {places.length(value):g} {places.unit}"
 
 
-def position_text(state) -> str:
+def distance_text(settings, place, places) -> str:
+    """The distances of the user a place is closer than."""
+    text = level_text(settings, place["level"], places)
+    if place.get("low") and place["level"] != 3:
+        text += f"; ground closer than {places.length(settings['ground_limit']):g} {places.unit}"
+    return text
+
+
+def position_text(state, unit="m") -> str:
     """The positions of the conductors the distances stand for."""
-    return state["settings"].get("assumed") or "as surveyed"
+    return in_unit(state["settings"].get("assumed") or "as surveyed", unit)
 
 
 # ---------------------------------------------------------------------------
@@ -115,8 +122,11 @@ def span_rows(state, places):
             "closest_ground": places.length(span["closest_ground"]),
             "closest_other": places.length(span["closest_other"]),
             "places": span["places"], "places_nearer": span["nearer"], "low_ground": span.get("ground_places", 0),
-            "tall_trees": span["trees"], "conductor_position": position_text(state),
-            "note": "; ".join(span["reasons"]), "unit": places.unit}
+            "treetops": span["trees"],
+            "seen_below_percent": round(100.0 * (span.get("cloud_seen") or 0.0)),
+            "ground_seen_percent": round(100.0 * (span.get("ground_seen") or 0.0)),
+            "conductor_position": position_text(state, places.unit),
+            "note": in_unit("; ".join(span["reasons"]), places.unit), "unit": places.unit}
 
 
 def conductor_rows(state, places):
@@ -130,7 +140,8 @@ def conductor_rows(state, places):
             "scatter_height": places.length(c["scatter_z"], 3), "scatter_side": places.length(c["scatter_v"], 3),
             "points": c["points"], "seen_percent": round(100.0 * c["seen"]), "longest_gap": places.length(c["gap"], 1),
             "without_points": places.length(c["beyond"], 1), "height_uncertainty": places.length(c["unsure"]),
-            "note": "; ".join(c["reasons"]), "unit": places.unit}
+            "conductor_position": position_text(state, places.unit),
+            "note": in_unit("; ".join(c["reasons"]), places.unit), "unit": places.unit}
 
 
 def place_rows(state, places):
@@ -138,7 +149,7 @@ def place_rows(state, places):
         c = state["conductors"][p["conductor"]]
         yield i, {
             "place": p["id"], "level": p["level"],
-            "distance_set": level_text(state["settings"], p["level"], places),
+            "distance_set": distance_text(state["settings"], p, places),
             "object": p["kind"], "distance": places.length(p["distance"]),
             "horizontal": places.length(p["horizontal"]), "vertical": places.length(p["vertical"]),
             "position": f"{p['where']} the conductor", "object_height": places.length(p["height"], 1),
@@ -147,7 +158,7 @@ def place_rows(state, places):
             "station": places.length(p["station"], 1), "station_from": places.length(p["station_from"], 1),
             "station_to": places.length(p["station_to"], 1),
             "conductor_seen": "yes" if p["seen"] else "no", "height_uncertainty": places.length(p["unsure"]),
-            "conductor_position": position_text(state), "points": p["points"], "unit": places.unit}
+            "conductor_position": position_text(state, places.unit), "points": p["points"], "unit": places.unit}
 
 
 def tree_rows(state, places):
@@ -158,7 +169,7 @@ def tree_rows(state, places):
             "span": state["spans"][t["span"]]["name"] if t["span"] >= 0 else "",
             "conductor": state["conductors"][t["conductor"]]["name"], "station": places.length(t["station"], 1),
             "ground_seen": "yes" if t["ground_seen"] else "no",
-            "conductor_position": position_text(state), "unit": places.unit}
+            "conductor_position": position_text(state, places.unit), "unit": places.unit}
 
 
 def support_rows(state, places):
@@ -167,11 +178,33 @@ def support_rows(state, places):
                   "source": s["source"], "points": s["points"], "unit": places.unit}
 
 
-INTEGERS = {"conductors", "places", "places_nearer", "low_ground", "tall_trees", "points", "seen_percent",
+INTEGERS = {"conductors", "places", "places_nearer", "low_ground", "treetops", "points", "seen_percent",
+            "seen_below_percent", "ground_seen_percent",
             "place", "level", "tree"}
 TEXTS = {"span", "line", "from_support", "to_support", "status", "note", "unit", "conductor", "kind", "measured",
          "fit", "distance_set", "conductor_position", "object", "position", "conductor_seen", "ground_seen", "support",
          "source"}
+
+
+def _names_of(rows, state, places) -> list:
+    """The columns of a table, also when it has no row."""
+    first = next(iter(rows(state, places)), None)
+    if first is not None:
+        return list(first[1])
+    # One row of a made-up result.
+    span = {"name": "", "line": "", "supports": [-1, -1], "status": "", "length": 0.0, "conductors": 0, "lowest": None,
+            "closest_vegetation": None, "closest_building": None, "closest_other": None, "closest_ground": None,
+            "places": 0, "nearer": 0, "trees": 0, "reasons": []}
+    conductor = dict.fromkeys(("length", "sag", "constant", "swing", "scatter_z", "scatter_v", "gap", "beyond", "unsure"))
+    conductor.update(name="", span=0, kind="", status="ok", measured=True, fit="", points=0, seen=0.0, reasons=[])
+    place = dict.fromkeys(("distance", "horizontal", "vertical", "height", "area", "station", "station_from", "station_to",
+                           "unsure"))
+    place.update(id=1, level=1, kind="", where="", span=0, conductor=0, seen=True, points=0)
+    tree = dict.fromkeys(("height", "foot", "over", "station"))
+    tree.update(span=0, conductor=0, ground_seen=True)
+    made = dict(state, spans=[span], conductors=[conductor], places=[place], trees=[tree],
+                supports=[{"name": "", "base": None, "top": 0.0, "source": "", "points": 0}])
+    return list(next(iter(rows(made, places)))[1])
 
 
 def _fields(ogr, layer, names):
@@ -230,19 +263,16 @@ def write_geopackage(path, wkt, state, unit="m", cancelled=None):
         ("close_places", ogr.wkbMultiPolygon, place_rows, lambda i: outline(state["places"][i]["outline"])),
         ("distance_lines", ogr.wkbLineString25D, place_rows,
          lambda i: line([state["places"][i]["point"], state["places"][i]["place"]])),
-        ("tall_trees", ogr.wkbPoint25D, tree_rows,
+        ("treetops", ogr.wkbPoint25D, tree_rows,
          lambda i: point((state["trees"][i]["x"], state["trees"][i]["y"], state["trees"][i]["z"]))),
     )
-    empty = {"spans": span_rows, "supports": support_rows, "conductors": conductor_rows}
     counts = {}
     try:
         for name, kind, rows, geometry in layers:
+            names = _names_of(rows, state, places)
             rows = list(rows(state, places))
-            if not rows and name not in empty:
-                counts[name] = 0
-                continue
             layer = source.CreateLayer(name, srs, kind)
-            _fields(ogr, layer, rows[0][1] if rows else ())
+            _fields(ogr, layer, names)
             source.StartTransaction()
             for number, (i, values) in enumerate(rows):
                 if number % 200 == 0 and cancelled():
@@ -262,21 +292,25 @@ def write_geopackage(path, wkt, state, unit="m", cancelled=None):
     return counts
 
 
-def write_csv(path, rows):
-    """A table for a spreadsheet. The byte order mark lets one read accents."""
-    rows = [values for _i, values in rows]
+def write_csv(path, rows, state, places):
+    """A table for a spreadsheet, with its header also when nothing is in
+    it. The byte order mark lets a spreadsheet read accents."""
+    names = _names_of(rows, state, places)
+    rows = [values for _i, values in rows(state, places)]
     with open(path, "w", newline="", encoding="utf-8-sig") as handle:
-        if rows:
-            writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
-            writer.writeheader()
-            writer.writerows(rows)
+        writer = csv.DictWriter(handle, fieldnames=names)
+        writer.writeheader()
+        writer.writerows(rows)
     return len(rows)
 
 
 def write_drawing(path, state, insunits):
     """The conductors, the supports and the closest distances as a 3D DXF, in
-    the coordinates of the survey."""
+    the coordinates of the survey. Heights are in the unit of the plan
+    coordinates, also when the point cloud has them in another one."""
     places = Places(state)
+    places.origin[2] *= places.z_m / places.xy_m
+    places.z_m = places.xy_m
     lines, texts = [], []
     for c in state["conductors"]:
         if c["measured"]:

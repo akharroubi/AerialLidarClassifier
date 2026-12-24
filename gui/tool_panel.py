@@ -1060,12 +1060,12 @@ class ToolDock(QDockWidget):
         """Hand a result folder to the plugin: the one of the last run, the
         one of the form, or one the user picks."""
         marker = RESULT_BUTTONS[self.algorithm_id][2]
-        candidates = [self._output_folder, str(self.parameter_values().get("OUTPUT") or "")]
+        candidates = [str(self.parameter_values().get("OUTPUT") or ""), self._output_folder]
         for folder in candidates:
             if folder and os.path.isfile(os.path.join(folder, marker)):
                 self.result_requested.emit(folder)
                 return
-        folder = QFileDialog.getExistingDirectory(self, "Folder of a result", candidates[1] or "")
+        folder = QFileDialog.getExistingDirectory(self, "Folder of a result", candidates[0] or "")
         if not folder:
             return
         if not os.path.isfile(os.path.join(folder, marker)):

@@ -22,7 +22,7 @@ import webbrowser
 
 from qgis.PyQt.QtCore import QObject, Qt, QTimer, pyqtSignal
 from qgis.PyQt.QtGui import QIcon
-from qgis.PyQt.QtWidgets import QAction
+from qgis.PyQt.QtWidgets import QAction, QMessageBox
 from qgis.core import QgsApplication, QgsFeedback, QgsTask, Qgis
 
 from . import tr
@@ -1126,11 +1126,30 @@ class AerialLidarClassifierPlugin:
 
     def _update_power_lines(self, folder: str):
         """Measure the result in ``folder`` again with its checked conductors."""
-        from .processing.powerline_algorithm import update_parameters
+        from .processing.powerline_algorithm import typed_in_form, update_parameters
         dock = self.tool_docks.get("powerlines") or self._create_tool_dock("powerlines")
         dock.show()
         dock.raise_()
-        started = dock.run_with(update_parameters(folder))
+        form = dock.parameter_values()
+        other = typed_in_form(form, folder)
+        if other:
+            # Distances were typed in the form since: which ones are meant?
+            buttons = QMessageBox.StandardButton
+            answer = QMessageBox.question(
+                dock, "Update distances",
+                "The form of the tool has other settings than this result:\n"
+                + "\n".join(f"- {what}: {now} in the form, {then} in the result" for what, now, then in other)
+                + "\n\nYes: measure with those of the form. No: with those of the result.",
+                buttons.Yes | buttons.No | buttons.Cancel, buttons.Yes)
+            if answer == buttons.Cancel:
+                if self.line_review is not None:
+                    self.line_review.set_measuring(False, "The distances were not measured again. Your corrections are "
+                                                          "saved.")
+                return
+            form = form if answer == buttons.Yes else None
+        else:
+            form = None
+        started = dock.run_with(update_parameters(folder, form))
         if self.line_review is not None:
             self.line_review.set_measuring(
                 started, "" if started else "The distances were not measured again: the panel of the tool says why. "
@@ -1141,7 +1160,8 @@ class AerialLidarClassifierPlugin:
         review = self.line_review
         if review is None or review.review is None or not folder:
             return
-        if os.path.normcase(os.path.abspath(folder)) != os.path.normcase(str(review.review.folder.resolve())):
+        from .gui.line_review import same_place
+        if not same_place(folder, review.review.folder):
             return
         if succeeded:
             self.open_line_review(folder)
