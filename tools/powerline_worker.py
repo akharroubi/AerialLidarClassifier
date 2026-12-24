@@ -76,6 +76,7 @@ BELOW, FOOT = 2.0, 6.0
 # Where the cloud is looked for beyond the end of a cable (metres), and how
 # close to a building a cable ends that is fixed to it.
 AHEAD, FARTHER = (4.0, 7.0, 10.0), (15.0, 20.0, 27.0, 35.0)
+AT_WALL = 0.3                               # a wall reaches this close to the height of a cable that ends at it
 HELD = 1.5
 NOISE_CLASSES = (7, 18)
 
@@ -454,14 +455,16 @@ def run(job, report=None, cancelled=None):
     measured = [k for k, c in enumerate(state["conductors"])
                 if c["status"] != "rejected" and (c["kind"] == "conductor" or c["status"] == "approved")]
     is_measured = set(measured)
-    kept = [k for k, c in enumerate(state["conductors"]) if c["status"] != "rejected"]
+    pieces = [rules().is_piece(c) for c in state["conductors"]]
+    kept = [k for k, c in enumerate(state["conductors"]) if c["status"] != "rejected" and not pieces[k]]
     drawn = [c["drawn"] for c in state["conductors"]]
     distance, owner = rules().nearest_curve(wire, [lines[k] for k in kept], [drawn[k] for k in kept]) if kept else (
         np.full(len(wire), np.inf), np.zeros(len(wire), np.int64))
     owner = np.array(kept + [len(lines)], dtype=np.int64)[np.where(np.isfinite(distance), owner, len(kept))]
     reach = np.array([rules().reach_of(line) for line in lines] + [0.0])
     owner = np.where(distance < reach[owner], owner, len(lines))
-    # The points of a rejected conductor stay its own, where no other has them.
+    # The points of a rejected conductor stay its own, where no other has
+    # them; and those of a short piece that nobody decided about.
     gone = [k for k in range(len(lines)) if k not in set(kept)]
     if gone:
         far, which = rules().nearest_curve(wire, [lines[k] for k in gone], [drawn[k] for k in gone])
@@ -473,8 +476,10 @@ def run(job, report=None, cancelled=None):
     span_number = np.array([c["span"] for c in state["conductors"]] + [-1])
     on_span = span_number[owner[owner >= 0]]
     on_span = np.bincount(on_span[on_span >= 0], minlength=len(state["spans"]))
-    free = (owner < 0) | np.array([rules().is_piece(c) for c in state["conductors"]] + [False])[owner]
-    left, apart = rules().left_over(state, lines.__getitem__, wire[free], on_surface[free], on_span)
+    on_piece = np.array(pieces + [False])[owner]
+    free = (owner < 0) | on_piece
+    left, apart = rules().left_over(state, lines.__getitem__, wire[free], on_surface[free], on_span,
+                                    piece=np.where(on_piece, owner, -1)[free])
     used, in_order = {state["conductors"][k]["span"] for k in kept}, None
     for i, (span, found) in enumerate(zip(state["spans"], left)):
         span.update(zip(rules().WIRE_COUNTS, rules().counts_of(found, on_span[i])))
@@ -755,7 +760,7 @@ def _surroundings(job, survey, state, lines, measured, own_u, classes, values, c
     groups = [Group(clearance, members, here, drawn, values, limits, hung) for members in by_span.values()]
     surveyed = clearance.Lines(here, drawn)
     ends = rules().open_ends(state, measured, lines.__getitem__)
-    held = np.zeros(len(ends), dtype=bool)
+    held, walled = np.zeros(len(ends), dtype=bool), np.zeros(len(ends), dtype=bool)
     ends_tree = cKDTree(np.array([end for _k, _side, end in ends])) if ends else None
     ground, tops = clearance.Ground(), clearance.Highest()
     present, below = clearance.Presence(2.0), clearance.Presence(2.0)
@@ -795,6 +800,10 @@ def _surroundings(job, survey, state, lines, measured, own_u, classes, values, c
                 walls = xyz[kind == KINDS.index("building")]
                 if len(walls):
                     held |= np.isfinite(cKDTree(walls).query(ends_tree.data, distance_upper_bound=HELD)[0])
+                    # A wall or a gable goes up to the cable; a roof that it passes lies below.
+                    high = [walls[near][:, 2].max() if near else -np.inf
+                            for near in cKDTree(walls[:, :2]).query_ball_point(ends_tree.data[:, :2], HELD)]
+                    walled |= np.array(high) > ends_tree.data[:, 2] - AT_WALL
             # Points on a cable that have another class: whether they are
             # returns from it is decided when all points around are known.
             on_cable = np.zeros(len(xyz), dtype=bool)
@@ -897,25 +906,31 @@ def _surroundings(job, survey, state, lines, measured, own_u, classes, values, c
         step = (high - low) / max(len(paths[0]) - 1, 1)
         unseen = ~below.near(paths[0], 0.5)
         # Beside the cable, as far as objects are listed: a line may run along the edge of the cloud.
+        # In a sparse cloud the ground points themselves are metres apart.
+        dense = float(below.has(paths[0]).mean())
         aside = np.append(np.array(line.normal) * values["far"], 0.0)
-        # (Within 3 m of that place: the ground points of a sparse cloud are that far apart.)
-        sides = [~below.near(paths[0] + sign * aside, 1.6) & ~unseen for sign in (-1.0, 1.0)]
+        sides = [~(below.has(place) if dense > 0.97 else below.near(place, 0.5 if dense > 0.85 else 1.6)) & ~unseen
+                 for place in (paths[0] - aside, paths[0] + aside)]
         for name, missing in (("ground", ~np.isfinite(over[:len(paths[0])])), ("cloud", unseen),
                               ("side", max(sides, key=np.count_nonzero))):
             seen[(n, name)] = (1.0 - float(missing.mean()), rules().longest_run(missing, step))
         report("progress", 86.0 + 6.0 * (n + 1) / len(here))
 
     # Cables that stop while the cloud goes on.
+    hangs = {}                                    # support -> the directions of the cables that hang there
     for k in measured:
         records[k]["goes_on"] = records[k]["at_building"] = False
-    for (k, side, end), fixed in zip(ends, held):
+        for s in state["spans"][records[k]["span"]]["supports"] if records[k]["span"] >= 0 else ():
+            if s >= 0:
+                hangs.setdefault(s, []).append(lines[k].axis[:2])
+    for (k, side, end), fixed, wall in zip(ends, held, walled):
         line, u = lines[k], records[k]["drawn"][side]
         out = -1.0 if side == 0 else 1.0
         near, far = (present.has(line.world(np.array([u + out * d for d in some]),
                                             v=np.full(len(some), float(line.curve.v(u))))) for some in (AHEAD, FARTHER))
         # A cable held by a wall ends there; one that ends over a roof does not, when a pole stands ahead.
         inner = line.world(np.array([records[k]["drawn"][1 - side]]))[0]
-        fixed = fixed and not _pole_ahead(pole_points, end, inner)
+        fixed = fixed and (wall or not _pole_ahead(pole_points, end, inner, state["supports"], hangs))
         records[k]["at_building"] = records[k]["at_building"] or bool(fixed)
         # (A shadow right behind the end does not hide that the cloud goes on.)
         if not fixed and (np.count_nonzero(near) >= 2 or np.count_nonzero(far) >= 3):
@@ -965,14 +980,19 @@ def _surroundings(job, survey, state, lines, measured, own_u, classes, values, c
                  "no_ground": not bool(kinds_seen[KINDS.index("ground")])}, **_counts(state))
 
 
-def _pole_ahead(poles, end, inner) -> bool:
+def _pole_ahead(poles, end, inner, supports, hangs) -> bool:
     """Whether a pole stands where the next support would be, beyond the
-    ``end`` of a cable whose other end is ``inner``."""
-    if not len(poles):
-        return False
+    ``end`` of a cable whose other end is ``inner``. A pole whose cables
+    (``hangs``) all run across is one of another street."""
     way = (end - inner)[:2]
     length = float(np.hypot(*way))
     if length < 1.0:
+        return False
+    across = [(supports[s]["x"], supports[s]["y"]) for s, axes in hangs.items()
+              if max(abs(float(np.dot(axis, way))) for axis in axes) < 0.7 * length]
+    if len(poles) and across:
+        poles = poles[~np.isfinite(cKDTree(np.array(across)).query(poles[:, :2], distance_upper_bound=4.0)[0])]
+    if not len(poles):
         return False
     d = poles[:, :2] - end[:2]
     ahead, aside = d @ (way / length), np.abs(d @ np.array([-way[1], way[0]]) / length)
@@ -1040,9 +1060,9 @@ def _counts(state):
             "spans_rejected": sum(s["conductors"] == 0 and i in named for i, s in enumerate(spans)),
             "spans_part_cables": sum(s["status"] == "partly measured" and "cables" in s["part"] for s in spans),
             "spans_part_below": sum(s["status"] == "partly measured" and "below" in s["part"] for s in spans),
-            "spans_side": sum(rules().side_unseen(s) for s in spans),
-            "spans_objects": [s["name"] for s in spans if s.get("wire_objects") and s["conductors"]],
-            "wire_objects": sum(s.get("wire_objects") or 0 for s in spans if s["conductors"]),
+            "spans_side": sum("beside" in s["part"] for s in spans),
+            "spans_objects": [s["name"] for s in spans if "objects" in s["part"]],
+            "wire_objects": sum(s["wire_objects"] for s in spans if "objects" in s["part"]),
             "spans_checked": status("measured"), "spans_part": status("partly measured"),
             "spans_to_check": status("to check"), "spans_not": status("not assessed")}
 

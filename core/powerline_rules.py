@@ -37,6 +37,7 @@ ALONG_LEAST = 0.25
 AT_SUPPORT = 3.0                # insulators and jumpers with the wire class lie this close to a support
 BESIDE_CLOSE = 1.0              # noise around a cable reaches this far
 OBJECT_LEAST = 10               # points of a tree or a roof with the wire class, in one stretch
+CROSSING = 0.34                 # sine of 20 degrees: a piece of wire that lies more across a span crosses it
 
 _LENGTH = re.compile(r"(?<![\w.])(\d+(?:\.\d+)?) m\b")
 
@@ -487,7 +488,7 @@ def _to_cables(points, own, state, line_of):
     return first, a, second, b
 
 
-def left_over(state, line_of, points, surface, on, only=None) -> tuple:
+def left_over(state, line_of, points, surface, on, only=None, piece=None) -> tuple:
     """What the wire ``points`` that are on no conductor say about each span:
     {"left": how many lie along it, "along": the share of its length where
     they do, away from its cables, "far": how far from its cables they lie,
@@ -495,8 +496,9 @@ def left_over(state, line_of, points, surface, on, only=None) -> tuple:
     second distance, "object_at": the closest of these}. ``surface``: which
     ones lie on a roof, a wall or in a tree. ``on``: per span, how many
     points are on its conductors. ``only``: the spans to look at (all of
-    them). Second value: how many points are along no span, and on no
-    surface."""
+    them). ``piece``: for each point the short piece of wire it is on (-1:
+    none); one that crosses a span is not of its cables. Second value: how
+    many points are along no span, and on no surface."""
     spans, supports, conductors = state["spans"], state["supports"], state["conductors"]
     out = [{"left": 0, "along": 0.0, "far": 0.0, "objects": 0, "object_at": 0.0} for _span in spans]
     if len(points) == 0 or not spans:
@@ -504,6 +506,9 @@ def left_over(state, line_of, points, surface, on, only=None) -> tuple:
     limit = float((state.get("settings") or {}).get("far") or 0.0)
     order = np.argsort(points[:, 0], kind="stable")
     points, surface = np.asarray(points, dtype=np.float64)[order], np.asarray(surface, dtype=bool)[order]
+    ways = np.zeros((len(points), 2))                       # the direction of its piece
+    for k in np.unique(piece[piece >= 0]) if piece is not None else ():
+        ways[piece[order] == k] = line_of(int(k)).axis[:2]
     members, turned = {}, {}
     for k, record in enumerate(conductors):
         if not record.get("deleted"):
@@ -524,23 +529,25 @@ def left_over(state, line_of, points, surface, on, only=None) -> tuple:
             off, next_off = np.maximum(across, CLOSE_BY + 0.01), np.full(len(p), np.inf)
             cable = next_cable = np.zeros(len(p), dtype=np.int64)
         take = (off <= CLOSE_BY) | corridor.holds(along, across, p[:, 2])
-        if turned.get(i):
-            # Noise around a conductor that was rejected.
-            away = _to_cables(p, turned[i], state, line_of)[0]
-            take &= ~((away < BESIDE_CLOSE) & (away < off))
+        crossing = np.abs(ways[index] @ corridor.side) > CROSSING
+        counted[index[take & crossing]] = True
+        take &= ~crossing
+        # Beside a conductor that was rejected there is its noise.
+        away = (_to_cables(p, turned[i], state, line_of)[0] if turned.get(i) else np.full(len(p), np.inf))
+        noisy = (away < BESIDE_CLOSE) & (away < off)
         index = index[take]
-        found[i] = (corridor, index, *(value[take] for value in (off, along, cable, next_off, next_cable)))
+        found[i] = (corridor, index, *(value[take] for value in (off, along, cable, next_off, next_cable, noisy)))
         nearest[index] = np.minimum(nearest[index], off[take])
-    for i, (corridor, index, off, along, cable, next_off, next_cable) in found.items():
+    for i, (corridor, index, off, along, cable, next_off, next_cable, noisy) in found.items():
         # A point counts for the span whose cables are nearest, and for one
-        # whose next cable would hang there.
-        mine = (off <= nearest[index]) | (off <= corridor.gap)
+        # whose next cable would hang there, when it is not noise of a cable
+        # that is drawn in the first one.
+        mine = (off <= nearest[index]) | ((off <= corridor.gap) & (nearest[index] > BESIDE_CLOSE))
         flat = surface[index]
         wire = mine & ((off <= CLOSE_BY) | ~flat)
         counted[index[wire]] = True
         at_support = corridor.at_support(along)
         wire &= ~at_support
-        out[i]["left"] = int(np.count_nonzero(wire))
         # Those of a cable in pieces lie all along the span; what is around
         # the attachments and at one object does not.
         parts, count = max(int(round(corridor.length / STRETCH)), 1), max(len(members.get(i, ())), 1)
@@ -555,6 +562,11 @@ def left_over(state, line_of, points, surface, on, only=None) -> tuple:
         # cable has there. A missing cable has them on one side of a cable or
         # between two.
         least = max(IN_STRETCH, 0.1 * float(on[i]) / count / parts)
+        # (A rejected conductor can have run between two cables, or from one
+        # to the other: as many points as a cable has are no noise.)
+        few = noisy & (stretches(noisy) < least)[part]
+        wire &= ~few
+        out[i]["left"] = int(np.count_nonzero(wire))
         close = off < BESIDE_CLOSE
         pair = np.minimum(cable, next_cable) * count + np.maximum(cable, next_cable)
         some = wire & (off > APART)
@@ -565,12 +577,12 @@ def left_over(state, line_of, points, surface, on, only=None) -> tuple:
             out[i]["along"] = round(float(np.count_nonzero(filled)) / parts, 3)
             out[i]["far"] = round(float(np.percentile(off[some], 90)), 1)
         # A tree or a roof with the wire class: its distance was not measured.
-        some = mine & flat & ~at_support & (off < limit)
-        here = ((stretches(some & close, cable, count) >= max(OBJECT_LEAST, least))
-                | (stretches(some & ~close) >= OBJECT_LEAST))
-        some &= here[part]
-        if some.any() and members.get(i):
-            out[i].update({"objects": int(np.count_nonzero(some)), "object_at": round(float(off[some].min()), 2)})
+        some = mine & flat & ~at_support & ~few & (off < limit)
+        some &= np.where(close, (stretches(some & close, cable, count) >= max(OBJECT_LEAST, least))[part],
+                         (stretches(some & ~close) >= OBJECT_LEAST)[part])
+        if np.count_nonzero(some) >= OBJECT_LEAST and members.get(i):
+            # (Not the very closest point: it can be a stray one.)
+            out[i].update({"objects": int(np.count_nonzero(some)), "object_at": round(float(np.partition(off[some], 4)[4]), 2)})
     return out, int(np.count_nonzero(~counted & ~surface))
 
 
@@ -675,7 +687,7 @@ def judge(state, line_of, measured, wire, known=None):
     named = {c["span"] for c in conductors if not c.get("deleted")}
     for i, (span, out) in enumerate(zip(spans, found)):
         records = [conductors[k] for k in members.get(i, [])]
-        hard, questions, part, short, notes, near = [], [], [], [], [], []
+        hard, questions, part, short, notes, near, other = [], [], [], [], [], [], []
         left, on, along, far, objects, object_at = wire(i)
         if not records and i not in named and min(span["supports"]) < 0:
             hard.append("its cables were joined with those of another span")
@@ -696,8 +708,9 @@ def judge(state, line_of, measured, wire, known=None):
             questions.append({"kind": MISSING, "have": cables[i], "want": fewer[i],
                               "text": f"{cables[i]} conductor(s), but {fewer[i]} in the span next to it: one may be "
                                       "missing"})
-        # (As many as a tenth of what one cable has, however many cables there are.)
-        if records and (left > max(20, min(0.05, 0.10 / max(cables[i], 1)) * on) or along >= ALONG_LEAST):
+        # (A tenth of what one cable has is enough when they lie in more than one stretch of the span.)
+        limit = 0.05 if not along else min(0.05, 0.10 / max(cables[i], 1))
+        if records and (left > max(20, limit * on) or along >= ALONG_LEAST):
             percent, share = int(round(100.0 * left / max(left + on, 1))), int(round(100.0 * along))
             where = (f"wire points along {share} % of the span, up to {far:.1f} m from its cables," if along >= ALONG_LEAST
                      else f"{percent} % of its wire points")
@@ -721,12 +734,9 @@ def judge(state, line_of, measured, wire, known=None):
         aside = span.get("side_seen") if span.get("side_seen") is not None else 1.0
         if records and cloud >= CLOUD_LEAST and side_unseen(span):
             far_aside = float((state.get("settings") or {}).get("far") or 0.0)
-            near.append(f"nothing was scanned {far_aside:.1f} m beside the cables, on one side, along "
+            near.append(f"nothing was scanned {far_aside:.1f} m beside the cables, on one or both sides, along "
                         f"{100.0 * (1.0 - aside):.0f} % of the span (longest stretch {span.get('side_gap') or 0.0:.0f} m): "
                         "what is close there is not known")
-        if records and objects:
-            near.append(f"{objects} wire points that are not on a cable, the closest {object_at:.2f} m from a conductor, were "
-                        "not measured: a tree or a roof can have the wire class")
         at_wall = sum(bool(r.get("at_building")) for r in records)
         if at_wall:
             notes.append(f"{at_wall} conductor(s) end at a building")
@@ -745,18 +755,22 @@ def judge(state, line_of, measured, wire, known=None):
         if any(answer.get("kind") not in kinds for answer in span.get("accepted") or ()):
             span["accepted"] = [answer for answer in span["accepted"] if answer.get("kind") in kinds]
         still = [q for q in questions if not accepted(q, span.get("accepted"))]
+        if records and objects and not any(q["kind"] == WIRE for q in still):
+            other.append(f"{objects} wire points that are not on a cable, the closest about {object_at:.1f} m from a "
+                         "conductor, were not measured: a tree or a roof with the wire class looks like that")
         out["questions"] = questions
         out["open"] = still
         # Why a span is measured in part: its cables, or what is below or beside them.
-        out["part"] = [name for name, some in (("cables", short), ("below", part), ("beside", near)) if some]
+        out["part"] = [name for name, some in (("cables", short), ("below", part), ("beside", near), ("objects", other))
+                       if some]
         gone = no_line(span)
         asked = [q["text"] + ("" if q in still else ANSWERED[q["kind"] == EMPTY and gone]) for q in questions]
-        out["reasons"] = (hard + ([f"{check} conductor(s) to check"] if check else []) + short + part + near + notes
+        out["reasons"] = (hard + ([f"{check} conductor(s) to check"] if check else []) + short + part + near + other + notes
                           + remarks + asked)
         if hard or not records:
             out["status"] = NOT_ASSESSED
         elif check or still:
             out["status"] = TO_CHECK
         else:
-            out["status"] = PARTLY if short or part or near else MEASURED
+            out["status"] = PARTLY if short or part or near or other else MEASURED
     return found

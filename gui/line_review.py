@@ -621,6 +621,7 @@ class LineReviewDock(QDockWidget):
         else:
             # The heading of the loose wires stands for none of them.
             self.on_span, self.selected = False, None
+            self._stop_modes()
             self._refresh_buttons()
             self.tell("Pieces of wire in no span: choose one to see it.")
 
@@ -835,7 +836,7 @@ class LineReviewDock(QDockWidget):
         # The cables hang and slant: their points are moved along their own
         # curve to the station, so that a thick slice stays sharp.
         moved = wire[on].copy()
-        curves, heights, sides = [], [], []
+        curves, heights, sides, beside = [], [], [], []
         others = self._others(wire[on], owner[on])
         for k in self._shown() + others:
             if k is None:
@@ -851,6 +852,7 @@ class LineReviewDock(QDockWidget):
                 moved[own, i] += at - np.interp(moved[own, 0], u, path[order, i])
             if k in others:
                 curves.insert(0, Curve(k, [[v, z]], GREY, width=0.8, size=4.0))
+                beside.append((v, z))
                 continue
             record = review.conductors[k]
             curves.append(Curve(k, [[v, z]], STATUS_COLOURS.get(record["status"], GREY), width=1.8,
@@ -867,8 +869,10 @@ class LineReviewDock(QDockWidget):
         self.section.title = (f"Cross-section at {self.station * self._factor():.1f} {self.unit}, looking "
                               + self._looking())
         self._overlays()
+        if not heights and beside:
+            sides, heights = (list(values) for values in zip(*beside))      # only cables of other spans pass here
         if not keep:
-            if curves:
+            if heights:
                 bottom = float(np.percentile(near[inside][:, 2], 5)) if inside.any() else min(heights) - 6.0
                 bottom = max(bottom, min(heights) - 15.0)
                 self.section.show_range(min(sides) - 6.0, max(sides) + 6.0, bottom, max(heights) + 2.0)
@@ -1062,6 +1066,9 @@ class LineReviewDock(QDockWidget):
         keep, span = self.selected, self.span
         if keep is not None and (keep >= len(self.review.conductors) or self.review.conductors[keep].get("deleted")):
             keep = next(iter(self.review.members(span)), None) if span >= 0 else None
+        elif keep is not None and self.review.conductors[keep]["span"] != span:
+            # (Undone: it is in another span again.)
+            keep = next(iter(self.review.members(span)), None) if span is not None and span >= 0 else keep
         self._fill()
         self.selected = keep
         self._stop_modes()
@@ -1261,6 +1268,8 @@ class LineReviewDock(QDockWidget):
 
     def _on_handle(self, side, x, y):
         k = self.selected
+        if k is None:
+            return
         path, _seen = self.review.path(k, self.frame, 3)
         old = path[0 if side == 0 else 2]
         # A profile gives the place along the span and the height; across, the end stays.

@@ -336,7 +336,8 @@ class Review:
         if not touched.any():
             return counts                           # a piece of wire away from every span
         around = set(np.flatnonzero(_meet(boxes, boxes[touched])).tolist())
-        changed = {k for k in changed if not self.conductors[k].get("deleted")}
+        # (Those corrected before the last save were not measured since either.)
+        changed = {k for k, c in enumerate(self.conductors) if not c.get("deleted") and (k in changed or c.get("corrected"))}
         # The next measure gives every point to the curve it lies on, not to
         # the conductor it was fitted for.
         owner = self.owner.copy()
@@ -345,9 +346,9 @@ class Review:
         low, high = boxes[sorted(around)][:, :2].min(0), boxes[sorted(around)][:, 2:].max(0)
         there = [k for k, c in enumerate(self.conductors) if not c.get("deleted") and (
             c["span"] in around or (c["span"] < 0 and self._crosses(k, low, high)))]
-        for some in ([k for k in there if self.conductors[k]["status"] != "rejected"],
-                     [k for k in there if self.conductors[k]["status"] == "rejected"]):
-            # To the nearest curve, where it is within reach; a rejected one gets what is left.
+        last = {k for k in there if self.conductors[k]["status"] == "rejected" or rules.is_piece(self.conductors[k])}
+        for some in ([k for k in there if k not in last], sorted(last)):
+            # To the nearest curve, where it is within reach; a rejected one and a short piece get what is left.
             index = np.flatnonzero((owner < 0) & (self.wire[:, :2] >= low).all(1) & (self.wire[:, :2] <= high).all(1))
             if not some or not len(index):
                 continue
@@ -356,12 +357,13 @@ class Review:
             reach = np.array([rules.reach_of(self.line(k)) for k in some] + [0.0])
             on = distance < reach[which]
             owner[index[on]] = np.array(some)[which[on]]
-        pieces = [bool(not c.get("deleted") and rules.is_piece(c)) for c in self.conductors] + [False]
-        free = (owner < 0) | np.array(pieces)[owner]
+        on_piece = np.array([bool(not c.get("deleted") and rules.is_piece(c)) for c in self.conductors] + [False])[owner]
+        free = (owner < 0) | on_piece
         surface = self.surface[free] if self.surface is not None else np.zeros(int(free.sum()), dtype=bool)
         spans = np.array([c["span"] for c in self.conductors] + [-1], dtype=np.int64)[owner]
         on = np.bincount(spans[spans >= 0], minlength=len(self.spans))
-        found, _apart = rules.left_over(self.state, self.line, self.wire[free], surface, on, around)
+        found, _apart = rules.left_over(self.state, self.line, self.wire[free], surface, on, around,
+                                        np.where(on_piece, owner, -1)[free])
         for i in np.flatnonzero(touched).tolist():
             counts[i] = rules.counts_of(found[i], on[i])
         return counts
@@ -385,7 +387,8 @@ class Review:
         now, then = self.conductors[k], self._first[k]
         return now is then or (then.get("curve") is not None and all(
             now.get(name) == then.get(name) for name in ("curve", "drawn", "span"))
-            and (now["status"] == "rejected") == (then["status"] == "rejected") and not now.get("deleted"))
+            and (now["status"] == "rejected") == (then["status"] == "rejected") and not now.get("deleted")
+            and rules.is_piece(now) == rules.is_piece(then))
 
     def _crosses(self, k, low, high) -> bool:
         ends = self._ends(k)[:, :2]

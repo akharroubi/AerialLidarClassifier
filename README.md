@@ -1254,15 +1254,16 @@ placed where the conductors change spans side by side. Supports are numbered
 along each line, and a span is named by its line and supports, for example
 `L1 S3-S4`. `open` stands for an end where no support was found: the line
 leaves the point cloud there, or its cables end inside it (then the span is
-*partly measured*). A cable that ends at a building, such as a service drop, is
-taken as whole, unless the next pole stands ahead of it.
+*partly measured*). A cable that ends at the wall of a building, such as a
+service drop, is taken as whole. So is one that ends over a roof, unless its
+next pole stands ahead.
 
 **Status of a span**, with the reason in its `note`:
 
 | Status | Meaning |
 |---|---|
 | Measured | The cables were seen, and so was what lies below and beside them |
-| Partly measured | Something is not known: the cables stop inside the point cloud, one is drawn over a part of the span only, no ground (or no point at all) was seen under more than a tenth of the span or 10 m of it, nothing was scanned beside the cables on one side (the edge of the cloud), or wire points that are not on a cable lie close to it: a tree or a roof with the wire class, whose distance was not measured |
+| Partly measured | Something is not known: the cables stop inside the point cloud, one is drawn over a part of the span only, no ground (or no point at all) was seen under more than a tenth of the span or 10 m of it, nothing was scanned beside the cables (the edge of the cloud, or a hole in it), or wire points that are not on a cable lie close to it: a tree or a roof with the wire class, whose distance was not measured |
 | To check | A conductor needs a look, or one may be missing (the span next to it has more, or wire points along the span are on no conductor). When a line carries fewer cables on three or more of its last spans, the note says so and the span is not *to check* |
 | Not assessed | Too little was seen, every conductor was rejected, or no conductor was found between two supports where a line seems to go on. An empty result on such a span says nothing |
 

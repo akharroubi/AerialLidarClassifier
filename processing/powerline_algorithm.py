@@ -492,7 +492,7 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
             "them. "
             "<i>Partly measured</i>: something is not known, and the note says what: the cables stop inside the point "
             "cloud, one is drawn over a part of the span only, no ground (or no point at all) was seen under more "
-            "than a tenth of the span or 10 m of it, nothing was scanned beside the cables on one side, or a tree or a "
+            "than a tenth of the span or 10 m of it, nothing was scanned beside the cables, or a tree or a "
             "roof with the wire class lies close to them. <i>To "
             "check</i>: a conductor needs a look, or one may be missing (the span next to it has more, or "
             "wire points are left over). "
@@ -1232,20 +1232,20 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
                 "spans).")
         if summary["spans_side"]:
             feedback.pushWarning(
-                f"Spans with nothing scanned {text(job['far'])} beside the cables, on one side: {summary['spans_side']}. The "
-                "line runs along the edge of the point cloud there, or beside a hole in it: what is close on that side is not known "
-                "(field 'note' of the spans). Add the other tiles of the survey if there are any.")
+                f"Spans with nothing scanned {text(job['far'])} beside the cables, on one or both sides: "
+                f"{summary['spans_side']}. The line runs along the edge of the point cloud there, or beside a hole in it: "
+                "what is close there is not known (field 'note' of the spans). Add the other tiles of the survey if there "
+                "are any.")
         if summary["spans_objects"]:
             names = summary["spans_objects"]
             feedback.pushWarning(
                 f"Wire points that are not on a cable, closer than {text(job['far'])} to a conductor: "
-                f"{summary['wire_objects']:,}, on {', '.join(names[:12])}{', ...' if len(names) > 12 else ''}. A tree or a roof "
-                "can have the wire class: their distance was not measured.")
+                f"{summary['wire_objects']:,}, on {', '.join(names[:12])}{', ...' if len(names) > 12 else ''}. A tree or a "
+                "roof with the wire class looks like that: their distance was not measured.")
         if summary["class_13"]:
             feedback.pushInfo(
-                f"The point cloud has {summary['class_13']:,} points of class 13, the shield or earth wire of the standard, "
-                "which is in none of the lists. To have it measured as a cable, add 13 to "
-                "'Wire classes'.")
+                f"The point cloud has {summary['class_13']:,} points of class 13, the shield or earth wire of the "
+                "standard, which is in none of the lists. To have it measured as a cable, add 13 to 'Wire classes'.")
         self._say_unlisted(feedback, summary["unlisted"], text(job["far"]), text)
         if summary["spans_missing"]:
             feedback.pushWarning(

@@ -1259,6 +1259,29 @@ class Panels(unittest.TestCase):
             self.dock.tree.setCurrentItem(self.dock._item_of(other))
         self.join_over_a_gap(row)
 
+    def test_97_another_line_crosses_a_span_without_conductors(self):
+        """Only its cables pass the cross-section there: the result opens,
+        and the row can be chosen. The heading of the loose wires leaves
+        nothing to drag."""
+        dock, review = self.dock, self.dock.review
+        dock.select(review.members(1)[0])
+        state = json.loads((self.folder / "powerline_state.json").read_text(encoding="utf-8"))
+        # The conductors of the first span belong to another line that lies there; the span has none.
+        spans = state["spans"]
+        spans.append(dict(spans[0], name="L9 S1-S2", line="L9"))
+        for record in state["conductors"]:
+            if record["span"] == 0:
+                record["span"] = len(spans) - 1
+        (self.folder / "powerline_state.json").write_text(json.dumps(state), encoding="utf-8")
+        self.assertTrue(dock.open_folder(str(self.folder)))
+        dock.show_span(0)
+        dock._ask_about(0)
+        self.assertGreater(len(dock.section.curves), 0)
+        self.assertIn("no wire point lies", dock.message.text())
+        self.assertFalse(dock.grab().isNull())
+        dock._on_handle(0, 5.0, 12.0)
+        self.assertFalse(dock.review.changed)
+
     def test_83_saved_apart_with_new_numbers(self):
         """After a join, a save in another place: every row still stands for
         its own conductor."""
@@ -1758,12 +1781,12 @@ class Panels(unittest.TestCase):
             self.assertIn("wire classes of the result (14; the form has 13, 14)", asked[-1])
             panel.set_value("WIRE_CLASSES", "14")
             # A run of the form that was refused tells nothing about this result.
-            held = panel.form_at_last_run
+            form_then = panel.form_at_last_run          # (not 'held': the signals keep no reference to it)
             panel.set_value("INPUT", str(self.folder / "gone.las"))
             panel.set_value("NEAR", 6.0)
             panel._run()
             wait_for(lambda: panel._task is None, 60)
-            self.assertIs(panel.form_at_last_run, held)
+            self.assertIs(panel.form_at_last_run, form_then)
             panel.set_value("NEAR", 3.0)
             ended[:] = [True]
             self.assertFalse(dock.review.state.get("review_pending"))
@@ -1776,7 +1799,7 @@ class Panels(unittest.TestCase):
             dock.select(1)
             dock.reject_button.click()
             dock.update_button.click()
-            self.assertTrue(wait_for(lambda: len(ended) == 2, 60))
+            self.assertTrue(wait_for(lambda: len(ended) == 2, 60), (ended, panel.status.text(), dock.message.text()))
             self.assertEqual(ended[1], False)
             self.assertFalse(dock._measuring)
             self.assertIn("were not measured again", dock.message.text())

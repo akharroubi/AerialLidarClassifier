@@ -425,6 +425,75 @@ def test_points_left_out_stay_answered_after_a_save(measured, review):
     assert abs(again._wire_counts()[1][0] - before[1][0]) < 10
 
 
+@pytest.mark.parametrize("apart", [0.4, 0.8])
+def test_a_wrong_conductor_between_two_cables_rejected(tmp_path, apart):
+    """It ran from one cable to the other. Rejected, the span does not read
+    measured: both cables are on no conductor."""
+    from test_powerline import measure, plain
+    scene = plain((0, 70, 140), offsets=((-3, 0), (0, 0), (apart, 0)), top=12, constant=700.0)
+    _, state, _, paths, work = measure(tmp_path, scene)
+    review = Review(work)
+    first, second = sorted(review.members(0), key=lambda k: abs(review.frame(0).local(review._ends(k))[:, 1].mean()))[:2]
+    index = [review.points_of(k) for k in (first, second)]
+    line = review.line(first)
+    u = [line.local(review.wire[i])[0] for i in index]
+    middle = 0.5 * sum(review.conductors[first]["drawn"])
+    mixed = np.concatenate([index[0][u[0] < middle], index[1][u[1] >= middle]])
+    wrong = review_module.fit_conductor(review.wire[mixed])
+    record = review._edit(first)
+    record.update({"curve": wrong.record(), "drawn": [wrong.curve.start, wrong.curve.end]})
+    review._edit(second).update({"deleted": True, "status": "rejected"})
+    review._give(np.concatenate(index), -1)
+    review._forget()
+    review.set_status(first, "rejected")
+    assert review.span_status(0) == "to check", review.reasons(0)
+    review.save()
+    job, again = job_of(tmp_path, paths, near_points=False, review=str(work))
+    result = worker.run(job)
+    span = results(again)["spans"][0]
+    assert span["status"] == "to check" and any("on no conductor" in r for r in span["reasons"]), span
+    assert result["wire_apart"] < 10                        # they lie along the span
+
+
+def test_the_noise_of_a_rejected_conductor(tmp_path):
+    """It lies along the span, and asks nothing."""
+    from test_powerline import measure, plain
+    scene = plain((0, 80, 160), top=14, constant=700.0, per_m=25)
+    wire = scene.points(14)
+    some = scene.rng.random(len(wire)) < 0.04
+    wire[some, 2] += scene.rng.uniform(0.2, 0.7, int(some.sum())) * scene.rng.choice([-1, 1], int(some.sum()))
+    scene.parts[14] = [wire]
+    _, state, _, paths, work = measure(tmp_path, scene)
+    review = Review(work)
+    review.set_status(review.members(0)[1], "rejected")
+    assert [q["kind"] for q in review.questions(0)] == ["missing"], review.reasons(0)
+    review.save()
+    job, again = job_of(tmp_path, paths, near_points=False, review=str(work))
+    result = worker.run(job)
+    assert [q["kind"] for q in results(again)["spans"][0]["questions"]] == ["missing"] and result["wire_apart"] < 50
+
+
+def test_a_piece_on_a_cable_takes_none_of_its_points(tmp_path):
+    """A short curve on the points of a cable that is drawn: the points are
+    the cable's, before and after the piece was approved."""
+    from test_powerline import measure, plain
+    scene = plain((0, 80, 160), top=14, constant=700.0)
+    _, state, _, paths, work = measure(tmp_path, scene)
+    k = next(k for k, c in enumerate(state["conductors"]) if c["span"] == 0)
+    low, high = state["conductors"][k]["drawn"]
+    piece = dict(state["conductors"][k], name="loose 1", span=-1, kind="short", status="to check", drawn=[low + 20, low + 28],
+                 reasons=["short piece of wire away from any line"])
+    (work / worker.STATE).write_text(json.dumps(dict(state, conductors=state["conductors"] + [piece])), encoding="utf-8")
+    job, second = job_of(tmp_path, paths, near_points=False, review=str(work))
+    worker.run(job)
+    after = results(second)
+    assert after["spans"][0]["wire_left"] == 0 and after["spans"][0]["status"] == "measured"
+    review = Review(second)
+    for status in ("approved", "to check", "rejected"):
+        review.set_status(len(review.conductors) - 1, status)
+        assert review.span_status(0) == "measured", (status, review.reasons(0))
+
+
 def test_a_piece_away_from_every_span(tmp_path):
     """Approved, rejected and set back: the spans stay as they are."""
     from test_powerline import measure, plain

@@ -1018,7 +1018,7 @@ def test_a_tree_with_the_wire_class(tmp_path):
     span = next(s for s in state["spans"] if s["wire_objects"])
     assert span["status"] == "partly measured" and span["conductors"] == 3
     assert span["wire_object_at"] == pytest.approx(1.2, abs=0.2)
-    assert any("were not measured: a tree or a roof can have the wire class" in r for r in span["reasons"])
+    assert any("were not measured: a tree or a roof with the wire class looks like that" in r for r in span["reasons"])
     assert result["spans_objects"] == [span["name"]] and result["spans_part_below"] == 0
 
 
@@ -1029,7 +1029,7 @@ def test_the_edge_of_the_cloud_beside_a_line(tmp_path):
         scene.parts[code] = [p[p[:, 1] > -4.0] for p in scene.parts[code]]
     result, state, _, _, _ = measure(tmp_path, scene)
     assert {s["status"] for s in state["spans"]} == {"partly measured"} and result["spans_side"] == 2
-    assert all("nothing was scanned 5.0 m beside the cables, on one side, along 100 % of the span" in s["reasons"][0]
+    assert all("nothing was scanned 5.0 m beside the cables, on one or both sides, along 100 %" in s["reasons"][0]
                for s in state["spans"])
 
 
@@ -1041,6 +1041,83 @@ def test_a_shield_wire_in_class_13_is_told(tmp_path):
     job, _ = job_of(tmp_path, paths, near_points=False)
     job["classes"]["wire"] = [13, 14]
     assert worker.run(job)["class_13"] == 0
+
+
+def test_the_distance_of_a_tree_beside_noise(tmp_path):
+    """Stray points right at the cables do not make the tree close."""
+    scene = plain((0, 80, 160), top=14, constant=700.0, per_m=30)
+    wire = scene.points(14)
+    some = scene.rng.random(len(wire)) < 0.02
+    wire[some] += scene.rng.normal(0, 0.25, (int(some.sum()), 3))
+    scene.parts[14] = [wire]
+    place = scene.cables[2][2][200]
+    ball(scene, place + [0, 4.0 + 1.2, 0], radius=1.2, count=1500, code=14)
+    _, state, _, _, _ = measure(tmp_path, scene)
+    span = next(s for s in state["spans"] if s["wire_objects"])
+    assert span["wire_object_at"] == pytest.approx(4.0, abs=0.25), span
+
+
+def test_noise_of_the_line_beside_it(tmp_path):
+    """Two sound lines, closer to each other than their own cables are."""
+    scene = plain((0, 200, 400), offsets=((-6, 0), (0, 0), (6, 0)), top=20, constant=1200.0, per_m=60)
+    other = scenes_module.line_scene([(-6, 0), (0, 0), (6, 0)], [0, 200, 400], [20] * 3, 1200.0, seed=5, bends=[19.0] * 3,
+                                     per_m=60)
+    for code in (14, 15):
+        scene.parts[code] = scene.parts[code] + other.parts[code]
+    wire = scene.points(14)
+    some = scene.rng.random(len(wire)) < 0.01
+    wire[some, 2] += scene.rng.uniform(0.15, 0.6, int(some.sum())) * scene.rng.choice([-1, 1], int(some.sum()))
+    scene.parts[14] = [wire]
+    _, state, _, _, _ = measure(tmp_path, scene)
+    line = [s for s in state["spans"] if s["conductors"] == 3]
+    assert len(line) == 4 and not any(q["kind"] == "wire" for s in line for q in s["questions"]), [s["reasons"] for s in line]
+
+
+def test_noise_on_a_line_with_six_cables(tmp_path):
+    scene = plain((0, 200, 400), offsets=tuple((x, y) for x in (-4, 4) for y in (0, 3, 6)), top=24, constant=1200.0,
+                  per_m=20)
+    wire = scene.points(14)
+    some = scene.rng.random(len(wire)) < 0.03
+    wire[some, 2] += scene.rng.uniform(0.15, 0.6, int(some.sum())) * scene.rng.choice([-1, 1], int(some.sum()))
+    scene.parts[14] = [wire]
+    _, state, _, _, _ = measure(tmp_path, scene)
+    line = [s for s in state["spans"] if s["conductors"] == 6]
+    assert len(line) == 2 and not any(q["kind"] == "wire" for s in line for q in s["questions"]), [s["reasons"] for s in line]
+
+
+def test_pieces_of_a_wire_that_crosses(tmp_path):
+    """A narrow cloud cuts the cables that cross below the line into short
+    pieces: none of them is a cable of this line."""
+    scene = plain((0, 90, 180), top=14, constant=900.0)
+    for x in (30.0, 42.0, 54.0):
+        y = scene.rng.uniform(-5, 5, 150)
+        scene.add(14, np.column_stack([np.full(150, x), y, np.full(150, 8.0)]) + scene.rng.normal(0, .02, (150, 3)))
+    for code in scene.parts:
+        scene.parts[code] = [p[np.abs(p[:, 1]) < 5.5] for p in scene.parts[code]]
+    result, state, _, _, _ = measure(tmp_path, scene)
+    line = [s for s in state["spans"] if s["conductors"] == 3]
+    assert len(line) == 2 and not any(q["kind"] == "wire" for s in line for q in s["questions"]), [s["reasons"] for s in line]
+    assert result["wire_apart"] == 0
+
+
+@pytest.mark.parametrize("cut, wanted", [(1.0, "partly measured"), (3.0, "partly measured"), (9.0, "measured")])
+def test_a_strip_that_is_missing_beside_a_line(tmp_path, cut, wanted):
+    """Ground every half metre: a strip from 3 m outwards is missed too."""
+    scene = plain((0, 150, 300), ground=False)
+    scene.ground((-25, -25), (325, 25), 0.5)
+    for code in scene.parts:
+        scene.parts[code] = [p[p[:, 1] < 3.0 + cut] for p in scene.parts[code]]
+    _, state, _, _, _ = measure(tmp_path, scene)
+    assert {s["status"] for s in state["spans"]} == {wanted}, [s["reasons"] for s in state["spans"]]
+
+
+def test_a_corridor_that_is_narrow_on_both_sides(tmp_path):
+    scene = plain((0, 150, 300))
+    for code in scene.parts:
+        scene.parts[code] = [p[np.abs(p[:, 1]) < 4.0] for p in scene.parts[code]]
+    result, state, _, _, _ = measure(tmp_path, scene)
+    assert result["spans_side"] == 2
+    assert all("beside the cables, on one or both sides, along" in s["reasons"][0] for s in state["spans"])
 
 
 def test_a_line_that_was_not_found_is_said(tmp_path):
@@ -1307,23 +1384,60 @@ def test_cables_that_cross_are_to_check():
 
 
 def test_a_shed_below_the_line_holds_no_cable(tmp_path):
-    """Cables that stop above a low building go on; at a wall they end,
-    unless the next pole stands ahead."""
-    for height, ahead, wanted in ((3.0, True, "partly measured"), (11.6, True, "partly measured"),
-                                  (11.6, False, "measured")):
+    """Cables that stop above a low building go on, and so do those that end
+    over a roof when a pole without a line stands ahead. At a wall they end."""
+    for below, ahead, wanted in ((9.0, True, "partly measured"), (0.0, True, "measured"), (0.0, False, "measured"),
+                                 (1.0, True, "partly measured"), (1.0, False, "measured")):
         scene = plain((0, 150, 350))
         wire = scene.points(14)
         scene.parts[14] = [wire[~(wire[:, 0] > 250)]]
         x, y = np.meshgrid(np.arange(249, 254, 0.3), np.arange(-5, 5, 0.3))
         top = scene.cables[4][2]
-        z = float(np.interp(250, top[:, 0], top[:, 2])) if height > 5 else height
+        z = float(np.interp(250, top[:, 0], top[:, 2])) - below
         scene.add(6, np.column_stack([x.ravel(), y.ravel(), np.full(x.size, z)]))
         if not ahead:
             pole = scene.points(15)
             scene.parts[15] = [pole[pole[:, 0] < 300]]
-        _, state, _, _, _ = measure(tmp_path, scene, f"shed{height}{ahead}")
+        _, state, _, _, _ = measure(tmp_path, scene, f"shed{below}{ahead}")
         stub = [s for s in state["spans"] if min(s["supports"]) < 0]
-        assert {s["status"] for s in stub} == {wanted}, (height, [s["reasons"] for s in stub])
+        assert {s["status"] for s in stub} == {wanted}, (below, ahead, [s["reasons"] for s in stub])
+
+
+def test_a_line_that_is_lost_over_a_roof(tmp_path):
+    """The next pole holds the rest of it: the cables do not end at the roof."""
+    scene = plain((0, 150, 350, 500))
+    wire = scene.points(14)
+    scene.parts[14] = [wire[~((wire[:, 0] > 250) & (wire[:, 0] < 349))]]
+    top = scene.cables[4][2]
+    x, y = np.meshgrid(np.arange(249, 254, 0.3), np.arange(-5, 5, 0.3))
+    scene.add(6, np.column_stack([x.ravel(), y.ravel(), np.full(x.size, float(np.interp(250, top[:, 0], top[:, 2])) - 1.0)]))
+    _, state, _, _, _ = measure(tmp_path, scene)
+    stub = [s for s in state["spans"] if min(s["supports"]) < 0]
+    assert stub and {s["status"] for s in stub} == {"partly measured"}, [(s["name"], s["reasons"]) for s in state["spans"]]
+    assert all("stop inside the point cloud" in s["reasons"][0] for s in stub)
+
+
+@pytest.mark.parametrize("mast", [False, True])
+def test_a_service_drop_before_another_street(tmp_path, mast):
+    """It ends at the wall of a house, or at a mast on its roof; the poles
+    behind the house hold the line of the next street."""
+    scene = plain((0, 40, 80, 120), offsets=((0, 0),), top=9, constant=300.0)
+    top = np.array([40.0, 0.0, 8.8])
+    wall = np.array([40.5, 14.5, 5.5])
+    scene.cable(1, 1, top, wall, 400.0, per_m=20)
+    if mast:
+        x, y = np.meshgrid(np.arange(33, 48, 0.25), np.arange(13, 22, 0.25))
+        scene.add(6, np.column_stack([x.ravel(), y.ravel(), np.full(x.size, 4.6)]))
+    else:
+        x, z = np.meshgrid(np.arange(33, 48, 0.25), np.arange(0, 6.5, 0.25))
+        scene.add(6, np.column_stack([x.ravel(), np.full(x.size, 14.6), z.ravel()]))
+    street = scenes_module.line_scene([(0, 0.0)], [0, 40, 80, 120], [9] * 4, 300.0, seed=6, bends=[45.0] * 4)
+    for code in (14, 15):
+        scene.parts[code] = scene.parts[code] + street.parts[code]
+    _, state, _, _, _ = measure(tmp_path, scene)
+    drop = [s for s in state["spans"] if min(s["supports"]) < 0]
+    assert len(drop) == 1 and drop[0]["status"] == "measured", drop
+    assert drop[0]["reasons"] == ["1 conductor(s) end at a building"]
 
 
 def test_a_tree_at_a_support_counts_for_both_spans(tmp_path):
