@@ -191,11 +191,18 @@ def differences(now, then) -> list:
 
 def typed_in_form(form, folder, before=None) -> list:
     """The settings typed in the form of the tool that are not those of the
-    result: [(what, form, result)]. ``before``: what the form held at its
-    last run (None: its starting values); without a change since, nothing
-    was typed."""
+    result: [(what, form, result)]. ``before``: what the form held at the
+    last run that succeeded, and its output folder (None: there was none).
+    Nothing was typed when the form is as it was at the run of this result,
+    or as it starts."""
     tool = PowerLineClearanceAlgorithm
-    if not differences(form, before or {tool.NEAR: START_NEAR, tool.FAR: START_FAR}):
+    start = {tool.NEAR: START_NEAR, tool.FAR: START_FAR}
+    held, where = before or (start, folder)
+    if not same_folder(where or folder, folder):
+        # The last run was of another result. Starting values that are back
+        # in the form after it were typed as well.
+        held = start if not differences(held, start) else None
+    if held is not None and not differences(form, held):
         return []
     return differences(form, settings_of(folder))
 
@@ -765,8 +772,10 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
             if (review / ASIDE).is_file():
                 feedback.pushWarning(
                     f"The checked result in {review} has corrections that were not saved when QGIS closed: they are not "
-                    "used. Open that folder with 'Open result...' in Check conductors, take them back, then click Update "
-                    "distances.")
+                    "used"
+                    + (". They are kept in a folder of their own, named at the end of this log. To use them, open that folder "
+                       if same_folder(review, output_folder) else ". To use them, open that folder ")
+                    + "with 'Open result...' in Check conductors, take them back, then click Update distances.")
             if changed:
                 feedback.pushWarning(
                     "This run uses other settings than the checked result: "
@@ -785,7 +794,7 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
         staging = None
         try:
             refuse_unwritable(output_folder)
-            self._refuse_other_files(output_folder)
+            self._refuse_other_files(output_folder, review)
             self._release(feedback, output_folder, DELIVERY)
             classify = self.parameterAsEnum(parameters, self.CLASSIFY, context)
             if classify == CLASSIFY_FIRST and review is None:
@@ -834,31 +843,37 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
                     "folder, or the point cloud of the survey itself. Nothing was run.")
 
     @staticmethod
-    def _refuse_other_files(output_folder) -> None:
+    def _refuse_other_files(output_folder, review=None) -> None:
         """Files with the names of this tool's results that it did not make
         are never replaced."""
         record, own = _read(output_folder / RECORD), set()
         if record.get("tool") == TOOL:
             own = set(record.get("files") or DELIVERY) | {RECORD}
         elif (output_folder / STATE).is_file():
-            # Its record is gone, or another tool wrote its own.
-            own = set(DELIVERY) - ({RECORD} if (output_folder / RECORD).exists() else set())
+            # Its record is gone or cannot be read, or another tool wrote its own.
+            own = set(DELIVERY) - ({RECORD} if record else set())
         there = [name for name in DELIVERY if name not in own and (output_folder / name).exists()]
         if there:
             raise QgsProcessingException(
                 f"The output folder holds files with the names of this tool's results that it did not make: "
-                f"{', '.join(there)}. Choose another output folder, so that they are not replaced. Nothing was run.")
+                f"{', '.join(there)}. Choose another output folder, so that they are not replaced. Nothing was run."
+                + ("" if review is None or not same_folder(review, output_folder) else
+                   f" The corrections saved in {review} are used all the same when you choose that folder in 'Measure again "
+                   "with the conductors checked in this result folder' (advanced parameters) and another output folder."))
 
     @staticmethod
-    def _keep_corrections(output_folder, feedback, review=None) -> bool:
+    def _keep_corrections(output_folder, feedback, review=None, told=False) -> bool:
         """This run replaces a result that was corrected by hand and does not
         use its corrections: they are copied to a folder of their own first.
-        (Not when they are those of ``review``, which it uses.) Returns
+        (Not when they are those of ``review``, which it uses. ``told``: the
+        user knows already that there are unsaved ones.) Returns
         whether there were unsaved ones, to be removed once the new files
         are in place."""
         state = _read(output_folder / STATE)
         unsaved = (output_folder / ASIDE).is_file()
         touched = corrected(state)
+        if touched and review is not None and same_folder(review, output_folder):
+            touched = 0
         if touched and review is not None:
             def answers(state):
                 return ([(c.get("name"), c.get("status"), c.get("fit"), c.get("drawn"), c.get("curve"))
@@ -881,7 +896,9 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
             raise QgsProcessingException(
                 f"The output folder holds corrections made by hand ({touched}), and they could not be copied to "
                 f"a safe place first ({exc}). Choose another output folder. Nothing was replaced.") from exc
-        if unsaved:
+        if unsaved and told:
+            feedback.pushInfo(f"The corrections that were not saved when QGIS closed are kept in {kept}.")
+        elif unsaved:
             feedback.pushWarning(
                 "The output folder held corrections that were not saved when QGIS closed"
                 + (f", and {touched} that were" if touched else "") + f". This run does not use them; they are kept in {kept}. "
@@ -1002,7 +1019,7 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
             "counts": {key: summary[key] for key in (
                 "spans", "spans_checked", "spans_part", "spans_to_check", "spans_missing", "spans_not", "spans_empty",
                 "spans_part_cables", "spans_part_below", "spans_rejected", "trees_lost", "trees_guessed", "supports",
-                "conductors", "loose", "to_check", "wire_points", "wire_used", "places", "nearer", "ground_places",
+                "conductors", "rejected", "loose", "to_check", "wire_points", "wire_used", "places", "nearer", "ground_places",
                 "trees", "own_returns", "own_returns_spans", "kinds", "unlisted")},
             "length_of_conductors": places.length(summary["length"], 1), "units_of_the_point_cloud": summary["units"],
             "parameters": self._parameters_to_repeat(parameters, context),
@@ -1015,7 +1032,7 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
                 raise QgsProcessingException(
                     "The conductors of this result were corrected while it was measured. Nothing was replaced and the "
                     "corrections are kept: run it again to measure with them.")
-            unsaved = (output_folder / ASIDE).is_file() and self._keep_corrections(output_folder, feedback)
+            unsaved = self._keep_corrections(output_folder, feedback, job["review"], told=True)
         else:
             unsaved = self._keep_corrections(output_folder, feedback, job["review"])
         self._publish(staging, output_folder, written, [n for n in DELIVERY if n not in written], feedback)
@@ -1162,10 +1179,14 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
         if summary["spans_empty"]:
             feedback.pushWarning(
                 f"Spans without any conductor: {summary['spans_empty']}. Two supports where a line goes on, and no wire "
-                "point lies between them: look at the wire class there. Nothing was measured on these spans.")
+                "point lies between them: look at the wire class there. Nothing was measured on these spans. Where no line "
+                "hangs (a lamp or another pole behind the end of a line), choose the span in 'Check conductors' and click "
+                "Reject.")
         if summary["spans_rejected"]:
             feedback.pushInfo(f"Spans whose conductors were all rejected in the review: {summary['spans_rejected']}. "
                               "Nothing was measured there.")
+        if summary["rejected"]:
+            feedback.pushInfo(f"Conductors rejected in the review and not measured: {summary['rejected']}.")
         if summary["spans_part_cables"]:
             feedback.pushWarning(
                 f"Spans where a cable was measured in part only: {summary['spans_part_cables']}. It stops inside the point "

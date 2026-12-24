@@ -81,8 +81,8 @@ SCENE_TOOL = Path(__file__).resolve().parent / "powerline_scene.py"
 UTM = [[1024, 1], [1025, 1], [3072, 32631], [3076, 9001]]
 NEW_YORK = [[1024, 1], [1025, 1], [3072, 2263]]        # US survey feet, known by its code
 FOOT = 1200.0 / 3937.0
-CLOUD, FEET, NO_CRS, UNCLASSIFIED, FEET_NO_CRS, DATED = (WORK / f"{name}_0.las" for name in (
-    "line", "feet", "nocrs", "plain", "feetnocrs", "2026.03.07_line"))
+CLOUD, FEET, NO_CRS, UNCLASSIFIED, FEET_NO_CRS, GAP, DATED = (WORK / f"{name}_0.las" for name in (
+    "line", "feet", "nocrs", "plain", "feetnocrs", "gap", "2026.03.07_line"))
 TILES = [WORK / f"tile_{i}.las" for i in range(3)]
 
 
@@ -107,6 +107,7 @@ def write_surveys():
     make(name="nocrs")
     make(name="plain", keys=UTM, classes=1)
     make(name="feetnocrs", unit=FOOT, origin=[1000000.0, 200000.0])
+    make(name="gap", keys=UTM, gap=[60, 125])
     make(name="2026.03.07_line", keys=UTM)
 
 
@@ -442,6 +443,51 @@ class Clearance(unittest.TestCase):
         self.assertIn("report.html, run.json", str(caught.exception))
         self.assertEqual((other / "report.html").read_text(encoding="utf-8"), "mine")
         self.assertEqual({p.name for p in other.iterdir()}, {"report.html", "run.json"})
+        # A record that was cut, or holds no object, is its own when its state lies beside it.
+        for text in ('{"tool": "Power li', "[]"):
+            (folder / "run.json").write_text(text, encoding="utf-8")
+            again, _ = run(dict(algorithm_module.update_parameters(folder), LOAD_RESULTS=False))
+            self.assertEqual(json.loads((folder / "run.json").read_text(encoding="utf-8"))["tool"], algorithm_module.TOOL)
+        # That of another tool is not, and the message says how to go on.
+        (folder / "run.json").write_text('{"tool": "Profiles and cross-sections"}', encoding="utf-8")
+        with self.assertRaises(QgsProcessingException) as caught:
+            run(dict(algorithm_module.update_parameters(folder), LOAD_RESULTS=False))
+        self.assertIn("are used all the same when you choose that folder in 'Measure again", str(caught.exception))
+
+    def test_93_a_conductor_in_no_span_is_in_the_report(self):
+        """An approved piece beside the line: its close places are named."""
+        first, _ = run(self.base("piece"))
+        folder = Path(first["OUTPUT"])
+        state = json.loads((folder / "powerline_state.json").read_text(encoding="utf-8"))
+        k = min(state["places"], key=lambda p: p["distance"])["conductor"]
+        state["conductors"][k].update({"span": -1, "status": "approved", "name": "loose 1"})
+        (folder / "powerline_state.json").write_text(json.dumps(state), encoding="utf-8")
+        again, _ = run(self.base("piece_two", REVIEW=str(folder), WRITE_REPORT=True))
+        text = (Path(again["OUTPUT"]) / "report.html").read_text(encoding="utf-8")
+        self.assertIn("Conductors in no span", text)
+        self.assertIn("loose 1", text)
+        self.assertIn("vegetation 2.0", text.split("Conductors in no span")[1])
+
+    def test_94_unsaved_corrections_and_an_update_in_place(self):
+        """The saved ones are used, the others are kept: one warning, and it
+        does not say that the saved ones were left out."""
+        first, _ = run(self.base("in_place"))
+        folder = Path(first["OUTPUT"])
+        review = module("utils.powerline_review").Review(folder)
+        review.set_status(0, "rejected")
+        review.save()
+        review.set_status(1, "rejected")
+        review.put_aside()
+        _, feedback = run(dict(algorithm_module.update_parameters(folder), LOAD_RESULTS=False))
+        said = [w for w in feedback.warnings if "not saved when QGIS closed" in w or "by hand" in w]
+        self.assertEqual(len(said), 1, said)
+        kept = [p for p in folder.iterdir() if p.is_dir()]
+        self.assertEqual(len(kept), 1)
+        self.assertTrue(any(str(kept[0]) in text for text in feedback.infos))
+        self.assertTrue(any("rejected in the review and not measured: 1" in text for text in feedback.infos))
+        again = module("utils.powerline_review").Review(kept[0])
+        again.take_aside()
+        self.assertEqual([again.conductors[k]["status"] for k in (0, 1)], ["rejected"] * 2)
 
     def test_61_a_folder_that_cannot_be_written(self):
         common = module("processing.tool_common")
@@ -616,11 +662,19 @@ class Clearance(unittest.TestCase):
         base = {"NEAR": 3.0, "FAR": 5.0, "DISTANCE_UNIT": 0, "VEGETATION_CLASSES": "3, 4, 5"}
         self.assertEqual(tool.typed_in_form(base, folder), [])              # an untouched form
         held = dict(base, NEAR=4.5, FAR=7.0)
-        self.assertEqual(tool.typed_in_form(held, folder, held), [])
-        said = tool.typed_in_form(base, folder, held)                       # typed back to 3 and 5
-        self.assertEqual([what for what, _now, _then in said], ["closest distance", "second distance"])
-        said = tool.typed_in_form(dict(held, VEGETATION_CLASSES="1, 3,4,5"), folder, held)
+        self.assertEqual(tool.typed_in_form(held, folder, (held, folder)), [])
+        both = ["closest distance", "second distance"]
+        said = tool.typed_in_form(base, folder, (held, folder))             # typed back to 3 and 5
+        self.assertEqual([what for what, _now, _then in said], both)
+        said = tool.typed_in_form(dict(held, VEGETATION_CLASSES="1, 3,4,5"), folder, (held, folder))
         self.assertEqual(said, [("vegetation classes", "1, 3, 4, 5", "3, 4, 5")])
+        # The last run was of another result: what it held says nothing about this one.
+        other = dict(base, NEAR=6.0, FAR=8.0)
+        for form in (other, base):
+            said = tool.typed_in_form(form, folder, (other, str(self.out / "elsewhere")))
+            self.assertEqual([what for what, _now, _then in said], both, form)
+        self.assertEqual(tool.typed_in_form(held, folder, (other, str(self.out / "elsewhere"))), [])
+        self.assertEqual(tool.typed_in_form(base, folder, (base, str(self.out / "elsewhere"))), [])
         again, _ = run(dict(tool.update_parameters(folder, dict(held, VEGETATION_CLASSES="1, 3, 4, 5")), LOAD_RESULTS=False))
         state = json.loads((Path(again["OUTPUT"]) / "powerline_state.json").read_text(encoding="utf-8"))
         self.assertEqual(state["settings"]["classes"]["vegetation"], [1, 3, 4, 5])
@@ -1058,6 +1112,98 @@ class Panels(unittest.TestCase):
         self.assertTrue(dock.review.changed and dock.save_button.isEnabled())
         self.assertIn("could not be opened", dock.message.text())
 
+    def test_86_the_open_result_is_damaged_on_disk(self):
+        """The message names the folder of the saved corrections; discarded
+        ones do not stay on the screen."""
+        dock = self.dock
+        buttons = review_module.QMessageBox.StandardButton
+        real = review_module.QMessageBox.question
+        for answer in (buttons.Save, buttons.Discard):
+            shutil.rmtree(self.folder)
+            shutil.copytree(self.result, self.folder)
+            self.assertTrue(dock.open_folder(str(self.folder)))
+            dock.reject_button.click()
+            (self.folder / "powerline_state.json").write_text("{", encoding="utf-8")
+            try:
+                review_module.QMessageBox.question = staticmethod(lambda *a, answer=answer: answer)
+                self.assertFalse(dock.open_folder(str(self.folder)))
+            finally:
+                review_module.QMessageBox.question = real
+            self.assertIn("could not be opened", dock.message.text())
+            if answer == buttons.Save:
+                kept = next(p for p in self.folder.iterdir() if p.is_dir())
+                self.assertIn(str(kept), dock.message.text())
+                continue
+            self.assertEqual((dock.review, dock.tree.topLevelItemCount(), dock.places.rowCount()), (None, 0, 0))
+            self.assertFalse(dock.save_button.isEnabled() or dock.reject_button.isEnabled() or dock._bands)
+            self.assertFalse(dock.grab().isNull())
+        self.assertTrue(dock.open_folder(str(self.result)))
+        self.assertEqual(dock.tree.topLevelItemCount(), 2)
+
+    def test_87_a_span_where_no_line_hangs(self):
+        """Every cable of a span rejected: the row asks, Reject puts it away."""
+        dock = self.dock
+        for k in dock.review.members(1):
+            dock.select(k)
+            dock.reject_button.click()
+        dock.show_span(1)
+        dock._ask_about(1)
+        self.assertIn("If no line hangs between these supports", dock.message.text())
+        self.assertTrue(dock.reject_button.isEnabled())
+        dock.reject_button.click()
+        self.assertEqual(dock.review.spans[1]["accepted"], [{"kind": "empty"}])
+        self.assertFalse(dock.review.is_empty(1))
+        self.assertEqual(dock.review.span_status(1), "not assessed")
+        dock.undo_button.click()
+        self.assertTrue(dock.review.is_empty(1))
+
+    def join_over_a_gap(self, choose):
+        """Two halves of a cable, 65 m apart: each is in an open span."""
+        folder = self.out / "gap"
+        if not folder.exists():
+            run({"INPUT": str(GAP), "OUTPUT": str(folder), "LOAD_RESULTS": False})
+        copy = self.out / f"gap_{self._testMethodName}"
+        shutil.copytree(folder, copy)
+        dock = self.dock
+        self.assertTrue(dock.open_folder(str(copy)))
+        review = dock.review
+        opened = [i for i, s in enumerate(review.spans) if min(s["supports"]) < 0]
+        self.assertEqual(len(opened), 2, [s["name"] for s in review.spans])
+        k = review.members(opened[0])[1]
+        dock.select(k)
+        length = dock.frame.length
+        dock.join_button.click()
+        self.assertEqual(len(dock._parts), 1)               # of three cables beyond the gap, the one that fits
+        other = dock._parts[0]
+        self.assertEqual(review.conductors[other]["span"], opened[1])
+        self.assertIn(review.conductors[other]["name"], dock.message.text())
+        self.assertIn(other, [curve.key for curve in dock.profile.curves])
+        choose(other)
+        self.assertTrue(wait_for(lambda: dock.message.text() == "Joined.", 5), dock.message.text())
+        joined = dock.selected
+        self.assertGreater(review.conductors[joined]["drawn"][1] - review.conductors[joined]["drawn"][0], 170.0)
+        # The view goes with it: to the span between the two supports.
+        self.assertEqual(dock.span, review.conductors[joined]["span"])
+        self.assertGreaterEqual(min(review.spans[dock.span]["supports"]), 0)
+        self.assertGreater(dock.frame.length, length + 60)
+        self.assertFalse(dock._parts or dock._second is not None or dock.join_button.isChecked())
+        self.assertFalse(review.conductors[joined].get("goes_on"))
+        dock.undo_button.click()
+        self.assertEqual(len([i for i, s in enumerate(dock.review.spans) if min(s["supports"]) < 0]), 2)
+        self.assertLess(dock.frame.length, length + 5)
+
+    def test_88_joined_over_a_gap_with_a_click(self):
+        def click(other):
+            path, _seen = self.dock.review.path(other, self.dock.frame)
+            u, z = path[len(path) // 2][[0, 2]]
+            self.click(self.dock.profile, float(u), float(z))
+        self.join_over_a_gap(click)
+
+    def test_89_joined_over_a_gap_with_a_row(self):
+        def row(other):
+            self.dock.tree.setCurrentItem(self.dock._item_of(other))
+        self.join_over_a_gap(row)
+
     def test_83_saved_apart_with_new_numbers(self):
         """After a join, a save in another place: every row still stands for
         its own conductor."""
@@ -1294,6 +1440,16 @@ class Panels(unittest.TestCase):
         self.assertEqual(len(self.answer("Cancel")), 1)
         self.assertTrue(aside.is_file() and not dock.review.changed)
         self.assertIn("offered again", dock.message.text())
+        # Something else is saved: they go into a folder of their own, and can be taken back there.
+        dock.select(3)
+        dock.reject_button.click()
+        self.assertTrue(dock.save())
+        kept = next(p for p in self.folder.iterdir() if p.is_dir())
+        self.assertIn(str(kept), dock.message.text())
+        self.assertFalse(aside.is_file())
+        os.replace(kept / aside.name, aside)
+        os.replace(kept / "powerline_state.json", self.folder / "powerline_state.json")
+        os.replace(kept / "powerline_points.npz", self.folder / "powerline_points.npz")
         # Take them back, then discard: they are not offered a third time.
         self.answer("Yes")
         self.assertTrue(dock.review.changed)
@@ -1500,6 +1656,12 @@ class Panels(unittest.TestCase):
             dock.update_button.click()
             self.assertTrue(dock._measuring and not dock.reject_button.isEnabled())
             self.assertIn("Measuring again", dock.message.text())
+            # Another result meanwhile: it is not measured, and this one stays locked.
+            self.assertTrue(dock.open_folder(str(self.result)))
+            dock.update_button.click()
+            self.assertIn("were not measured again", dock.message.text())
+            self.assertTrue(dock.open_folder(str(self.folder)))
+            self.assertTrue(dock._measuring and not dock.reject_button.isEnabled())
             self.assertTrue(wait_for(lambda: bool(ended), 240), "the run did not end")
             self.assertEqual(ended, [True], panel.log.toPlainText())
             self.assertFalse(dock._measuring)
@@ -1508,7 +1670,9 @@ class Panels(unittest.TestCase):
             asked, real = [], plugin_module.QMessageBox.question
             buttons = plugin_module.QMessageBox.StandardButton
             try:
-                for answer, near in ((buttons.Cancel, None), (buttons.No, 3.0), (buttons.Yes, 4.5)):
+                for answer, near, typed in ((buttons.Cancel, None, 4.5), (buttons.Yes, 4.5, 4.5), (buttons.No, 4.5, 3.0),
+                                            ("not asked", 4.5, 3.0)):
+                    panel.set_value("NEAR", typed)
                     plugin_module.QMessageBox.question = staticmethod(lambda *a, answer=answer: asked.append(a[2]) or answer)
                     count = len(ended)
                     span, station = 1, 44.0
@@ -1526,6 +1690,14 @@ class Panels(unittest.TestCase):
                 plugin_module.QMessageBox.question = real
             self.assertEqual(len(asked), 3)
             self.assertIn("closest distance: 4.5 m in the form, 3 m in the result", asked[0])
+            self.assertIn("closest distance: 3 m in the form, 4.5 m in the result", asked[2])
+            # A run of the form that was refused tells nothing about this result.
+            held = panel.form_at_last_run
+            panel.set_value("INPUT", str(self.folder / "gone.las"))
+            panel.set_value("NEAR", 6.0)
+            panel._run()
+            wait_for(lambda: panel._task is None, 60)
+            self.assertIs(panel.form_at_last_run, held)
             panel.set_value("NEAR", 3.0)
             ended[:] = [True]
             self.assertFalse(dock.review.state.get("review_pending"))

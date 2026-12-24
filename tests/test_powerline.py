@@ -874,7 +874,8 @@ def test_spans_lost_in_a_row(tmp_path):
 
     for name, scene, lengths in (("two", without((0, 160, 320, 480, 640), 160, 480), [160, 160]),
                                  ("long", without((0, 100, 400, 500), 100, 400), [300]),
-                                 ("last", without((0, 150, 300, 450, 600), 300, 700), [150, 150])):
+                                 # (Behind the end of a line, one pole alone counts: lamps stand in rows.)
+                                 ("last", without((0, 150, 300, 450, 600), 300, 700), [150])):
         result, state, _, _, _ = measure(tmp_path, scene, name)
         empty = [s for s in state["spans"] if s["conductors"] == 0]
         assert [round(s["length"], -1) for s in empty] == lengths, name
@@ -888,9 +889,105 @@ def test_fewer_cables_from_some_support_on(tmp_path):
     wire = scene.points(14)
     scene.parts[14] = [wire[~((wire[:, 1] > 1.5) & (wire[:, 0] < 450))]]
     _, state, _, _, _ = measure(tmp_path, scene)
-    said = [s["name"] for s in state["spans"] if any("from here on the line has 2 cable(s), and 3 before" in r
-                                                     for r in s["reasons"])]
-    assert len(said) == 1 and {s["status"] for s in state["spans"]} == {"measured"}
+    said = [(s["name"], r) for s in state["spans"] for r in s["reasons"]]
+    assert said == [("L1 S3-S4", "2 cable(s) here, and 3 in the span next to it (L1 S4-S5)")]
+    assert {s["status"] for s in state["spans"]} == {"measured"}
+
+
+@pytest.mark.parametrize("apart", [0.4, 1.2, 3.0])
+def test_cables_that_stop_side_by_side(tmp_path, apart):
+    """The end of the cable beside it is not the other half of a cable: all
+    of them stop inside the cloud, and a tree stands where they were not seen."""
+    scene = plain((0, 100, 200), offsets=((-apart, 0), (0, 0), (apart, 0)))
+    wire, pole = scene.points(14), scene.points(15)
+    scene.parts[14] = [wire[wire[:, 0] < 150]]
+    scene.parts[15] = [pole[pole[:, 0] < 150]]
+    scene.add(1, pole[pole[:, 0] > 150])
+    ball(scene, scene.cables[4][2][300] + [0, 0, -2.3])
+    _, state, _, _, _ = measure(tmp_path, scene)
+    last = next(s for s in state["spans"] if min(s["supports"]) < 0)
+    assert last["status"] == "partly measured", last
+    assert any(r.startswith("3 conductor(s) stop inside the point cloud") for r in last["reasons"])
+
+
+def test_a_cable_in_pieces_far_from_the_others(tmp_path):
+    """The third cable hangs 4 m aside and has wire points in short pieces
+    only: no conductor is made of them, and the span says so. Roof points of
+    the wire class are not asked about."""
+    scene = plain((0, 150, 300), offsets=((-4, 0), (0, 0), (4, 0)))
+    wire = scene.points(14)
+    third = wire[:, 1] > 2.0
+    scene.parts[14] = [wire[~third | (wire[:, 0] % 15 < 2.0)]]
+    result, state, _, _, _ = measure(tmp_path, scene)
+    assert [s["conductors"] for s in state["spans"]] == [2, 2], state["spans"]
+    assert {s["status"] for s in state["spans"]} == {"to check"} and result["spans_missing"] == 2
+    assert all(any("on no conductor" in r for r in s["reasons"]) for s in state["spans"])
+    roof = plain((0, 150, 300))
+    rng = np.random.default_rng(3)
+    roof.add(14, np.column_stack([rng.uniform(60, 75, 9000), rng.uniform(6, 14, 9000), 9 + rng.normal(0, .03, 9000)]))
+    result, state, _, _, _ = measure(tmp_path, roof, "roof")
+    assert {s["status"] for s in state["spans"]} == {"measured"} and result["spans_missing"] == 0
+
+
+def test_lamps_behind_the_end_of_a_line(tmp_path):
+    """One doubtful span at most; put away in the review, it does not come
+    back when the result is measured again."""
+    scene = plain((0, 45, 90, 135), top=9)
+    for n in range(6):
+        scene.support(135 + 35 * (n + 1), 1.0, height=7.0)
+    result, state, _, paths, work = measure(tmp_path, scene)
+    assert result["spans"] - result["spans_empty"] == 3 and result["spans_empty"] <= 1
+    empty = next(s for s in state["spans"] if s["conductors"] == 0)
+    assert [q["kind"] for q in empty["open"]] == ["empty"] and result["spans_missing"] == 0
+    empty["accepted"] = [{"kind": "empty"}]
+    (work / worker.STATE).write_text(json.dumps(state), encoding="utf-8")
+    job, second = job_of(tmp_path, paths, near_points=False, review=str(work))
+    after = worker.run(job)
+    assert (after["spans"], after["spans_empty"], after["spans_not"]) == (3, 0, 0)
+    assert {s["status"] for s in results(second)["spans"]} == {"measured"}
+
+
+def test_no_cables_missing_next_to_an_invented_span():
+    """A span without any cable tells nothing about the one behind it."""
+    spans = [{"line": "L1", "supports": [0, 1]}, {"line": "L1", "supports": [1, 2]}, {"line": "L1", "supports": [2, 3]}]
+    assert rules.fewer_than_beside(spans, [2, 0, 4]) == {}
+    assert rules.fewer_than_beside(spans, [4, 2, 4]) == {1: 4}
+
+
+@pytest.mark.parametrize("way", [1, -1])
+def test_what_is_not_drawn_of_a_cable_with_an_open_end(way):
+    """From its support to the farthest place it is drawn to. One that is
+    drawn past the support lacks nothing there."""
+    def state_of(*parts):
+        lines = []
+        for low, high in parts:
+            x = np.linspace(low, high, 60)
+            lines.append(conductor.fit_conductor(np.column_stack([way * x, 0.02 * x, 20 + (x - 60) ** 2 / 1200])))
+        records = [{"drawn": [line.curve.start, line.curve.end]} for line in lines]
+        return rules.holes_of(list(range(len(lines))), {"conductors": records}, lines.__getitem__, {"x": 0.0, "y": 0.0})
+
+    assert state_of((0.0, 40.0)) == state_of((-2.5, 40.0)) == state_of((1.2, 40.0)) == 0.0
+    assert state_of((6.0, 40.0)) == pytest.approx(6.0, abs=0.1)
+    assert state_of((-0.5, 20.0), (30.0, 60.0)) == pytest.approx(10.0, abs=0.1)
+    assert state_of((4.0, 20.0), (20.5, 60.0)) == pytest.approx(4.0, abs=0.1)
+
+
+def test_sag_at_an_open_end_on_a_slope(tmp_path):
+    """The support beyond the edge of the cloud is not known. Falling ground
+    puts the estimate too far away: the height is not said to be larger than
+    it is with the support at the end that was seen."""
+    slope = -0.20
+    scene = scenes_module.line_scene([(0, 0.0)], [0, 200, 400], [20] * 3, 1000.0, seed=3, base=[0, 200 * slope, 400 * slope])
+    scene.ground((-20, -40), (420, 40), 1.0, lambda x, y: slope * x)
+    for code in scene.parts:
+        scene.parts[code] = [p[p[:, 0] < 380] for p in scene.parts[code]]
+    _, state, _, _, _ = measure(tmp_path, scene, extra_sag=2.0)
+    truth = scene.cables[1][2]
+    share = (truth[:, 0] - 200) / 200.0
+    lowest = float((truth[:, 2] - 8.0 * share * (1 - share) - slope * truth[:, 0]).min())
+    last = next(s for s in state["spans"] if min(s["supports"]) < 0)
+    assert last["lowest"] <= lowest + 0.1 and last["status"] == "partly measured"
+    assert any("too small or too large" in r for r in last["reasons"])
 
 
 @pytest.mark.parametrize("turn", [0, 90, 180, 270, 25])
@@ -1066,6 +1163,13 @@ def test_two_tiles_of_one_name(tmp_path):
         job, _ = job_of(tmp_path, order, near_points=False, review=str(first))
         after = worker.run(job)
         assert (after["places"], after["nearer"]) == (before["places"], before["nearer"]) == (1, 1)
+    # Also when the survey was moved, in either order.
+    for n in (0, 1):
+        (tmp_path / f"f{n}").rename(tmp_path / f"moved{n}")
+    named = [name.replace(f"f{n}", f"moved{n}") for n, name in enumerate(named)]
+    for order in (named, named[::-1]):
+        job, _ = job_of(tmp_path, order, near_points=False, review=str(first))
+        assert worker.run(job)["nearer"] == 1
     job, _ = job_of(tmp_path, [named[0], named[0]][:1], near_points=False, review=str(first))
     with pytest.raises(worker.Refused, match="other point clouds"):
         worker.run(job)

@@ -404,7 +404,8 @@ def spans_without_wire(spans, supports, pieces, turn=50.0, longer=1.6, straight=
     between them are not in the wire class. As far apart as a span is long,
     or farther when they lie on one straight line; poles without cables on
     the way divide it. Or a pole without any cable that stands where the next
-    support of a line would be, and the ones after it. Such a span has no
+    support of a line would be (that one only: lamps and signs are poles as
+    well, and stand in rows). Such a span has no
     conductor; it is in the result, as not assessed. A branch that leaves a
     support is not its line going on, and a line can end at the support of
     another one. Returns the number of such spans."""
@@ -455,30 +456,26 @@ def spans_without_wire(spans, supports, pieces, turn=50.0, longer=1.6, straight=
             taken |= {x, y}
             chain = [last[x][0], *between, last[y][0]]
             spans.extend(Span((a, b)) for a, b in zip(chain[:-1], chain[1:]))
-    # A pole alone: straight ahead, as far as the last span is long, and as
-    # tall as the last support. (Lamps and signs are poles as well.)
+    # A pole alone: straight ahead, as far as the last span is long, and
+    # nearly as tall as the last support.
     used = {s for span in spans[count:] for s in span.supports}
     for x, (s, d, length) in enumerate(last):
-        first = s
-        for _more in range(40):
-            free = [n for n, p in enumerate(alone) if p not in used]
-            if x in taken:
-                break
-            way = place[free].reshape(-1, 2) - [supports[s].x, supports[s].y]
-            far = np.hypot(way[:, 0], way[:, 1])
-            tall = np.array([_height(supports[alone[n]]) for n in free], dtype=float) >= 0.6 * _height(supports[first])
-            ahead = np.flatnonzero((way @ d >= math.cos(math.radians(15.0)) * far) & (far > max(0.5 * length, 15.0))
-                                   & (far < 1.5 * length) & tall)
-            if not len(ahead):
-                other = _line_ahead(s, d, length, supports, at, spans) if s == first else None
-                if other is not None:
-                    spans.append(Span((s, other)))
-                break
-            best = int(ahead[np.argmin(far[ahead])])
-            found = alone[free[best]]
+        if x in taken:
+            continue
+        free = [n for n, p in enumerate(alone) if p not in used]
+        way = place[free].reshape(-1, 2) - [supports[s].x, supports[s].y]
+        far = np.hypot(way[:, 0], way[:, 1])
+        tall = np.array([_height(supports[alone[n]]) for n in free], dtype=float) >= 0.6 * _height(supports[s])
+        ahead = np.flatnonzero((way @ d >= math.cos(math.radians(15.0)) * far) & (far > max(0.5 * length, 15.0))
+                               & (far < 1.5 * length) & tall)
+        if len(ahead):
+            found = alone[free[int(ahead[np.argmin(far[ahead])])]]
             spans.append(Span((s, found)))
             used.add(found)
-            d, length, s = way[best] / far[best], float(far[best]), found
+            continue
+        other = _line_ahead(s, d, length, supports, at, spans)
+        if other is not None:
+            spans.append(Span((s, other)))
     return len(spans) - count
 
 

@@ -1143,17 +1143,19 @@ class AerialLidarClassifierPlugin:
                 buttons.Yes | buttons.No | buttons.Cancel, buttons.Yes)
             if answer == buttons.Cancel:
                 if self.line_review is not None:
-                    self.line_review.set_measuring(False, "The distances were not measured again. Your corrections are "
-                                                          "saved.")
+                    self.line_review.not_measured("The distances were not measured again. Your corrections are saved.")
                 return
             form = form if answer == buttons.Yes else None
         else:
             form = None
         started = dock.run_with(update_parameters(folder, form))
-        if self.line_review is not None:
-            self.line_review.set_measuring(
-                started, "" if started else "The distances were not measured again: the panel of the tool says why. "
-                                            "Your corrections are saved.")
+        if self.line_review is None:
+            return
+        if started:
+            self.line_review.set_measuring(True)
+        else:
+            self.line_review.not_measured("The distances were not measured again: the panel of the tool says why. Your "
+                                          "corrections are saved.")
 
     def _on_power_lines_measured(self, succeeded: bool, folder: str):
         """The result that is open for review was replaced: show the new one."""

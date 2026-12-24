@@ -193,8 +193,11 @@ def test_two_parts_in_two_open_spans(tmp_path):
         return
     a, b = (review.members(i)[0] for i in opened)
     count = len(review.order())
+    assert review.may_continue(a) == [b] and review.may_continue(b) == [a]
+    assert review.may_continue(next(k for k in range(3) if review.conductors[k]["span"] not in opened)) == []
     review.join(a, b)
     span = review.conductors[a]["span"]
+    assert not review.conductors[a]["goes_on"] and review.span_status(span) != "partly measured", review.reasons(span)
     assert min(review.spans[span]["supports"]) >= 0 and len(review.order()) == count - 1
     review.undo()
     assert len(review.order()) == count
@@ -221,9 +224,21 @@ def test_an_open_span_whose_cables_were_all_rejected(tmp_path):
     job, second = job_of(tmp_path, paths, near_points=False, review=str(work))
     result = worker.run(job)
     after = results(second)
-    assert len(after["spans"]) == 1 and [c["status"] for c in after["conductors"]].count("rejected") == 3
-    assert result["loose"] == 0 and result["spans_empty"] == 0
-    # Of a span between two supports, the row stays.
+    # The row stays: something was there, and it was not measured.
+    assert len(after["spans"]) == 2 and [c["status"] for c in after["conductors"]].count("rejected") == 3
+    assert after["spans"][span]["status"] == "not assessed"
+    assert "every conductor was rejected" in after["spans"][span]["reasons"][0]
+    assert (result["loose"], result["spans_empty"], result["spans_rejected"], result["rejected"]) == (0, 0, 1, 3)
+    assert result["wire_used"] < 0.7 * result["wire_points"]                 # theirs are on no measured conductor
+    # Until the reviewer says that no line is there.
+    review = Review(second)
+    assert review.is_empty(span) and review.spans_to_check() == [span]
+    review.approve_span(span)
+    assert not review.spans_to_check() and "there is no line here" in review.reasons(span)[0]
+    review.save()
+    job, second = job_of(tmp_path, paths, near_points=False, review=str(second))
+    assert worker.run(job)["spans"] == 1
+    # Of a span between two supports, the row stays as well.
     review = Review(second)
     for k in review.members(0):
         review.set_status(k, "rejected")
@@ -257,6 +272,89 @@ def test_the_cut_end_of_a_cable_in_an_open_span(tmp_path):
     job, second = job_of(tmp_path, paths, near_points=False, review=str(work))
     worker.run(job)
     assert results(second)["spans"][span]["status"] == said == "partly measured"
+
+
+@pytest.mark.parametrize("first", ["inner", "outer"])
+def test_the_inner_half_of_a_cable_in_an_open_span_rejected(tmp_path, first):
+    """What was not drawn between the support and the outer half is said,
+    approved or not, by the panel and by the next measure."""
+    from test_powerline import ball, measure, plain
+    scene = plain((0, 150, 300))
+    ball(scene, scene.cables[4][2][60] + [0, 0, -1.9])
+    for code in scene.parts:
+        scene.parts[code] = [p[p[:, 0] < 260] for p in scene.parts[code]]
+    _, state, _, paths, work = measure(tmp_path, scene)
+    assert len(state["places"]) == 1
+    review = Review(work)
+    span = next(i for i, s in enumerate(review.spans) if min(s["supports"]) < 0)
+    k = state["places"][0]["conductor"]
+    other = review.divide(k, review.frame(span).world(np.array([55.0, 0, 0])))
+    outer, inner = sorted((k, other), key=lambda n: -review.frame(span).local(review._ends(n))[:, 0].max())
+    steps = [lambda: review.set_status(outer, "approved"), lambda: review.set_status(inner, "rejected")]
+    for step in steps if first == "outer" else steps[::-1]:
+        step()
+    assert review.span_status(span) == "partly measured"
+    assert any("a cable is not drawn over 5" in r for r in review.reasons(span)), review.reasons(span)
+    assert any(r.startswith("stops 5") for r in review.conductors[outer]["reasons"])
+    assert review.conductors[outer]["status"] == "approved"
+    said = review.reasons(span)
+    review.save()
+    job, second = job_of(tmp_path, paths, near_points=False, review=str(work))
+    worker.run(job)
+    after = results(second)
+    assert after["spans"][span]["status"] == "partly measured"
+    assert all(p["distance"] > 2.0 for p in after["places"])        # (from the cable beside it)
+    assert [r for r in after["spans"][span]["reasons"] if "not drawn" in r] == [r for r in said if "not drawn" in r]
+
+
+def test_corrections_that_waited_are_not_lost(review):
+    """Kept for later, then others are saved, or put aside as well: they go
+    into a folder of their own with the state they belong to."""
+    review.set_status(0, "rejected")
+    review.set_status(3, "rejected")
+    review.put_aside()
+    later = Review(review.folder)                           # "decide later"
+    later.set_status(1, "approved")
+    later.save()
+    kept = later.set_apart
+    assert kept.parent == review.folder and later.aside() is None
+    again = Review(kept)
+    again.take_aside()
+    assert [again.conductors[k]["status"] for k in (0, 1, 3)] == ["rejected", "ok", "rejected"]
+    later.set_status(4, "rejected")
+    later.save()
+    assert later.set_apart is None
+    # QGIS closes twice with unsaved ones.
+    later.set_status(2, "rejected")
+    later.put_aside()
+    last = Review(review.folder)
+    last.set_status(5, "rejected")
+    last.put_aside()
+    waiting = [p for p in review.folder.iterdir() if p.is_dir() and (p / review_module.ASIDE).is_file()]
+    assert len(waiting) == 2 and last.aside() is not None
+
+
+def test_a_fit_on_a_short_box_and_the_next_measure(measured, review):
+    """The points that lost their cable are counted before and after a save,
+    as the next measure counts them."""
+    _scene, paths, _work, folder = measured
+    k = review.members(0)[1]
+    frame = review.frame(0)
+    own = review.points_of(k)
+    at = frame.local(review.wire[own])[:, 0]
+    # A cable bent away on purpose: its own points are then beside it.
+    review.fit_again(k, only=own[(at > 5) & (at < 14)])
+    review.set_status(k, "approved")
+    said = review.span_status(0)
+    left = review._wire_counts()[0]
+    review.save()
+    again = Review(review.folder)
+    assert again._wire_counts()[0] == left and again.span_status(0) == said
+    job, second = job_of(folder, paths, near_points=False, review=str(review.folder))
+    worker.run(job)
+    after = results(second)["spans"][0]
+    assert after["status"] == said, (left, after["wire_left"], after["wire_on"], after["reasons"])
+    assert abs(after["wire_left"] - left[0]) <= 0.05 * (left[0] + left[1])
 
 
 def test_a_divided_cable_in_an_open_span_is_one(tmp_path):
@@ -301,8 +399,10 @@ def test_unsaved_corrections_of_another_result(measured, review):
     with pytest.raises(ReviewError, match="earlier result"):
         again.take_aside()
     again.set_status(1, "approved")
-    again.save()
-    assert again.aside() is not None
+    again.save()                                            # with the state of now, in a folder of their own
+    assert again.aside() is None and (again.set_apart / review_module.ASIDE).is_file()
+    again.set_status(2, "approved")
+    again.put_aside()
     (review.folder / review_module.ASIDE).write_bytes(b"nothing")
     with pytest.raises(ReviewError, match="could not be read"):
         again.take_aside()

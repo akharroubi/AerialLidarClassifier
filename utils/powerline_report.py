@@ -225,6 +225,21 @@ def write_report(path, review, unit, title, meaning, facts, note="", cancelled=N
                       if state["settings"]["ground_limit"] else "")
                    + f"<td>{row['treetops']}</td></tr>")
     out.append("</table>")
+    apart = [k for k, c in enumerate(state["conductors"]) if c["span"] < 0 and c["measured"]]
+    if apart:
+        out.append("<h2>Conductors in no span</h2><p class=\"muted\">Approved in the review, and measured.</p><table><tr>"
+                   f"<th class=\"text\">Conductor</th><th>Length</th><th>Closest place</th><th>Places closer than {_text(near)}"
+                   f"</th><th>closer than {_text(far)}</th><th class=\"text\">Places</th></tr>")
+        for k in apart:
+            own = sorted((p for p in state["places"] if p["conductor"] == k), key=lambda p: p["distance"])
+            first = sum(p["level"] == 1 for p in own)
+            said = "; ".join(f"{p['kind']} {_number(places.length(p['distance']), 2)} ({p['where']})" for p in own[:MOST_LISTED])
+            out.append(f"<tr><td class=\"text\">{_text(state['conductors'][k]['name'])}</td>"
+                       f"<td>{_number(places.length(state['conductors'][k]['length']), 0)}</td>"
+                       f"<td>{_number(places.length(own[0]['distance']) if own else None, 2)}</td>"
+                       f"<td class=\"{'near' if first else ''}\">{first}</td><td>{len(own)}</td>"
+                       f"<td class=\"text\">{_text(said)}</td></tr>")
+        out.append("</table>")
     remarks = [(row["span"], row["note"]) for _i, row in rows if row["note"]]
     if remarks:
         out.append("<h2>Remarks</h2><table>" + "".join(

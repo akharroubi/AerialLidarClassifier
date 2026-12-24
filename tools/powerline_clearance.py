@@ -11,6 +11,7 @@ from __future__ import annotations
 import math
 import os
 from concurrent.futures import ThreadPoolExecutor
+from typing import NamedTuple
 
 import numpy as np
 from scipy.spatial import cKDTree
@@ -62,6 +63,32 @@ class Tiles:
         return np.sort(index[np.all((p >= low) & (p <= high), axis=1)])
 
 
+class Hung(NamedTuple):
+    """Where a cable hangs from, along its axis (``first``, ``last``), and
+    the stretch that is known of it. ``guessed``: one of the two places is an
+    estimate, because the cloud ends before its support."""
+    first: float
+    last: float
+    low: float
+    high: float
+    guessed: bool = False
+
+    def bump(self, u):
+        """The share of the extra sag at places ``u``: 1 in the middle of the
+        span, 0 at its ends. Where the span may be shorter than estimated,
+        the larger one of the two."""
+        share = np.clip((u - self.first) / max(self.last - self.first, 1e-9), 0.0, 1.0)
+        out = 4.0 * share * (1.0 - share)
+        if self.guessed:
+            share = np.clip((u - self.low) / max(self.high - self.low, 1e-9), 0.0, 1.0)
+            out = np.maximum(out, 4.0 * share * (1.0 - share))
+        return out
+
+
+def hung(low, high):
+    return Hung(low, high, low, high)
+
+
 def attachments(line, low, high, held=(True, True)):
     """Where the cable hangs from, along its axis, when it is known from
     ``low`` to ``high``. ``held``: whether these two places are supports.
@@ -89,7 +116,8 @@ def positions(line, low, high, sag=0.0, swing=0.0, step=STEP, ends=None):
     count = max(int(math.ceil((high - low) / step)), 1)
     u = np.linspace(low, high, count + 1)
     v, z = line.curve.v(u), line.curve.z(u)
-    a, b = ends or (low, high)
+    ends = ends or hung(low, high)
+    a, b = ends.first, ends.last
     share = np.clip((u - a) / (b - a), 0.0, 1.0)
     first, last = float(line.curve.z(a)), float(line.curve.z(b))
     chord = first + (last - first) * share
@@ -105,7 +133,7 @@ def positions(line, low, high, sag=0.0, swing=0.0, step=STEP, ends=None):
             break
         apart *= 1.25
     for extra in lower:
-        path_z = z - 4.0 * extra * share * (1.0 - share)
+        path_z = z - extra * ends.bump(u)
         depth = np.maximum(chord - path_z, 0.0)
         for a in np.radians(np.linspace(-swing, swing, 2 * sides + 1)) if sides else (0.0,):
             if extra == 0.0 and a == 0.0:
@@ -118,7 +146,7 @@ def widest(line, low, high, sag=0.0, swing=0.0, ends=None):
     """The farthest an assumed position goes to the side (metres)."""
     if swing <= 0:
         return 0.0
-    return math.sin(math.radians(min(swing, 90.0))) * (max(line.sag(*(ends or (low, high))), 0.0) + sag)
+    return math.sin(math.radians(min(swing, 90.0))) * (max(line.sag(*(ends or hung(low, high))[:2]), 0.0) + sag)
 
 
 def curves_of(conductors, drawn, sag=0.0, swing=0.0, ends=None):
@@ -221,13 +249,13 @@ class Swept:
     def __init__(self, conductors, drawn, sag, swing, ends=None):
         self.sag, self.angle = float(sag), math.radians(min(float(swing), 90.0))
         self.lines, self.limits = list(conductors), [tuple(map(float, d)) for d in drawn]
-        self.ends = [e or limit for e, limit in zip(ends or [None] * len(self.lines), self.limits)]
+        self.ends = [e or hung(*limit) for e, limit in zip(ends or [None] * len(self.lines), self.limits)]
         lows, highs = [], []
-        for line, (low, high), (a, b) in zip(self.lines, self.limits, self.ends):
+        for line, (low, high), end in zip(self.lines, self.limits, self.ends):
             path = line.world(np.linspace(low, high, max(int((high - low) / 2.0), 8) + 1))
-            aside = widest(line, low, high, sag, swing, (a, b))
+            aside = widest(line, low, high, sag, swing, end)
             lows.append(path.min(axis=0) - [aside, aside, self.sag])
-            top = max(float(line.curve.z(a)), float(line.curve.z(b)), path[:, 2].max())
+            top = max(float(line.curve.z(end.first)), float(line.curve.z(end.last)), path[:, 2].max())
             highs.append(np.append(path[:, :2].max(axis=0) + aside, top))
         self.lows, self.highs = np.array(lows).reshape(-1, 3), np.array(highs).reshape(-1, 3)
 
@@ -240,13 +268,14 @@ class Swept:
     def _ring(self, k, u, v, z):
         """(distance across the span, v and z of the nearest position) at the
         places ``u`` of conductor k."""
-        curve, (low, high) = self.lines[k].curve, self.ends[k]
+        curve, ends = self.lines[k].curve, self.ends[k]
+        low, high = ends.first, ends.last
         first, last = float(curve.z(low)), float(curve.z(high))
         share = np.clip((u - low) / max(high - low, 1e-9), 0.0, 1.0)
         chord = first + (last - first) * share
         middle = curve.v(u)
         inner = np.maximum(chord - curve.z(u), 0.0)
-        outer = inner + 4.0 * self.sag * share * (1.0 - share)
+        outer = inner + self.sag * ends.bump(u)
         side, down = v - middle, chord - z
         angle = np.clip(np.arctan2(side, down), -self.angle, self.angle)
         sin, cos = np.sin(angle), np.cos(angle)

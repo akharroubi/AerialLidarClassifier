@@ -582,9 +582,10 @@ def _on_surfaces(xyz, p, surface, cell=0.5):
 def trace(xyz, report=None, cancelled=None, facts=None):
     """Every conductor in the wire points ``xyz`` (metres). Returns the pieces
     and the points that belong to none. ``facts`` (a dictionary) receives
-    "surface": how many points lie on roofs, walls and the like."""
+    "surface": how many points lie on roofs, walls and the like, and
+    "on_surface": which ones."""
     pieces, left = [], np.asarray(xyz, dtype=np.float64)
-    on_surfaces = 0
+    number, on_surface = np.arange(len(left)), np.zeros(len(left), dtype=bool)
 
     def stop():
         if cancelled is not None and cancelled():
@@ -614,14 +615,15 @@ def trace(xyz, report=None, cancelled=None, facts=None):
         pieces += found
         distance, which = nearest(left, [q.line for q in pieces])
         scatter = np.array([q.curve.scatter for q in pieces] + [0.0])
-        left = left[distance >= np.maximum(4.0 * scatter[which], 0.15)]
+        rest = distance >= np.maximum(4.0 * scatter[which], 0.15)
+        left, number = left[rest], number[rest]
         surface = rival >= RIVAL
         if len(left) and surface.any():
             wide = _on_surfaces(left, p, surface)
-            on_surfaces += int(np.count_nonzero(wide))
-            left = left[~wide]
+            on_surface[number[wide]] = True
+            left, number = left[~wide], number[~wide]
         if report is not None:
             report((turn + 1) / len(PASSES))
     if facts is not None:
-        facts["surface"] = on_surfaces
+        facts["surface"], facts["on_surface"] = int(np.count_nonzero(on_surface)), on_surface
     return join(pieces), left
