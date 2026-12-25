@@ -243,6 +243,7 @@ class LineReviewDock(QDockWidget):
                            ("Esc", self._stop_modes), ("Ctrl+Z", self._undo), ("Ctrl+Y", self._redo)):
             shortcut = QShortcut(QKeySequence(keys), body)
             shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            shortcut.setAutoRepeat(False)           # a key that is held must not answer for conductors nobody saw
             shortcut.activated.connect(slot)
 
     # ------------------------------------------------------------------

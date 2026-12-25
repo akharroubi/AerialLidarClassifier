@@ -37,6 +37,7 @@ HELD = 0.10                     # a curve through a place set by hand passes thi
 BESIDE_CURVE = 1.0              # free points this far across from a curve are not of its cable
 WITHIN = 2.5                    # a place of a curve this close to one of its points was seen
 RECORD = "run.json"
+KNOWN = ("wire", "wire_owner", "near", "near_code", "pole", "wire_surface")
 ASIDE = "powerline_corrections.unsaved.npz"
 ONE_CABLE = 0.3                 # two parts of a cable lie this close to one curve
 FAR_PART = 150.0                # the other part of a cable is looked for this far beyond a gap
@@ -114,6 +115,9 @@ class Review:
                 self.near_code = stored["near_code"]
                 self.pole = stored["pole"]
                 self.surface = stored["wire_surface"] if "wire_surface" in stored.files else None
+                # What the review does not use, but the next measure does (building points in the air, for example):
+                # it goes back into the file as it was.
+                self._kept = {name: stored[name] for name in stored.files if name not in KNOWN}
             self._check()
         except ReviewError:
             raise
@@ -1008,8 +1012,8 @@ class Review:
         temporary = self.folder / (STATE + ".partial")
         points = self.folder / (POINTS + ".partial")
         before = self.folder / (POINTS + ".before")
-        stored = {"wire": self.wire.astype(np.float32), "wire_owner": owner, "pole": self.pole, "near": self.near,
-                  "near_code": self.near_code}
+        stored = dict(self._kept, wire=self.wire.astype(np.float32), wire_owner=owner, pole=self.pole, near=self.near,
+                      near_code=self.near_code)
         if self.surface is not None:
             stored["wire_surface"] = self.surface
         try:

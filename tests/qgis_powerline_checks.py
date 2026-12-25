@@ -1764,6 +1764,19 @@ class Panels(unittest.TestCase):
         dock.approve_button.click()
         self.assertEqual(dock.review.conductors[k]["status"], "approved")
 
+    def test_39_a_key_that_is_held_answers_once(self):
+        """Approve and Reject go on to the next conductor: a key that repeats
+        would answer for conductors nobody looked at."""
+        from qgis.PyQt.QtGui import QKeySequence
+        try:
+            from qgis.PyQt.QtGui import QShortcut
+        except ImportError:
+            from qgis.PyQt.QtWidgets import QShortcut
+        keys = {shortcut.key().toString(): shortcut.autoRepeat() for shortcut in self.dock.findChildren(QShortcut)}
+        self.assertTrue({"A", "R", "N"} <= set(keys), keys)
+        self.assertEqual({key for key, repeats in keys.items() if repeats}, set())
+        self.assertFalse(QKeySequence("A").isEmpty())
+
     def test_41_points_are_left_out_with_a_box(self):
         dock = self.dock
         k = dock.selected

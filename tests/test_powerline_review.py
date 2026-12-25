@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parent.parent
 for entry in (str(ROOT / "tools"), str(Path(__file__).resolve().parent)):
     if entry not in sys.path:
         sys.path.insert(0, entry)
+import powerline_scene as scenes_module  # noqa: E402
 import powerline_worker as worker  # noqa: E402
 from test_powerline import job_of, results, survey  # noqa: E402
 
@@ -65,6 +66,34 @@ def truth_of(measured, review, k):
         if best is None or d < best[0]:
             best = (d, dense)
     return best[1]
+
+
+def test_a_save_keeps_what_the_next_measure_needs(tmp_path):
+    """Three cables above the measured ones have the building class. The
+    warning about them must still be there after a correction was saved, and
+    so must everything else the file of the points holds."""
+    from test_powerline import plain
+    scene = plain((0, 180, 350))
+    upper = scenes_module.line_scene([(-3, 6.5), (0, 6), (3, 6.5)], [0, 180, 350], [16] * 3, 600.0, seed=5)
+    scene.add(6, np.vstack(upper.parts[14]))
+    paths = scenes_module.write(scene, tmp_path, "scene")
+    job, folder = job_of(tmp_path, paths, near_points=False)
+    before = worker.run(job)
+    assert before["air"]["rows"] >= 1 and len(before["spans_air"]) == 2
+    with np.load(folder / worker.POINTS) as file:
+        stored = dict(file)
+    looked = Review(folder)
+    looked.set_status(0, "approved")
+    looked.save()
+    with np.load(folder / worker.POINTS) as file:
+        after = dict(file)
+    assert sorted(after) == sorted(stored) and len(after["air"]) > 100
+    for name, value in stored.items():
+        assert after[name].dtype == value.dtype and np.array_equal(after[name], value), name
+    job, work = job_of(tmp_path, paths, near_points=False, review=str(folder))
+    again = worker.run(job)
+    assert again["air"] == pytest.approx(before["air"]) and again["spans_air"] == before["spans_air"]
+    assert [span["status"] for span in results(work)["spans"]] == ["partly measured"] * 2
 
 
 def test_frame_goes_there_and_back(review):
