@@ -21,6 +21,10 @@ layers of the result) is also run on a small delivery written here, with
 and without the layer of the rejected groups, which the extraction writes
 only when there is something in it: nothing may be written in the log of
 QGIS under the tag OGR, and the layers loaded are the layers of the file.
+
+The layers of a finished panel run reach the project in every QGIS version:
+QGIS 4.4 moved the function that loads them and changed the order of its
+arguments.
 """
 import os
 import sys
@@ -40,6 +44,7 @@ import importlib  # noqa: E402
 import tempfile  # noqa: E402
 import threading  # noqa: E402
 import time  # noqa: E402
+import types  # noqa: E402
 import unittest  # noqa: E402
 
 import qgis_layers  # noqa: E402
@@ -70,6 +75,7 @@ PROVIDER = provider_module.AerialLidarProvider()
 QgsApplication.processingRegistry().addProvider(PROVIDER)
 algorithm_module = module("processing.footprints_algorithm")
 panel_module = module("gui.tool_panel")
+results_module = module("utils.result_layers")
 icons = module("gui.icons")
 ALG = "aeriallidar:buildingfootprints"
 
@@ -104,6 +110,13 @@ class Interface:
     def browserModel(self):  # noqa: N802
         return None
 
+    def close(self):
+        """Close the window. Panels to be deleted later are deleted now, while their
+        window is still there, as in QGIS, whose window outlives the plugin. QGIS 4.4
+        crashes when Python deletes a window that still holds such a panel."""
+        self.window.close()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
 
 class LongRefusal(unittest.TestCase):
     def setUp(self):
@@ -115,7 +128,7 @@ class LongRefusal(unittest.TestCase):
         self.iface.window.show()
 
     def tearDown(self):
-        self.iface.window.close()
+        self.iface.close()
 
     def run_refused(self, message):
         """Run the real algorithm from the panel; its work raises ``message``."""
@@ -211,7 +224,7 @@ class UnloadAndRefusedTask(unittest.TestCase):
 
     def tearDown(self):
         sys.excepthook = self._hook
-        self.iface.window.close()
+        self.iface.close()
 
     def make_dock(self):
         dock = panel_module.ToolDock(self.iface, ALG, "Building footprints", "Summary",
@@ -350,24 +363,11 @@ class UnloadAndRefusedTask(unittest.TestCase):
             dock.deleteLater()
 
 
-class ResultLoadedWithoutLogNoise(unittest.TestCase):
-    """The report and the loading of a delivery ask OGR only for layers the file has."""
+class Delivery:
+    """A small delivery of Building footprints: ``self.delivery``, a GeoPackage."""
 
     TITLES = {"rejected_groups": "tile: no building here (check)", "review_queue": "tile: review worklist",
               "roof_outline": "tile: roof outline", "wall_footprint": "tile: wall footprint"}
-
-    def setUp(self):
-        self.folder = Path(tempfile.mkdtemp(prefix="alc_tool_load_"))
-        self.delivery = self.folder / "tile_delivery.gpkg"
-        self.logged = []
-        self.listen = lambda message, tag, *more: self.logged.append((tag, message))
-        # The signal of this QGIS (QGIS 4 has another one than QGIS 3).
-        self.signal = module("utils.logger").message_log_signal()
-        self.signal.connect(self.listen)
-
-    def tearDown(self):
-        self.signal.disconnect(self.listen)
-        qgis_layers.clear_project()
 
     def write(self, layers):
         """A delivery with one building in each of ``layers``."""
@@ -386,6 +386,23 @@ class ResultLoadedWithoutLogNoise(unittest.TestCase):
             result = QgsVectorFileWriter.writeAsVectorFormatV3(
                 memory, str(self.delivery), QgsCoordinateTransformContext(), options)
             self.assertEqual(result[0], QgsVectorFileWriter.WriterError.NoError, result)
+
+
+class ResultLoadedWithoutLogNoise(Delivery, unittest.TestCase):
+    """The report and the loading of a delivery ask OGR only for layers the file has."""
+
+    def setUp(self):
+        self.folder = Path(tempfile.mkdtemp(prefix="alc_tool_load_"))
+        self.delivery = self.folder / "tile_delivery.gpkg"
+        self.logged = []
+        self.listen = lambda message, tag, *more: self.logged.append((tag, message))
+        # The signal of this QGIS (QGIS 4 has another one than QGIS 3).
+        self.signal = module("utils.logger").message_log_signal()
+        self.signal.connect(self.listen)
+
+    def tearDown(self):
+        self.signal.disconnect(self.listen)
+        qgis_layers.clear_project()
 
     def report_and_load(self, parameters=None):
         """The end of a run, as processAlgorithm and then QGIS do it: the
@@ -495,10 +512,167 @@ class ResultLoadedWithoutLogNoise(unittest.TestCase):
         self.assertIn("Cannot find layer rejected_groups", self.from_ogr()[0][1])
 
 
+class ResultsReachTheProject(Delivery, unittest.TestCase):
+    """The layers of a finished run are in the project, whichever function this
+    QGIS has for it: up to 4.2 one of the Processing plugin, from 4.4 on one of
+    the Processing registry. The panels of 1.7.0 loaded nothing in 4.4."""
+
+    # From the top of the group, as the tool asks for it.
+    TREE = [("tile: building footprints", [
+        ("tile: wall footprint", "RuleRenderer"), ("tile: roof outline", "singleSymbol"),
+        ("tile: review worklist", "singleSymbol"),
+        ("tile: no building here (check)", "singleSymbol")])]
+
+    def setUp(self):
+        self.folder = Path(tempfile.mkdtemp(prefix="alc_tool_results_"))
+        self.delivery = self.folder / "tile_delivery.gpkg"
+        self.write(["roof_outline", "wall_footprint", "review_queue", "rejected_groups"])
+        qgis_layers.clear_project()
+
+    def tearDown(self):
+        qgis_layers.clear_project()
+
+    def finished(self):
+        """What a run of the tool leaves: the algorithm, its context, its feedback."""
+        algorithm = QgsApplication.processingRegistry().createAlgorithmById(ALG)
+        context = QgsProcessingContext()
+        context.setProject(QgsProject.instance())
+        feedback = QgsProcessingFeedback()
+        algorithm._report(self.delivery, "tile", {"n_buildings": 1, "ground_supported": True},
+                          self.folder, {"LOAD_AS_LAYER": True}, context, feedback)
+        return algorithm, context, feedback
+
+    @staticmethod
+    def tree():
+        """The layer list of the project from the top: groups, and the name and style of
+        each layer in them."""
+        return [(node.name(), [(child.name(), child.layer().renderer().type())
+                               for child in node.children()])
+                for node in QgsProject.instance().layerTreeRoot().children()]
+
+    @staticmethod
+    def another_qgis(registry):
+        """A QGIS without the function of the Processing plugin, and with ``registry`` as
+        its Processing registry."""
+        hidden = patch.dict(sys.modules, {"processing.gui.Postprocessing": None})
+        other = patch.object(results_module, "QgsApplication",
+                             types.SimpleNamespace(processingRegistry=lambda: registry))
+        return hidden, other
+
+    def load(self, registry=None, run=None):
+        algorithm, context, feedback = run or self.finished()
+        if registry is None:
+            loaded = results_module.load_results(algorithm, context, {}, feedback)
+        else:
+            hidden, other = self.another_qgis(registry)
+            with hidden, other:
+                loaded = results_module.load_results(algorithm, context, {}, feedback)
+        app.processEvents()
+        return loaded, feedback.textLog()
+
+    def test_a_panel_run_puts_its_layers_into_the_project(self):
+        delivery, folder = self.delivery, self.folder
+
+        def work(algorithm, parameters, context, feedback):
+            return algorithm._report(delivery, "tile", {"n_buildings": 1, "ground_supported": True},
+                                     folder, {"LOAD_AS_LAYER": True}, context, feedback)
+        iface = Interface()
+        iface.window.resize(1600, 1000)
+        iface.window.show()
+        dock = panel_module.ToolDock(iface, ALG, "Building footprints", "Summary",
+                                     icons.tool_icon("footprints"), iface.window)
+        try:
+            iface.window.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock)
+            dock.show()
+            dock.set_value("OUTPUT", str(folder / "out"))
+            algorithm_class = algorithm_module.BuildingFootprintsAlgorithm
+            with patch.object(algorithm_class, "checkParameterValues", lambda *args: (True, "")), \
+                    patch.object(algorithm_class, "processAlgorithm", work):
+                dock._run()
+                self.assertTrue(UnloadAndRefusedTask.pump(lambda: dock._task is None, 60),
+                                "the run did not end")
+            self.assertEqual(self.tree(), self.TREE, dock.status.text())
+            self.assertTrue(dock.status.text().startswith("Finished in"), dock.status.text())
+            self.assertNotIn("warning", dock.status.text())
+            self.assertEqual([args[1] for args, _more in iface.bar.pushed], ["Finished."])
+        finally:
+            dock.shutdown()
+            dock.deleteLater()
+            iface.close()
+
+    def test_with_the_stable_interface_alone_the_project_looks_the_same(self):
+        """For a later QGIS in which neither function can be called."""
+        self.assertIs(self.load()[0], True)
+        self.assertEqual(self.tree(), self.TREE)
+        qgis_layers.clear_project()
+
+        class Called:
+            """The function is there, and called in another way."""
+
+            def handleAlgorithmResults(self, results):  # noqa: N802
+                raise AssertionError("not with one argument")
+        for registry in (types.SimpleNamespace(), Called()):
+            self.assertIs(self.load(registry)[0], True)
+            self.assertEqual(self.tree(), self.TREE)
+            qgis_layers.clear_project()
+        # A second result of the same name goes into the same group, on top of the first;
+        # the layers of a file that are in the project already are not loaded again.
+        (name, layers), = self.TREE
+        first = self.delivery
+        second = first.with_name("second_delivery.gpkg")
+        for registry in (None, types.SimpleNamespace()):
+            self.delivery = first
+            self.load(registry)
+            self.load(registry)
+            self.assertEqual(self.tree(), self.TREE)
+            self.delivery = second
+            if registry is None:
+                self.write(["roof_outline", "wall_footprint", "review_queue", "rejected_groups"])
+            self.load(registry)
+            self.assertEqual(self.tree(), [(name, layers + layers)])
+            top = QgsProject.instance().layerTreeRoot().children()[0].children()[0].layer()
+            self.assertIn("second_delivery", top.source())
+            qgis_layers.clear_project()
+
+    def test_the_registry_gets_its_arguments_in_its_order(self):
+        asked = []
+
+        class Registry:
+            answer = True
+
+            def handleAlgorithmResults(self, algorithm, context, parameters, feedback=None):  # noqa: N802
+                asked.append((algorithm, context, parameters, feedback))
+                return self.answer
+        run, registry = self.finished(), Registry()
+        self.assertIs(self.load(registry, run)[0], True)
+        algorithm, context, feedback = run
+        self.assertEqual(len(asked), 1)
+        self.assertIs(asked[0][0], algorithm)
+        self.assertIs(asked[0][1], context)
+        self.assertEqual(asked[0][2], {})
+        self.assertIs(asked[0][3], feedback)
+        registry.answer = False
+        self.assertIs(self.load(registry, run)[0], False)
+
+    def test_a_layer_that_cannot_be_loaded_is_named_and_the_others_are_there(self):
+        for registry in (None, types.SimpleNamespace()):
+            run = self.finished()
+            context = run[1]
+            source = f"{self.folder / 'gone.gpkg'}|layername=gone"
+            context.addLayerToLoadOnCompletion(source, QgsProcessingContext.LayerDetails(
+                "gone", QgsProject.instance(), "WALL"))
+            loaded, log = self.load(registry, run)
+            self.assertIs(loaded, False)
+            self.assertIn("gone.gpkg", log)
+            self.assertEqual(self.tree(), self.TREE)
+            qgis_layers.clear_project()
+
+
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(LongRefusal)
     suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(UnloadAndRefusedTask))
     suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(ResultLoadedWithoutLogNoise))
+    suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(ResultsReachTheProject))
     outcome = unittest.TextTestRunner(verbosity=2).run(suite)
     code = 0 if outcome.wasSuccessful() else 1
     sys.stdout.flush()

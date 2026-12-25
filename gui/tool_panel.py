@@ -68,6 +68,7 @@ from qgis.PyQt.QtWidgets import (
 
 from ..config import SETTINGS_PREFIX
 from ..utils.compat import scoped_enum
+from ..utils.result_layers import load_results
 from .point_cloud_input import PointCloudInput, layer_file
 
 _LOG = logging.getLogger(__name__)
@@ -1014,8 +1015,7 @@ class ToolDock(QDockWidget):
         summary = self._result_summary(results)
         self._errors = []
         try:
-            from processing.gui.Postprocessing import handleAlgorithmResults
-            loaded = handleAlgorithmResults(algorithm, context, feedback, parameters=parameters)
+            loaded = load_results(algorithm, context, parameters, feedback)
         except Exception as exc:
             _LOG.exception("Loading the results failed")
             loaded = False
