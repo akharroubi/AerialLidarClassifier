@@ -20,7 +20,8 @@ A new tool, Power line clearance.
   report with the profile of the spans and, on request, a CAD drawing and a
   point cloud with the distances. A file
   without wire points is classified first with the Power lines classifier when
-  it is unlocked.
+  it is unlocked. The tool is free and works on a point cloud classified by any
+  program; only that classifier, a members' model, needs its licence.
 - **Check conductors**, a panel that shows each span in profile and in
   cross-section. A conductor is approved, rejected or corrected there: leave
   points out, fit on chosen points, move an attachment, add a conductor with

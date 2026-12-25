@@ -479,9 +479,12 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
             "add them.</p>"
             "<p><b>Classes.</b> The file needs a wire class (14; earth wires are sometimes in class 13: "
             "write 13, 14 then); pole, vegetation, building and ground "
-            "classes make the result complete. A file without wire points is classified first with "
-            "the Power lines classifier of this plugin, when it is unlocked on this computer. The "
-            "class numbers are in the advanced parameters.</p>"
+            "classes make the result complete. The class numbers are in the advanced parameters.</p>"
+            "<p><b>Free, without a licence key.</b> The tool works on a point cloud that any program has "
+            "classified, as long as it has a wire class. The free Airborne and Mobile mapping "
+            "classifiers of this plugin give one. Only the Power lines classifier, the model made for "
+            "line corridors, is a members' model and needs its licence: when it is unlocked on this "
+            "computer, a file without wire points is classified with it first.</p>"
             "<p><b>Conductors.</b> Each is a catenary fitted to its points, in a plane that may "
             "lean with the wind. Cables of a stack or a bundle are separated when the points show "
             "a gap between them. A conductor says how good it is: scatter of its points, share of "
@@ -719,10 +722,10 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
         index, open_here = self._power_lines()
         if not open_here:
             raise QgsProcessingException(
-                "The Power lines classifier is locked on this computer. Unlock it with its licence "
-                "key (plugin menu, \"Licence of the members' models\"), or classify the point cloud "
-                "with another classifier that has a wire class, then run this tool again. Nothing "
-                "was written.")
+                "This tool is free, but the Power lines classifier is a members' model, and it is locked on this "
+                "computer. Unlock it with its licence key (plugin menu, \"Licence of the members' models\"), or "
+                "classify the point cloud with a classifier that has a wire class, such as the free Airborne and "
+                "Mobile mapping classifiers, then run this tool again. Nothing was written.")
         target = output_folder / "classified"
         out, taken = [], set()
         self._to_classify = len(sources)
@@ -995,9 +998,10 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
             if not open_here:
                 raise QgsProcessingException(
                     f"{reason} Set 'Wire classes' (advanced parameters) to the class of the conductors, or "
-                    "classify the point cloud first. The Power lines classifier of this plugin finds "
-                    "conductors, poles, vegetation, buildings and ground in one run; it is locked on this "
-                    "computer (plugin menu, \"Licence of the members' models\"). Nothing was written.")
+                    "classify the point cloud first: the free Airborne and Mobile mapping classifiers of this plugin "
+                    "have a wire class. The Power lines classifier finds conductors, poles, vegetation, buildings and "
+                    "ground in one run. It is a members' model with a licence, and it is locked on this computer (plugin "
+                    "menu, \"Licence of the members' models\"). Nothing was written.")
             feedback.pushWarning(f"{reason} The point cloud is classified first with the Power lines classifier.")
             sources[:] = self._classify_first(sources, output_folder, context, feedback)
         raise QgsProcessingException("The point cloud could not be read. Nothing was written.")

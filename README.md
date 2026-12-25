@@ -40,7 +40,8 @@ point cloud the class ground, wood or leaf. See [Tools](#tools).
 ### Members' models
 
 The Railway and Power lines classifiers are members' models: they are not
-part of the free plugin, and each is unlocked by its own licence key. Without
+part of the free plugin, and each is unlocked by its own licence key. (The tool
+[Power line clearance](#power-line-clearance) is free and needs none.) Without
 a key, their toolbar button opens the panel behind a lock screen: the
 controls are greyed out under a veil, with a padlock and two steps:
 
@@ -230,7 +231,8 @@ viewing copy when loading the result.
   supports and spans, and what stands closer to them than your distances:
   vegetation, buildings, ground, and trees that could reach the line by
   falling. Every fit can be checked and corrected in profile and in
-  cross-section. See [Tools](#power-line-clearance).
+  cross-section. Free, on a point cloud classified by any program. See
+  [Tools](#power-line-clearance).
 - **Your class codes for mobile mapping (and railway).** Each class gets the
   code you choose (0 to 255), saved per classifier, or merged with another
   class by giving both the same code. The editor shows the ASPRS meaning of
@@ -1217,6 +1219,12 @@ the supports and the spans, and measures how close the vegetation, the
 buildings and the ground are to each conductor. It runs on the processor and
 never modifies the point cloud.
 
+**Free, without a licence key.** The tool works on a point cloud that any
+program has classified, as long as it has a wire class. The free Airborne and
+Mobile mapping classifiers of this plugin give one. Only the *Power lines
+classifier*, the model made for line corridors, is a members' model and needs
+its licence.
+
 > **What the result means.** Distances are measured to the conductors as they
 > hung when the point cloud was recorded. Other temperatures, loads, ice and
 > wind are not modelled, and the real distances can be smaller. This is a
@@ -1234,8 +1242,9 @@ sometimes in class 13, then write `13, 14`). Pole (15),
 vegetation (3, 4, 5), building (6) and ground (2) classes make the result
 complete, and more classes can be measured as other objects. A file without
 wire points is classified first with the Power lines classifier, when it is
-unlocked on the computer; otherwise the run says what to do. A cloud
-classified by any other program works as well.
+unlocked on the computer; otherwise the run says what to do. After the Mobile
+mapping classifier, set *Pole classes* to the code of its pole-like class
+(64 unless you changed it).
 
 **Parameters**
 

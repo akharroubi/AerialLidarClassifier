@@ -313,9 +313,17 @@ class Clearance(unittest.TestCase):
             algorithm._power_lines = staticmethod(lambda: (3, False))
             with self.assertRaises(QgsProcessingException) as caught:
                 run(self.base("plain_locked", INPUT=str(UNCLASSIFIED)))
-            for part in ("0 points of the wire class", "locked on this computer", "Nothing was written"):
+            for part in ("0 points of the wire class", "locked on this computer", "Nothing was written",
+                         "the free Airborne and Mobile mapping classifiers of this plugin have a wire class",
+                         "a members' model with a licence"):
                 self.assertIn(part, str(caught.exception))
             self.assertFalse((self.out / "plain_locked").exists())
+            # Asked for by name: the tool is free, that classifier is not.
+            with self.assertRaises(QgsProcessingException) as caught:
+                run(self.base("asked_locked", INPUT=str(UNCLASSIFIED), CLASSIFICATION=2))
+            for part in ("This tool is free, but the Power lines classifier is a members' model",
+                         "such as the free Airborne and Mobile mapping classifiers", "Nothing was written"):
+                self.assertIn(part, str(caught.exception))
             algorithm._power_lines = staticmethod(lambda: (3, True))
             asked = []
 

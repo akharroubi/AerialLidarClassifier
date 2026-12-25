@@ -51,8 +51,9 @@ about=Classifies airborne and mobile mapping LiDAR point clouds
     spans, and lists the vegetation, buildings and ground closer to them
     than the distances you set; each fit can be checked and corrected in
     profile and in cross-section. It measures the line as it hung during the
-    survey, not at its largest sag. Each classifier and
-    each tool has its own toolbar button.
+    survey, not at its largest sag. This tool is free and works on a point
+    cloud classified by any program; only the Power lines model needs its
+    licence. Each classifier and each tool has its own toolbar button.
     External dependencies: PyTorch, laspy, lazrs, timm, scipy and, on
     NVIDIA GPUs, spconv. A one-click setup installs them into a separate
     per-user folder on first use (no admin rights, nothing to
@@ -90,7 +91,9 @@ changelog=
           the vegetation, buildings and ground closer to the conductors
           than the distances you set, with the lowest height above ground
           and the trees that could reach the line by falling. Results as
-          a GeoPackage and tables. Runs on the processor.
+          a GeoPackage and tables. Runs on the processor. Free, on a point
+          cloud classified by any program; only the Power lines model
+          needs its licence.
         - Check conductors: each span in profile and in cross-section, to
           approve or correct a fit (leave points out, move an attachment,
           add a conductor with three clicks) and measure again.
