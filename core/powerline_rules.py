@@ -45,21 +45,23 @@ _LENGTH = re.compile(r"(?<![\w.])(\d+(?:\.\d+)?) m\b")
 
 
 def in_unit(text, unit) -> str:
-    """A sentence of the engine, whose lengths are metres, in the unit of the tables."""
-    if unit != "ft":
-        return text
+    """A sentence of the engine, whose lengths are metres, in the unit of the
+    tables. One with three decimals is a distance of the user (as_typed) and
+    comes back as it was typed."""
+    factor = 1.0 / 0.3048 if unit == "ft" else 1.0
 
-    def feet(match):
-        digits = len(match.group(1).partition(".")[2])
-        value = f"{float(match.group(1)) / 0.3048:.{min(digits, 2)}f}"
-        return f"{value.rstrip('0').rstrip('.') if digits > 1 else value} ft"
+    def length(match):
+        value, digits = float(match.group(1)), len(match.group(1).partition(".")[2])
+        if digits > 2:
+            return f"{round(value * factor, 2 if unit == 'ft' else 3):g} {unit}"
+        return f"{value * factor:.{digits}f} {unit}"
 
-    return _LENGTH.sub(feet, text)
+    return _LENGTH.sub(length, text)
 
 
 def as_typed(metres) -> str:
-    """A distance of the user, so that in_unit gives it back in feet as it was typed."""
-    return f"{round(metres, 3):g} m"
+    """A distance of the user, for in_unit."""
+    return f"{metres:.3f} m"
 
 
 MEASURED, PARTLY, TO_CHECK, NOT_ASSESSED = "measured", "partly measured", "to check", "not assessed"
@@ -745,8 +747,10 @@ def judge(state, line_of, measured, wire, known=None):
     records of ``state``: what was seen below and beside ("cloud_seen",
     "ground_seen", "side_seen": shares, "cloud_gap", "ground_gap",
     "side_gap": metres), the objects of a class in none of the lists
-    ("unlisted": points, "unlisted_at": the closest, "unlisted_classes"),
-    those of the pole class away from its supports ("posts", "posts_at") and
+    ("unlisted": points, "unlisted_at": the closest, "unlisted_classes",
+    "unlisted_held": the closest beside a support), those of the pole class
+    away from its supports ("posts", "posts_at"), the narrow ones that a cable
+    "passes" and
     "accepted" of a span,
     "seen", "status" and "goes_on" of a conductor. ``known``: {span: what
     cables_of gave}, kept by the caller for the spans that did not change."""
@@ -782,7 +786,7 @@ def judge(state, line_of, measured, wire, known=None):
     named = {c["span"] for c in conductors if not c.get("deleted")}
     for i, (span, out) in enumerate(zip(spans, found)):
         records = [conductors[k] for k in members.get(i, [])]
-        hard, questions, part, short, notes, near, other, unnamed, masts = [], [], [], [], [], [], [], [], []
+        hard, questions, part, short, notes, near, other, unnamed, masts, guess = ([] for _ in range(10))
         left, on, along, far, objects, object_at, clear = wire(i)
         if not records and i not in named and min(span["supports"]) < 0:
             hard.append("its cables were joined with those of another span")
@@ -813,8 +817,8 @@ def judge(state, line_of, measured, wire, known=None):
                               "text": f"{where} are on no conductor: one may be missing"})
         goes_on = sum(bool(r.get("goes_on")) for r in records)
         if records and min(span["supports"]) < 0 and state.get("assumes"):
-            part.append("the support at its open end was not seen: the assumed sag and swing are estimated there, and "
-                        "can be too small or too large")
+            guess.append("the support at its open end was not seen: the assumed sag and swing are estimated there, and "
+                         "can be too small or too large")
         if goes_on:
             short.append(f"{goes_on} conductor(s) stop inside the point cloud: what lies beyond was not measured")
         if out["bare"]:
@@ -835,13 +839,24 @@ def judge(state, line_of, measured, wire, known=None):
             other.append(f"{objects} wire points that are not on a cable, the closest about {object_at:.1f} m from a "
                          "conductor, were not measured: a tree or a roof with the wire class looks like that")
         if records and span.get("unlisted"):
+            at, beside = span.get("unlisted_at") or 0.0, span.get("unlisted_held")
             unnamed.append(f"{span['unlisted']} points of {classes_in_words(span.get('unlisted_classes') or ())} lie closer "
-                           f"than {reach} to a conductor, the closest at {span.get('unlisted_at') or 0.0:.2f} m, and were "
-                           "not measured: their class is in none of the lists")
+                           f"than {reach} to a conductor away from its supports, the closest at {at:.2f} m"
+                           + (f" (beside a support they come to {beside:.2f} m, where insulators and arms look the same)"
+                              if beside is not None and beside < at else "")
+                           + ", and were not measured: their class is in none of the lists")
         if records and span.get("posts"):
             masts.append(f"{span['posts']} points of the pole class lie closer than {reach} to a conductor away from "
                          f"its supports, the closest at {span.get('posts_at') or 0.0:.2f} m, and were not measured: a lamp, "
                          "another pole or a tree with the pole class looks like that")
+        passes = (span.get("passes") or ()) if records else ()
+        if passes:
+            a = span["supports"][0]
+            start = supports[a]["name"] if a >= 0 else "the open end"
+            notes.append("a cable passes something narrow with the pole class that is no support of the result, "
+                         + ", ".join(f"{station:.0f} m from {start} ({away:.2f} m away)" for station, away in passes[:3])
+                         + (f" and at {len(passes) - 3} more places" if len(passes) > 3 else "")
+                         + ": a pole where the cable does not bend, or a lamp, looks like that")
         at_wall = sum(bool(r.get("at_building")) for r in records)
         if at_wall:
             notes.append(f"{at_wall} conductor(s) end at a building")
@@ -863,16 +878,17 @@ def judge(state, line_of, measured, wire, known=None):
         out["questions"] = questions
         out["open"] = still
         # Why a span is measured in part: its cables, what is below or beside them, or objects of a wrong class or none.
-        out["part"] = [name for name, some in (("cables", short), ("below", part), ("beside", near), ("objects", other),
+        out["part"] = [name for name, some in (("cables", short), ("below", part), ("assumed", guess), ("beside", near),
+                                               ("objects", other),
                                                ("unlisted", unnamed), ("posts", masts)) if some]
         gone = no_line(span)
         asked = [q["text"] + ("" if q in still else ANSWERED[q["kind"] == EMPTY and gone]) for q in questions]
-        out["reasons"] = (hard + ([f"{check} conductor(s) to check"] if check else []) + short + part + near + other + unnamed
+        out["reasons"] = (hard + ([f"{check} conductor(s) to check"] if check else []) + short + part + guess + near + other + unnamed
                           + masts + notes + remarks + asked)
         if hard or not records:
             out["status"] = NOT_ASSESSED
         elif check or still:
             out["status"] = TO_CHECK
         else:
-            out["status"] = PARTLY if short or part or near or other or unnamed or masts else MEASURED
+            out["status"] = PARTLY if short or part or guess or near or other or unnamed or masts else MEASURED
     return found

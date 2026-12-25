@@ -192,6 +192,7 @@ def write_report(path, review, unit, title, meaning, facts, note="", cancelled=N
     for _i, row in place_rows(state, places):
         close.setdefault(row["span"], []).append(row)
     others = bool(state["settings"]["classes"].get("other"))
+    trees = bool(state["settings"].get("trees", True))
     near = f"{places.length(state['settings']['near']):g} {unit}"
     far = f"{places.length(state['settings']['far']):g} {unit}"
     out = ["<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>", _text(title),
@@ -204,15 +205,17 @@ def write_report(path, review, unit, title, meaning, facts, note="", cancelled=N
                                    for name, value in facts) + "</table>")
     searched = f"{places.length(state['settings']['search']):g} {unit}"
     out.append(f"<h2>Spans</h2><p class=\"muted\">Conductors {_text(position_text(state, unit))}. "
-               f"Lengths and distances in {_text('feet' if unit == 'ft' else 'metres')}. An empty distance means none "
-               f"within {_text(searched)}, except for a span that is not assessed: too little was seen there, and an empty "
-               "cell says nothing. Of a span that is partly measured, the remark below the table says what is missing. In the "
+               f"Lengths and distances in {_text('feet' if unit == 'ft' else 'metres')}. An empty distance means "
+               f"that no point of that class lies within {_text(searched)}, except for a span that is not assessed: too "
+               "little was seen there, and an empty cell says nothing. Points of a class that is in none of the lists are "
+               f"told up to {_text(far)} only. Of a span that is partly measured, the remark below the table says what is "
+               "missing. In the "
                "drawings, dark green stands under the conductors and pale green beside them.</p><table><tr>"
                "<th>Span</th><th>Status</th><th>Length</th><th>Conductors</th><th>Lowest height</th><th>Vegetation</th>"
                f"<th>Building</th>{'<th>Other</th>' if others else ''}"
                f"<th>Places closer than {_text(near)}</th><th>closer than {_text(far)}</th>"
                + ("<th>Low ground</th>" if state["settings"]["ground_limit"] else "") +
-               "<th>Treetops that reach</th></tr>")
+               ("<th>Treetops that reach</th></tr>" if trees else "</tr>"))
     for _i, row in rows:
         out.append(f"<tr><td>{_text(row['span'])}</td><td class=\"{'near' if row['status'] != 'measured' else ''}\">"
                    f"{_text(row['status'])}</td><td>{_number(row['length'], 0)}</td><td>{row['conductors']}</td>"
@@ -223,7 +226,7 @@ def write_report(path, review, unit, title, meaning, facts, note="", cancelled=N
                    f"<td>{row['places']}</td>"
                    + (f"<td class=\"{'near' if row['low_ground'] else ''}\">{row['low_ground']}</td>"
                       if state["settings"]["ground_limit"] else "")
-                   + f"<td>{'' if row['treetops'] is None else row['treetops']}</td></tr>")
+                   + (f"<td>{row['treetops']}</td></tr>" if trees else "</tr>"))
     out.append("</table>")
     apart = [k for k, c in enumerate(state["conductors"]) if c["span"] < 0 and c["measured"]]
     if apart:

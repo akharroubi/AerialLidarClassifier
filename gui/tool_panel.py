@@ -374,6 +374,14 @@ def _strip_file(value) -> str:
     return text if os.path.isfile(text) else ""
 
 
+def _names_no_file(definition, value) -> bool:
+    """A file to write that was typed as a folder or a drive ("E:", "results/", ".."). The
+    tools would name the file after that folder, and replace one of that name."""
+    text = str(value or "")
+    return (isinstance(definition, QgsProcessingParameterFileDestination) and bool(text)
+            and text != "TEMPORARY_OUTPUT" and os.path.basename(text) in ("", ".", ".."))
+
+
 class ToolDock(QDockWidget):
     """Panel of the Processing algorithm ``algorithm_id``."""
 
@@ -764,7 +772,8 @@ class ToolDock(QDockWidget):
         """Fill empty destinations next to the input file, and place a path
         typed without its beginning ("results/line_5") there too; a bare name
         is completed by QGIS, with the output folder of the Processing options.
-        Returns the messages to show (which path was chosen)."""
+        A drive that was typed is kept ("E:results" is E:\\results). Returns the
+        messages to show (which path was chosen)."""
         notes = []
         for name, (source, pattern) in DEFAULT_OUTPUTS.get(self.algorithm_id, {}).items():
             definition = self.algorithm.parameterDefinition(name)
@@ -781,6 +790,12 @@ class ToolDock(QDockWidget):
             if placed and text == placed:
                 text = typed                    # placed by the panel: again for the current input
             chosen = bool(text) and text != "TEMPORARY_OUTPUT" and text != self._proposed.get(name)
+            drive, rest = os.path.splitdrive(text)
+            if chosen and drive and not os.path.isabs(text):
+                text = drive + os.sep + rest
+            if chosen and _names_no_file(definition, text):
+                values[name] = text             # refused when the run starts
+                continue
             if chosen and os.path.isabs(text):
                 if text != str(current):
                     self._fill(name, text)
@@ -796,7 +811,7 @@ class ToolDock(QDockWidget):
                 checked = str(values.get("REVIEW") or "")          # a result that is measured again
                 beside = os.path.dirname(origin or (checked if os.path.isdir(checked) else ""))
                 if beside:
-                    placed = os.path.normpath(os.path.join(beside, os.path.splitdrive(text)[1]))
+                    placed = os.path.normpath(os.path.join(beside, text))
                     self._typed[name] = (text, placed)
                     values[name] = placed
                     if str(current).strip() != placed:
@@ -860,6 +875,12 @@ class ToolDock(QDockWidget):
             notes = []
         else:
             notes = self._propose_outputs(values)
+            for name, value in values.items():
+                definition = self.algorithm.parameterDefinition(name)
+                if _names_no_file(definition, value):
+                    self._set_status(f"'{definition.description()}' is a folder ({value}), not a file: "
+                                     "add the name of the file to write.", "#c62828")
+                    return
         algorithm = self.algorithm.create()
         context = QgsProcessingContext()
         context.setProject(QgsProject.instance())

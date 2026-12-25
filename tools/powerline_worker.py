@@ -69,6 +69,7 @@ STATE_VERSION = 1
 
 KINDS = ("vegetation", "building", "ground", "other")
 UNLISTED = len(KINDS)           # points of a class that is in none of the lists
+POLE = UNLISTED + 256           # the pole class, among the points on a cable
 TREE_REACH = 60.0               # farthest foot of a tree that is looked at
 # The ground counts as seen below a conductor within this distance in plan,
 # and the foot of a tree or the ground under a branch within the other.
@@ -84,6 +85,9 @@ INSULATORS = 16                 # "wire-structure connector" of the standard: pa
 HELD_ALONG = 5.0                # so far along a cable from its support, insulators and arms stand around it
 GOES_ON = 5.0                   # what goes on from there without a gap for no more than this is the support's too
 STRING_LEAST = 8.0              # a cable that ends closer than this to its support hangs from a string there
+AFTER_STRING, ON_STRING = 2.0, 1.0      # its yoke ends no farther behind the first point of the wire, and as close to the curve
+PASSED, TOP_BELOW = 1.5, 1.0    # a support that a cable passes this close in plan, its top no deeper below: it hangs there
+NARROW, TOUCHED = 1, 0.5        # a pole or a lamp that a cable passes: two metres along it at most, and this close
 
 
 def load_module(name, path):
@@ -727,7 +731,8 @@ def _surroundings(job, survey, state, lines, measured, own_u, classes, values, c
              "no_ground": True, "ground_places": 0, "trees_lost": 0, "trees_guessed": 0,
              "own_returns_spans": []}
     for span in state["spans"]:
-        span.update({"unlisted": 0, "unlisted_at": None, "unlisted_classes": [], "posts": 0, "posts_at": None})
+        span.update({"unlisted": 0, "unlisted_at": None, "unlisted_classes": [], "unlisted_held": None,
+                     "posts": 0, "posts_at": None, "passes": [], "posts_own": 0})
     if not measured:
         # Every conductor was rejected: nothing is measured, and it is said.
         for record in records:
@@ -793,10 +798,11 @@ def _surroundings(job, survey, state, lines, measured, own_u, classes, values, c
     along = np.array([[way(0.0), way(1.0) - way(0.0)] for way in ways])          # station = a + b u
     names = ("group", "xyz", "distance", "owner", "u", "place", "kind", "code", "number")
     unsure = {name: [] for name in names}
+    waiting = []                                       # the same for points of the pole class: span, distance, metre, number
     # What is close and gets no distance: points of a class in none of the
     # lists, and those of the pole class away from the supports of the span.
     unlisted, nameless, posts = Unlisted(), OfSpans(), OfSpans()
-    held_at, ends_at = _held_at(state, measured, lines, ways)
+    held_at, passed_at, strings_at, ends_at = _held_at(state, measured, lines, ways, own_u)
     is_pole, is_noise, is_object = np.zeros(256, dtype=bool), np.zeros(256, dtype=bool), np.ones(256, dtype=bool)
     is_pole[classes["pole"]] = True
     is_noise[[code for code in NOISE_CLASSES if kind_of[code] == UNLISTED]] = True
@@ -805,6 +811,11 @@ def _surroundings(job, survey, state, lines, measured, own_u, classes, values, c
     def within(stretches, owner, u):
         """Which places along the measured conductors lie in the stretches of theirs."""
         return ((u[:, None] >= stretches[owner, :, 0]) & (u[:, None] <= stretches[owner, :, 1])).any(axis=1)
+
+    def of_support(owner, u, distance):
+        """Which points without a listed class belong to what holds the cable."""
+        return (within(held_at, owner, u) | (within(passed_at, owner, u) & (distance < PASSED))
+                | (within(strings_at, owner, u) & (distance < ON_STRING)))
     assumes = bool(values["extra_sag"] or values["swing"])
     writer = NearWriter(survey, work / NEAR_POINTS, job.get("table_unit") or "m", assumes) if job.get("near_points") else None
     kinds_seen = np.zeros(len(KINDS) + 1, np.int64)
@@ -841,13 +852,14 @@ def _surroundings(job, survey, state, lines, measured, own_u, classes, values, c
             # returns from it is decided when all points around are known.
             on_cable = np.zeros(len(xyz), dtype=bool)
             # (Noise says nothing about it, and points of two unlisted classes nothing about each other.)
-            near = np.flatnonzero((kind >= 0) & ~is_noise[codes] & beside.near(xyz[:, 0], xyz[:, 1]))
+            near = np.flatnonzero((((kind >= 0) & ~is_noise[codes]) | is_pole[codes]) & beside.near(xyz[:, 0], xyz[:, 1]))
             if len(near):
                 away = surveyed.nearest(xyz[near], clearance.AROUND_CABLE)[0]
                 near, away = near[np.isfinite(away)], away[np.isfinite(away)]
                 on_cable[near[away < clearance.OWN_RETURN]] = True
-                cable.add(xyz[near], away, kind[near] + np.where(kind[near] == UNLISTED, codes[near].astype(np.int64), 0),
-                          first_number + index[near])
+                which = np.where(is_pole[codes[near]], POLE,
+                                 kind[near] + np.where(kind[near] == UNLISTED, codes[near].astype(np.int64), 0))
+                cable.add(xyz[near], away, which, first_number + index[near])
             if trees:
                 tops.add(xyz[(kind == KINDS.index("vegetation")) & ~on_cable])
             inner = tight.near(xyz[:, 0], xyz[:, 1])
@@ -868,9 +880,14 @@ def _surroundings(job, survey, state, lines, measured, own_u, classes, values, c
                 if len(mast):
                     distance, owner, u, _place = group.curves.nearest(xyz[mast], values["far"])
                     near = np.isfinite(distance)
-                    distance, owner, u = distance[near], group.members[owner[near]], u[near]
-                    posts.add(number, within(held_at, owner, u) | within(ends_at, owner, u), distance,
-                              group.metre(xyz[mast[near]]))
+                    mast, distance, owner, u = mast[near], distance[near], group.members[owner[near]], u[near]
+                    its = within(held_at, owner, u) | within(passed_at, owner, u) | within(ends_at, owner, u)
+                    metre = group.metre(xyz[mast])
+                    wait = on_cable[mast] & ~its
+                    posts.add(number, its[~wait], distance[~wait], metre[~wait])
+                    if wait.any():
+                        waiting.append((np.full(np.count_nonzero(wait), number), distance[wait], metre[wait],
+                                        first_number + index[mast[wait]]))
                 if writer is None:
                     own = own[kind[own] >= 0]
                     if len(own):
@@ -895,10 +912,12 @@ def _surroundings(job, survey, state, lines, measured, own_u, classes, values, c
                           along[owner[listed], 0] + along[owner[listed], 1] * u[listed])
                 other = np.flatnonzero(under & sure & (its == UNLISTED))
                 if len(other):
-                    there = within(held_at, owner[other], u[other])
+                    there = of_support(owner[other], u[other], distance[other])
                     closer = distance[other] < strange[own[other]]
                     strange[own[other[closer]]], fixed[own[other[closer]]] = distance[other[closer]], there[closer]
-                    other = other[~there & is_object[codes[own[other]]]]
+                    listed = is_object[codes[own[other]]]
+                    nameless.beside_support(number, codes[own[other]][there & listed], distance[other][there & listed])
+                    other = other[~there & listed]
                     nameless.add(number, codes[own[other]], distance[other], group.metre(xyz[own[other]]))
                 wait = under & ~sure
                 if wait.any():
@@ -924,6 +943,14 @@ def _surroundings(job, survey, state, lines, measured, own_u, classes, values, c
     touching = (on_distance < clearance.OWN_RETURN) & ~returns & (on_kind == KINDS.index("vegetation"))
     if trees and touching.any():
         tops.add(on_xyz[touching])
+    if waiting:
+        number, distance, metre, point = (np.concatenate(values_of) for values_of in zip(*waiting))
+        of_cable = _among(point.astype(np.int64), np.sort(on_number[returns & (on_kind == POLE)].astype(np.int64)))
+        waiting = np.unique(point[of_cable])
+        for one in np.unique(number[~of_cable]):
+            mine = (number == one) & ~of_cable
+            posts.add(int(one), np.zeros(np.count_nonzero(mine), dtype=bool), distance[mine], metre[mine])
+    returns &= on_kind != POLE
     returned = np.sort(on_number[returns].astype(np.int64))
     unsure = {name: (np.concatenate(value) if value else np.empty((0, 3) if name in ("xyz", "place") else 0))
               for name, value in unsure.items()}
@@ -939,19 +966,20 @@ def _surroundings(job, survey, state, lines, measured, own_u, classes, values, c
         owner, u, code, distance, number, place = (unsure[name][strange] for name in (
             "owner", "u", "code", "distance", "group", "xyz"))
         owner = owner.astype(np.int64)
-        there = within(held_at, owner, u)
+        there = of_support(owner, u, distance)
         order = np.argsort(distance, kind="stable")                   # each point once, with its closest conductor
         first = order[np.unique(unsure["number"][strange][order], return_index=True)[1]]
         unlisted.add(code[first], distance[first], there[first])
         for one in np.unique(number).astype(np.int64):
-            mine = (number == one) & ~there & is_object[code.astype(np.int64)]
+            mine = (number == one) & is_object[code.astype(np.int64)]
+            nameless.beside_support(int(one), code[mine & there], distance[mine & there])
+            mine &= ~there
             nameless.add(int(one), code[mine], distance[mine], groups[int(one)].metre(place[mine]))
     for number, span in enumerate(by_span):
         if not isinstance(span, str):
-            points, closest, codes = nameless.found(number)
-            state["spans"][span].update({"unlisted": points, "unlisted_at": closest, "unlisted_classes": codes})
-            points, closest, _own = posts.found(number, own=1)
-            state["spans"][span].update({"posts": points, "posts_at": closest})
+            station = along[groups[number].members[0]]
+            state["spans"][span].update(nameless.unlisted(number))
+            state["spans"][span].update(posts.posts(number, lambda metre, s=station: float(s[0] + s[1] * metre)))
 
     # Lowest height above ground over every position of the conductor, and
     # what was seen right below the surveyed one.
@@ -1034,7 +1062,7 @@ def _surroundings(job, survey, state, lines, measured, own_u, classes, values, c
                 "station": ways[item["conductor"]](item["u"]), "ground_seen": not item["guessed"]})
     _spans(state, lines, measured, best, height, seen, values)
     xyz, code = sample.finish()
-    return dict({"sample_xyz": xyz, "sample_code": code, "own_returns": int(len(returned)),
+    return dict({"sample_xyz": xyz, "sample_code": code, "own_returns": int(len(returned) + len(waiting)),
                  "own_returns_spans": _spans_of_returns(state, lines, measured, on_xyz[returns], on_kind[returns]),
                  "unlisted": unlisted.found, "near_points": writer.count if writer else 0,
                  "kinds": {name: int(kinds_seen[i]) for i, name in enumerate(KINDS)},
@@ -1147,30 +1175,44 @@ def _counts(state):
             "wire_objects": sum(s["wire_objects"] for s in spans if "objects" in s["part"]),
             "spans_unlisted": [s["name"] for s in spans if "unlisted" in s["part"]],
             "spans_posts": [s["name"] for s in spans if "posts" in s["part"]],
+            "spans_passes": [s["name"] for s in spans if s.get("passes")],
+            "spans_goes_on": [s["name"] for s in spans if s.get("posts_own")],
+            "spans_assumed": sum("assumed" in s["part"] for s in spans),
             "spans_checked": status("measured"), "spans_part": status("partly measured"),
             "spans_to_check": status("to check"), "spans_not": status("not assessed")}
 
 
-def _held_at(state, measured, lines, ways) -> tuple:
+def _held_at(state, measured, lines, ways, own_u) -> tuple:
     """Per measured conductor the stretches (from, to) along it, NaN for none:
-    where the two supports of its span hold it, and around both ends of its
-    cable, which can hang from a tower that was not found. Counted along the
-    cable, not from the middle of a tower, whose arms can be long."""
-    held, ends = np.full((2, len(measured), 2, 2), np.nan)
-    cables = {}
+    where the two supports of its span hold it; where it passes others; where
+    the strings of the two end, as told by the first points of the wire; and
+    around both ends of its cable, which can hang from a tower that was not
+    found. Counted along the cable, not from the middle of a tower, whose
+    arms can be long."""
+    (held, strings, ends), passes, cables = np.full((3, len(measured), 2, 2), np.nan), [], {}
+    tops = np.array([[q["x"], q["y"], q["top"]] for q in state["supports"]], dtype=np.float64).reshape(-1, 3)
     for n, k in enumerate(measured):
-        record = state["conductors"][k]
+        record, line = state["conductors"][k], lines[k]
+        low, high = map(float, record["drawn"])
+        own = [s for s in state["spans"][record["span"]]["supports"] if s >= 0] if record["span"] >= 0 else []
         if record["span"] >= 0:
             cables.setdefault(record["span"], {})[k] = n
-        for i, s in enumerate(state["spans"][record["span"]]["supports"] if record["span"] >= 0 else ()):
-            if s < 0:
-                continue
-            q = state["supports"][s]
-            at = float(lines[k].local(np.array([q["x"], q["y"], 0.0]))[0])
-            end = min(map(float, record["drawn"]), key=lambda u: abs(u - at))
+        u, aside, top = line.local(tops)
+        passed = (u > low) & (u < high) & (np.abs(aside - line.curve.v(u)) < PASSED) & (top > line.curve.z(u) - TOP_BELOW)
+        passed[own] = False
+        passes.append([(at - HELD_ALONG, at + HELD_ALONG) for at in u[passed]])
+        for i, at in enumerate(map(float, u[own])):
+            end = min(low, high, key=lambda place: abs(place - at))
             if abs(end - at) > STRING_LEAST:          # the end of a part of a divided cable
                 end = at
             held[n, i] = min(at, end) - HELD_ALONG, max(at, end) + HELD_ALONG
+            if len(own_u[k]):
+                first = abs(at - low) <= abs(at - high)
+                wire = float(own_u[k][0 if first else -1])
+                if abs(wire - end) <= STRING_LEAST:
+                    strings[n, i] = (min(at, end), wire + AFTER_STRING) if first else (wire - AFTER_STRING, max(at, end))
+    most = max([1] + [len(some) for some in passes])
+    passes = np.array([some + [(np.nan, np.nan)] * (most - len(some)) for some in passes]).reshape(-1, most, 2)
     for own in cables.values():
         for cable in rules().joined_ends(list(own), state, lines.__getitem__):
             # Where a cable was divided, its parts have no end.
@@ -1178,7 +1220,7 @@ def _held_at(state, measured, lines, ways) -> tuple:
                       for i, u in enumerate(state["conductors"][k]["drawn"])]
             for _station, n, i, u in (min(places), max(places)):
                 ends[n, i] = u - HELD_ALONG, u + HELD_ALONG
-    return held, ends
+    return held, passes, strings, ends
 
 
 class Unlisted:
@@ -1227,6 +1269,7 @@ class OfSpans:
 
     def __init__(self):
         self.cells = {}                               # span: rows of class, metre, points, closest
+        self.held = {}                                # (span, class): the closest of those beside a support
 
     def add(self, number, code, distance, station):
         if len(code) == 0:
@@ -1238,28 +1281,52 @@ class OfSpans:
         self.cells.setdefault(number, []).append(np.column_stack([
             code[first], cell[first], np.diff(np.r_[first, len(code)]), np.minimum.reduceat(distance, first)]))
 
-    def found(self, number, own=None) -> tuple:
-        """(points, closest, classes with the most frequent first) of those in
-        a stretch with enough of them for an object, as for wire points that
-        are on no cable; (0, None, []) when there is none. ``own``: what
-        stands for the class at points that are the supports' own."""
-        if number not in self.cells:
-            return 0, None, []
-        rows = np.vstack(self.cells[number])
-        rows = rows[np.argsort(rows[:, 1], kind="stable")]
-        if own is not None:
-            rows = rows[_not_of_the_supports(rows[:, 1], rows[:, 0] == own)]
-            if len(rows) == 0:
-                return 0, None, []
-        code, cell, points, closest = rows.T
-        part = np.cumsum(np.r_[0, np.diff(cell) > 2.0])
-        use = (np.bincount(part, weights=points) >= rules().OBJECT_LEAST)[part]
-        if not use.any():
-            return 0, None, []
-        names, which = np.unique(code[use], return_inverse=True)
-        many = np.bincount(which, weights=points[use])
-        return (int(points[use].sum()), float(closest[use].min()),
-                [int(names[i]) for i in np.argsort(-many, kind="stable")])
+    def beside_support(self, number, code, distance):
+        code = np.asarray(code).astype(np.int64)
+        for c in np.unique(code):
+            name = (number, int(c))
+            self.held[name] = min(self.held.get(name, math.inf), float(distance[code == c].min()))
+
+    def _rows(self, number):
+        rows = np.vstack(self.cells[number]) if number in self.cells else np.empty((0, 4))
+        return rows[np.argsort(rows[:, 1], kind="stable")]
+
+    @staticmethod
+    def _objects(rows) -> list:
+        """The stretches with enough points for an object, as for wire points
+        that are on no cable: the rows of each."""
+        cuts = np.flatnonzero(np.diff(rows[:, 1]) > 2.0) + 1
+        return [some for some in np.split(rows, cuts) if some[:, 2].sum() >= rules().OBJECT_LEAST]
+
+    def unlisted(self, number) -> dict:
+        """What a span says of points whose class is in none of the lists."""
+        objects = self._objects(self._rows(number))
+        if not objects:
+            return {}
+        code, _cell, points, closest = np.vstack(objects).T
+        names, which = np.unique(code, return_inverse=True)
+        many = np.bincount(which, weights=points)
+        codes = [int(names[i]) for i in np.argsort(-many, kind="stable")]          # the most frequent first
+        held = min(self.held.get((number, c), math.inf) for c in codes)
+        return {"unlisted": int(points.sum()), "unlisted_at": float(closest.min()), "unlisted_classes": codes,
+                "unlisted_held": held if math.isfinite(held) else None}
+
+    def posts(self, number, station) -> dict:
+        """What a span says of the pole class (its "class" here: 1 where a
+        support holds the cable): objects away from the supports; narrow ones
+        that a cable passes, such as a pole where it does not bend, as
+        (metres from the first support, distance); and the points that go on
+        from a support and were taken for it."""
+        rows = self._rows(number)
+        own = rows[:, 0] == 1
+        keep = _not_of_the_supports(rows[:, 1], own)
+        objects = self._objects(rows[keep])
+        passed = [some for some in objects if np.ptp(some[:, 1]) <= NARROW and some[:, 3].min() <= TOUCHED]
+        others = [some for some in objects if not (np.ptp(some[:, 1]) <= NARROW and some[:, 3].min() <= TOUCHED)]
+        return {"posts": int(sum(some[:, 2].sum() for some in others)),
+                "posts_at": float(min(some[:, 3].min() for some in others)) if others else None,
+                "passes": sorted([station(some[:, 1].mean() + 0.5), float(some[:, 3].min())] for some in passed),
+                "posts_own": int(sum(some[:, 2].sum() for some in self._objects(rows[~own & ~keep])))}
 
 
 def _spans_of_returns(state, lines, measured, xyz, kind) -> list:

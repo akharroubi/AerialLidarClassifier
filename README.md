@@ -1234,10 +1234,10 @@ classified by any other program works as well.
 |---|---|
 | Closest distance, Second distance | The two levels of the result. The second one can hold the growth until the next cut |
 | Unit | Metres or feet, for the distances typed here and for the tables, whatever the unit of the point cloud |
-| Look for treetops that could reach a conductor by falling | Takes every highest point of the vegetation within 3 m, from 3 m of height, as a treetop with its foot on the ground below it, up to 60 m from a line (a broad crown can give several): listed when its height, plus the margin (advanced), is at least the distance from its foot to the conductor. Where no ground was seen within 6 m of the tree, its height is taken from the nearest ground up to 30 m away, and the table says so |
+| Look for treetops that could reach a conductor by falling | Takes every highest point of the vegetation within 3 m, from 3 m of height, as a treetop with its foot on the ground below it, up to 60 m from a line (a broad crown can give several): listed when its height, plus the margin (advanced), is at least the distance from its foot to the conductor. Where no ground was seen within 2 m of the tree, its height is taken from the nearest ground up to 30 m away, and the table says so. When this is switched off, the field `treetops` of the spans is empty |
 | Lowest height above ground (advanced) | 0 only reports the height; a value also lists the places where the ground is closer than that to a conductor, in any direction. Ground closer to a conductor than your two distances, such as a rock face beside it, is listed in any case |
 | Assumed extra sag, assumed swing (advanced) | Positions of the conductors that you assume. Distances and heights are then the smallest over the surveyed position and all positions up to the assumed ones. The tables, the layers and the report name the assumption. The tool does not compute it: that takes the data of the cable, its load and the weather of the survey |
-| Measure objects up to this distance (advanced) | How far the closest vegetation, building and other object of each span are looked for: 10 m unless changed. An empty cell means none within it |
+| Measure objects up to this distance (advanced) | How far the closest vegetation, building and other object of each span are looked for: 10 m unless changed. An empty cell means none within it. Points of a class that is in none of the lists are told up to the second distance only |
 | Longest place (advanced) | Divides long places, along the line, into pieces of at most this length |
 | Points near the lines, CAD drawing (advanced) | Two more files, see below |
 
@@ -1264,7 +1264,7 @@ next pole stands ahead.
 | Status | Meaning |
 |---|---|
 | Measured | The cables were seen, and so was what lies below and beside them |
-| Partly measured | Something is not known: the cables stop inside the point cloud, one is drawn over a part of the span only, no ground (or no point at all) was seen under more than a tenth of the span or 10 m of it, nothing was scanned beside the cables (the edge of the cloud, or a hole in it), wire points that are not on a cable lie close to it (a tree or a roof with the wire class, whose distance was not measured), or objects of a class that is in none of the lists, or of the pole class away from the supports, do |
+| Partly measured | Something is not known: the cables stop inside the point cloud, one is drawn over a part of the span only, no ground (or no point at all) was seen under more than a tenth of the span or 10 m of it, nothing was scanned beside the cables (the edge of the cloud, or a hole in it), wire points that are not on a cable lie close to it (a tree or a roof with the wire class, whose distance was not measured), objects of a class that is in none of the lists, or of the pole class away from the supports, do, or an assumed sag or swing had to be estimated because the support at an open end was not seen |
 | To check | A conductor needs a look, or one may be missing (the span next to it has more, or wire points along the span are on no conductor). When a line carries fewer cables on three or more of its last spans, the note says so and the span is not *to check* |
 | Not assessed | Too little was seen, every conductor was rejected, or no conductor was found between two supports where a line seems to go on. An empty result on such a span says nothing |
 
@@ -1305,7 +1305,7 @@ conductors checked in this result folder* (advanced) uses them.
 | File | What it holds |
 |---|---|
 | `powerlines.gpkg` | `spans` (status, lowest height above ground, closest vegetation, building and ground, number of places, share seen), `supports`, `conductors` (3D, with the quality of each fit), `close_places` (outlines of what is closer than your distances, with the 3D, horizontal and vertical distance and the position under, beside or above the conductor), `distance_lines` (from the closest point of each place to the conductor) and `treetops` |
-| `report.html` | A page to read or print: the settings, the table of the spans with every remark, and the drawn profile of every span where something is close or that needs a look, with all places closer than the closest distance and the closest of the others |
+| `report.html` | A page to read or print: the settings, the table of the spans with every remark, and the drawn profile of the spans where something is close or that need a look (150 at most, those with the closest places), with all places closer than the closest distance and the closest of the others |
 | `spans.csv`, `close_places.csv` | The same tables for a spreadsheet |
 | `near_points.laz` | When ticked: the points near the lines, with their distance as a field, in the unit of the tables (the description of the field names it, and says when it is the distance to assumed positions) |
 | `powerlines_3d.dxf` | When ticked: conductors, supports and distances in 3D for CAD, heights in the unit of the plan coordinates |
@@ -1324,19 +1324,31 @@ Distances are measured from each point to the curve of the conductor, not to
 the nearest wire point, so they are right also where the scanner got few
 returns from the cable. Points that lie on a cable but have another class are
 taken for returns from the cable itself, unless other points of that class
-stand around them: they are not counted as objects, and the log says how many
-there are and on which spans. Each span has distances of its own, so a tree at
-a support, or between two lines, is listed for each span it is close to. Points
-close to a conductor whose class is in none of the lists are not measured, and
-the run warns with their class numbers and the closest distance. Where ten or
-more of them lie in one stretch, away from the supports, the span is *partly
-measured* and its note says so: a tree without a class looks like that. What
-stands within 5 m along the cable from its support, such as insulators and arms
-without a class of their own, class 16 (the insulators of the standard), the
-noise classes 7 and 18 and returns from the cable itself do not count there.
+stand around them: they are not counted as objects. The log says how many there
+are and, for the vegetation and building classes, on which spans. Each span has
+distances of its own, so a tree at a support, or between two lines, is listed
+for each span it is close to.
+
+Points close to a conductor whose class is in none of the lists are not
+measured, and the run warns with their class numbers and the closest distance.
+Where ten or more of them lie in one stretch, away from the supports, the span
+is *partly measured* and its note says so: a tree without a class looks like
+that. What belongs to a support does not count there: what stands within 5 m of
+it along the cable, and a longer string of insulators in line with the cable,
+up to 2 m behind the first point of the wire. When such a tree also reaches in
+there, the note gives that distance as well. Class 16 (the insulators of the standard),
+the noise classes 7 and 18 and returns from the cable itself do not count
+either.
+
 Points of the pole class are told in the same way where they lie close to a
 conductor away from its supports: a lamp, another pole, or a tree that was
-classified as one.
+classified as one. Every support that the cable passes at the height of its top
+counts as its own. What goes on from a support without a gap, up to about 10 m
+from it, is taken for the support, such as a stay or a long arm; the log names
+these spans, because the crown of a tree with the pole class looks the same
+there. Something narrow that a cable passes within 0.5 m, and that is no
+support of the result, is a remark in the note of the span, with its place: a
+pole where the cable does not bend, or a lamp.
 
 **How well it works.** On 16 synthetic lines with known cables (long and steep
 spans, bundles, stacks of cables 28 to 32 cm apart, wind, gaps, sparse and

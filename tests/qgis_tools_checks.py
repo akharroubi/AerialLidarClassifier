@@ -3185,19 +3185,49 @@ class ToolChecks(unittest.TestCase):
             elsewhere = self.out / "elsewhere"
             elsewhere.mkdir(exist_ok=True)
             shutil.copyfile(SOURCE, elsewhere / "second.las")
-            for typed in (os.path.join("results", "mine.laz"), os.path.join("..", "mine.laz"), "Q:results\\mine.laz"):
+            for typed in (os.path.join("results", "mine.laz"), os.path.join("..", "mine.laz")):
                 dock.set_value("OUTPUT", typed)
                 values = dock.parameter_values()
                 notes = dock._propose_outputs(values)
-                rest = typed.split(":")[-1]
-                complete = os.path.normpath(os.path.join(str(SOURCE.parent), rest))
+                complete = os.path.normpath(os.path.join(str(SOURCE.parent), typed))
                 self.assertEqual((values["OUTPUT"], dock.parameter_values()["OUTPUT"]), (complete, complete))
                 self.assertEqual(notes, [f"Output '{typed}': using {complete}, next to the point cloud"])
                 self.assertEqual(dock._propose_outputs(dock.parameter_values()), [])
                 dock.set_value("INPUT", str(elsewhere / "second.las"))
-                self.assertEqual(dock.parameter_values()["OUTPUT"], os.path.normpath(os.path.join(str(elsewhere), rest)))
+                self.assertEqual(dock.parameter_values()["OUTPUT"], os.path.normpath(os.path.join(str(elsewhere), typed)))
                 dock.set_value("INPUT", str(SOURCE))
                 self.assertEqual(dock.parameter_values()["OUTPUT"], complete)
+            # A drive that was typed is kept, also without the backslash after it.
+            for typed in ("Q:results\\mine.laz", "Q:mine.laz"):
+                dock.set_value("OUTPUT", typed)
+                values = dock.parameter_values()
+                complete = typed.replace("Q:", "Q:\\")
+                self.assertEqual((dock._propose_outputs(values), values["OUTPUT"]), ([], complete))
+                dock.set_value("INPUT", str(elsewhere / "second.las"))
+                self.assertEqual(dock.parameter_values()["OUTPUT"], complete)
+                dock.set_value("INPUT", str(SOURCE))
+            # A file to write needs a name: a folder or a drive alone is refused before
+            # anything runs (the tools would write <that folder>.laz, over one that exists).
+            folder = panel_module.QgsProcessingParameterFolderDestination
+            holder = self.out / "holder"
+            (holder / "site").mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(SOURCE, holder / "site" / "scan.las")
+            (holder / "site.laz").write_bytes(b"a file of the user")
+            if not isinstance(dock.algorithm.parameterDefinition("OUTPUT"), folder):
+                dock.set_value("INPUT", str(holder / "site" / "scan.las"))
+                for typed in ("Q:", "../", "..", ".", "results/", str(holder / "site") + os.sep):
+                    dock.set_value("OUTPUT", typed)
+                    dock._run()
+                    self.assertIsNone(dock._task)
+                    self.assertIn("is a folder (", dock.status.text())
+                    self.assertIn("add the name of the file to write", dock.status.text())
+                self.assertEqual((holder / "site.laz").read_bytes(), b"a file of the user")
+                self.assertEqual(sorted(path.name for path in holder.rglob("*")), ["scan.las", "site", "site.laz"])
+                dock.set_value("INPUT", str(SOURCE))
+            else:
+                dock.set_value("OUTPUT", "Q:")
+                values = dock.parameter_values()
+                self.assertEqual((dock._propose_outputs(values), values["OUTPUT"]), ([], "Q:\\"))
             # A bare name is completed by QGIS (the output folder of the Processing options).
             dock.set_value("OUTPUT", "mine.laz")
             values = dock.parameter_values()

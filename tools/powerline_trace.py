@@ -165,21 +165,26 @@ def cut(s, v, z, sigma, penalty=40.0, longest=1500.0, shortest=6.0):
     n = len(s)
     if n < 4:
         return [(0, n)]
-    x = s - s.mean()
-    size = max(float(np.ptp(x)) / 2.0, 1.0)
-    x = x / size
-    one = np.ones(n)
-    table = np.column_stack([one, x, x ** 2, x ** 3, x ** 4, v, v * x, v * v, z, z * x, z * x * x, z * z])
-    table = np.vstack([np.zeros(table.shape[1]), np.cumsum(table, axis=0)]) / sigma ** 2
     best = np.full(n + 1, np.inf)
     best[0] = 0.0
     back = np.zeros(n + 1, dtype=np.int64)
+    start, until = 0, -np.inf
     for j in range(3, n + 1):
+        if s[j - 1] > until:
+            # The sums are taken from a place near by: seen from the middle of a line of
+            # many kilometres, the sag of one span is lost in their rounding.
+            start, until = int(np.searchsorted(s, s[j - 1] - longest)), s[j - 1] + longest
+            part = slice(start, int(np.searchsorted(s, until, "right")))
+            x, vs, zs = (s[part] - s[j - 1]) / longest, v[part], z[part]
+            vs, zs = vs - vs.mean(), zs - zs.mean()
+            table = np.column_stack([np.ones(len(x)), x, x ** 2, x ** 3, x ** 4, vs, vs * x, vs * vs,
+                                     zs, zs * x, zs * x * x, zs * zs])
+            table = np.vstack([np.zeros(table.shape[1]), np.cumsum(table, axis=0)]) / sigma ** 2
         i = np.arange(np.searchsorted(s, s[j - 1] - longest), j - 2)
         i = i[np.isfinite(best[i])]
         if len(i) == 0:
             continue
-        s0, s1, s2, s3, s4, v0, v1, vv, z0, z1, z2, zz = (table[j] - table[i]).T
+        s0, s1, s2, s3, s4, v0, v1, vv, z0, z1, z2, zz = (table[j - start] - table[i - start]).T
         det = s0 * s2 - s1 ** 2 + 1e-12
         cost_v = vv - (s2 * v0 ** 2 - 2 * s1 * v0 * v1 + s0 * v1 ** 2) / det
         line = zz - (s2 * z0 ** 2 - 2 * s1 * z0 * z1 + s0 * z1 ** 2) / det
@@ -188,7 +193,7 @@ def cut(s, v, z, sigma, penalty=40.0, longest=1500.0, shortest=6.0):
         c2 = (s1 * s2 - s0 * s3) / det
         pivot = s4 + c1 * s2 + c2 * s3
         extra = z2 + c1 * z0 + c2 * z1
-        good = pivot > 1e-9 * (s4 + 1e-12)
+        good = pivot > 1e-11 * (s4 + 1e-12)                      # (from about 10 m on)
         bend = np.where(good, extra / np.where(good, pivot, 1.0), 0.0)
         gain = np.where(good & (bend > 0), bend * extra, 0.0)    # a span does not bulge upwards
         total = (best[i] + np.maximum(cost_v, 0) + np.maximum(line - gain, 0) + penalty

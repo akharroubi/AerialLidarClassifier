@@ -15,6 +15,7 @@ one of its comma-separated prefixes; a selection that matches none is an
 error (exit code 2).
 """
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -276,6 +277,9 @@ class Clearance(unittest.TestCase):
             self.assertAlmostEqual(p["distance"], q["distance"] * 0.3048, delta=0.02)
         geometry = rows(feet["GEOPACKAGE"], "conductors")[0][0][1]
         self.assertTrue(1000000 - 5 < geometry.GetX(0) < 1000000 + 351 / FOOT)
+        page = (Path(feet["OUTPUT"]) / "report.html").read_text(encoding="utf-8")
+        said = re.search(r"Units of the point cloud</td><td class=\"text\">([^<]*)</td>", page).group(1)
+        self.assertRegex(said, r"^XY in US survey foot, Z in US survey foot \(.*\)$")       # (nothing about a model)
 
     def test_13_tiles_are_one_survey(self):
         whole, _ = run(self.base("whole"))
@@ -744,8 +748,10 @@ class Clearance(unittest.TestCase):
         self.assertTrue(told)
         for row in told:
             self.assertEqual(row["status"], "partly measured")
-            self.assertRegex(row["note"], r"^\d+ points of class 5 lie closer than 5 m to a conductor, the closest at "
-                                          r"[234]\.\d\d m, and were not measured: their class is in none of the lists$")
+            self.assertRegex(row["note"], r"^\d+ points of class 5 lie closer than 5 m to a conductor away from its "
+                                          r"supports, the closest at [234]\.\d\d m( \(beside a support they come to "
+                                          r"[0-4]\.\d\d m, where insulators and arms look the same\))?, and were not "
+                                          r"measured: their class is in none of the lists$")
             self.assertIn(row["note"], page.split("<h2>Remarks</h2>")[1])
         with open(folder / "spans.csv", encoding="utf-8-sig", newline="") as handle:
             self.assertEqual([r["span"] for r in csv.DictReader(handle) if "were not measured" in r["note"]],
@@ -768,10 +774,36 @@ class Clearance(unittest.TestCase):
         # Trees that were not looked for: no 0, which would say that there is none.
         self.assertEqual({r["treetops"] for r, _g in rows(again["GEOPACKAGE"], "spans")[0]}, {None})
         page = (Path(again["OUTPUT"]) / "report.html").read_text(encoding="utf-8")
-        self.assertNotIn("Treetops that could reach a conductor by falling</td>", page)
+        self.assertIn("Treetops that could reach a conductor by falling</td><td class=\"text\">not looked for in this run",
+                      page)
+        self.assertNotIn("<th>Treetops that reach</th>", page)
         self.assertNotIn(">None<", page)
         self.assertIn("Short pieces of wire in no span, not measured</td><td class=\"text\">1: what is close to them is "
                       "not in the result", page)
+
+    def test_98_the_log_gives_distances_as_they_were_typed(self):
+        result, feedback = run(self.base("typed", NEAR=2.25, FAR=4.75, GROUND_LIMIT=8.76, VEGETATION_CLASSES=""))
+        said = "\n".join(feedback.infos + feedback.warnings)
+        self.assertRegex(said, r"\d+ places closer than 4\.75 m, \d+ of them closer than 2\.25 m\. Treetops that could reach "
+                               r"a conductor were not looked for\.")
+        self.assertRegex(said, r"(The ground is|No ground point is) closer than 8\.76 m to a conductor")
+        self.assertNotRegex(said, r"4\.8 m|2\.2 m|2\.3 m|8\.8 m|in class \.")
+        page = (Path(result["OUTPUT"]) / "report.html").read_text(encoding="utf-8")
+        self.assertIn("by falling</td><td class=\"text\">not looked for in this run</td>", page)
+        self.assertEqual({r["treetops"] for r, _g in rows(result["GEOPACKAGE"], "spans")[0]}, {None})
+
+    def test_99_what_the_log_says_of_classes_in_no_list(self):
+        def found(points, held):
+            return {"points": points, "at_support": held, "closest": 1.25 if points else None, "held": 0.5 if held else None}
+        feedback = Feedback()
+        algorithm_module.PowerLineClearanceAlgorithm._say_unlisted(
+            feedback, dict({str(c): found(50, 0) for c in (1, 8, 9, 10, 11, 12, 17, 19)}, **{"7": found(5, 80), "18": found(0, 60)}),
+            ["L1 S1-S2"], "4.75 m", lambda metres, digits=1: f"{metres:.{digits}f} m")
+        (warning,), said = feedback.warnings, "\n".join(feedback.infos)
+        self.assertIn("Points closer than 4.75 m to a conductor whose class is in none of the lists", warning)
+        self.assertIn("class 12 (50, the closest at 1.25 m) and 2 more classes. Enough of them for an object lie on L1 S1-S2.",
+                      warning)
+        self.assertIn("145 points close to a conductor are in the noise classes (7, 18)", said)
 
     def test_92_heights_in_the_unit_of_a_compound_crs(self):
         """Plan in metres, heights in US feet, said by the CRS that is given."""

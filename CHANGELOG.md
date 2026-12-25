@@ -54,7 +54,9 @@ A new tool, Power line clearance.
   *Tree segmentation* and *Profiles and cross-sections*, because their programs
   run in other folders. Only complete paths worked. In a panel, an output such
   as `results/line_5` goes next to the point cloud, and the log names the
-  complete path of every output.
+  complete path of every output. A file to write that is typed as a folder or
+  a drive, such as `results/`, is refused with the reason: some tools named
+  the file after that folder.
 - **Forest inventory takes COPC files** (`.copc.laz`, which QGIS makes beside
   the LAZ files it shows). It did all its work and then stopped when it wrote
   the result.
