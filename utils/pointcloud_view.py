@@ -205,7 +205,7 @@ def prepare_qgis_view(source, *, laspy_module=None, cancel_callback=None,
             command = [str(executable), "--files", str(source.resolve()),
                        "--output_dir", str(temporary), "--temp_dir", str(work / "index"), "--stats"]
             try:
-                process = proc.Background(command, str(work / "stdout.log"), str(stderr))
+                process = proc.Background(command, str(work / "stdout.log"), str(stderr), cwd=str(work))
                 deadline = time.monotonic() + timeout_seconds
                 while not process.wait(0.2):
                     if cancelled():

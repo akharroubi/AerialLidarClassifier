@@ -268,12 +268,15 @@ def get_download_url() -> str:
 
 
 def _get_subprocess_kwargs() -> dict:
-    """Extra keyword arguments for ``proc.run`` (none are needed).
+    """Extra keyword arguments for ``proc.run``: a folder of the plugin to
+    work in. ``python -c`` looks for modules in the working folder first, and
+    that of QGIS can be a folder of data.
 
     QProcess already starts console programs without a window when
     QGIS (a GUI application) launches them on Windows.
     """
-    return {}
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    return {"cwd": CACHE_DIR}
 
 
 def _get_clean_env() -> dict:

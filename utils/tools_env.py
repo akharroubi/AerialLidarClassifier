@@ -71,9 +71,10 @@ def environment_exists() -> bool:
     return os.path.isfile(tools_python())
 
 
-def _process_context() -> Tuple[dict, dict]:
+def _process_context(proxy: bool = True) -> Tuple[dict, dict]:
+    """``proxy``: the program downloads something."""
     from .venv_manager import _get_clean_env_for_venv, _get_subprocess_kwargs
-    return _get_clean_env_for_venv(), _get_subprocess_kwargs()
+    return _get_clean_env_for_venv(proxy), _get_subprocess_kwargs()
 
 
 def _create(report: Callable[[str], None], cancelled: Callable[[], bool]) -> None:
@@ -237,7 +238,7 @@ def missing_imports(imports: Sequence[str],
         return []
     for name in names:
         _VERIFIED.pop(name, None)
-    env, kwargs = _process_context()
+    env, kwargs = _process_context(proxy=False)
     try:
         result = _run_check([tools_python(), "-c", _CHECK_CODE, *names],
                             300, env, kwargs, cancelled)

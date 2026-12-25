@@ -2152,7 +2152,7 @@ class ClassifierDockWidget(QDockWidget):
             self.log_btn.setChecked(True)      # a failed run opens its log
             self.iface.messageBar().pushMessage(
                 PLUGIN_NAME,
-                f"Classification failed: {failure[:200]}",
+                html.escape(f"Classification failed: {failure[:200]}", quote=False),
                 level=Qgis.MessageLevel.Critical, duration=0,
             )
         elif self.task and self.task.output_files:

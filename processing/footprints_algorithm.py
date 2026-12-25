@@ -40,6 +40,7 @@ import re
 import shutil
 import socket
 import sys
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -523,9 +524,20 @@ def recorded_outputs(folder, name) -> dict:
             (Path(folder) / f"{name}_verification.json").read_text(encoding="utf-8"))
         files = record.get("files") or {}
         return {str(relative): str(entry["sha256"]) for relative, entry in files.items()
-                if str(relative).split("/")[0].startswith((f"{name}_", f"{name}."))}
+                if str(relative).split("/")[0].startswith((f"{name}_", f"{name}."))
+                and not {"", ".", ".."} & set(re.split(r"[/\\]", str(relative)))}
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return {}
+
+
+def _inside(path, folder) -> bool:
+    """Whether a file lies in a folder, links followed: the record of a folder
+    that somebody else made may name any file."""
+    try:
+        Path(path).resolve().relative_to(Path(folder).resolve())
+        return True
+    except (OSError, ValueError):
+        return False
 
 
 def outputs_to_retire(folder, earlier, current) -> tuple:
@@ -536,7 +548,7 @@ def outputs_to_retire(folder, earlier, current) -> tuple:
     remove, changed = [], []
     for relative in sorted(set(earlier) - set(current)):
         path = Path(folder) / relative
-        if not path.is_file():
+        if not path.is_file() or not _inside(path, folder):
             continue
         try:
             same = file_sha256(path) == earlier[relative]
@@ -871,11 +883,16 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
         self.addOutput(QgsProcessingOutputNumber(self.TO_REVIEW, "Buildings flagged for review"))
 
     # ------------------------------------------------------------------
-    def _run(self, cmd, feedback, cwd, allowed=(0,), what="The extraction"):
+    def _run(self, cmd, feedback, cwd=None, allowed=(0,), what="The extraction"):
         """Run one step in the tools environment; its output goes to the
         log. Returns the exit code when it is in ``allowed``; raises
         otherwise with the last lines of the output (the step's own
-        message)."""
+        message). It works in ``cwd``, a folder made for this run, or in an
+        empty one: Python programs look for modules in their working folder,
+        so it must never be a folder of the user."""
+        if cwd is None:
+            with tempfile.TemporaryDirectory(prefix="alc_footprints_") as empty:
+                return self._run(cmd, feedback, empty, allowed, what)
         from ..utils import tools_env
         from ..utils.tool_process import ToolCancelled, run_tool, tool_environment
 
@@ -1136,7 +1153,7 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
             feedback.pushInfo(f"Workers: {workers} (automatic: {memory}, {os.cpu_count()} cores).")
         formats = "gpkg,shp" if self.parameterAsBoolean(parameters, self.SHAPEFILES,
                                                         context) else "gpkg"
-        cmd = [python, "-m", "footprints.cli", "extract", str(cloud_file), "-o",
+        cmd = [python, str(TOOLS_DIR / "run_footprints.py"), "extract", str(cloud_file), "-o",
                str(output_folder), "--scheme", scheme, "--name", name, "--formats", formats,
                "--workers", str(workers)]
         crs = self.parameterAsCrs(parameters, self.CRS, context)
@@ -1174,7 +1191,7 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
             cmd += ["--params", overrides]
         feedback.pushInfo(f"Extracting buildings from {cloud_file.name} "
                           f"; this can take a long time on a dense tile...")
-        self._run(cmd, feedback, output_folder)
+        self._run(cmd, feedback)
         feedback.setProgress(75)
 
         verification = output_folder / f"{name}_verification.json"
@@ -1199,7 +1216,7 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
                str(cloud_file), "--scheme", scheme, "--final", str(final)]
         if self.parameterAsBoolean(parameters, self.AUDIT, context):
             cmd.append("--audit")
-        self._run(cmd, feedback, output_folder, what="The audit and worklist step")
+        self._run(cmd, feedback, what="The audit and worklist step")
         self._check_finish(final, feedback)
         # The run has succeeded: what the earlier run of this name wrote and this one did not
         # (its Shapefile copies) no longer describes the result.
@@ -1597,7 +1614,7 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
                                   f"{label}...")
                 # The index is given relative to the work folder, so that the run records
                 # still name it once the folder becomes <name>_tiles.
-                cmd = [python, "-m", "footprints.cli", "extract", tile["path"], "-o",
+                cmd = [python, str(TOOLS_DIR / "run_footprints.py"), "extract", tile["path"], "-o",
                        str(staging), "--scheme", scheme, "--name", tile["id"], "--formats",
                        "gpkg", "--workers", str(workers), "--core",
                        *[repr(float(v)) for v in tile["core"]], "--tile-set", index_path.name]

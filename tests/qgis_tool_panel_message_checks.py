@@ -201,6 +201,28 @@ class LongRefusal(unittest.TestCase):
             dock.shutdown()
             dock.deleteLater()
 
+    def test_text_out_of_a_file_is_shown_as_text(self):
+        """The message bar reads its text as HTML. A warning or a refusal can
+        quote a file somebody sent: a picture in it must not be loaded."""
+        picture = '<img src="file://203.0.113.9/a">'
+        dock = self.run_refused(f"The record '{picture}' cannot be written.")
+        args, _more = self.iface.bar.pushed[-1]
+        self.assertIn("&lt;img src=", args[1])
+        self.assertNotIn("<img", args[1])
+        self.assertIn(picture, dock.status.text())
+        dock._warnings, dock._started = [f"One {picture}", f"Two {picture}"], 0.0
+        for count in (2, 1):
+            del dock._warnings[count:]
+            warnings = list(dock._warnings)
+            with patch.object(panel_module, "load_results", lambda *args: True):
+                dock._finish(True, {})
+            args, _more = self.iface.bar.pushed[-1]
+            self.assertNotIn("<img", args[1])
+            self.assertIn("One &lt;img", args[1])
+            dock._warnings = warnings
+        dock.shutdown()
+        dock.deleteLater()
+
     def test_a_refusal_of_several_lines_keeps_them_and_drops_a_trace(self):
         lines = ["The tiles do not form one set.", "tile_ne.las and tile_se.las overlap.",
                  "Nothing was written."]

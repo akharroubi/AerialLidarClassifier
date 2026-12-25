@@ -224,3 +224,22 @@ def test_a_copied_layer_keeps_whole_numbers_too_large_for_a_float(tmp_path):
         connection.close()
     assert stored == numbers
     bundle.verify_bundle(source, copy, {}, copied=["my_notes"])
+
+
+def test_a_folder_of_data_is_never_a_part_of_the_program(tmp_path):
+    """The engine of Building footprints, started in a folder that holds files
+    named like Python modules (sent by somebody): none of them runs."""
+    import subprocess
+    folder = tmp_path / "block_footprints"
+    (folder / "footprints").mkdir(parents=True)
+    for name in ("json.py", "laspy.py", "numpy.py", "argparse.py", "footprints/__init__.py"):
+        (folder / name).write_text("raise SystemExit('planted ' + __file__)\n", encoding="utf-8")
+    tools = Path(__file__).resolve().parents[1] / "tools"
+    done = subprocess.run([sys.executable, str(tools / "run_footprints.py"), "synth", str(tmp_path / "scene")], cwd=str(folder),
+                          env=dict(os.environ, PYTHONPATH=str(tools)), capture_output=True, text=True, timeout=300)
+    assert done.returncode == 0 and "planted" not in done.stdout + done.stderr, done.stderr[-800:]
+    assert any((tmp_path / "scene").iterdir())
+    # Started as a module, Python takes the ones of the working folder: that is why it is a file.
+    planted = subprocess.run([sys.executable, "-m", "footprints.cli", "synth", str(tmp_path / "other")], cwd=str(folder),
+                             env=dict(os.environ, PYTHONPATH=str(tools)), capture_output=True, text=True, timeout=300)
+    assert planted.returncode != 0 and "planted" in planted.stderr

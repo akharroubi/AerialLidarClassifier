@@ -295,7 +295,7 @@ def verify_uv():
                     "__PYVENV_LAUNCHER__", "PYTHONSTARTUP"):
             env.pop(var, None)
 
-        result = proc.run([uv_path, "--version"], timeout=30, env=env)
+        result = proc.run([uv_path, "--version"], timeout=30, env=env, cwd=os.path.dirname(uv_path))
 
         if result.returncode == 0:
             version_output = result.stdout.strip()

@@ -994,6 +994,50 @@ class SameEnvironmentChecks(unittest.TestCase):
         self.assertEqual(sum(_SetupProcess.WAITING in r for r in reports), 1, reports)
 
 
+class WorkingFolderChecks(unittest.TestCase):
+    """QGIS that was started by a double click on a project works in the
+    folder of that project, which somebody else may have made."""
+
+    def test_72_a_program_of_the_working_folder_is_not_taken(self):
+        with patch.object(venv.shutil, "which", return_value=".\\nvidia-smi.EXE"):
+            found = venv._find_nvidia_smi()
+        self.assertTrue(found is None or os.path.isabs(found), found)
+        with patch.object(venv.shutil, "which", return_value=sys.executable):
+            self.assertEqual(venv._find_nvidia_smi(), sys.executable)
+
+    def test_73_helpers_work_in_the_folder_of_the_plugin(self):
+        self.assertEqual(pm._get_subprocess_kwargs(), {"cwd": pm.CACHE_DIR})
+        self.assertTrue(os.path.isdir(pm.CACHE_DIR))
+        self.assertEqual(venv._get_subprocess_kwargs(), {"cwd": venv.CACHE_DIR})
+
+    def test_74_a_socks_proxy_stops_downloads_only(self):
+        from importlib import import_module
+        from qgis.core import QgsSettings
+        process = import_module(ROOT.name + ".utils.tool_process")
+        tools = import_module(ROOT.name + ".utils.tools_env")
+        settings = QgsSettings()
+        names = ("proxy/proxyEnabled", "proxy/proxyType", "proxy/proxyHost", "proxy/proxyPort")
+        before = {name: settings.value(name) for name in names}
+        kept = {name: os.environ.pop(name) for name in ("HTTP_PROXY", "HTTPS_PROXY") if name in os.environ}
+        try:
+            for kind, value in zip(names, (True, "Socks5Proxy", "127.0.0.1", "1080")):
+                settings.setValue(kind, value)
+            with self.assertRaises(RuntimeError):
+                venv._get_clean_env_for_venv()
+            for env in (process.tool_environment(), tools._process_context(proxy=False)[0]):
+                self.assertFalse({"HTTP_PROXY", "HTTPS_PROXY"} & set(env))
+            settings.setValue("proxy/proxyType", "HttpProxy")
+            self.assertEqual(venv._get_clean_env_for_venv()["HTTPS_PROXY"], "http://127.0.0.1:1080")
+            self.assertNotIn("HTTPS_PROXY", process.tool_environment())
+        finally:
+            os.environ.update(kept)
+            for name, value in before.items():
+                if value is None:
+                    settings.remove(name)
+                else:
+                    settings.setValue(name, value)
+
+
 class InterpreterMessageChecks(unittest.TestCase):
 
     def test_70_missing_interpreter_message_names_the_folder_only(self):

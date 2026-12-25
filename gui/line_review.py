@@ -223,6 +223,7 @@ class LineReviewDock(QDockWidget):
         box.addLayout(last)
         below = QHBoxLayout()
         self.message = QLabel("")
+        self.message.setTextFormat(Qt.TextFormat.PlainText)      # it quotes names out of the result
         self.message.setWordWrap(True)
         below.addWidget(self.message, 1)
         self.legend = QLabel("")
@@ -581,7 +582,7 @@ class LineReviewDock(QDockWidget):
         item = QTreeWidgetItem([name, status, reason])
         if reason:
             for column in range(3):
-                item.setToolTip(column, f"{name}: {reason}")
+                item.setToolTip(column, html.escape(f"{name}: {reason}", quote=False))
         return item
 
     def _children(self, item, members):

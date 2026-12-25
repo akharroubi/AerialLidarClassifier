@@ -189,8 +189,10 @@ def write_outputs(roof: gpd.GeoDataFrame, wall: gpd.GeoDataFrame, out_dir: str |
             failed.write_text(json.dumps(dict(ver, stage="verify"), indent=2), encoding="utf-8")
             raise ExportVerificationError(f"export verification failed, see {failed.name}; "
                                           "a previous delivery of this name was left untouched")
-        vfile.write_text(json.dumps({"ok": False, "state": "replacing: this delivery is incomplete"}),
-                         encoding="utf-8")
+        # (Put in its place as a file of its own: never written through a link.)
+        marker = stage / "_replacing.json"
+        marker.write_text(json.dumps({"ok": False, "state": "replacing: this delivery is incomplete"}), encoding="utf-8")
+        os.replace(marker, vfile)
         for p in files:
             dest = out / p.relative_to(stage)
             dest.parent.mkdir(parents=True, exist_ok=True)

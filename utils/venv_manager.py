@@ -320,7 +320,8 @@ def _find_nvidia_smi() -> Optional[str]:
     installs.
     """
     found = shutil.which("nvidia-smi")
-    if found:
+    # (Windows looks in the working folder first, which can be a folder of data: such an answer has no complete path.)
+    if found and os.path.isabs(found):
         return found
 
     if sys.platform != "win32":
@@ -1137,7 +1138,7 @@ def _classify_batch_error(
 # ---------------------------------------------------------------------------
 
 
-def _get_clean_env_for_venv() -> dict:
+def _get_clean_env_for_venv(proxy: bool = True) -> dict:
     """Get a clean environment dict for subprocess calls.
 
     Strips QGIS-specific variables to prevent interference.
@@ -1190,7 +1191,8 @@ def _get_clean_env_for_venv() -> dict:
                 parts.append(d)
         env["LD_LIBRARY_PATH"] = ":".join(parts)
 
-    proxy_url = _get_qgis_proxy_settings()
+    # Only what downloads needs the proxy of QGIS (one of the type SOCKS is refused there).
+    proxy_url = _get_qgis_proxy_settings() if proxy else None
     if proxy_url:
         env.setdefault("HTTP_PROXY", proxy_url)
         env.setdefault("HTTPS_PROXY", proxy_url)

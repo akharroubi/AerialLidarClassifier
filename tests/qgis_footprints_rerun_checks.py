@@ -35,8 +35,10 @@ from qgis.core import QgsProcessingException  # noqa: E402
 
 import hashlib  # noqa: E402
 import json  # noqa: E402
+import shutil  # noqa: E402
 import socket  # noqa: E402
 import sqlite3  # noqa: E402
+import tempfile  # noqa: E402
 import time  # noqa: E402
 import unittest  # noqa: E402
 from contextlib import closing  # noqa: E402
@@ -457,6 +459,51 @@ class RerunChecks(unittest.TestCase):
             "nn_other.gpkg": {"sha256": "w"}})), encoding="utf-8")
         self.assertEqual(sorted(algorithm.recorded_outputs(folder, "n")), ["n.gpkg", "n_wall_shp/a.shp"])
         self.assertEqual(algorithm.recorded_outputs(folder, "none"), {})
+
+    def test_the_record_of_a_folder_removes_nothing_outside_it(self):
+        """A folder somebody else made: its record names files that lie elsewhere."""
+        import hashlib
+        top = Path(tempfile.mkdtemp(prefix="alc_record_"))
+        folder = top / "results"
+        (folder / "n_shp").mkdir(parents=True)
+        elsewhere, own = top / "raw.laz", folder / "n_shp" / "a.shp"
+        for path in (elsewhere, own):
+            path.write_bytes(b"points")
+        same = hashlib.sha256(b"points").hexdigest()
+        names = ["n_x/../../raw.laz", "n_shp/../../raw.laz", "n_x\\..\\..\\raw.laz", "n_shp/a.shp", str(elsewhere),
+                 "n_shp//../../raw.laz", "./n_shp/../../raw.laz"]
+        (folder / "n_verification.json").write_text(json.dumps(
+            {"ok": True, "files": {name: {"sha256": same} for name in names}}), encoding="utf-8")
+        self.assertEqual(list(algorithm.recorded_outputs(folder, "n")), ["n_shp/a.shp"])
+        # And when such a name gets through all the same.
+        remove, differ = algorithm.outputs_to_retire(folder, dict.fromkeys(names, same), {})
+        self.assertEqual((remove, differ), ([own], []))
+        shutil.rmtree(top, ignore_errors=True)
+
+    def test_the_engine_never_works_in_a_folder_of_the_user(self):
+        """Python programs, and the worker processes they start, look for
+        modules in their working folder."""
+        from unittest.mock import patch
+        from importlib import import_module
+        process = import_module(ROOT.name + ".utils.tool_process")
+        seen = []
+
+        def run_tool(cmd, on_line, cancelled, env=None, cwd=None, warn=None):
+            seen.append((cwd, os.path.isdir(cwd), os.listdir(cwd)))
+            return 0
+
+        class Feedback:
+            isCanceled = staticmethod(lambda: False)  # noqa: N815
+            pushConsoleInfo = pushWarning = staticmethod(lambda text: None)  # noqa: N815
+        with patch.object(process, "run_tool", run_tool):
+            self.assertEqual(algorithm.BuildingFootprintsAlgorithm()._run(["python"], Feedback()), 0)
+        (where, there, inside), = seen
+        self.assertTrue(there)
+        self.assertEqual(inside, [])
+        self.assertFalse(os.path.exists(where))
+        text = (ROOT / "processing" / "footprints_algorithm.py").read_text(encoding="utf-8")
+        self.assertNotIn('"-m"', text)
+        self.assertNotIn("feedback, output_folder", text)
 
 
 if __name__ == "__main__":

@@ -1815,6 +1815,23 @@ class Panels(unittest.TestCase):
         self.assertEqual({key for key, repeats in keys.items() if repeats}, set())
         self.assertFalse(QKeySequence("A").isEmpty())
 
+    def test_98_names_out_of_a_result_are_shown_as_text(self):
+        """A result folder somebody else made: a name in it is never read as HTML."""
+        picture = '<img src="file://203.0.113.9/a">'
+        state = json.loads((self.folder / "powerline_state.json").read_text(encoding="utf-8"))
+        state["conductors"][0].update(name=f"L1 S1-S2 / {picture}", status="to check", reasons=[picture])
+        state["spans"][0]["name"] = f"L1 {picture}"
+        (self.folder / "powerline_state.json").write_text(json.dumps(state), encoding="utf-8")
+        dock = self.dock
+        self.assertTrue(dock.open_folder(str(self.folder)))
+        dock.select(0)
+        dock._tell_conductor(0)
+        self.assertIn(picture, dock.message.text())
+        self.assertEqual(dock.message.textFormat(), Qt.TextFormat.PlainText)
+        item = dock._item_of(0)
+        self.assertIn("&lt;img", item.toolTip(0))
+        self.assertNotIn("<img", item.toolTip(0) + item.parent().toolTip(0))
+
     def test_41_points_are_left_out_with_a_box(self):
         dock = self.dock
         k = dock.selected

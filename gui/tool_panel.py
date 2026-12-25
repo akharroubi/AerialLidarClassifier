@@ -1088,13 +1088,14 @@ class ToolDock(QDockWidget):
                              f"log. {summary}".strip(), "#b26a00")
             self.log_button.setChecked(True)
             if count == 1:
+                # (The bar reads its text as HTML, and a warning can quote a file: "Show more" is plain text.)
                 self.iface.messageBar().pushMessage(
-                    self.title, f"Finished with 1 warning: {self._warnings[0]}",
+                    self.title, html.escape(f"Finished with 1 warning: {self._warnings[0]}", quote=False),
                     level=Qgis.MessageLevel.Warning, duration=0)
             else:
                 # Every warning under the bar's "Show more" button, not only the first.
                 self.iface.messageBar().pushMessage(
-                    self.title, f"Finished with {count} warnings. First: {self._warnings[0]}",
+                    self.title, html.escape(f"Finished with {count} warnings. First: {self._warnings[0]}", quote=False),
                     "\n\n".join(f"{number}. {text}" for number, text
                                 in enumerate(self._warnings, 1)),
                     level=Qgis.MessageLevel.Warning, duration=0)
@@ -1113,7 +1114,7 @@ class ToolDock(QDockWidget):
             bar.pushMessage(self.title, "The run failed. The reason is in the log of the panel.",
                             level=level, duration=0)
         elif len(reason) <= _BAR_TEXT_LIMIT:
-            bar.pushMessage(self.title, reason, level=level, duration=0)
+            bar.pushMessage(self.title, html.escape(reason, quote=False), level=level, duration=0)
         else:
             bar.pushMessage(self.title, _BAR_LONG_REFUSAL, reason, level=level, duration=0)
 

@@ -1131,7 +1131,9 @@ class AerialLidarClassifierPlugin:
         dock.show()
         dock.raise_()
         form = dock.parameter_values()
-        other = typed_in_form(form, folder, dock.form_at_last_run)
+        # (The question may read its text as HTML, and the values of the result come out of a file.)
+        other = [(what, now, str(then).replace("<", "")) for what, now, then
+                 in typed_in_form(form, folder, dock.form_at_last_run)]
         fixed = [item for item in other if item[0] in KEPT_CLASSES]
         other = [item for item in other if item[0] not in KEPT_CLASSES]
         # The conductors of a review were made from the wire and pole classes of the result.

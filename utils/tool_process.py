@@ -36,7 +36,7 @@ def tool_environment(python_path: Optional[str] = None) -> Dict[str, str]:
     of the plugin holding a package to run with ``-m``) becomes the only
     entry of PYTHONPATH."""
     from .venv_manager import _get_clean_env_for_venv
-    env = _get_clean_env_for_venv()
+    env = _get_clean_env_for_venv(proxy=False)          # a tool downloads nothing
     env["PYTHONUNBUFFERED"] = "1"
     env["PYTHONUTF8"] = "1"
     if python_path:

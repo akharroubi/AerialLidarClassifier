@@ -1853,17 +1853,20 @@ Then click *Reinstall Dependencies*. Without admin rights, ask IT for that
 exclusion, or move the install to a folder your organisation already allows:
 
 ```powershell
-[Environment]::SetEnvironmentVariable("AERIAL_LIDAR_CLASSIFIER_CACHE_DIR", "C:\Dev\aerial_lidar_classifier", "User")
+[Environment]::SetEnvironmentVariable("AERIAL_LIDAR_CLASSIFIER_CACHE_DIR", "$env:USERPROFILE\Dev\aerial_lidar_classifier", "User")
 ```
 
-and restart QGIS.
+and restart QGIS. Take a folder inside your own user folder: the programs in it
+run with your rights, and a folder at the top of `C:` can be changed by every
+account of the computer.
 
 ### Certificate errors behind a corporate proxy
 
 Certificate checks stay on; the installer never downloads packages over an
 unverified connection. Install your organisation's root certificate in the
 Windows (or system) certificate store, set the proxy in *Settings > Options >
-Network*, and retry. SOCKS proxies are not supported by the installer.
+Network*, and retry. SOCKS proxies are not supported by the installer; what is
+installed already works with them.
 
 ### The weights do not download
 
