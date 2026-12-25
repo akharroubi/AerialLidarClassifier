@@ -2277,6 +2277,27 @@ def _host_numpy_pin(venv_dir: str = None) -> Optional[str]:
     return f"numpy=={public}"
 
 
+def _older_than_numpy_range(version: str) -> bool:
+    """True when ``version`` (1.24.2) lies below the NumPy range of REQUIRED_PACKAGES."""
+    lower = re.search(r">=\s*(\d+)\.(\d+)", dict(REQUIRED_PACKAGES)["numpy"])
+    found = re.match(r"(\d+)\.(\d+)", version or "")
+    if lower is None or found is None:
+        return False
+    return tuple(map(int, found.groups())) < tuple(map(int, lower.groups()))
+
+
+def _with_host_numpy(packages: List[Tuple[str, str]], version: str) -> List[Tuple[str, str]]:
+    """``packages`` with exactly QGIS's NumPy ``version`` in place of the NumPy
+    range, when that NumPy is older than the range (1.21.5 on Ubuntu 22.04,
+    1.24.2 on Debian 12). Asked for together the two have no solution and Setup
+    can never finish; the plugin's code runs with either. Any other QGIS gets
+    ``packages`` as they are. REQUIRED_PACKAGES itself, and with it the hash
+    that is kept in the environments, does not depend on QGIS's NumPy."""
+    if not _older_than_numpy_range(version):
+        return list(packages)
+    return [(name, f"=={version}" if name == "numpy" else spec) for name, spec in packages]
+
+
 # Installed after torch and torchvision; resolved against QGIS's NumPy
 # when that exact NumPy cannot be installed (see _host_numpy_constraints).
 _TORCH_FAMILY = ("torch", "torchvision", "timm")
@@ -2346,7 +2367,8 @@ def _resolve_against_host_numpy(
     """
     import json
 
-    specs = [f"{name}{spec}" for name, spec in _get_required_packages()
+    specs = [f"{name}{spec}"
+             for name, spec in _with_host_numpy(_get_required_packages(), host_version)
              if name not in _TORCH_FAMILY]
     with tempfile.TemporaryDirectory(prefix="numpy_host_") as work:
         _write_numpy_stand_in(work, host_version)
@@ -2777,8 +2799,17 @@ def install_dependencies(
         venv_dir, python_path, env, subprocess_kwargs, use_uv, uv_path)
     if host_error:
         return False, host_error
-    if host_lines:
-        constraints_path = _write_torch_constraints(venv_dir, {}, host_lines)
+    # What torch and torchvision are installed under. A NumPy older than the
+    # range of the plugin is left out here: these two come from PyTorch's own
+    # index, which holds a few NumPy versions only. The batch below, from PyPI,
+    # puts that exact NumPy in place of the one torchvision brought.
+    torch_host_lines = host_lines
+    host_pin = next((line for line in host_lines if line.startswith("numpy==")), "")
+    if _older_than_numpy_range(host_pin.partition("==")[2]):
+        batch_packages = _with_host_numpy(batch_packages, host_pin.partition("==")[2])
+        torch_host_lines = [line for line in host_lines if line != host_pin]
+    if torch_host_lines:
+        constraints_path = _write_torch_constraints(venv_dir, {}, torch_host_lines)
         if constraints_path:
             phase_a_constraint_args = ["--constraint", constraints_path]
     if cuda_packages:
@@ -3120,7 +3151,8 @@ def install_dependencies(
                 installed = _get_installed_versions(
                     python_path, ("torch",), env, subprocess_kwargs,
                 )
-                constraints_path = _write_torch_constraints(venv_dir, installed, host_lines)
+                constraints_path = _write_torch_constraints(
+                    venv_dir, installed, torch_host_lines)
                 if constraints_path:
                     phase_a_constraint_args = ["--constraint", constraints_path]
 
@@ -3382,7 +3414,7 @@ def install_dependencies(
                         "(code {})".format(failed_pkg, result.returncode),
                     )
                 return (False, "Failed to install {}: {}".format(
-                    failed_pkg, error_output[:200]), )
+                    failed_pkg, error_output[:1500]), )
 
         except proc.TimeoutExpired:
             _log("Batch install timed out", Qgis.MessageLevel.Critical)

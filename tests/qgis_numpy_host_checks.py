@@ -245,6 +245,151 @@ class HostNumpyWithoutWheel(unittest.TestCase):
 
 INSTALLED_PINS = ("torch==2.14.0+cu126", "torchvision==0.29.0+cu126")
 
+# What the releases on PyPI ask for (their METADATA); only the bounds on NumPy matter here.
+SCIPY_NEEDS = {"1.10.1": "numpy<1.27.0,>=1.19.5", "1.11.4": "numpy<1.28.0,>=1.21.6",
+               "1.13.1": "numpy<2.3,>=1.22.4", "1.15.3": "numpy<2.5,>=1.23.5",
+               "1.16.3": "numpy<2.6,>=1.25.2", "1.17.1": "numpy<2.7,>=1.26.4",
+               "1.18.1": "numpy<2.8,>=2.0.0"}
+# QGIS's NumPy -> the SciPy a full set needs. Ubuntu 22.04, Debian 12, the first
+# QGIS 3.34 for Windows, NumPy 1.25, and the NumPy 1.26.4 that worked before.
+OLD_HOSTS = {"1.21.5": "1.10.1", "1.24.2": "1.15.3", "1.24.1": "1.15.3", "1.25.2": "1.16.3"}
+
+
+def stand_in_wheel(folder, name, version, *requires):
+    """A wheel with nothing but its METADATA, for a real resolution without a network."""
+    import zipfile
+    info = f"{name}-{version}.dist-info"
+    files = {f"{info}/METADATA": f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n"
+                                 + "".join(f"Requires-Dist: {item}\n" for item in requires),
+             f"{info}/WHEEL": "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\n"
+                              "Tag: py3-none-any\n"}
+    files[f"{info}/RECORD"] = "".join(f"{item},,\n" for item in [*files, f"{info}/RECORD"])
+    with zipfile.ZipFile(Path(folder) / f"{name}-{version}-py3-none-any.whl", "w") as wheel:
+        for item, text in files.items():
+            wheel.writestr(item, text)
+
+
+def write_indexes(root):
+    """Two folders that stand for PyTorch's index and for PyPI."""
+    pytorch, pypi = Path(root) / "pytorch", Path(root) / "pypi"
+    pytorch.mkdir()
+    pypi.mkdir()
+    # PyTorch's index holds a few NumPy versions only.
+    for version in ("1.26.4", "2.2.6"):
+        stand_in_wheel(pytorch, "numpy", version)
+    stand_in_wheel(pytorch, "torch", "2.14.0+cu126")
+    stand_in_wheel(pytorch, "torchvision", "0.29.0+cu126", "numpy", "torch==2.14.0")
+    for version in (*OLD_HOSTS, "1.26.4", "2.2.6", "2.4.4"):
+        stand_in_wheel(pypi, "numpy", version)
+    for version, need in SCIPY_NEEDS.items():
+        stand_in_wheel(pypi, "scipy", version, need)
+    # PyPI is ahead with builds of PyTorch for the CPU: they must never win.
+    stand_in_wheel(pypi, "torch", "2.15.0")
+    stand_in_wheel(pypi, "torchvision", "0.30.0", "numpy", "torch==2.15.0")
+    stand_in_wheel(pypi, "timm", "1.0.30", "torch", "torchvision")
+    stand_in_wheel(pypi, "laspy", "2.7.0", "numpy")
+    stand_in_wheel(pypi, "lazrs", "0.8.2")
+    stand_in_wheel(pypi, "numpy_indexed", "0.3.7", "numpy")
+    stand_in_wheel(pypi, "spconv_cu126", "2.3.8", "numpy")
+    return pytorch, pypi
+
+
+class OlderHostNumpy(unittest.TestCase):
+    """QGIS's NumPy is older than the range the plugin asks for elsewhere
+    (Ubuntu 22.04: 1.21.5, Debian 12: 1.24.2): Setup asked for both at once,
+    which has no solution, after PyTorch had been downloaded."""
+    run_install = HostNumpy.run_install
+
+    def test_the_old_numpy_is_asked_for_alone(self):
+        for host in OLD_HOSTS:
+            with self.subTest(host=host):
+                commands = self.run_install(host)
+                batch, pins = next((cmd, pins) for cmd, pins in commands if "timm>=0.9.0" in cmd)
+                self.assertIn(f"numpy=={host}", batch)
+                self.assertEqual([a for a in batch if a.startswith("numpy") and "indexed" not in a],
+                                 [f"numpy=={host}"])
+                self.assertEqual(pins, list(INSTALLED_PINS) + [f"numpy=={host}"])
+                # PyTorch's own index need not have that NumPy.
+                for cmd, pins in commands[:2]:
+                    self.assertIn("--index-url", cmd)
+                    self.assertFalse(any(p.startswith("numpy") for p in pins or []), pins)
+                self.assertEqual(commands[-1][0][-1], "spconv-cu126")
+                self.assertIn(f"numpy=={host}", commands[-1][1])
+
+    def test_a_full_set_is_found_and_installed(self):
+        """The plugin's own commands, given to its real uv: two folders of
+        stand-in wheels are PyTorch's index and PyPI. No network."""
+        python_manager = importlib.import_module(ROOT.name + ".utils.python_manager")
+        if not uv_manager.uv_exists() or not python_manager.standalone_python_exists():
+            self.skipTest("the plugin's portable Python or uv is not installed on this computer")
+        uv = uv_manager.get_uv_path()
+        clean, real_pip = vm._get_clean_env_for_venv, vm._run_pip_install
+        with tempfile.TemporaryDirectory() as root:
+            pytorch, pypi = write_indexes(root)
+
+            def env_for(folder):
+                env = clean()
+                env.update(UV_CACHE_DIR=str(Path(root) / "cache"), UV_OFFLINE="1", UV_NO_INDEX="1",
+                           UV_NO_CONFIG="1", UV_PYTHON_DOWNLOADS="never", UV_FIND_LINKS=str(folder))
+                return env
+
+            def pip(cmd, **kwargs):
+                kwargs["env"] = env_for(pytorch if "--index-url" in cmd else pypi)
+                return real_pip(cmd, **kwargs)
+
+            for host, scipy in (("1.21.5", "1.10.1"), ("1.24.2", "1.15.3"), ("1.26.4", "1.17.1")):
+                with self.subTest(host=host):
+                    folder = str(Path(root) / f"venv_{host}")
+                    made = vm.proc.run([uv, "venv", "--python", python_manager.get_standalone_python_path(),
+                                        folder], timeout=120, env=env_for(pypi))
+                    self.assertEqual(made.returncode, 0, made.stderr)
+                    with patch.object(vm, "_host_numpy_version", return_value=host), \
+                         patch.object(vm, "_get_clean_env_for_venv", lambda *a, **k: env_for(pypi)), \
+                         patch.object(vm, "_run_pip_install", side_effect=pip), \
+                         patch.object(vm, "detect_nvidia_gpu", return_value=(True, {"name": "A10"})), \
+                         patch.object(vm, "_select_cuda_index", return_value="cu126"):
+                        ok, message = vm.install_dependencies(venv_dir=folder, cuda_enabled=True)
+                    self.assertTrue(ok, message)
+                    got = vm._get_installed_versions(
+                        vm.get_venv_python_path(folder),
+                        ("torch", "torchvision", "numpy", "scipy", "timm", "laspy", "spconv-cu126"),
+                        env_for(pypi), {})
+                    print(f"MEASURE QGIS with NumPy {host}: {got}", flush=True)
+                    self.assertEqual((got["numpy"], got["scipy"]), (host, scipy))
+                    self.assertEqual((got["torch"], got["torchvision"]),
+                                     ("2.14.0+cu126", "0.29.0+cu126"))
+                    self.assertEqual(len(got), 7)
+
+    def test_without_a_wheel_of_the_old_numpy_the_packages_still_match_it(self):
+        """A Python newer than any wheel of that NumPy: the resolution is asked
+        for QGIS's NumPy alone, the environment itself keeps the usual range."""
+        seen = {}
+
+        def run(cmd, **_kwargs):
+            cmd = list(cmd)
+            if "--dry-run" in cmd:
+                return types.SimpleNamespace(returncode=1, stdout="", stderr="no usable wheels")
+            if cmd[1:3] == ["pip", "compile"]:
+                seen["requirements"] = Path(cmd[3]).read_text().split()
+                return types.SimpleNamespace(
+                    returncode=0, stdout="numpy==1.24.2\nscipy==1.15.3\n", stderr="")
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        commands = self.run_install("1.24.2", proc_run=run)
+        self.assertIn("numpy==1.24.2", seen["requirements"])
+        self.assertNotIn("numpy>=1.26,<3", seen["requirements"])
+        batch, pins = next((cmd, pins) for cmd, pins in commands if "timm>=0.9.0" in cmd)
+        self.assertIn("numpy>=1.26,<3", batch)
+        self.assertIn("scipy==1.15.3", pins)
+
+    def test_nobody_is_asked_to_install_again(self):
+        """The list of packages and the hash kept in every environment are those
+        of 1.8.0, whatever NumPy QGIS has."""
+        self.assertIn(("numpy", ">=1.26,<3"), vm.REQUIRED_PACKAGES)
+        for host in ("1.21.5", "1.26.4", "2.4.4", None):
+            with patch.object(vm, "_host_numpy_version", return_value=host):
+                self.assertEqual(vm._compute_deps_hash(), "143b84d4a60d901140d88ec548365a50")
+        self.assertEqual(vm._INSTALL_SCHEMA_VERSION, "4")
+
 
 class ReadinessMessage(unittest.TestCase):
     def check(self, host, ours):
