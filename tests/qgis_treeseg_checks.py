@@ -360,7 +360,7 @@ class TreeSegmentationChecks(unittest.TestCase):
             self.assertIsNotNone(registry.algorithmById("aeriallidar:" + old), old)
         self.assertEqual([tool[0] for tool in plugin_module.TOOLS],
                          ["footprints", "polygon_class", "buildings3d", "forest", "woodleaf",
-                          "profiles", "treeseg"])
+                          "profiles", "treeseg", "powerlines"])
 
     def test_02_what_users_read_names_no_model_and_says_what_data(self):
         algorithm = QgsApplication.processingRegistry().algorithmById(ALGORITHM)
