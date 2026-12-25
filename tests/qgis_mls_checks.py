@@ -329,6 +329,51 @@ class MlsChecks(unittest.TestCase):
                 self.assert_preserved(original, written, classification=field != 'classification')
                 self.assert_metadata(written, field, {5: 255, 6: 17})
 
+    def test_processing_says_at_once_that_the_folder_takes_nothing(self):
+        """1.8.1: the model ran first, and qgis_process then never ended (ten
+        names here instead of two thousand million)."""
+        sys.path.insert(1, str(Path(__file__).resolve().parent))
+        from read_only_folder import read_only_folder
+        algorithm = processing.ClassifyLidarAlgorithm()
+        algorithm.initAlgorithm()
+        with tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
+            source, out = Path(folder) / 'input.las', Path(folder) / 'out'
+            out.mkdir()
+            make_source(source)
+            backend = StubBackend()
+            self.processing_patches(stack, backend)
+            stack.enter_context(patch.object(tempfile, 'TMP_MAX', 10))
+            parameters = self.processing_params(algorithm, source, out)
+            parameters[algorithm.OUTPUT_FOLDER] = str(out)
+            with read_only_folder(out), self.assertRaisesRegex(QgsProcessingException, 'cannot be written') as caught:
+                algorithm.processAlgorithm(parameters, QgsProcessingContext(), QgsProcessingFeedback())
+            self.assertIn(str(out), str(caught.exception))
+            self.assertEqual(backend.loaded, [])
+
+    def test_processing_tells_when_a_file_is_streamed_by_itself(self):
+        """1.8.1: the label promised it always; it needs tiling, and without
+        it a file that does not fit is refused. The advice names the option as
+        Processing shows it."""
+        algorithm = processing.ClassifyPointCloudAlgorithm()
+        algorithm.initAlgorithm()
+        label = algorithm.parameterDefinition(algorithm.TILE_STREAMING).description()
+        self.assertIn('with tiling on', label)
+        tiling = algorithm.parameterDefinition(algorithm.TILE_ENABLED).description()
+        self.assertFalse(algorithm.parameterDefinition(algorithm.TILE_STREAMING).defaultValue())
+        with tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
+            source = Path(folder) / 'input.las'
+            make_source(source)
+            self.processing_patches(stack, StubBackend())
+            stack.enter_context(patch.object(processing, 'plan_processing', return_value=('too_large', 'too big.')))
+            deprecated = processing.ClassifyLidarAlgorithm()
+            deprecated.initAlgorithm()
+            parameters = self.processing_params(deprecated, source, folder)
+            with self.assertRaises(QgsProcessingException) as caught:
+                deprecated.processAlgorithm(parameters, QgsProcessingContext(), QgsProcessingFeedback())
+        said = str(caught.exception)
+        self.assertIn("Tick 'Process in spatial tiles' (TILE_ENABLED", said)
+        self.assertTrue(tiling.startswith('Process in spatial tiles'))
+
     def test_processing_and_task_refuse_cpu_without_switching_models(self):
         algorithm = processing.ClassifyLidarAlgorithm()
         algorithm.initAlgorithm()
