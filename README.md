@@ -1329,7 +1329,8 @@ conductors of other spans. *Open result...* opens the folder of another result.
 | Update distances | Saves, then measures again with these conductors and the distances of the result. When the form of the tool holds others that you typed, it asks which ones to use. The wire and pole classes stay those of the result: others need a new run |
 
 A change can be undone until it is saved. The list *Close places* goes from
-place to place, the closest first. Corrections that were not saved when QGIS
+place to place, the closest first. While a place is marked there, no button acts
+on the conductor behind it: click its curve or its row first. Corrections that were not saved when QGIS
 closed are offered at the next opening (when others were waiting already, the
 older ones are in a folder `checked_<date>` that the panel names). When the
 tool runs again into a folder that holds conductors checked by hand, they are

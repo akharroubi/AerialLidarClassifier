@@ -120,13 +120,13 @@ TOOLS_TESTS = ("test_polygon_classify.py", "test_footprints_mosaic.py",
                "test_profile_sections.py", "test_powerline.py", "test_powerline_review.py")
 
 # Fewest tests each suite must have executed (run and not skipped) to count
-# as passed: the numbers of release 1.8.0. Tests are added, not removed, so a
+# as passed: the numbers of release 1.8.1. Tests are added, not removed, so a
 # lower number means that part of the suite did not run (a module that was
 # not collected, a filter, a class-level skip). Raise a number when its suite
 # grows; a suite that is not listed must still execute at least one test.
 MIN_EXECUTED = {
     "pytest": 610,
-    "tools tests": 485,
+    "tools tests": 486,
     "qgis_release_checks.py": 21,
     "qgis_mls_checks.py": 13,
     "qgis_rail_checks.py": 21,
@@ -156,7 +156,7 @@ MIN_EXECUTED = {
     "qgis_woodleaf_checks.py": 15,
     "qgis_profiles_checks.py": 26,
     "qgis_treeseg_checks.py": 21,
-    "qgis_powerline_checks.py": 83,
+    "qgis_powerline_checks.py": 85,
 }
 
 # The figures of the GPU checks with --expect-reference: (points that

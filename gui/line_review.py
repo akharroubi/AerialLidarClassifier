@@ -93,6 +93,7 @@ class LineReviewDock(QDockWidget):
         self.review = None
         self.span = self.selected = self.frame = None
         self.on_span = False                        # the question is about the span, not a conductor
+        self.on_place = False                       # a close place is marked: no button acts on the cable behind it
         self.station = 0.0
         self.picking = []                           # places clicked for a new conductor
         self._cut = (np.empty(0, np.int64), np.empty((0, 3)))
@@ -644,6 +645,9 @@ class LineReviewDock(QDockWidget):
             self.show_span(place["span"])
         else:
             self.select(place["conductor"], self.review.conductors[place["conductor"]]["span"])
+        self.on_place = True
+        self._refresh_buttons()
+        self._overlays()
         at = self.frame.local(np.array(place["point"]))
         self.set_station(float(at[0]))
         x, y = float(at[1]), float(at[2])
@@ -656,7 +660,8 @@ class LineReviewDock(QDockWidget):
                   + ("" if place["seen"] else " The conductor has no points here: its position is extended.")
                   + ("" if assumed == "as surveyed" else " This is the distance to the nearest position of the conductor "
                      f"({assumed}); the curve is drawn as surveyed.")
-                  + ("" if self.review.holds(place) else " The conductor was corrected since: click Update distances."))
+                  + ("" if self.review.holds(place) else " The conductor was corrected since: click Update distances.")
+                  + " To correct the conductor, click its curve first.")
 
     # ------------------------------------------------------------------
     # Showing a span
@@ -691,6 +696,7 @@ class LineReviewDock(QDockWidget):
 
     def show_span(self, span, conductor=None):
         review = self.review
+        self.on_place = False
         members = review.members(span) if span >= 0 else ([conductor] if conductor is not None else [])
         if conductor is None:
             conductor = next((k for k in members if review.conductors[k]["status"] == "to check"),
@@ -810,7 +816,7 @@ class LineReviewDock(QDockWidget):
             if abs(a[0] - self.station) <= 0.5 * self._thickness() + 0.5:
                 across.append((a[1], a[2], b[1], b[2], colour, text))
         handles = []
-        if self.selected is not None and not self.picking and not self.boxing:
+        if self.selected is not None and not self.picking and not self.boxing and not self.on_place:
             path, _seen = review.path(self.selected, frame, 3)
             handles = [(side, float(path[i][0]), float(path[i][2])) for side, i in ((0, 0), (1, 2))]
         marks = [(p[0], p[2], BLUE, str(n + 1)) for n, p in enumerate(self.picking)]
@@ -1007,7 +1013,7 @@ class LineReviewDock(QDockWidget):
         some = self.review is not None and not self._locked()
         # The row of a span is chosen: the question is about the span, and no
         # button may act on a conductor the user did not choose.
-        have = some and self.selected is not None and not self.on_span
+        have = some and self.selected is not None and not self.on_span and not self.on_place
         for button in (self.leave_button, self.only_button, self.divide_button, self.join_button):
             button.setEnabled(have)
         self.reject_button.setEnabled(have or (some and self.on_span and self.span is not None and self.span >= 0
@@ -1101,6 +1107,8 @@ class LineReviewDock(QDockWidget):
         self.tell(f"{record['name']}: {text or self.review.span_status(span)}.")
 
     def _approve(self):
+        if self.on_place:
+            return                                  # (the key A)
         if self.on_span:
             if self.review is None or self.span is None or self.span < 0 or not self.review.questions(self.span):
                 return
@@ -1123,6 +1131,8 @@ class LineReviewDock(QDockWidget):
             self.go_to_next(quiet=True)
 
     def _reject(self):
+        if self.on_place:
+            return                                  # (the key R: not the cable behind the marked close place)
         if (self.on_span and self.review is not None and self.span is not None and self.span >= 0
                 and self.review.can_go(self.span)):
             self._no_line()
@@ -1374,9 +1384,9 @@ class LineReviewDock(QDockWidget):
             self._tell_conductor(keys[0])
             return
         keys = [k for k in keys if k in own]
-        # A second click at the same place takes the next of them.
-        self.on_span = False
-        self.selected = keys[(keys.index(self.selected) + 1) % len(keys)] if self.selected in keys else keys[0]
+        # A second click at the same place takes the next of them; the cable of a marked close place is taken first.
+        again, self.on_span, self.on_place = not self.on_place, False, False
+        self.selected = (keys[(keys.index(self.selected) + again) % len(keys)] if self.selected in keys else keys[0])
         self._after_select()
 
     def _join(self, first, others):

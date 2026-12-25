@@ -1136,6 +1136,44 @@ class Panels(unittest.TestCase):
         self.assertEqual(len(dock.section.links), 1)
         self.assertAlmostEqual(dock.station, 90.0, delta=3.0)
 
+    def test_96_a_marked_place_is_not_its_conductor(self):
+        """Whoever finds a close place false must not reject the cable behind
+        it with the same button or key."""
+        dock, review = self.dock, self.dock.review
+        status = [c["status"] for c in review.conductors]
+        own = (dock.approve_button, dock.reject_button, dock.leave_button, dock.only_button, dock.divide_button,
+               dock.join_button)
+        for row in (0, 1):
+            dock.places.selectRow(row)
+            QCoreApplication.processEvents()
+            dock.places.cellClicked.emit(row, 0)            # (a click sends both)
+            self.assertTrue(dock.on_place)
+            self.assertIn("click its curve first", dock.message.text())
+            self.assertFalse(any(button.isEnabled() for button in own))
+            self.assertEqual(dock.profile.handles, [])
+            dock._approve()
+            dock._reject()
+            self.assertEqual(([c["status"] for c in review.conductors], review.undo_stack), (status, []))
+        # A click on the curve of the cable: from there on the buttons act on it.
+        k = dock.selected
+        curve = next(c for c in dock.section.curves if c.key == k)
+        self.click(dock.section, *curve.xy[0])
+        self.assertEqual((dock.selected, dock.on_place), (k, False))
+        self.assertTrue(dock.reject_button.isEnabled() and dock.profile.handles)
+        dock.reject_button.click()
+        self.assertEqual(review.conductors[k]["status"], "rejected")
+        # So does a click on its row, or on the row of a span; and undo goes to the conductor.
+        dock.places.selectRow(0)
+        QCoreApplication.processEvents()
+        dock.places.cellClicked.emit(0, 0)
+        self.assertTrue(dock.on_place)
+        dock._undo()
+        self.assertFalse(dock.on_place)
+        self.assertEqual(review.conductors[k]["status"], status[k])
+        dock.places.cellClicked.emit(0, 0)
+        dock._on_tree(dock._item_of(k))
+        self.assertTrue(not dock.on_place and dock.reject_button.isEnabled())
+
     def test_33_a_span_that_may_lack_a_conductor(self):
         dock = self.dock
         # One cable of the second span is no conductor: the first one has more.

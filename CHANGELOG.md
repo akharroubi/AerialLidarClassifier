@@ -4,6 +4,27 @@ All notable changes to **LiDAR AI Classifier** will be documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project follows [Semantic Versioning](https://semver.org/).
 
+## [1.8.1] - 2026-12-26
+
+Corrections for *Power line clearance*, the tool of 1.8.0. Nothing else
+changed.
+
+### Fixed
+- **A warning no longer gets lost when corrections are saved.** The tool warns
+  when a classifier took cables for a building, and calls the spans concerned
+  partly measured. *Check conductors* left this information out of the file it
+  writes. After corrections were saved, *Update distances* dropped the warning
+  and could show such a span as measured, although cables were missing. The
+  first run on a point cloud was right, and so are results without this
+  warning. If a result with this warning was corrected with 1.8.0, run the
+  tool on the point cloud again.
+- **Reject acts on what is marked.** With a row of *Close places* marked,
+  *Reject* and its key R rejected the conductor behind the place, so that it
+  was not measured any more. The buttons and keys that change a conductor now
+  wait until its curve or its row is clicked.
+- A key that is held answers once. A, R and N repeated before, and could
+  approve or reject conductors nobody had looked at.
+
 ## [1.8.0] - 2026-12-25
 
 A new tool, Power line clearance.
