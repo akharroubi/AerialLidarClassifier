@@ -3215,7 +3215,8 @@ class ToolChecks(unittest.TestCase):
             (holder / "site.laz").write_bytes(b"a file of the user")
             if not isinstance(dock.algorithm.parameterDefinition("OUTPUT"), folder):
                 dock.set_value("INPUT", str(holder / "site" / "scan.las"))
-                for typed in ("Q:", "../", "..", ".", "results/", str(holder / "site") + os.sep):
+                for typed in ("Q:", "../", "..", ".", "results/", str(holder / "site") + os.sep, str(holder / "site"),
+                              f'"{holder / "site"}"'):
                     dock.set_value("OUTPUT", typed)
                     dock._run()
                     self.assertIsNone(dock._task)

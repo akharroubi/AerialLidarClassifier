@@ -887,9 +887,11 @@ layer that is being edited stops the rerun before anything is removed.
   tree, fork above breast height, crown near the edge of the data, and so on.
 - Two runs on the same file can differ slightly in which points belong to
   which tree, on any GPU: the tree model is not strictly repeatable. On a
-  plot of 48 million points, four runs gave 79 to 81 trees, 98.3 to 99.98
-  percent of the points in the same tree, and the same 63 stems with the
-  same diameters and heights each time.
+  plot of 48 million points, 19 runs gave 78 to 81 trees, and the same 63
+  stems with the same diameters each time. A stem counts in the stand figures
+  when its tree was segmented. When a tree scores right at the limit of the
+  model, its stem can count in one run and be listed as doubtful in the next:
+  on this plot, 28 counted stems instead of 27 in 2 of the 19 runs.
 
 **What it needs**
 
@@ -1135,6 +1137,13 @@ The codes are those of the Wood and leaf separation tool.
   `tree_tops` and `crowns` are replaced. A file of that name that is not a
   GeoPackage is never replaced. The model is downloaded at the first run
   only once the file and the AI environment have been checked.
+- Two runs on the same file can differ slightly, and so can the same plot with
+  its coordinates rounded in another way: on a plot of 9.6 million points,
+  seven runs gave 85 to 88 trees. A tree can also be left without a number
+  (`tree_id` 0) while its wood and leaf classes are right, even a large one,
+  when the model once takes it for one tree with its neighbour. Colour the
+  point cloud by `tree_id` to see such trees. A run on a cut of the plot with
+  other edges looks at them through other cylinders.
 
 **What data.** The model was made for forest plots scanned from the ground or
 from low height: terrestrial (tripod), mobile, handheld and drone scanners.
@@ -1336,19 +1345,19 @@ is *partly measured* and its note says so: a tree without a class looks like
 that. What belongs to a support does not count there: what stands within 5 m of
 it along the cable, and a longer string of insulators in line with the cable,
 up to 2 m behind the first point of the wire. When such a tree also reaches in
-there, the note gives that distance as well. Class 16 (the insulators of the standard),
+there and comes closer, the note gives that distance as well. Class 16 (the insulators of the standard),
 the noise classes 7 and 18 and returns from the cable itself do not count
 either.
 
 Points of the pole class are told in the same way where they lie close to a
 conductor away from its supports: a lamp, another pole, or a tree that was
-classified as one. Every support that the cable passes at the height of its top
-counts as its own. What goes on from a support without a gap, up to about 10 m
+classified as one. What goes on from a support without a gap, up to about 10 m
 from it, is taken for the support, such as a stay or a long arm; the log names
 these spans, because the crown of a tree with the pole class looks the same
-there. Something narrow that a cable passes within 0.5 m, and that is no
-support of the result, is a remark in the note of the span, with its place: a
-pole where the cable does not bend, or a lamp.
+there. Something narrow (up to 2 m along the cable) that a cable passes within
+0.5 m is a remark in the note of the span, with its place and distance, and
+does not change the status: a pole where the cable does not bend, or a lamp.
+The pole of a line that crosses is told like any other object.
 
 **How well it works.** On 16 synthetic lines with known cables (long and steep
 spans, bundles, stacks of cables 28 to 32 cm apart, wind, gaps, sparse and

@@ -13,6 +13,7 @@ algorithm again with REVIEW to measure with the corrected conductors.
 """
 import json
 import logging
+import re
 import shutil
 import tempfile
 import time
@@ -115,6 +116,11 @@ except AttributeError:
 # Red, yellow, blue and grey, on the plugin's ink.
 _INK, _RED, _YELLOW, _BLUE, _GREY = "55,65,81,255", "200,30,30,255", "240,200,20,255", "26,115,232,255", "150,155,165,255"
 _KEPT = []
+
+
+def units_text(described) -> str:
+    """The units of a point cloud (LinearUnits.describe) without what a classifier's model is given."""
+    return re.split(r"; (?:converting to metres for|the model is given)", described)[0]
 
 
 def meaning(job, unit) -> str:
@@ -963,7 +969,7 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
                         found = las_units.units_from_wkt(self._wkt(crs))
                         if found is not None and not found.angular:
                             job["crs_units"] = [found.xy_to_m, found.z_to_m]
-                            said = found.describe()
+                            said = units_text(found.describe())
                         else:
                             job["units"] = units_of_crs(crs)
                             said = job["units"].replace("_", " ")
@@ -1111,8 +1117,7 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
 
         facts = [("Point cloud", ", ".join(path.name for path in sources[:6]) + (", ..." if len(sources) > 6 else "")),
                  ("CRS", crs.authid() or crs.description() or "none"),
-                 # (Without its second half, about what a classifier's model is given.)
-                 ("Units of the point cloud", (summary["units"].get("text") or "").split("; ")[0]
+                 ("Units of the point cloud", units_text(summary["units"].get("text") or "")
                   if summary["units"].get("detected") else
                   "not stated by the file: metres are assumed, and every distance is wrong when they are not"),
                  ("Distances set", f"{text(job['near'])} and {text(job['far'])}"
@@ -1274,9 +1279,9 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
                 "distance was not measured.")
         if summary["spans_passes"]:
             feedback.pushInfo(
-                "A cable passes something narrow with the pole class that is no support of the result, on "
+                f"A cable passes something narrow with the pole class, no farther than {text(0.5)} from it, on "
                 f"{some(summary['spans_passes'])}. A pole where the cable does not bend, or a lamp, looks like that (field "
-                "'note' of the spans).")
+                "'note' of the spans, with the place).")
         if summary["spans_goes_on"]:
             feedback.pushInfo(
                 "Points of the pole class that go on from a support without a gap were taken for the support, up to about "

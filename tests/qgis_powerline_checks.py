@@ -792,6 +792,20 @@ class Clearance(unittest.TestCase):
         self.assertIn("by falling</td><td class=\"text\">not looked for in this run</td>", page)
         self.assertEqual({r["treetops"] for r, _g in rows(result["GEOPACKAGE"], "spans")[0]}, {None})
 
+    def test_58_the_units_without_a_model(self):
+        """Every way LinearUnits says it, with and without a sentence about the model behind it."""
+        said = algorithm_module.units_text
+        for text in ("metres (WKT CRS: metre; no vertical CRS, Z assumed in the same unit)",
+                     "XY in US survey foot, Z in US survey foot (WKT CRS: US survey foot; no vertical CRS, Z assumed in the same unit)",
+                     "XY in foot, Z in foot on a vertical axis pointing down (user override: foot; the file says metres)"):
+            for tail in ("", "; converting to metres for the model",
+                         "; the model is given heights in metres (-Z), the output keeps the file's Z values"):
+                self.assertEqual(said(text + tail), text)
+        units = module("utils.las_units").LinearUnits(FOOT, FOOT, "WKT CRS: US survey foot; no vertical CRS, Z assumed in "
+                                                                 "the same unit")
+        self.assertIn("for the model", units.describe())
+        self.assertTrue(said(units.describe()).endswith("Z assumed in the same unit)"), units.describe())
+
     def test_99_what_the_log_says_of_classes_in_no_list(self):
         def found(points, held):
             return {"points": points, "at_support": held, "closest": 1.25 if points else None, "held": 0.5 if held else None}

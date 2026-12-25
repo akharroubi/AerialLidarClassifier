@@ -86,7 +86,6 @@ HELD_ALONG = 5.0                # so far along a cable from its support, insulat
 GOES_ON = 5.0                   # what goes on from there without a gap for no more than this is the support's too
 STRING_LEAST = 8.0              # a cable that ends closer than this to its support hangs from a string there
 AFTER_STRING, ON_STRING = 2.0, 1.0      # its yoke ends no farther behind the first point of the wire, and as close to the curve
-PASSED, TOP_BELOW = 1.5, 1.0    # a support that a cable passes this close in plan, its top no deeper below: it hangs there
 NARROW, TOUCHED = 1, 0.5        # a pole or a lamp that a cable passes: two metres along it at most, and this close
 
 
@@ -709,6 +708,7 @@ class Group:
         self.limits = limits
         self.best = {}
         self.axis = lines[members[0]]
+        self.cables = [(lines[n], *map(float, drawn[n])) for n in members]
 
     def metre(self, xyz):
         """Where points lie along the span, on one axis for all its cables."""
@@ -802,7 +802,12 @@ def _surroundings(job, survey, state, lines, measured, own_u, classes, values, c
     # What is close and gets no distance: points of a class in none of the
     # lists, and those of the pole class away from the supports of the span.
     unlisted, nameless, posts = Unlisted(), OfSpans(), OfSpans()
-    held_at, passed_at, strings_at, ends_at = _held_at(state, measured, lines, ways, own_u)
+    held_at, strings_at, ends_at = _held_at(state, measured, lines, ways, own_u)
+    hangs = {}                                    # support -> the directions of the cables that hang there
+    for k in measured:
+        for s in state["spans"][records[k]["span"]]["supports"] if records[k]["span"] >= 0 else ():
+            if s >= 0:
+                hangs.setdefault(s, []).append(lines[k].axis[:2])
     is_pole, is_noise, is_object = np.zeros(256, dtype=bool), np.zeros(256, dtype=bool), np.ones(256, dtype=bool)
     is_pole[classes["pole"]] = True
     is_noise[[code for code in NOISE_CLASSES if kind_of[code] == UNLISTED]] = True
@@ -814,8 +819,7 @@ def _surroundings(job, survey, state, lines, measured, own_u, classes, values, c
 
     def of_support(owner, u, distance):
         """Which points without a listed class belong to what holds the cable."""
-        return (within(held_at, owner, u) | (within(passed_at, owner, u) & (distance < PASSED))
-                | (within(strings_at, owner, u) & (distance < ON_STRING)))
+        return within(held_at, owner, u) | (within(strings_at, owner, u) & (distance < ON_STRING))
     assumes = bool(values["extra_sag"] or values["swing"])
     writer = NearWriter(survey, work / NEAR_POINTS, job.get("table_unit") or "m", assumes) if job.get("near_points") else None
     kinds_seen = np.zeros(len(KINDS) + 1, np.int64)
@@ -881,8 +885,7 @@ def _surroundings(job, survey, state, lines, measured, own_u, classes, values, c
                     distance, owner, u, _place = group.curves.nearest(xyz[mast], values["far"])
                     near = np.isfinite(distance)
                     mast, distance, owner, u = mast[near], distance[near], group.members[owner[near]], u[near]
-                    its = within(held_at, owner, u) | within(passed_at, owner, u) | within(ends_at, owner, u)
-                    metre = group.metre(xyz[mast])
+                    its, metre = within(held_at, owner, u) | within(ends_at, owner, u), group.metre(xyz[mast])
                     wait = on_cable[mast] & ~its
                     posts.add(number, its[~wait], distance[~wait], metre[~wait])
                     if wait.any():
@@ -977,9 +980,10 @@ def _surroundings(job, survey, state, lines, measured, own_u, classes, values, c
             nameless.add(int(one), code[mine], distance[mine], groups[int(one)].metre(place[mine]))
     for number, span in enumerate(by_span):
         if not isinstance(span, str):
-            station = along[groups[number].members[0]]
+            group, station = groups[number], along[groups[number].members[0]]
             state["spans"][span].update(nameless.unlisted(number))
-            state["spans"][span].update(posts.posts(number, lambda metre, s=station: float(s[0] + s[1] * metre)))
+            state["spans"][span].update(posts.posts(number, lambda metre, s=station: float(s[0] + s[1] * metre),
+                                                    _supports_along(group, state["supports"], hangs)))
 
     # Lowest height above ground over every position of the conductor, and
     # what was seen right below the surveyed one.
@@ -1007,12 +1011,8 @@ def _surroundings(job, survey, state, lines, measured, own_u, classes, values, c
         report("progress", 86.0 + 6.0 * (n + 1) / len(here))
 
     # Cables that stop while the cloud goes on.
-    hangs = {}                                    # support -> the directions of the cables that hang there
     for k in measured:
         records[k]["goes_on"] = records[k]["at_building"] = False
-        for s in state["spans"][records[k]["span"]]["supports"] if records[k]["span"] >= 0 else ():
-            if s >= 0:
-                hangs.setdefault(s, []).append(lines[k].axis[:2])
     for n, ((k, side, end), fixed, wall) in enumerate(zip(ends, held, walled)):
         line, u = lines[k], records[k]["drawn"][side]
         out = -1.0 if side == 0 else 1.0
@@ -1184,24 +1184,19 @@ def _counts(state):
 
 def _held_at(state, measured, lines, ways, own_u) -> tuple:
     """Per measured conductor the stretches (from, to) along it, NaN for none:
-    where the two supports of its span hold it; where it passes others; where
-    the strings of the two end, as told by the first points of the wire; and
-    around both ends of its cable, which can hang from a tower that was not
-    found. Counted along the cable, not from the middle of a tower, whose
-    arms can be long."""
-    (held, strings, ends), passes, cables = np.full((3, len(measured), 2, 2), np.nan), [], {}
-    tops = np.array([[q["x"], q["y"], q["top"]] for q in state["supports"]], dtype=np.float64).reshape(-1, 3)
+    where the two supports of its span hold it; where the strings of the two
+    end, as told by the first points of the wire; and around both ends of its
+    cable, which can hang from a tower that was not found. Counted along the
+    cable, not from the middle of a tower, whose arms can be long."""
+    (held, strings, ends), cables = np.full((3, len(measured), 2, 2), np.nan), {}
     for n, k in enumerate(measured):
         record, line = state["conductors"][k], lines[k]
         low, high = map(float, record["drawn"])
-        own = [s for s in state["spans"][record["span"]]["supports"] if s >= 0] if record["span"] >= 0 else []
-        if record["span"] >= 0:
-            cables.setdefault(record["span"], {})[k] = n
-        u, aside, top = line.local(tops)
-        passed = (u > low) & (u < high) & (np.abs(aside - line.curve.v(u)) < PASSED) & (top > line.curve.z(u) - TOP_BELOW)
-        passed[own] = False
-        passes.append([(at - HELD_ALONG, at + HELD_ALONG) for at in u[passed]])
-        for i, at in enumerate(map(float, u[own])):
+        if record["span"] < 0:
+            continue
+        cables.setdefault(record["span"], {})[k] = n
+        own = [state["supports"][s] for s in state["spans"][record["span"]]["supports"] if s >= 0]
+        for i, at in enumerate(float(line.local(np.array([q["x"], q["y"], 0.0]))[0]) for q in own):
             end = min(low, high, key=lambda place: abs(place - at))
             if abs(end - at) > STRING_LEAST:          # the end of a part of a divided cable
                 end = at
@@ -1211,8 +1206,6 @@ def _held_at(state, measured, lines, ways, own_u) -> tuple:
                 wire = float(own_u[k][0 if first else -1])
                 if abs(wire - end) <= STRING_LEAST:
                     strings[n, i] = (min(at, end), wire + AFTER_STRING) if first else (wire - AFTER_STRING, max(at, end))
-    most = max([1] + [len(some) for some in passes])
-    passes = np.array([some + [(np.nan, np.nan)] * (most - len(some)) for some in passes]).reshape(-1, most, 2)
     for own in cables.values():
         for cable in rules().joined_ends(list(own), state, lines.__getitem__):
             # Where a cable was divided, its parts have no end.
@@ -1220,7 +1213,24 @@ def _held_at(state, measured, lines, ways, own_u) -> tuple:
                       for i, u in enumerate(state["conductors"][k]["drawn"])]
             for _station, n, i, u in (min(places), max(places)):
                 ends[n, i] = u - HELD_ALONG, u + HELD_ALONG
-    return held, passes, strings, ends
+    return held, strings, ends
+
+
+def _supports_along(group, supports, hangs) -> list:
+    """The supports of the result that the cables of a span pass within 3 m,
+    in plan, as (metre along the span, name, whether every cable that hangs
+    there runs across this span)."""
+    if not supports:
+        return []
+    at = np.array([[q["x"], q["y"], 0.0] for q in supports])
+    near = np.zeros(len(at), dtype=bool)
+    for line, low, high in group.cables:
+        u, aside, _z = line.local(at)
+        near |= (u > low) & (u < high) & (np.abs(aside - line.curve.v(np.clip(u, low, high))) < 3.0)
+    metre, way = group.metre(at), np.asarray(group.axis.axis)[:2]
+    return [(float(metre[s]), supports[s]["name"],
+             bool(hangs.get(s)) and all(abs(float(np.dot(way, d[:2]))) < 0.7 for d in hangs[s]))
+            for s in np.flatnonzero(near)]
 
 
 class Unlisted:
@@ -1311,21 +1321,28 @@ class OfSpans:
         return {"unlisted": int(points.sum()), "unlisted_at": float(closest.min()), "unlisted_classes": codes,
                 "unlisted_held": held if math.isfinite(held) else None}
 
-    def posts(self, number, station) -> dict:
+    def posts(self, number, station, supports) -> dict:
         """What a span says of the pole class (its "class" here: 1 where a
-        support holds the cable): objects away from the supports; narrow ones
-        that a cable passes, such as a pole where it does not bend, as
-        (metres from the first support, distance); and the points that go on
-        from a support and were taken for it."""
+        support of the span holds the cable): objects away from its supports;
+        narrow ones that a cable passes, such as a pole where it does not
+        bend, as (metres from the first support, distance, name when it is a
+        support of the result); and the points that go on from a support and
+        were taken for it. A pole of a line that crosses is an object:
+        ``supports``, see _supports_along."""
         rows = self._rows(number)
         own = rows[:, 0] == 1
         keep = _not_of_the_supports(rows[:, 1], own)
-        objects = self._objects(rows[keep])
-        passed = [some for some in objects if np.ptp(some[:, 1]) <= NARROW and some[:, 3].min() <= TOUCHED]
-        others = [some for some in objects if not (np.ptp(some[:, 1]) <= NARROW and some[:, 3].min() <= TOUCHED)]
+        passes, others = [], []
+        for some in self._objects(rows[keep]):
+            first, last, away = some[0, 1], some[-1, 1], float(some[:, 3].min())
+            here = [(name, across) for metre, name, across in supports if first - 1.0 <= metre <= last + 2.0]
+            if last - first > NARROW or away > TOUCHED or any(across for _name, across in here):
+                others.append(some)
+            else:
+                passes.append([station(0.5 * (first + last + 1.0)), away, here[0][0] if here else None])
         return {"posts": int(sum(some[:, 2].sum() for some in others)),
                 "posts_at": float(min(some[:, 3].min() for some in others)) if others else None,
-                "passes": sorted([station(some[:, 1].mean() + 0.5), float(some[:, 3].min())] for some in passed),
+                "passes": sorted(passes, key=lambda item: item[0]),
                 "posts_own": int(sum(some[:, 2].sum() for some in self._objects(rows[~own & ~keep])))}
 
 

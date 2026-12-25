@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import powerline_scene as scenes_module  # noqa: E402
 import powerline_worker as worker  # noqa: E402
 from powerline_scene import survey  # noqa: E402
+from scipy.spatial import cKDTree  # noqa: E402
 
 conductor, trace, network, clearance = worker.modules()
 rules = worker.rules()
@@ -1910,11 +1911,11 @@ def test_a_lamp_that_touches_a_cable(tmp_path):
     result, state, _, _, _ = measure(tmp_path, scene)
     span = state["spans"][0]
     assert span["status"] == "measured" and span["part"] == [] and span["posts"] == 0
-    (station, away), = span["passes"]
-    assert min(abs(station - low[0]), abs(180 - station - low[0])) < 1.0 and away < 0.1
+    (station, away, name), = span["passes"]
+    assert min(abs(station - low[0]), abs(180 - station - low[0])) < 1.0 and away < 0.1 and name is None
     assert result["spans_passes"] == [span["name"]] and result["spans_posts"] == []
-    assert span["reasons"][0].startswith("a cable passes something narrow with the pole class that is no support of the result, "
-                                         f"{station:.0f} m from S1 ({away:.2f} m away)")
+    assert span["reasons"][0].startswith("a cable passes something narrow with the pole class, "
+                                         f"{station:.0f} m from S1 ({away:.2f} m away): a pole where")
     crown = plain((0, 180))
     ball(crown, low, radius=1.5, count=900, code=15)
     result, state, _, _, _ = measure(tmp_path, crown, "crown")
@@ -1939,13 +1940,62 @@ def test_poles_that_a_taut_cable_passes(tmp_path, constant):
 
 
 def test_a_support_that_one_cable_passes(tmp_path):
-    """Three cables hang on the middle pole; a taut one passes its top."""
+    """Three cables hang on the middle pole; a taut one passes its top: a
+    remark with its name."""
     scene = scenes_module.line_scene([(-0.6, 0.6), (0.0, 0.0), (0.6, 0.6)], [0, 60, 120], [10.0] * 3, 250.0, seed=6)
     scene.cable(0, 2, (0, 0.25, 9.6), (120, 0.25, 9.6), 9000.0)
     scene.ground((-10, -30), (130, 30), 1.0)
     result, state, _, _, _ = measure(tmp_path, scene)
-    assert result["supports"] == 3 and result["spans_posts"] == [] and result["spans_passes"] == []
-    assert all(s["posts"] == 0 for s in state["spans"]) and len(state["spans"]) == 3
+    long, = [s for s in state["spans"] if s["length"] > 100]
+    middle, = [q["name"] for i, q in enumerate(state["supports"]) if i not in long["supports"]]
+    assert result["supports"] == 3 and result["spans_posts"] == [] and result["spans_passes"] == [long["name"]]
+    (station, away, name), = long["passes"]
+    assert name == middle and station == pytest.approx(60.0, abs=1.0) and away < 0.3 and long["part"] == []
+    assert f"60 m from {state['supports'][long['supports'][0]]['name']} ({middle}, {away:.2f} m away)" in long["reasons"][0]
+
+
+@pytest.mark.parametrize("gap", [0.2, 0.6, 1.0])
+@pytest.mark.parametrize("aside", [0.0, 1.2])
+def test_the_pole_of_a_line_that_crosses(tmp_path, gap, aside):
+    """Its top stands close under a cable. It is a support of the result, of
+    another line: an object that was not measured, however narrow and near."""
+    scene = plain((0, 180), top=18)
+    truth = scene.cables[1][2]
+    low = truth[np.argmin(np.abs(truth[:, 0] - 70.0))]
+    top, y = low[2] - gap, low[1] + aside
+    poles = [scene.support(70.0, y + d, 0, top) for d in (-45, 0, 45)]
+    for a, b, start, end in ((poles[0], poles[1], -45, 0), (poles[1], poles[2], 0, 45)):
+        scene.cable(a, b, (70.0, y + start, top - 0.1), (70.0, y + end, top - 0.1), 300.0)
+    result, state, _, _, _ = measure(tmp_path, scene)
+    span = max(state["spans"], key=lambda s: s["length"])
+    assert span["length"] > 150 and span["status"] == "partly measured" and span["part"] == ["posts"] and span["passes"] == []
+    assert result["spans_posts"] == [span["name"]]
+    pole = scene.points(15)
+    pole = pole[np.hypot(pole[:, 0] - 70.0, pole[:, 1] - y) < 1.0]
+    near = np.vstack([np.column_stack([np.interp(np.linspace(0, 1, 20000), np.linspace(0, 1, len(c[2])), c[2][:, i])
+                                       for i in range(3)]) for c in scene.cables[:3]])
+    true = float(cKDTree(near).query(pole)[0].min())
+    assert span["posts_at"] == pytest.approx(true, abs=0.05) and true < np.hypot(gap, aside) + 0.35
+
+
+@pytest.mark.parametrize("seed, support", [(0, False), (2, True)])
+def test_a_crown_that_became_a_support(tmp_path, seed, support):
+    """A tree with the pole class in one cable of a stack. When that cable is
+    cut there, the tree is a support of the result: the other cables, which
+    pass it, still tell it."""
+    scene = scenes_module.line_scene([(0, 0.2 + 0.35 * i) for i in range(4)], [0, 40, 80], [9.0] * 3, 200.0, seed=seed, per_m=4)
+    scene.ground((-10, -20), (90, 20), 1.0)
+    lowest = min((c[2] for c in scene.cables[4:]), key=lambda c: c[200, 2])
+    place = lowest[np.argmin(np.abs(lowest[:, 0] - 62.0))]
+    ball(scene, place, radius=1.2, count=600, code=15)
+    _post(scene, place, place[2] - 1.0, count=200)
+    result, state, _, _, _ = measure(tmp_path, scene)
+    at = [q["x"] + state["origin"][0] - 500000.0 for q in state["supports"]]
+    assert any(abs(x - 62.0) < 1.0 for x in at) == support
+    passing = [s for s in state["spans"] if min(s["supports"]) >= 0 and min(at[q] for q in s["supports"]) < 45
+               and max(at[q] for q in s["supports"]) > 75]
+    assert passing and all(s["posts"] > 300 and s["posts_at"] < 0.2 for s in passing)
+    assert set(result["spans_posts"]) >= {s["name"] for s in passing}
 
 
 def test_a_tree_without_a_class_beside_a_pole(tmp_path):

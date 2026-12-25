@@ -375,11 +375,13 @@ def _strip_file(value) -> str:
 
 
 def _names_no_file(definition, value) -> bool:
-    """A file to write that was typed as a folder or a drive ("E:", "results/", ".."). The
-    tools would name the file after that folder, and replace one of that name."""
+    """A file to write that was typed as a folder or a drive ("E:", "results/", "..", or a
+    complete path that is a folder). The tools would name the file after that folder, and
+    replace one of that name."""
     text = str(value or "")
     return (isinstance(definition, QgsProcessingParameterFileDestination) and bool(text)
-            and text != "TEMPORARY_OUTPUT" and os.path.basename(text) in ("", ".", ".."))
+            and text != "TEMPORARY_OUTPUT"
+            and (os.path.basename(text) in ("", ".", "..") or (os.path.isabs(text) and os.path.isdir(text))))
 
 
 class ToolDock(QDockWidget):

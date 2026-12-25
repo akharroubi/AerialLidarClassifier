@@ -853,8 +853,9 @@ def judge(state, line_of, measured, wire, known=None):
         if passes:
             a = span["supports"][0]
             start = supports[a]["name"] if a >= 0 else "the open end"
-            notes.append("a cable passes something narrow with the pole class that is no support of the result, "
-                         + ", ".join(f"{station:.0f} m from {start} ({away:.2f} m away)" for station, away in passes[:3])
+            notes.append("a cable passes something narrow with the pole class, "
+                         + ", ".join(f"{station:.0f} m from {start} ({f'{name}, ' if name else ''}{away:.2f} m away)"
+                                     for station, away, name in passes[:3])
                          + (f" and at {len(passes) - 3} more places" if len(passes) > 3 else "")
                          + ": a pole where the cable does not bend, or a lamp, looks like that")
         at_wall = sum(bool(r.get("at_building")) for r in records)
