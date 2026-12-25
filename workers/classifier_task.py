@@ -9,6 +9,7 @@ method so creating the task does not pull them in.
 # imports on the Python 3.9 some QGIS 3.34 builds ship.
 from __future__ import annotations
 
+import errno
 import traceback
 from pathlib import Path
 
@@ -36,7 +37,8 @@ from ..utils.output_safety import (output_record_length,  # noqa: F401 (Processi
                                    read_complete, checked_predictions, label_values, assign_labels,
                                    add_label_metadata, upgrade_header_preserving_fields,
                                    convert_points_preserving_fields, extra_dim_description,
-                                   promotion_crs_note, promotion_crs_warning)
+                                   promotion_crs_note, promotion_crs_warning,
+                                   OutputFolderError, require_writable_folder)
 import logging
 
 _LOG = logging.getLogger(__name__)
@@ -416,6 +418,58 @@ def _empty_gpu_cache_safe():
         _LOG.debug("Ignored non-fatal error", exc_info=True)
 
 
+def _reason_of(exc) -> str:
+    """What an error says to the user. An error whose text is not a sentence
+    (a KeyError, an empty MemoryError) is given with its kind."""
+    text = str(exc).strip()
+    if text and not isinstance(exc, (LookupError, MemoryError, AssertionError, AttributeError,
+                                     TypeError)):
+        return text
+    kind = "MemoryError" if isinstance(exc, MemoryError) else type(exc).__name__
+    return f"{kind}: {text}" if text else kind
+
+
+def _sentence(text) -> str:
+    """``text`` with an end, for another sentence after it."""
+    text = str(text).strip()
+    return text if text.endswith((".", "!", "?")) else text + "."
+
+
+def _chain(exc):
+    """The error and those it was raised from."""
+    seen = []
+    while exc is not None and exc not in seen:
+        seen.append(exc)
+        exc = exc.__cause__ or exc.__context__
+    return seen
+
+
+def _disk_full(exc) -> bool:
+    """The disk had no room left: as Python, Windows or the LAZ writer (which
+    only quotes the number) says it."""
+    codes = {errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)}
+    for error in _chain(exc):
+        if isinstance(error, OSError) and (error.errno in codes
+                                           or getattr(error, "winerror", None) in (39, 112)):
+            return True
+        text = str(error).lower()
+        if any(said in text for said in ("os error 28)", "os error 39)", "os error 112)",
+                                         "no space left on device")):
+            return True
+    return False
+
+
+def _gpu_memory_exhausted(exc) -> bool:
+    """The graphics card had too little memory for the model's own pieces of
+    a cloud, whose size does not depend on the file."""
+    for error in _chain(exc):
+        text = f"{type(error).__name__}: {error}".lower()
+        if "outofmemoryerror" in text or ("out of" in text and "memory" in text
+                                          and any(name in text for name in ("cuda", "gpu", "mps"))):
+            return True
+    return False
+
+
 class ClassificationTask(QgsTask):
     """Background task that runs the classifier over a list of files."""
 
@@ -457,6 +511,20 @@ class ClassificationTask(QgsTask):
         self.tile_streaming = bool(tile_streaming)
 
         self.output_files = []
+        # {classified file: file it was made from}.
+        self.result_sources = {}
+        # Files that could not be classified: (file, reason). The run goes on
+        # with the next file, unless the others would fail as well
+        # (_reason_to_stop).
+        self.failures = []
+        # Files taken up so far; the others of the list were not started.
+        self.files_begun = 0
+        # The model ran on the current file, and failed on it; how many files
+        # in a row failed after the model had run on them, and in the model.
+        self._model_ran = False
+        self._model_failed = False
+        self._late_failures = 0
+        self._model_failures = 0
         # Files whose CRS states another unit than the forced input units.
         self.unit_warnings = []
         # Other things of this run that can change the result (metres
@@ -488,6 +556,40 @@ class ClassificationTask(QgsTask):
         # Emitted so the panel shows the step (before the tiles, 5 to 10 %).
         self.setProgress(base + span * (0.05 + 0.05 * min(max(fraction, 0.0), 1.0)))
 
+    def _device_answers(self) -> bool:
+        """The graphics card of the run still computes (it is gone after a
+        driver reset or an error on the card, for every file)."""
+        if self.device == "cpu":
+            return True
+        try:
+            _get_torch().ones(8, device=self.device).sum().item()
+            return True
+        except Exception:
+            _LOG.debug("The device does not answer", exc_info=True)
+            return False
+
+    def _reason_to_stop(self, exc) -> str:
+        """After a file that failed: why the files after it would fail as
+        well, "" when they can be classified. A file that is cut short, in
+        degrees or too large for the memory says nothing about the others."""
+        if _disk_full(exc):
+            return (f"The disk of the output folder {self.out_dir} is full: free space on it, or "
+                    "choose another output folder, and run again.")
+        try:
+            require_writable_folder(self.out_dir)
+        except OutputFolderError as error:
+            return str(error)
+        if _gpu_memory_exhausted(exc):
+            return "The other files need the same memory of the graphics card."
+        if not self._device_answers():
+            return ("The graphics card no longer answers: restart QGIS, or the computer, and run "
+                    "again.")
+        if self._model_failures > 1:
+            return "The model failed on two files in a row."
+        if self._late_failures > 2:
+            return "Three files in a row failed after the model had run on them."
+        return ""
+
     # ------------------------------------------------------------------
     def run(self) -> bool:
         from ..core.run_lock import exclusive_run
@@ -509,14 +611,16 @@ class ClassificationTask(QgsTask):
             import laspy
             _get_torch()  # ensures torch DLL path is set on Windows
 
-            self.out_dir.mkdir(parents=True, exist_ok=True)
+            # Before anything is computed: a folder that can only be read (a
+            # network share) takes no result.
+            require_writable_folder(self.out_dir)
 
             total = len(self.files)
             if total == 0:
                 return True
 
             planned_outputs = [_resolve_output_path(fp, self.out_dir, self.suffix) for fp in self.files]
-            validate_output_paths(self.files, planned_outputs)
+            validate_output_paths(self.files, planned_outputs, self.isCanceled)
 
             manager = ModelManager(self.spec)
             if not self.spec.supports_device(self.device):
@@ -571,7 +675,14 @@ class ClassificationTask(QgsTask):
             backend.load(self.device)
 
             def predict_fn(xyz_m, progress_cb):
-                return backend.predict(xyz_m, progress_cb, self.isCanceled)
+                self._model_ran = True
+                try:
+                    return backend.predict(xyz_m, progress_cb, self.isCanceled)
+                except (InterruptedError, ValueError, MemoryError):
+                    raise       # Cancel, or the points or the size of this file
+                except Exception:
+                    self._model_failed = True
+                    raise
             # Tiles share the file's origin and use the model's context as
             # buffer (see LitePTBackend.set_reference_origin, resolve_buffer).
             predict_fn.set_reference_origin = getattr(backend, "set_reference_origin", None)
@@ -590,6 +701,8 @@ class ClassificationTask(QgsTask):
 
                 self.current_file_name = fp.name
                 self.files_processed = i
+                self.files_begun = i + 1
+                self._model_ran = self._model_failed = False
 
                 log_info(f"Processing {fp.name} ({i + 1}/{total})")
 
@@ -626,8 +739,15 @@ class ClassificationTask(QgsTask):
                         fp, out_path, predict_fn, laspy,
                         file_base, file_span,
                     )
-                    if actual_path is not None:
+                    if actual_path is None:
+                        if self.isCanceled():
+                            return False
+                        self.notices.append(f"{fp.name}: the file holds no points, so no result "
+                                            "was written for it.")
+                    else:
+                        self._late_failures = self._model_failures = 0
                         self.output_files.append(actual_path)
+                        self.result_sources[actual_path] = fp
                         if self.prepare_qgis_view:
                             from ..utils.pointcloud_view import prepare_qgis_view
                             self.status_text = f"Preparing QGIS view: {actual_path.name}"
@@ -643,20 +763,46 @@ class ClassificationTask(QgsTask):
                     log_info("Cancellation requested - stopping.")
                     return False
                 except Exception as exc:
-                    msg = f"Failed on {fp.name}: {exc}"
+                    if self.isCanceled():
+                        # The step under way ended without a result on Cancel.
+                        log_info("Cancellation requested - stopping.")
+                        return False
+                    reason = _reason_of(exc)
+                    msg = f"Failed on {fp.name}: {reason}"
                     log_error(msg + "\n" + traceback.format_exc())
-                    self.error_message = msg
-                    return False
+                    self.status_text = ""
+                    self.failures.append((fp, reason))
+                    # (A file refused before the model ran costs no time and
+                    # says nothing about the model.)
+                    if self._model_ran:
+                        self._late_failures += 1
+                        self._model_failures = self._model_failures + 1 if self._model_failed else 0
+                    if i + 1 < total:
+                        stop = self._reason_to_stop(exc)
+                        if stop:
+                            self.error_message = f"{_sentence(msg)} The run stopped here. {stop}"
+                            log_error(f"The run stopped at {fp.name}. {stop}")
+                            return False
 
                 self.setProgress(file_base + file_span)
                 _empty_gpu_cache_safe()
 
             self.files_processed = total
+            if self.failures and not self.output_files:
+                name, reason = self.failures[0][0].name, self.failures[0][1]
+                self.error_message = f"Failed on {name}: {reason}"
+                if total > 1:
+                    self.error_message = (f"None of the {total} files could be classified. "
+                                          f"First one: {name}: {reason}")
+                return False
             return True
 
+        except InterruptedError:
+            log_info("Cancellation requested - stopping.")
+            return False
         except Exception as exc:
-            self.error_message = f"{exc}\n{traceback.format_exc()}"
-            log_error(f"Classification error: {self.error_message}")
+            self.error_message = _reason_of(exc)
+            log_error(f"Classification error: {self.error_message}\n{traceback.format_exc()}")
             _empty_gpu_cache_safe()
             return False
         finally:
@@ -725,7 +871,7 @@ class ClassificationTask(QgsTask):
         if mode == "too_large":
             raise RuntimeError(
                 f"Not enough memory to classify {fp.name} in one piece: {reason} "
-                "Tick 'Tile large files' and run again: the file is then classified "
+                "Tick 'Tile large files' (Advanced parameters) and run again: the file is then classified "
                 "tile by tile, and streamed from disk when it does not fit in memory.")
         if reason:
             log_info(f"{fp.name}: {reason}")
