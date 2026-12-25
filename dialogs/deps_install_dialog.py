@@ -20,6 +20,7 @@ from qgis.PyQt.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QMessageBox,
     QProgressBar,
     QPushButton,
     QScrollArea,
@@ -45,8 +46,9 @@ def setup_state() -> str:
       schema): it is installed again (``REINSTALL_LABEL``);
     - ``"incomplete"``: an environment of this version whose main packages
       are missing (an interrupted setup, files removed): installed again;
-    - ``"install"``: nothing usable is installed yet, or the environment is
-      ready (``INSTALL_LABEL``).
+    - ``"ready"``: everything is installed. Installing again removes it first:
+      the panel says so and asks (``REINSTALL_LABEL``);
+    - ``"install"``: nothing usable is installed yet (``INSTALL_LABEL``).
 
     The same conditions as ``venv_manager.get_venv_status``, so the panel and
     the messages that send the user to it name the same button.
@@ -61,7 +63,7 @@ def setup_state() -> str:
         if marker is None or marker.get("install_schema_version") != vm._INSTALL_SCHEMA_VERSION:
             return "older"
         present, _why = vm._quick_check_packages()
-        return "install" if present else "incomplete"
+        return "ready" if present else "incomplete"
     except Exception:
         return "install"
 
@@ -72,7 +74,7 @@ def setup_button_label(state: str = None) -> str:
     state = setup_state() if state is None else state
     if state == "complete":
         return COMPLETE_LABEL
-    if state in ("older", "incomplete"):
+    if state in ("older", "incomplete", "ready"):
         return REINSTALL_LABEL
     return INSTALL_LABEL
 
@@ -107,6 +109,39 @@ def _first_install_text() -> str:
         f"  \u2022 Download the model weights ({_weights_download_text()})\n\n"
         "QGIS stays usable while it runs (usually 5 to 15 minutes)."
     )
+
+
+def _ready_text() -> str:
+    """The welcome text over an environment that is complete."""
+    return (
+        "The AI dependencies are installed and complete on this computer: there is "
+        "nothing to do here.\n\n"
+        f"If a classifier does not run although this panel says so, {REINSTALL_LABEL} "
+        "sets them up from scratch. It removes the present installation first, then "
+        "downloads and installs it again (about 1\u20133 GB, usually 5 to 15 minutes). Until "
+        "that has finished, the classifiers cannot run.\n\n"
+        "Your settings and the model weights already downloaded are kept."
+    )
+
+
+def _confirm_reinstall(parent) -> bool:
+    """Ask before an installation that works is removed (it is removed before
+    the download, so a download that fails leaves none)."""
+    box = QMessageBox(parent)
+    box.setIcon(QMessageBox.Icon.Warning)
+    box.setWindowTitle(REINSTALL_LABEL)
+    box.setText("The AI dependencies are installed and complete. Remove them and install "
+                "them again?")
+    box.setInformativeText(
+        "The present installation is removed first, then about 1 to 3 GB are downloaded and "
+        "installed. If the download fails or is cancelled, no classifier runs on this "
+        "computer until an installation has succeeded.")
+    again = box.addButton("Remove and reinstall", QMessageBox.ButtonRole.DestructiveRole)
+    keep = box.addButton("Keep the installation", QMessageBox.ButtonRole.RejectRole)
+    box.setDefaultButton(keep)
+    box.setEscapeButton(keep)
+    box.exec()
+    return box.clickedButton() is again
 
 
 def _install_again_text(state: str) -> str:
@@ -263,7 +298,7 @@ class DepsInstallDockWidget(QDockWidget):
         self.install_button.setStyleSheet(
             "QPushButton { font-weight: bold; font-size: 13px; }"
         )
-        self.install_button.clicked.connect(self.install_requested.emit)
+        self.install_button.clicked.connect(self._request_install)
         button_layout.addWidget(self.install_button)
 
         self.cancel_button = QPushButton("Cancel")
@@ -353,9 +388,12 @@ class DepsInstallDockWidget(QDockWidget):
         if state == "complete":
             return
         self._setup_state = state
-        again = state in ("older", "incomplete")
-        self.welcome_group.setTitle("Install again" if again else "Welcome")
-        self.welcome_text.setText(_install_again_text(state) if again else _first_install_text())
+        title, text = {
+            "ready": ("Installed", _ready_text),
+            "install": ("Welcome", _first_install_text),
+        }.get(state, ("Install again", lambda: _install_again_text(state)))
+        self.welcome_group.setTitle(title)
+        self.welcome_text.setText(text())
         self.install_button.setText(setup_button_label(state))
 
     def _detect_gpu(self):
@@ -444,15 +482,23 @@ class DepsInstallDockWidget(QDockWidget):
                 self.gpu_label.setText(
                     "Could not detect GPU.\nCPU mode will be used.")
 
+    def _request_install(self, _checked=False):
+        """The setup starts, once the user has agreed when it removes an
+        installation that is complete. False when it does not start."""
+        if setup_state() == "ready" and not _confirm_reinstall(self):
+            return False
+        self.install_requested.emit()
+        return True
+
     def _on_reinstall_clicked(self):
         """Cleanup runs in the background worker, never on the GUI thread."""
-        self.reinstall_button.hide()
-        self.cpu_retry_button.hide()
-        self.install_requested.emit()
+        self._request_install()         # the panel then shows the progress
 
     def _on_cpu_retry_clicked(self):
+        ticked = self.cpu_only.isChecked()
         self.cpu_only.setChecked(True)
-        self._on_reinstall_clicked()
+        if not self._request_install():
+            self.cpu_only.setChecked(ticked)
 
     def show_install_ui(self):
         """Show the install button, hide progress and status."""

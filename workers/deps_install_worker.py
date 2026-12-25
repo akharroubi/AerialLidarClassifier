@@ -198,7 +198,7 @@ class DepsInstallWorker(QThread):
             message += (
                 f" To install the {wanted} version instead, close the other QGIS, then "
                 f"choose Plugins > {PLUGIN_NAME} > Repair dependencies in this one and "
-                "click Install Dependencies.")
+                "click Reinstall Dependencies.")
         return message
 
     def _download_weights(self, message: str) -> str:
