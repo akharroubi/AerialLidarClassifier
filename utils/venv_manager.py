@@ -66,6 +66,9 @@ REQUIRED_PACKAGES = [
 # every CUDA 12 torch wheel).
 _SPCONV_INDEXES = ("cu118", "cu121", "cu124", "cu126")
 _SPCONV_FALLBACK_BUILDS = {"cu128": "cu126"}
+# The newest Python spconv 2.3.8 has builds for (3.9 to 3.13). On a newer one
+# Setup installs PyTorch for the GPU without it and says so before it starts.
+_SPCONV_NEWEST_PYTHON = (3, 13)
 
 DEPS_HASH_FILE = os.path.join(VENV_DIR, "deps_hash.txt")
 CUDA_FLAG_FILE = os.path.join(VENV_DIR, "cuda_installed.txt")
@@ -214,6 +217,27 @@ def _check_rosetta_warning() -> Optional[str]:
         except Exception:
             _LOG.debug("Ignored non-fatal error", exc_info=True)
     return None
+
+
+def intel_mac_problem() -> str:
+    """Why no classifier can run in a QGIS for Intel Macs, "" when one can (and
+    on every other computer). The last PyTorch for Intel Macs is 2.2.2: it has
+    builds up to Python 3.12 and works with NumPy 1 only, and the classifiers
+    run with the NumPy that QGIS has loaded."""
+    if sys.platform != "darwin" or platform.machine().lower() not in ("x86_64", "amd64"):
+        return ""
+    numpy_version = _host_numpy_version() or ""
+    if (sys.version_info.major, sys.version_info.minor) > (3, 12):
+        why = f"Python {sys.version_info.major}.{sys.version_info.minor}"
+    elif numpy_version.split(".")[0].isdigit() and int(numpy_version.split(".")[0]) >= 2:
+        why = f"NumPy {numpy_version}"
+    else:
+        return ""
+    return (
+        f"The classifiers cannot run in this QGIS. It is a version for Intel Macs with {why}, and "
+        "the last PyTorch for Intel Macs needs Python 3.12 or older and NumPy 1. On a Mac with "
+        "an Apple processor, install the QGIS made for Apple Silicon. On an Intel Mac, use a "
+        "QGIS that has Python 3.12 or older and NumPy 1.")
 
 
 # ---------------------------------------------------------------------------
@@ -933,7 +957,20 @@ def _is_application_control_error(stderr: str) -> bool:
         or "blocked by your administrator" in s
         or "blocked by group policy" in s
         or "blocked by your organization" in s
+        # Windows 10, and the group policy in the languages of Windows
+        or "device guard" in s
+        or "stratégie de groupe" in s
+        or "gruppenrichtlinie" in s
+        or "directiva de grupo" in s
+        or "criteri di gruppo" in s
+        or "groepsbeleid" in s
     )
+
+
+def blocked_by_policy(reason) -> str:
+    """The text to send to IT when ``reason`` (an exception or a message) says
+    that a policy of the organisation blocks the program, else ""."""
+    return _format_application_control_help() if _is_application_control_error(str(reason)) else ""
 
 
 def _format_application_control_help() -> str:
@@ -1055,7 +1092,15 @@ def _verify_venv_python_runs(venv_dir: str) -> Tuple[bool, str]:
             timeout=10,
             **subprocess_kwargs,
         )
-    except FileNotFoundError:
+    except FileNotFoundError as exc:
+        # (proc.run says so for every program that does not start.)
+        if blocked_by_policy(exc):
+            return False, blocked_by_policy(exc)
+        if os.path.exists(python_path):
+            return False, (
+                f"Virtual environment Python at {python_path} could not be started ({exc}). A "
+                "security product or a rule of your organisation may block programs in "
+                f"{CACHE_DIR}: allow that folder, then reinstall.")
         return False, (
             "Virtual environment Python at {path} disappeared between "
             "creation and verification (typical antivirus quarantine "
@@ -2044,6 +2089,8 @@ def create_venv(
                     except Exception as e:
                         _log(f"ensurepip exception: {e}", Qgis.MessageLevel.Warning)
                         _cleanup_partial_venv(venv_dir)
+                        if blocked_by_policy(e):
+                            return False, blocked_by_policy(e)
                         return (
                             False,
                             f"Failed to bootstrap pip: {str(e)[:200]}",
@@ -2081,8 +2128,12 @@ def create_venv(
         _log("Virtual environment creation timed out", Qgis.MessageLevel.Critical)
         _cleanup_partial_venv(venv_dir)
         return False, "Virtual environment creation timed out"
-    except FileNotFoundError:
+    except FileNotFoundError as exc:
         missing_executable = cmd[0] if cmd else system_python
+        if blocked_by_policy(exc):
+            _log(f"Venv creation: {exc}", Qgis.MessageLevel.Critical)
+            _cleanup_partial_venv(venv_dir)
+            return False, blocked_by_policy(exc)
         _log(
             f"Venv creation executable not found: {missing_executable}",
             Qgis.MessageLevel.Critical)
@@ -2693,10 +2744,26 @@ def _is_cpu_torch_installed(
     return False
 
 
+def python_too_new_for_spconv() -> bool:
+    return (sys.version_info.major, sys.version_info.minor) > _SPCONV_NEWEST_PYTHON
+
+
+def newer_python_text() -> str:
+    """What a QGIS with a Python newer than spconv's builds can run."""
+    return (
+        f"This QGIS runs Python {sys.version_info.major}.{sys.version_info.minor}. The NVIDIA GPU "
+        "models and the forest tools need a QGIS with Python 3.9 to 3.13: the library they use "
+        "(spconv) has no build for a newer Python yet. The Airborne classifier runs here, with "
+        "its standard engine.")
+
+
 def _spconv_build_for(cuda_index: Optional[str]) -> Optional[str]:
     """The spconv build (``"cu126"``) installed with torch from
     ``cuda_index``: the matching build where spconv publishes one, the
-    fallback build for cu128 (RTX 50 series), ``None`` otherwise."""
+    fallback build for cu128 (RTX 50 series), ``None`` otherwise and on a
+    Python spconv has no build for."""
+    if python_too_new_for_spconv():
+        return None
     if cuda_index in _SPCONV_INDEXES:
         return cuda_index
     return _SPCONV_FALLBACK_BUILDS.get(cuda_index or "")
@@ -3620,6 +3687,7 @@ def install_dependencies(
                 )
         elif selected_cuda_index is not None:
             _log(
+                newer_python_text() if python_too_new_for_spconv() else
                 f"No spconv wheel for {selected_cuda_index}; the models that "
                 "need spconv will be unavailable on this GPU (the Airborne standard "
                 "engine still works).",
@@ -3669,7 +3737,10 @@ def _get_verification_code(package_name: str) -> str:
     (e.g. ``numpy_indexed`` not ``numpy-indexed``).
     """
     if package_name == "torch":
-        return "import torch; t = torch.tensor([1, 2, 3]); print(t.sum())"
+        # The exchange with NumPy too: a PyTorch built for NumPy 1 imports and
+        # computes next to NumPy 2, and fails at the first classification.
+        return ("import torch, numpy; t = torch.tensor([1, 2, 3]); print(t.sum()); "
+                "print(torch.from_numpy(numpy.arange(3)).numpy().sum())")
     if package_name == "torchvision":
         return "import torchvision; print(torchvision.__version__)"
     if package_name == "laspy":
@@ -4708,6 +4779,9 @@ def _create_venv_and_install(
     rosetta_warning = _check_rosetta_warning()
     if rosetta_warning:
         _log(rosetta_warning, Qgis.MessageLevel.Warning)
+    problem = intel_mac_problem()
+    if problem:
+        return False, problem           # before anything is downloaded
 
     # Step 1: Download Python standalone (0-10%)
     if not standalone_python_exists():
@@ -4760,6 +4834,11 @@ def _create_venv_and_install(
                     return False, ("Failed to download Python: {}\n"
                                    "No suitable system Python found. {}").format(
                                        msg, _linux_python_advice())
+            elif python_too_new_for_spconv():
+                return False, (
+                    f"This QGIS runs Python {sys.version_info.major}.{sys.version_info.minor}, for "
+                    "which the plugin has no portable Python on this system yet. Use a QGIS "
+                    "with Python 3.9 to 3.13.")
             else:
                 return False, f"Failed to download Python: {msg}"
 

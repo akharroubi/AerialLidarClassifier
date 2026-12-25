@@ -413,7 +413,8 @@ class DepsInstallDockWidget(QDockWidget):
         self._gpu_detected = False
         try:
             from ..utils.venv_manager import (
-                _select_cuda_index, _spconv_extra_for, _spconv_is_fallback)
+                _select_cuda_index, _spconv_extra_for, _spconv_is_fallback,
+                intel_mac_problem, newer_python_text, python_too_new_for_spconv)
 
             self._gpu_detected = bool(has_gpu)
             # The CPU-only choice only means something next to a GPU (and
@@ -425,7 +426,9 @@ class DepsInstallDockWidget(QDockWidget):
                 memory_mb = gpu_info.get("memory_mb")
                 memory_str = f" ({memory_mb} MB)" if memory_mb else ""
                 cuda_index = _select_cuda_index(gpu_info)
-                if cuda_index and _spconv_is_fallback(cuda_index):
+                if cuda_index and python_too_new_for_spconv():
+                    models = "The GPU (CUDA) version will be installed. " + newer_python_text()
+                elif cuda_index and _spconv_is_fallback(cuda_index):
                     # RTX 50 series (CUDA 12.8 torch): spconv's CUDA 12.6
                     # build, compiled for the GPU by the driver on first use.
                     models = (
@@ -459,9 +462,9 @@ class DepsInstallDockWidget(QDockWidget):
                             "Apple Silicon MPS may still be used at runtime if "
                             "supported by PyTorch/QGIS. CPU fallback is available.")
                     else:
-                        msg = (
-                            "No NVIDIA GPU detected (CUDA unavailable on this system).\n"
-                            "CPU mode will be used. MPS is only available on Apple Silicon.")
+                        msg = "No NVIDIA GPU detected (CUDA unavailable on this system).\n" + (
+                            intel_mac_problem()
+                            or "CPU mode will be used. MPS is only available on Apple Silicon.")
                 else:
                     msg = (
                         "No NVIDIA GPU detected.\n"

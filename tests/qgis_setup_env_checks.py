@@ -1339,6 +1339,209 @@ class ProxyOfQgisChecks(unittest.TestCase):
                          "http://anna:test-secret@proxy.example:8080")
 
 
+class UnsupportedComputerChecks(unittest.TestCase):
+    """What cannot work is said before anything is downloaded."""
+
+    def _install(self, version):
+        """install_dependencies for an NVIDIA GPU in a QGIS with Python
+        ``version``, every external step replaced: (ok, message, commands)."""
+        commands = []
+
+        def pip(cmd, **_kwargs):
+            commands.append(list(cmd))
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(venv, "sys", _HostPython(version)), \
+                patch.object(venv, "_host_numpy_version", return_value=None), \
+                patch.object(venv, "venv_exists", return_value=True), \
+                patch.object(uv, "uv_exists", return_value=True), \
+                patch.object(uv, "get_uv_path", return_value="uv"), \
+                patch.object(venv, "_is_cpu_torch_installed", return_value=False), \
+                patch.object(venv, "detect_nvidia_gpu", return_value=(True, {"name": "A10"})), \
+                patch.object(venv, "_select_cuda_index", return_value="cu126"), \
+                patch.object(venv, "_get_installed_versions", return_value={"torch": "2.14.0+cu126"}), \
+                patch.object(venv, "_run_pip_install", side_effect=pip), \
+                patch.object(venv.proc, "run", return_value=proc.CompletedProcess([], 0, "", "")):
+            ok, message = venv.install_dependencies(venv_dir=folder, cuda_enabled=True)
+        return ok, message, [cmd[-1] for cmd in commands]
+
+    def test_a0_python_3_14_is_set_up_without_spconv(self):
+        ok, message, last = self._install((3, 14))
+        self.assertTrue(ok, message)
+        self.assertNotIn("spconv-cu126", last)
+        with patch.object(venv, "sys", _HostPython((3, 14))):
+            self.assertEqual(venv._spconv_extra_for("cu126"), [])       # not asked for by the check either
+            self.assertEqual(venv._spconv_extra_for("cu128"), [])
+            text = venv.newer_python_text()
+        self.assertIn("runs Python 3.14", text)
+        self.assertIn("Python 3.9 to 3.13", text)
+        # Every Python that worked installs what it did.
+        for version in ((3, 9), (3, 12), (3, 13)):
+            ok, message, last = self._install(version)
+            self.assertTrue(ok, message)
+            self.assertIn("spconv-cu126", last)
+            with patch.object(venv, "sys", _HostPython(version)):
+                self.assertEqual(venv._spconv_extra_for("cu128"), ["spconv-cu126"])
+
+    def test_a1_the_panel_says_so_before_the_setup(self):
+        dialogs = module("dialogs.deps_install_dialog")
+        gpu = {"name": "NVIDIA RTX A4000", "driver_version": "580.1", "compute_cap": 8.6}
+        with patch.object(venv, "detect_nvidia_gpu", return_value=(True, gpu)):
+            dock = dialogs.DepsInstallDockWidget(None)
+            try:
+                dock._gpu_probe.wait(10000)
+                app.processEvents()
+                self.assertIn("every model of the plugin can run", dock.gpu_label.text())
+                with patch.object(venv, "sys", _HostPython((3, 14))):
+                    dock._show_gpu(True, gpu)
+                text = dock.gpu_label.text()
+                print("MEASURE panel on Python 3.14:", text, flush=True)
+                self.assertNotIn("every model of the plugin can run", text)
+                self.assertIn("runs Python 3.14", text)
+            finally:
+                dock.close()
+                dock.deleteLater()
+                app.processEvents()
+
+    def test_a2_intel_mac_with_numpy_2_stops_before_any_download(self):
+        class Mac(_HostPython):
+            def __init__(self, version):
+                super().__init__(version)
+                self.platform = "darwin"
+        cases = (((3, 12), "x86_64", "2.1.0", "NumPy 2.1.0"), ((3, 13), "x86_64", "1.26.4", "Python 3.13"),
+                 ((3, 12), "x86_64", "1.26.4", ""), ((3, 9), "x86_64", "1.20.2", ""),
+                 ((3, 13), "arm64", "2.1.0", ""), ((3, 12), "x86_64", None, ""))
+        for version, machine, numpy_version, why in cases:
+            with self.subTest(case=(version, machine, numpy_version)), \
+                    patch.object(venv, "sys", Mac(version)), \
+                    patch.object(venv.platform, "machine", return_value=machine), \
+                    patch.object(venv, "_host_numpy_version", return_value=numpy_version):
+                text = venv.intel_mac_problem()
+                self.assertEqual(bool(text), bool(why), text)
+                self.assertIn(why, text)
+        with tempfile.TemporaryDirectory() as cache, patch.object(venv, "CACHE_DIR", cache), \
+                patch.object(venv, "sys", Mac((3, 12))), \
+                patch.object(venv.platform, "machine", return_value="x86_64"), \
+                patch.object(venv, "_host_numpy_version", return_value="2.1.0"), \
+                patch.object(venv, "_log_system_info"), \
+                patch.object(venv, "_check_rosetta_warning", return_value=None), \
+                patch.object(pm, "standalone_python_exists", return_value=False), \
+                patch.object(pm, "download_python_standalone",
+                             side_effect=AssertionError("downloaded for a QGIS that cannot use it")):
+            ok, message = venv._create_venv_and_install()
+        self.assertFalse(ok)
+        self.assertIn("NumPy 2.1.0", message)
+        # Nothing changes on this computer.
+        self.assertEqual(venv.intel_mac_problem(), "")
+
+    def test_a3_a_pytorch_that_cannot_use_numpy_is_not_called_ready(self):
+        code = venv._get_verification_code("torch")
+
+        def no_numpy(*_args):
+            raise RuntimeError("Numpy is not available")
+        import numpy
+        torch = types.ModuleType("torch")
+        torch.tensor = lambda values: numpy.array(values)
+        torch.from_numpy = no_numpy
+        with patch.dict(sys.modules, {"torch": torch}):
+            with self.assertRaises(RuntimeError):
+                exec(code, {})
+            torch.from_numpy = lambda array: types.SimpleNamespace(numpy=lambda: array)
+            exec(code, {})
+
+
+class PolicyChecks(unittest.TestCase):
+    """A policy of the organisation blocks programs in the user's folder: the
+    user gets the text to send to IT, not advice about the antivirus or the
+    internet connection."""
+
+    BLOCKED = ("Could not start python: Process failed to start: This program is blocked by group "
+               "policy. For more information, contact your system administrator.")
+
+    def assert_for_it(self, message):
+        self.assertIn("Send this exact request to IT", message)
+        self.assertNotIn("Check the internet connection", message)
+        self.assertNotIn("quarantine", message)
+
+    def test_a5_every_program_that_does_not_start_gives_the_text_for_it(self):
+        blocked = FileNotFoundError(self.BLOCKED)
+        with tempfile.TemporaryDirectory() as folder, patch.object(proc, "run", side_effect=blocked), \
+                patch.object(uv, "UV_DIR", folder):
+            python = Path(venv.get_venv_python_path(folder))
+            python.parent.mkdir(parents=True, exist_ok=True)
+            python.write_bytes(b"")
+            Path(uv.get_uv_path()).write_bytes(b"")
+            for ok, message in (venv._verify_venv_python_runs(folder),
+                                pm.verify_standalone_python(str(python)), uv.verify_uv()):
+                self.assertFalse(ok)
+                self.assert_for_it(message)
+            with patch.object(venv, "_get_system_python", return_value=str(python)):
+                ok, message = venv.create_venv(os.path.join(folder, "new"))
+            self.assertFalse(ok)
+            self.assert_for_it(message)
+
+    def test_a6_a_tool_says_it_too(self):
+        text = "Verification failed: " + venv._format_application_control_help()
+        with tempfile.TemporaryDirectory() as cache, patch.object(venv, "CACHE_DIR", cache), \
+                patch.object(pm, "standalone_python_exists", return_value=True), \
+                patch.object(uv, "uv_exists", return_value=False), \
+                patch.object(uv, "download_uv", return_value=(False, text)):
+            with self.assertRaises(te.ToolSetupError) as raised:
+                te._create(lambda _text: None, lambda: False)
+        self.assert_for_it(str(raised.exception))
+
+    def test_a7_the_words_of_windows_are_recognised_and_others_are_not(self):
+        for words in ("Your organization used Device Guard to block this app.",
+                      "Ce programme est bloqu\u00e9 par une strat\u00e9gie de groupe.",
+                      "Dieses Programm wurde durch eine Gruppenrichtlinie geblockt."):
+            self.assertTrue(venv._is_application_control_error("Could not start x: " + words), words)
+        with tempfile.TemporaryDirectory() as folder:
+            python = Path(venv.get_venv_python_path(folder))
+            python.parent.mkdir(parents=True)
+            python.write_bytes(b"")
+            with patch.object(proc, "run", side_effect=FileNotFoundError("Could not start x: bad image")):
+                ok, message = venv._verify_venv_python_runs(folder)
+        self.assertFalse(ok)
+        self.assertIn("bad image", message)
+        self.assertNotIn("disappeared", message)        # the file is there
+
+
+class LockScreenDeviceChecks(unittest.TestCase):
+    """The lock screen offers a licence: it says first what the model needs
+    and whether this computer has it."""
+
+    def notice(self, known, answer=(False, {})):
+        overlay = module("widgets.lock_overlay")
+        registry = module("core.registry")
+        notice = overlay.LockNotice()
+        classifier = next(c for c in registry.CLASSIFIERS if c.access)
+        with patch.object(venv, "_gpu_detect_cache", known), \
+                patch.object(venv, "detect_nvidia_gpu", return_value=answer):
+            notice.set_classifier(classifier)
+            shown = [label.text() for label in notice.findChildren(type(notice.title))
+                     if not label.isHidden()]
+            probe = getattr(notice, "_probe", None)
+            if probe is not None:
+                probe.wait(10000)
+                app.processEvents()
+        later = [label.text() for label in notice.findChildren(type(notice.title)) if not label.isHidden()]
+        notice.deleteLater()
+        app.processEvents()
+        return "\n".join(shown), "\n".join(later)
+
+    def test_a8_the_gpu_is_named_before_the_licence_is_bought(self):
+        shown, _later = self.notice((False, {}))
+        print("MEASURE lock screen without a GPU:", shown.replace("\n", " | "), flush=True)
+        self.assertIn("needs an NVIDIA GPU, and none was found on this computer", shown)
+        shown, _later = self.notice((True, {"name": "NVIDIA RTX A4000"}))
+        self.assertIn("needs an NVIDIA GPU. Found here: NVIDIA RTX A4000", shown)
+        # Not asked yet: the window does not wait for the driver.
+        shown, later = self.notice(None, (False, {}))
+        self.assertIn("This model needs an NVIDIA GPU.", shown)
+        self.assertNotIn("none was found", shown)
+        self.assertIn("none was found on this computer", later)
+
+
 class InterpreterMessageChecks(unittest.TestCase):
 
     def test_70_missing_interpreter_message_names_the_folder_only(self):
