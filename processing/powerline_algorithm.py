@@ -492,8 +492,8 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
             "them. "
             "<i>Partly measured</i>: something is not known, and the note says what: the cables stop inside the point "
             "cloud, one is drawn over a part of the span only, no ground (or no point at all) was seen under more "
-            "than a tenth of the span or 10 m of it, nothing was scanned beside the cables, or a tree or a "
-            "roof with the wire class lies close to them. <i>To "
+            "than a tenth of the span or 10 m of it, nothing was scanned beside the cables, a tree or a "
+            "roof with the wire class lies close to them, or objects of a class that is in none of the lists do. <i>To "
             "check</i>: a conductor needs a look, or one may be missing (the span next to it has more, or "
             "wire points are left over). "
             "<i>Not assessed</i>: too little was seen, or no conductor was found between two supports where a line seems "
@@ -1044,7 +1044,7 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
                 "spans", "spans_checked", "spans_part", "spans_to_check", "spans_missing", "spans_not", "spans_empty",
                 "spans_part_cables", "spans_part_below", "spans_rejected", "trees_lost", "trees_guessed", "supports",
                 "conductors", "rejected", "loose", "to_check", "wire_points", "wire_used",
-                "wire_apart", "wire_objects", "spans_side", "places", "nearer", "ground_places",
+                "wire_apart", "wire_objects", "spans_side", "spans_unlisted", "places", "nearer", "ground_places",
                 "trees", "own_returns", "own_returns_spans", "kinds", "unlisted")},
             "length_of_conductors": places.length(summary["length"], 1), "units_of_the_point_cloud": summary["units"],
             "parameters": self._parameters_to_repeat(parameters, context),
@@ -1122,6 +1122,9 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
                 f"class {code}: {found['points'] + found['at_support']:,} points, the closest at "
                 + text(min(value for value in (found["closest"], found["held"]) if value is not None))
                 for code, found in sorted(others.items(), key=lambda item: int(item[0])))))
+        if summary["loose"]:
+            facts.append(("Short pieces of wire in no span, not measured",
+                          f"{summary['loose']}: what is close to them is not in the result"))
         if summary["wire_apart"] >= max(50, 0.005 * summary["wire_points"]):
             facts.append(("Wire points on no conductor and along no span",
                           f"{summary['wire_apart']:,}: a line of which too little was seen may be missing"))
@@ -1246,7 +1249,7 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
             feedback.pushInfo(
                 f"The point cloud has {summary['class_13']:,} points of class 13, the shield or earth wire of the "
                 "standard, which is in none of the lists. To have it measured as a cable, add 13 to 'Wire classes'.")
-        self._say_unlisted(feedback, summary["unlisted"], text(job["far"]), text)
+        self._say_unlisted(feedback, summary["unlisted"], summary["spans_unlisted"], text(job["far"]), text)
         if summary["spans_missing"]:
             feedback.pushWarning(
                 f"Spans where a conductor may be missing: {summary['spans_missing']} (field 'note' of the spans). What is "
@@ -1288,8 +1291,9 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
                   "the tool did not compute these values.")
 
     @staticmethod
-    def _say_unlisted(feedback, unlisted, far, text) -> None:
-        """Points near the conductors that were not measured, for their class."""
+    def _say_unlisted(feedback, unlisted, spans, far, text) -> None:
+        """Points near the conductors that were not measured, for their class.
+        ``spans``: the names of those where enough lie together for an object."""
         noise = {"7", "18"}
         listed = sorted(((code, found) for code, found in unlisted.items() if found["points"] and code not in noise),
                         key=lambda item: item[1]["closest"])
@@ -1298,7 +1302,8 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
                           for code, found in listed[:6])
         if total >= 10:
             feedback.pushWarning(
-                f"Points closer than {far} to a conductor whose class is in none of the lists were not measured: {words}. "
+                f"Points closer than {far} to a conductor whose class is in none of the lists were not measured: {words}"
+                + (f", above all on {', '.join(spans[:12])}{', ...' if len(spans) > 12 else ''}" if spans else "") + ". "
                 "If they are vegetation, buildings or other objects, add their class numbers in the advanced "
                 "parameters and run again; if they are cables, such as earth wires in class 13, add it to 'Wire classes'.")
         elif total:

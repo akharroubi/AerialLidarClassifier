@@ -729,11 +729,37 @@ class Clearance(unittest.TestCase):
         self.assertTrue((folder / "powerline_corrections.unsaved.npz").is_file())
 
     def test_91_the_report_names_what_was_not_measured(self):
-        """Every tree in class 1: the first table says so."""
-        result, _ = run(self.base("not_listed", VEGETATION_CLASSES="3"))
-        page = (Path(result["OUTPUT"]) / "report.html").read_text(encoding="utf-8")
+        """Trees whose class is in no list: the first table says so, and so do
+        the note of each span that has one and the warning of the run. A piece
+        of wire in no span is named too."""
+        result, feedback = run(self.base("not_listed", VEGETATION_CLASSES="3"))
+        folder = Path(result["OUTPUT"])
+        page = (folder / "report.html").read_text(encoding="utf-8")
         self.assertIn("Close to a conductor and not measured, for their class", page)
         self.assertRegex(page, r"class 5: [\d,]+ points, the closest at 2(\.\d+)? m")
+        spans, _ = rows(result["GEOPACKAGE"], "spans")
+        told = [r for r, _g in spans if r["note"]]
+        self.assertTrue(told)
+        for row in told:
+            self.assertEqual(row["status"], "partly measured")
+            self.assertRegex(row["note"], r"^\d+ points of class 5 lie closer than 5\.0 m to a conductor, the closest at "
+                                          r"[234]\.\d m, and were not measured: their class is in none of the lists$")
+            self.assertIn(row["note"], page.split("<h2>Remarks</h2>")[1])
+        with open(folder / "spans.csv", encoding="utf-8-sig", newline="") as handle:
+            self.assertEqual([r["span"] for r in csv.DictReader(handle) if "were not measured" in r["note"]],
+                             [r["span"] for r in told])
+        warning = next(w for w in feedback.warnings if "in none of the lists were not measured" in w)
+        self.assertIn(", above all on " + ", ".join(r["span"] for r in told) + ". If they are", warning)
+        record = json.loads((folder / "run.json").read_text(encoding="utf-8"))
+        self.assertEqual(record["counts"]["spans_unlisted"], [r["span"] for r in told])
+        self.assertNotIn("Short pieces of wire", page)
+        state = json.loads((folder / "powerline_state.json").read_text(encoding="utf-8"))
+        state["conductors"][0].update({"span": -1, "kind": "short", "status": "to check", "name": "loose 1"})
+        (folder / "powerline_state.json").write_text(json.dumps(state), encoding="utf-8")
+        again, _ = run(self.base("with_a_piece", REVIEW=str(folder)))
+        page = (Path(again["OUTPUT"]) / "report.html").read_text(encoding="utf-8")
+        self.assertIn("Short pieces of wire in no span, not measured</td><td class=\"text\">1: what is close to them is "
+                      "not in the result", page)
 
     def test_92_heights_in_the_unit_of_a_compound_crs(self):
         """Plan in metres, heights in US feet, said by the CRS that is given."""
@@ -1495,6 +1521,22 @@ class Panels(unittest.TestCase):
         self.assertIn("2 partly measured", said)
         self.assertIn("Approved with a remark: 1", said)
         self.assertIn("does not mean that nothing is close", said)
+        self.assertIn("Nothing is left to answer.", said)
+        # Not while a piece of wire waits for an answer.
+        review = dock.review
+        review._remember("test")
+        review._edit(0).update({"span": -1, "kind": "short", "status": "to check"})
+        review._forget()
+        for span in review.spans_to_check():
+            review.approve_span(span)
+        self.assertEqual((review.left_to_check(), review.spans_to_check(), review.loose_to_check()), ([], [], [0]))
+        said = dock._opening()
+        self.assertIn("Short pieces of wire in no span, not measured: 1. They are at the end of the list: approve one to "
+                      "have it measured, or reject it.", said)
+        self.assertNotIn("Nothing is left", said)
+        dock._refresh_buttons()
+        self.assertTrue(dock.next_button.isEnabled())
+        dock.review.changed = False
 
     # -- correcting -------------------------------------------------------
     def test_34_the_axis_shows_elevations(self):

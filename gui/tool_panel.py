@@ -760,8 +760,9 @@ class ToolDock(QDockWidget):
             self.wrappers[name].setParameterValue(value, self._generator.processingContext())
 
     def _propose_outputs(self, values: dict) -> list:
-        """Fill empty destinations next to the input file. Returns the
-        messages to show (which path was chosen)."""
+        """Fill empty destinations next to the input file, and place a name
+        typed without its folder there too. Returns the messages to show
+        (which path was chosen)."""
         notes = []
         for name, (source, pattern) in DEFAULT_OUTPUTS.get(self.algorithm_id, {}).items():
             definition = self.algorithm.parameterDefinition(name)
@@ -773,7 +774,8 @@ class ToolDock(QDockWidget):
             # A value the panel proposed itself is not the user's choice: it
             # is proposed again (for the current input, and never over a file
             # that exists).
-            if text and text != "TEMPORARY_OUTPUT" and text != self._proposed.get(name):
+            chosen = bool(text) and text != "TEMPORARY_OUTPUT" and text != self._proposed.get(name)
+            if chosen and os.path.isabs(text):
                 continue
             origin = _strip_file(values.get(source))
             if not origin:
@@ -783,6 +785,12 @@ class ToolDock(QDockWidget):
             if not origin:
                 continue
             origin = Path(origin)
+            if chosen:
+                # Not in the folder QGIS was started in, which nobody sees.
+                values[name] = os.path.normpath(os.path.join(str(origin.parent), text))
+                self._fill(name, values[name])
+                notes.append(f"Output '{text}' has no folder: using {values[name]}, next to the point cloud")
+                continue
             stem = origin.name
             for ending in (".copc.laz", ".laz", ".las"):
                 if stem.lower().endswith(ending):
@@ -807,14 +815,17 @@ class ToolDock(QDockWidget):
             self._proposed[name] = str(target)
             if str(target) == text:
                 continue
-            try:
-                self.set_value(name, str(target))
-            except Exception:
-                _LOG.debug("Ignored non-fatal error", exc_info=True)
+            self._fill(name, str(target))
             also = [path.name for path in files_of(target)[1:]]
             notes.append(f"Output not set: using {target}"
                          + (f" (and {', '.join(also)} next to it)" if also else ""))
         return notes
+
+    def _fill(self, name, path):
+        try:
+            self.set_value(name, path)
+        except Exception:
+            _LOG.debug("Ignored non-fatal error", exc_info=True)
 
     def _prefill_outputs(self):
         if self._task is None:

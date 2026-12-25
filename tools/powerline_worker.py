@@ -717,6 +717,8 @@ def _surroundings(job, survey, state, lines, measured, own_u, classes, values, c
     empty = {"own_returns": 0, "near_points": 0, "unlisted": {}, "kinds": {name: 0 for name in KINDS},
              "no_ground": True, "ground_places": 0, "trees_lost": 0, "trees_guessed": 0,
              "own_returns_spans": []}
+    for span in state["spans"]:
+        span.update({"unlisted": 0, "unlisted_at": None, "unlisted_classes": []})
     if not measured:
         # Every conductor was rejected: nothing is measured, and it is said.
         for record in records:
@@ -863,6 +865,8 @@ def _surroundings(job, survey, state, lines, measured, own_u, classes, values, c
                           along[owner[listed], 0] + along[owner[listed], 1] * u[listed])
                 other = under & sure & (its == UNLISTED)
                 strange[own[other]] = np.minimum(strange[own[other]], distance[other])
+                unlisted.of_span(number, xyz[own[other]], codes[own[other]], distance[other],
+                                 along[owner[other], 0] + along[owner[other], 1] * u[other])
                 wait = under & ~sure
                 if wait.any():
                     for name, value in (("group", np.full(len(own), number)), ("xyz", xyz[own]), ("distance", distance),
@@ -901,6 +905,14 @@ def _surroundings(job, survey, state, lines, measured, own_u, classes, values, c
     if strange.any():
         _numbers, first = np.unique(unsure["number"][strange], return_index=True)
         unlisted.add(*(unsure[name][strange][first] for name in ("xyz", "code", "distance")))
+        for number in np.unique(unsure["group"][strange]).astype(np.int64):
+            mine = strange & (unsure["group"] == number)
+            owner = unsure["owner"][mine].astype(np.int64)
+            unlisted.of_span(int(number), *(unsure[name][mine] for name in ("xyz", "code", "distance")),
+                             along[owner, 0] + along[owner, 1] * unsure["u"][mine])
+    for number, span in enumerate(by_span):
+        if not isinstance(span, str):
+            state["spans"][span].update(unlisted.found_of(number))
 
     # Lowest height above ground over every position of the conductor, and
     # what was seen right below the surveyed one.
@@ -1094,6 +1106,7 @@ def _counts(state):
             "spans_side": sum("beside" in s["part"] for s in spans),
             "spans_objects": [s["name"] for s in spans if "objects" in s["part"]],
             "wire_objects": sum(s["wire_objects"] for s in spans if "objects" in s["part"]),
+            "spans_unlisted": [s["name"] for s in spans if "unlisted" in s["part"]],
             "spans_checked": status("measured"), "spans_part": status("partly measured"),
             "spans_to_check": status("to check"), "spans_not": status("not assessed")}
 
@@ -1106,14 +1119,51 @@ class Unlisted:
     def __init__(self, supports, apart=5.0):
         self.tree = cKDTree(np.array([[s["x"], s["y"]] for s in supports])) if supports else None
         self.apart, self.found = apart, {}                # "held": the closest of those at a support
+        self.cells = {}                                   # of each span: (class, metre along it, points, closest)
+
+    def _held(self, xyz):
+        return (self.tree.query(xyz[:, :2])[0] <= self.apart if self.tree is not None
+                else np.zeros(len(xyz), dtype=bool))
+
+    def of_span(self, number, xyz, code, distance, station):
+        """Points close to the conductors of one span, by the metre along it.
+        Without those at a support and without noise."""
+        use = ~np.isin(code, NOISE_CLASSES)
+        use[use] = ~self._held(xyz[use]) if use.any() else False
+        if not use.any():
+            return
+        code, distance = np.asarray(code)[use].astype(np.int64), distance[use]
+        cell = np.floor(station[use]).astype(np.int64)
+        order = np.lexsort((cell, code))
+        code, cell, distance = code[order], cell[order], distance[order]
+        first = np.flatnonzero(np.r_[True, (np.diff(code) != 0) | (np.diff(cell) != 0)])
+        self.cells.setdefault(number, []).append(np.column_stack([
+            code[first], cell[first], np.diff(np.r_[first, len(code)]), np.minimum.reduceat(distance, first)]))
+
+    def found_of(self, number) -> dict:
+        """What a span says of them: how many lie in a stretch with enough of
+        them for an object (as for wire points on no cable), how close, and
+        their classes, the most frequent first."""
+        if number not in self.cells:
+            return {}
+        code, cell, points, closest = np.vstack(self.cells[number]).T
+        order = np.argsort(cell, kind="stable")
+        code, cell, points, closest = code[order], cell[order], points[order], closest[order]
+        part = np.cumsum(np.r_[0, np.diff(cell) > 2.0])
+        use = (np.bincount(part, weights=points) >= rules().OBJECT_LEAST)[part]
+        if not use.any():
+            return {}
+        names, which = np.unique(code[use], return_inverse=True)
+        many = np.bincount(which, weights=points[use])
+        return {"unlisted": int(points[use].sum()), "unlisted_at": float(closest[use].min()),
+                "unlisted_classes": [int(names[i]) for i in np.argsort(-many, kind="stable")]}
 
     def add(self, xyz, code, distance):
         near = np.isfinite(distance)
         if not near.any():
             return
         xyz, code, distance = xyz[near], np.asarray(code)[near].astype(np.int64), distance[near]
-        held = (self.tree.query(xyz[:, :2])[0] <= self.apart if self.tree is not None
-                else np.zeros(len(xyz), dtype=bool))
+        held = self._held(xyz)
         for c in np.unique(code):
             free = distance[(code == c) & ~held]
             fixed = distance[(code == c) & held]

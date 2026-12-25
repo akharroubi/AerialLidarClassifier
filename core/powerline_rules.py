@@ -687,6 +687,13 @@ def counts_of(found, on) -> tuple:
     return found["left"], int(on), found["along"], found["far"], found["objects"], found["object_at"], found["clear"]
 
 
+def classes_in_words(codes) -> str:
+    """class 1 / classes 1 and 64 / classes 1, 13 and 64"""
+    codes = [str(code) for code in codes]
+    return ("classes " if len(codes) > 1 else "class ") + " and ".join(
+        ([", ".join(codes[:-1])] if len(codes) > 1 else []) + codes[-1:])
+
+
 def side_unseen(span) -> bool:
     """Whether a stretch beside the cables of a span was not scanned."""
     gap, seen = span.get("side_gap") or 0.0, span.get("side_seen")
@@ -731,7 +738,9 @@ def judge(state, line_of, measured, wire, known=None):
     of the first (see wire_of). Everything else is read from the
     records of ``state``: what was seen below and beside ("cloud_seen",
     "ground_seen", "side_seen": shares, "cloud_gap", "ground_gap",
-    "side_gap": metres) and "accepted" of a span,
+    "side_gap": metres), the objects of a class in none of the lists
+    ("unlisted": points, "unlisted_at": the closest, "unlisted_classes") and
+    "accepted" of a span,
     "seen", "status" and "goes_on" of a conductor. ``known``: {span: what
     cables_of gave}, kept by the caller for the spans that did not change."""
     known = {} if known is None else known
@@ -765,7 +774,7 @@ def judge(state, line_of, measured, wire, known=None):
     named = {c["span"] for c in conductors if not c.get("deleted")}
     for i, (span, out) in enumerate(zip(spans, found)):
         records = [conductors[k] for k in members.get(i, [])]
-        hard, questions, part, short, notes, near, other = [], [], [], [], [], [], []
+        hard, questions, part, short, notes, near, other, unnamed = [], [], [], [], [], [], [], []
         left, on, along, far, objects, object_at, clear = wire(i)
         if not records and i not in named and min(span["supports"]) < 0:
             hard.append("its cables were joined with those of another span")
@@ -818,6 +827,11 @@ def judge(state, line_of, measured, wire, known=None):
         if records and objects:
             other.append(f"{objects} wire points that are not on a cable, the closest about {object_at:.1f} m from a "
                          "conductor, were not measured: a tree or a roof with the wire class looks like that")
+        if records and span.get("unlisted"):
+            reach = float((state.get("settings") or {}).get("far") or 0.0)
+            unnamed.append(f"{span['unlisted']} points of {classes_in_words(span.get('unlisted_classes') or ())} lie closer "
+                           f"than {reach:.1f} m to a conductor, the closest at {span.get('unlisted_at') or 0.0:.1f} m, and were "
+                           "not measured: their class is in none of the lists")
         at_wall = sum(bool(r.get("at_building")) for r in records)
         if at_wall:
             notes.append(f"{at_wall} conductor(s) end at a building")
@@ -838,17 +852,17 @@ def judge(state, line_of, measured, wire, known=None):
         still = [q for q in questions if not accepted(q, span.get("accepted"))]
         out["questions"] = questions
         out["open"] = still
-        # Why a span is measured in part: its cables, or what is below or beside them.
-        out["part"] = [name for name, some in (("cables", short), ("below", part), ("beside", near), ("objects", other))
-                       if some]
+        # Why a span is measured in part: its cables, what is below or beside them, or objects of a wrong class or none.
+        out["part"] = [name for name, some in (("cables", short), ("below", part), ("beside", near), ("objects", other),
+                                               ("unlisted", unnamed)) if some]
         gone = no_line(span)
         asked = [q["text"] + ("" if q in still else ANSWERED[q["kind"] == EMPTY and gone]) for q in questions]
-        out["reasons"] = (hard + ([f"{check} conductor(s) to check"] if check else []) + short + part + near + other + notes
-                          + remarks + asked)
+        out["reasons"] = (hard + ([f"{check} conductor(s) to check"] if check else []) + short + part + near + other + unnamed
+                          + notes + remarks + asked)
         if hard or not records:
             out["status"] = NOT_ASSESSED
         elif check or still:
             out["status"] = TO_CHECK
         else:
-            out["status"] = PARTLY if short or part or near or other else MEASURED
+            out["status"] = PARTLY if short or part or near or other or unnamed else MEASURED
     return found

@@ -1264,7 +1264,7 @@ next pole stands ahead.
 | Status | Meaning |
 |---|---|
 | Measured | The cables were seen, and so was what lies below and beside them |
-| Partly measured | Something is not known: the cables stop inside the point cloud, one is drawn over a part of the span only, no ground (or no point at all) was seen under more than a tenth of the span or 10 m of it, nothing was scanned beside the cables (the edge of the cloud, or a hole in it), or wire points that are not on a cable lie close to it: a tree or a roof with the wire class, whose distance was not measured |
+| Partly measured | Something is not known: the cables stop inside the point cloud, one is drawn over a part of the span only, no ground (or no point at all) was seen under more than a tenth of the span or 10 m of it, nothing was scanned beside the cables (the edge of the cloud, or a hole in it), wire points that are not on a cable lie close to it (a tree or a roof with the wire class, whose distance was not measured), or objects of a class that is in none of the lists do |
 | To check | A conductor needs a look, or one may be missing (the span next to it has more, or wire points along the span are on no conductor). When a line carries fewer cables on three or more of its last spans, the note says so and the span is not *to check* |
 | Not assessed | Too little was seen, every conductor was rejected, or no conductor was found between two supports where a line seems to go on. An empty result on such a span says nothing |
 
@@ -1328,7 +1328,11 @@ stand around them: they are not counted as objects, and the log says how many
 there are and on which spans. Each span has distances of its own, so a tree at
 a support, or between two lines, is listed for each span it is close to. Points
 close to a conductor whose class is in none of the lists are not measured, and
-the run warns with their class numbers and the closest distance.
+the run warns with their class numbers and the closest distance. Where ten or
+more of them lie in one stretch, away from the supports, the span is *partly
+measured* and its note says so: a tree without a class looks like that. The
+insulators and arms of a support, which often have no class of their own, the
+noise classes 7 and 18 and returns from the cable itself do not count there.
 
 **How well it works.** On 16 synthetic lines with known cables (long and steep
 spans, bundles, stacks of cables 28 to 32 cm apart, wind, gaps, sparse and

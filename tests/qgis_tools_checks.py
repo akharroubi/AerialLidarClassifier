@@ -3179,6 +3179,18 @@ class ToolChecks(unittest.TestCase):
             values["INPUT"] = str(SOURCE)
             self.assertEqual(dock._propose_outputs(values), [])
             self.assertEqual(values["OUTPUT"], str(self.out / "mine.laz"))
+            # Without its folder: beside the point cloud, said and shown in the form,
+            # not in the folder QGIS was started in.
+            for typed in ("mine.laz", os.path.join("results", "mine.laz")):
+                values["OUTPUT"] = typed
+                dock.set_value("OUTPUT", typed)
+                notes = dock._propose_outputs(values)
+                complete = str(SOURCE.parent / typed)
+                self.assertEqual(values["OUTPUT"], complete)
+                self.assertEqual(dock.parameter_values()["OUTPUT"], complete)
+                self.assertEqual(len(notes), 1)
+                self.assertIn(complete, notes[0])
+                self.assertEqual(dock._propose_outputs(values), [])
             dock.shutdown()
             dock.deleteLater()
             # Now, while the window is there: in QGIS it outlives the panels, and QGIS 4.4

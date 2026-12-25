@@ -375,10 +375,11 @@ class LineReviewDock(QDockWidget):
         if rejected:
             said.append(f"Rejected and not measured: {rejected} conductor(s).")
         if loose:
-            said.append(f"Short pieces of wire in no span: {loose}.")
-        if not left and not asked:
+            said.append(f"Short pieces of wire in no span, not measured: {loose}. They are at the end of the list: approve "
+                        "one to have it measured, or reject it.")
+        elif not left and not asked:
             said.append("Every conductor was fitted without a remark. Look at some of them all the same, above all where "
-                        "something is close." if not remarks and not unseen and not rejected and not loose
+                        "something is close." if not remarks and not unseen and not rejected
                         else "Nothing is left to answer.")
         return " ".join(said)
 

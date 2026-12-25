@@ -1686,11 +1686,58 @@ def test_a_class_in_no_list_is_said(tmp_path):
     result, state, _, _, _ = measure(tmp_path, scene)
     assert state["places"] == [] and result["unlisted"]["1"]["points"] > 300
     assert result["unlisted"]["1"]["closest"] == pytest.approx(2.0, abs=0.1)
+    # The span says it too, and only this one.
+    span, other = sorted(state["spans"], key=lambda s: -s["unlisted"])
+    assert result["spans_unlisted"] == [span["name"]] and other["status"] == "measured" and other["unlisted"] == 0
+    assert span["status"] == "partly measured" and span["part"] == ["unlisted"] and span["unlisted_classes"] == [1]
+    assert span["unlisted"] == result["unlisted"]["1"]["points"]
+    assert span["reasons"] == [f"{span['unlisted']} points of class 1 lie closer than 5.0 m to a conductor, the closest at "
+                               "2.0 m, and were not measured: their class is in none of the lists"]
+    assert "closer than 16.4 ft to a conductor, the closest at 6.6 ft," in rules.in_unit(span["reasons"][0], "ft")
+    # With the class in a list it is measured, and nothing is left to say.
+    job, work = job_of(tmp_path, scenes_module.write(scene, tmp_path, "listed"), near_points=False)
+    job["classes"]["vegetation"] = [1, 3, 4, 5]
+    assert worker.run(job)["spans_unlisted"] == []
+    assert {s["status"] for s in results(work)["spans"]} == {"measured"} and results(work)["places"]
     # At a support they are counted apart: arms and insulators have no class.
     scene.parts[1] = [np.array([180.0, 0.0, 14.0]) + scene.rng.normal(0, 0.3, (200, 3))]
     result, _, _, _, _ = measure(tmp_path, scene, "arms")
     assert result["unlisted"]["1"]["points"] == 0 and result["unlisted"]["1"]["at_support"] > 100
     assert 0 < result["unlisted"]["1"]["held"] < 2.5
+    assert result["spans_unlisted"] == [] and result["spans_checked"] == 2
+
+
+def test_points_without_a_class_that_are_no_object(tmp_path):
+    """Strays far apart, noise classes and returns of the cable itself leave
+    the span measured."""
+    scene = plain((0, 180))
+    truth = scene.cables[1][2]
+    far = np.linspace(20, len(truth) - 20, 18).astype(int)
+    scene.add(1, truth[far] + [0, 0, -2.0])                                     # a point every 10 m
+    ball(scene, truth[150] + [0, 0, -2.8], count=300, code=7)
+    ball(scene, truth[200] + [0, 0, -2.8], count=300, code=18)
+    scene.add(1, truth[np.linspace(60, 300, 60).astype(int)] + scene.rng.normal(0, 0.02, (60, 3)))
+    result, state, _, _, _ = measure(tmp_path, scene)
+    assert result["unlisted"]["1"]["points"] == 18 and result["unlisted"]["7"]["points"] > 100
+    assert [(s["status"], s["unlisted"]) for s in state["spans"]] == [("measured", 0)] and result["spans_unlisted"] == []
+
+
+def test_a_tree_without_a_class_beside_two_spans(tmp_path):
+    """Two lines side by side and two classes in one tree: each span says it,
+    with the distance from its own cables, the more frequent class first."""
+    scene = plain((0, 180), offsets=((-3, 0.5), (0, 0)))
+    second = scenes_module.line_scene([(-3, 0.5), (0, 0)], [0, 180], [16, 16], 600.0, seed=9, bends=[9] * 2)
+    for code, parts in second.parts.items():
+        scene.parts[code] += parts
+    low = scene.cables[1][2][len(scene.cables[1][2]) // 2]
+    ball(scene, [low[0], 3.6, low[2]], radius=0.5, count=400, code=1)
+    ball(scene, [low[0], 3.6, low[2]], radius=0.4, count=150, code=64)
+    result, state, _, _, _ = measure(tmp_path, scene)
+    spans = [s for s in state["spans"] if s["unlisted"]]
+    assert len(spans) == 2 and sorted(result["spans_unlisted"]) == sorted(s["name"] for s in spans)
+    assert all(s["unlisted_classes"] == [1, 64] and "points of classes 1 and 64 lie closer" in s["reasons"][0] for s in spans)
+    assert sorted(s["unlisted_at"] for s in spans) == pytest.approx([1.95, 3.1], abs=0.06)
+    assert rules.classes_in_words([1, 13, 64]) == "classes 1, 13 and 64"
 
 
 def test_low_ground_is_counted_apart(tmp_path):
@@ -1761,6 +1808,7 @@ def test_every_conductor_rejected(tmp_path):
     result = worker.run(job, lambda kind, value: said.append(value) if kind == "warning" else None)
     assert result["conductors"] == 0 and any("every one was rejected" in s for s in said)
     assert {s["status"] for s in results(second)["spans"]} == {"not assessed"}
+    assert {s["unlisted"] for s in results(second)["spans"]} == {0}
     with np.load(second / worker.POINTS) as stored:
         assert len(stored["near"]) > 100
     laspy = pytest.importorskip("laspy")

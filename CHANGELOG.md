@@ -52,7 +52,9 @@ A new tool, Power line clearance.
   or in a script, `INPUT=survey.laz` stopped *Class from polygons*, *Building
   footprints*, *3D buildings*, *Forest inventory*, *Wood and leaf separation*,
   *Tree segmentation* and *Profiles and cross-sections*, because their programs
-  run in other folders. Only complete paths worked.
+  run in other folders. Only complete paths worked. In a panel, an output typed
+  without its folder goes next to the point cloud, and the field shows the
+  complete path.
 - **Forest inventory takes COPC files** (`.copc.laz`, which QGIS makes beside
   the LAZ files it shows). It did all its work and then stopped when it wrote
   the result.
