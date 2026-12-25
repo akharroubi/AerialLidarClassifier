@@ -458,7 +458,7 @@ class ReviewFixChecks(unittest.TestCase):
         self.assertEqual(safety.output_record_length(laspy.PointFormat(7), 'classification',
                                                      rail.class_mapping), 0)
 
-    def test_dock_close_disconnects_the_task_log(self):
+    def test_unloading_the_dock_disconnects_the_task_log(self):
         panel_module = module('gui.main_panel')
 
         class FakeTask(QObject):
@@ -490,10 +490,12 @@ class ReviewFixChecks(unittest.TestCase):
         panel._running = True
         shown = []
         panel._log = shown.append
-        panel.close()
+        self.assertTrue(panel.shutdown())
         task.log_message.emit('late message of the cancelled run')
         self.assertEqual(shown, [])
-        self.assertFalse(panel._running)
+        self.assertIsNone(panel.task)
+        panel._running = False
+        panel.close()
 
     # ---- installer --------------------------------------------------------
     def test_blackwell_datacenter_gpus_get_cu128(self):
