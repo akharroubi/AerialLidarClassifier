@@ -419,13 +419,15 @@ def keep_closest(best, owner, kind, distance, least):
         best[name] = min(best.get(name, math.inf), float(distance[i]))
 
 
-def returns_of_the_cable(xyz, distance, kind, dense=40):
+def returns_of_the_cable(xyz, distance, kind, dense=40, alone=()):
     """The points on a cable that belong to it, whatever their class: no
     object of their kind stands around them. A branch that touches the cable
     has points beside it as well: at least five within 0.8 m, or three within
     2 m in a sparse cloud. Where ``dense`` points of the kind lie within 3 m
     and hardly one within 0.8 m, there is a gap between the tree and the
-    cable: the point on the cable is not of the tree."""
+    cable: the point on the cable is not of the tree. Of the kinds in
+    ``alone`` one point beside the cable within 2 m is enough for an object:
+    a post is thin."""
     own = np.zeros(len(distance), dtype=bool)
     on = np.flatnonzero(distance < OWN_RETURN)
     if len(on) == 0:
@@ -438,7 +440,7 @@ def returns_of_the_cable(xyz, distance, kind, dense=40):
             continue
         tree = cKDTree(xyz[beside])
         near, wide, around = (tree.query_ball_point(xyz[mine], radius, return_length=True) for radius in (0.8, 2.0, 3.0))
-        own[mine[(near < 5) & ((wide < 3) | (around >= dense))]] = True
+        own[mine[wide == 0 if value in alone else (near < 5) & ((wide < 3) | (around >= dense))]] = True
     return own
 
 

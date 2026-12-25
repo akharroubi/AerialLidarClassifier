@@ -736,6 +736,17 @@ def share_of(cable, conductors, name="seen") -> float:
     return sum((conductors[k].get(name) or 0.0) * size for k, size in zip(cable, length)) / sum(length)
 
 
+def closest_of(span, what, supports) -> str:
+    """Of objects that a span only counts: in how many places, how close, and where the closest is."""
+    places, where = span.get(f"{what}_places") or 1, span.get(f"{what}_where")
+    text = (f" in {places} places" if places > 1 else "") + f", the closest at {span.get(f'{what}_at') or 0.0:.2f} m"
+    if not where:                                     # (a result of an earlier version)
+        return text
+    first, last = span["supports"]
+    start = (f"from {supports[first]['name']}" if first >= 0 else "from the open end" if last >= 0 else "along the span")
+    return text + f", {where[0]:.0f} m {start}" + (f" where {where[1]} stands" if where[1] else "")
+
+
 def judge(state, line_of, measured, wire, known=None):
     """The status of every span: [{"status", "reasons", "questions",
     "cables", "bare"}].
@@ -747,10 +758,11 @@ def judge(state, line_of, measured, wire, known=None):
     records of ``state``: what was seen below and beside ("cloud_seen",
     "ground_seen", "side_seen": shares, "cloud_gap", "ground_gap",
     "side_gap": metres), the objects of a class in none of the lists
-    ("unlisted": points, "unlisted_at": the closest, "unlisted_classes",
-    "unlisted_held": the closest beside a support), those of the pole class
-    away from its supports ("posts", "posts_at"), the narrow ones that a cable
-    "passes" and
+    ("unlisted": points, "unlisted_at": the closest, "unlisted_places": how
+    many, "unlisted_where": metres along the span of the closest and the
+    support that stands there, "unlisted_classes", "unlisted_held": the
+    closest beside a support), those of the pole class away from its supports
+    ("posts", "posts_at", "posts_places", "posts_where") and
     "accepted" of a span,
     "seen", "status" and "goes_on" of a conductor. ``known``: {span: what
     cables_of gave}, kept by the caller for the spans that did not change."""
@@ -841,23 +853,15 @@ def judge(state, line_of, measured, wire, known=None):
         if records and span.get("unlisted"):
             at, beside = span.get("unlisted_at") or 0.0, span.get("unlisted_held")
             unnamed.append(f"{span['unlisted']} points of {classes_in_words(span.get('unlisted_classes') or ())} lie closer "
-                           f"than {reach} to a conductor away from its supports, the closest at {at:.2f} m"
+                           f"than {reach} to a conductor away from its supports{closest_of(span, 'unlisted', supports)}"
                            + (f" (beside a support they come to {beside:.2f} m, where insulators and arms look the same)"
                               if beside is not None and beside < at else "")
                            + ", and were not measured: their class is in none of the lists")
         if records and span.get("posts"):
             masts.append(f"{span['posts']} points of the pole class lie closer than {reach} to a conductor away from "
-                         f"its supports, the closest at {span.get('posts_at') or 0.0:.2f} m, and were not measured: a lamp, "
-                         "another pole or a tree with the pole class looks like that")
-        passes = (span.get("passes") or ()) if records else ()
-        if passes:
-            a = span["supports"][0]
-            start = supports[a]["name"] if a >= 0 else "the open end"
-            notes.append("a cable passes something narrow with the pole class, "
-                         + ", ".join(f"{station:.0f} m from {start} ({f'{name}, ' if name else ''}{away:.2f} m away)"
-                                     for station, away, name in passes[:3])
-                         + (f" and at {len(passes) - 3} more places" if len(passes) > 3 else "")
-                         + ": a pole where the cable does not bend, or a lamp, looks like that")
+                         f"its supports{closest_of(span, 'posts', supports)}, and were not measured: a lamp, another pole "
+                         "(also one of the line itself, where the cable does not bend) or a tree with the pole class looks "
+                         "like that")
         at_wall = sum(bool(r.get("at_building")) for r in records)
         if at_wall:
             notes.append(f"{at_wall} conductor(s) end at a building")

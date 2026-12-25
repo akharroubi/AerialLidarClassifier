@@ -1341,23 +1341,22 @@ for each span it is close to.
 Points close to a conductor whose class is in none of the lists are not
 measured, and the run warns with their class numbers and the closest distance.
 Where ten or more of them lie in one stretch, away from the supports, the span
-is *partly measured* and its note says so: a tree without a class looks like
-that. What belongs to a support does not count there: what stands within 5 m of
-it along the cable, and a longer string of insulators in line with the cable,
-up to 2 m behind the first point of the wire. When such a tree also reaches in
-there and comes closer, the note gives that distance as well. Class 16 (the insulators of the standard),
-the noise classes 7 and 18 and returns from the cable itself do not count
-either.
+is *partly measured* and its note says so, with the place of the closest: a
+tree without a class looks like that. What belongs to a support does not count
+there: what stands within 5 m of it along the cable, and a longer string of
+insulators in line with the cable, up to 2 m behind the first point of the
+wire. When such a tree also reaches in there and comes closer, the note gives
+that distance as well. Class 16 (the insulators of the standard), the noise
+classes 7 and 18 and returns from the cable itself do not count either.
 
 Points of the pole class are told in the same way where they lie close to a
 conductor away from its supports: a lamp, another pole, or a tree that was
 classified as one. What goes on from a support without a gap, up to about 10 m
 from it, is taken for the support, such as a stay or a long arm; the log names
 these spans, because the crown of a tree with the pole class looks the same
-there. Something narrow (up to 2 m along the cable) that a cable passes within
-0.5 m is a remark in the note of the span, with its place and distance, and
-does not change the status: a pole where the cable does not bend, or a lamp.
-The pole of a line that crosses is told like any other object.
+there. A pole of the line itself can be told as well, where a taut cable passes
+it without a bend and it did not become a support of the span: the note gives
+its place, and its name when it is a support of another span.
 
 **How well it works.** On 16 synthetic lines with known cables (long and steep
 spans, bundles, stacks of cables 28 to 32 cm apart, wind, gaps, sparse and

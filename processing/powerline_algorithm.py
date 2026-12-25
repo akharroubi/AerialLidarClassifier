@@ -1053,7 +1053,7 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
                 "spans", "spans_checked", "spans_part", "spans_to_check", "spans_missing", "spans_not", "spans_empty",
                 "spans_part_cables", "spans_part_below", "spans_rejected", "trees_lost", "trees_guessed", "supports",
                 "conductors", "rejected", "loose", "to_check", "wire_points", "wire_used",
-                "wire_apart", "wire_objects", "spans_side", "spans_assumed", "spans_unlisted", "spans_posts", "spans_passes",
+                "wire_apart", "wire_objects", "spans_side", "spans_assumed", "spans_unlisted", "spans_posts",
                 "spans_goes_on", "places", "nearer", "ground_places",
                 "trees", "own_returns", "own_returns_spans", "kinds", "unlisted")},
             "length_of_conductors": places.length(summary["length"], 1), "units_of_the_point_cloud": summary["units"],
@@ -1275,13 +1275,9 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
         if summary["spans_posts"]:
             feedback.pushWarning(
                 f"Points of the pole class closer than {typed(job['far'])} to a conductor, away from its supports, on "
-                f"{some(summary['spans_posts'])}. A lamp, another pole or a tree with the pole class looks like that: their "
-                "distance was not measured.")
-        if summary["spans_passes"]:
-            feedback.pushInfo(
-                f"A cable passes something narrow with the pole class, no farther than {text(0.5)} from it, on "
-                f"{some(summary['spans_passes'])}. A pole where the cable does not bend, or a lamp, looks like that (field "
-                "'note' of the spans, with the place).")
+                f"{some(summary['spans_posts'])}. A lamp, another pole (also one of the line itself, where the cable does not "
+                "bend) or a tree with the pole class looks like that. The field 'note' of the spans gives the place of the "
+                "closest.")
         if summary["spans_goes_on"]:
             feedback.pushInfo(
                 "Points of the pole class that go on from a support without a gap were taken for the support, up to about "

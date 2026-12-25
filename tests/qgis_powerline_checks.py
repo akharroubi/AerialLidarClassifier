@@ -749,7 +749,7 @@ class Clearance(unittest.TestCase):
         for row in told:
             self.assertEqual(row["status"], "partly measured")
             self.assertRegex(row["note"], r"^\d+ points of class 5 lie closer than 5 m to a conductor away from its "
-                                          r"supports, the closest at [234]\.\d\d m( \(beside a support they come to "
+                                          r"supports, the closest at [234]\.\d\d m, \d+ m from S\d( \(beside a support they come to "
                                           r"[0-4]\.\d\d m, where insulators and arms look the same\))?, and were not "
                                           r"measured: their class is in none of the lists$")
             self.assertIn(row["note"], page.split("<h2>Remarks</h2>")[1])

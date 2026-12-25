@@ -1692,9 +1692,14 @@ def test_a_class_in_no_list_is_said(tmp_path):
     assert result["spans_unlisted"] == [span["name"]] and other["status"] == "measured" and other["unlisted"] == 0
     assert span["status"] == "partly measured" and span["part"] == ["unlisted"] and span["unlisted_classes"] == [1]
     assert span["unlisted"] == result["unlisted"]["1"]["points"]
+    place, stands = span["unlisted_where"]
+    start = state["supports"][span["supports"][0]]
+    x = truth[200][0] - (state["origin"][0] - 500000.0)
+    assert place == pytest.approx(abs(x - start["x"]), abs=1.5) and stands is None and span["unlisted_places"] == 1
     assert [rules.in_unit(reason, "m") for reason in span["reasons"]] == [
         f"{span['unlisted']} points of class 1 lie closer than 5 m to a conductor away from its supports, the closest at "
-        f"{span['unlisted_at']:.2f} m, and were not measured: their class is in none of the lists"]
+        f"{span['unlisted_at']:.2f} m, {place:.0f} m from {start['name']}, and were not measured: their class is in none of "
+        "the lists"]
     assert span["unlisted_at"] == pytest.approx(2.0, abs=0.1) and span["unlisted_held"] is None
     # With the class in a list it is measured, and nothing is left to say.
     job, work = job_of(tmp_path, scenes_module.write(scene, tmp_path, "listed"), near_points=False)
@@ -1783,10 +1788,12 @@ def test_the_pole_class_away_from_the_supports(tmp_path):
     assert [s["posts_at"] for s in state["spans"]] == pytest.approx([1.2, 2.8], abs=0.1)
     assert result["spans_posts"] == [s["name"] for s in state["spans"]] and state["places"] == []
     for span in state["spans"]:
+        start = state["supports"][span["supports"][0]]["name"]
         assert [rules.in_unit(reason, "m") for reason in span["reasons"]] == [
             f"{span['posts']} points of the pole class lie closer than 5 m to a conductor away from "
-            f"its supports, the closest at {span['posts_at']:.2f} m, and were not measured: a lamp, "
-            "another pole or a tree with the pole class looks like that"]
+            f"its supports, the closest at {span['posts_at']:.2f} m, {span['posts_where'][0]:.0f} m from {start}, and were not "
+            "measured: a lamp, another pole (also one of the line itself, where the cable does not bend) or a tree with the "
+            "pole class looks like that"]
     # Without them the same line is measured.
     result, state, _, _, _ = measure(tmp_path, plain((0, 180, 350)), "own")
     assert [(s["status"], s["posts"], s["posts_at"]) for s in state["spans"]] == [("measured", 0, None)] * 2
@@ -1892,7 +1899,7 @@ def test_returns_of_a_cable_with_the_pole_class(tmp_path, which):
     scene.parts[14] = [wire[~some]]
     scene.add(15, wire[some])
     result, state, _, _, _ = measure(tmp_path, scene)
-    assert [(s["status"], s["reasons"], s["posts"], s["passes"]) for s in state["spans"]] == [("measured", [], 0, [])] * 2
+    assert [(s["status"], s["reasons"], s["posts"]) for s in state["spans"]] == [("measured", [], 0)] * 2
     # (Those within 5 m of a support belong to it.)
     assert result["spans_posts"] == [] and result["own_returns"] == pytest.approx(np.count_nonzero(some & (away > 5.0)), abs=8)
 
@@ -1902,74 +1909,76 @@ def _post(scene, place, top, wide=0.05, count=400, code=15):
                                      scene.rng.uniform(0, top, count)]))
 
 
-def test_a_lamp_that_touches_a_cable(tmp_path):
-    """Narrow and on the cable: a remark with its place and distance. A crown
-    there, or a lamp a little lower, is something that was not measured."""
+@pytest.mark.parametrize("gap", [0.0, 0.3, 1.0])
+@pytest.mark.parametrize("assumed", [{}, {"extra_sag": 1.5}, {"swing": 30.0}])
+def test_a_lamp_under_a_cable(tmp_path, gap, assumed):
+    """Thin, and on the cable or close under it: always something that was
+    not measured, with its place, also with assumed positions that reach it."""
     scene = plain((0, 180))
     low = scene.cables[1][2][len(scene.cables[1][2]) // 3]
-    _post(scene, low, low[2])
-    result, state, _, _, _ = measure(tmp_path, scene)
+    _post(scene, low, low[2] - gap)
+    result, state, _, _, _ = measure(tmp_path, scene, **assumed)
     span = state["spans"][0]
-    assert span["status"] == "measured" and span["part"] == [] and span["posts"] == 0
-    (station, away, name), = span["passes"]
-    assert min(abs(station - low[0]), abs(180 - station - low[0])) < 1.0 and away < 0.1 and name is None
-    assert result["spans_passes"] == [span["name"]] and result["spans_posts"] == []
-    assert span["reasons"][0].startswith("a cable passes something narrow with the pole class, "
-                                         f"{station:.0f} m from S1 ({away:.2f} m away): a pole where")
-    crown = plain((0, 180))
-    ball(crown, low, radius=1.5, count=900, code=15)
-    result, state, _, _, _ = measure(tmp_path, crown, "crown")
-    assert state["spans"][0]["status"] == "partly measured" and state["spans"][0]["posts_at"] < 0.2
-    assert state["spans"][0]["passes"] == [] and result["spans_posts"] == [state["spans"][0]["name"]]
-    lower = plain((0, 180))
-    _post(lower, low, low[2] - 0.8)
-    _, state, _, _, _ = measure(tmp_path, lower, "lower")
-    assert state["spans"][0]["status"] == "partly measured" and state["spans"][0]["posts_at"] == pytest.approx(0.8, abs=0.08)
+    assert span["status"] == "partly measured" and span["part"] == ["posts"] and result["spans_posts"] == [span["name"]]
+    if not assumed:
+        assert span["posts_at"] == pytest.approx(gap, abs=0.12)
+    place, name = span["posts_where"]
+    start = state["supports"][span["supports"][0]]
+    assert place == pytest.approx(abs(low[0] - (start["x"] + state["origin"][0] - 500000.0)), abs=1.5) and name is None
+    assert f"the closest at {span['posts_at']:.2f} m, {place:.0f} m from {start['name']}, and were not measured" in span["reasons"][0]
 
 
 @pytest.mark.parametrize("constant", [300.0, 600.0, 1000.0])
 def test_poles_that_a_taut_cable_passes(tmp_path, constant):
-    """Low voltage: the cable hardly bends at its poles, whether they became
-    supports or not. None of them is a lamp that was not measured."""
+    """Low voltage: the cable hardly bends at its poles. Every pole is a
+    support of its span, or the note says where it stands."""
     scene = scenes_module.line_scene([(0.0, 0.0)], [0, 20, 40, 60, 80], [8.0] * 5, constant, seed=4)
     scene.ground((-10, -30), (90, 30), 1.0)
     result, state, _, _, _ = measure(tmp_path, scene)
-    assert {s["status"] for s in state["spans"]} == {"measured"} and result["spans_posts"] == []
-    # Every pole is a support, or named in the note.
-    assert result["supports"] + sum(len(s["passes"]) for s in state["spans"]) == 5
+    assert result["supports"] + sum(s["posts_places"] for s in state["spans"]) == 5
+    for span in state["spans"]:
+        assert span["status"] == ("partly measured" if span["posts"] else "measured")
+        if span["posts_places"] > 1:
+            assert f"its supports in {span['posts_places']} places, the closest at" in span["reasons"][0]
 
 
 def test_a_support_that_one_cable_passes(tmp_path):
-    """Three cables hang on the middle pole; a taut one passes its top: a
-    remark with its name."""
+    """Three cables hang on the middle pole; a taut one passes its top: the
+    note names the pole."""
     scene = scenes_module.line_scene([(-0.6, 0.6), (0.0, 0.0), (0.6, 0.6)], [0, 60, 120], [10.0] * 3, 250.0, seed=6)
     scene.cable(0, 2, (0, 0.25, 9.6), (120, 0.25, 9.6), 9000.0)
     scene.ground((-10, -30), (130, 30), 1.0)
     result, state, _, _, _ = measure(tmp_path, scene)
     long, = [s for s in state["spans"] if s["length"] > 100]
     middle, = [q["name"] for i, q in enumerate(state["supports"]) if i not in long["supports"]]
-    assert result["supports"] == 3 and result["spans_posts"] == [] and result["spans_passes"] == [long["name"]]
-    (station, away, name), = long["passes"]
-    assert name == middle and station == pytest.approx(60.0, abs=1.0) and away < 0.3 and long["part"] == []
-    assert f"60 m from {state['supports'][long['supports'][0]]['name']} ({middle}, {away:.2f} m away)" in long["reasons"][0]
+    assert result["supports"] == 3 and result["spans_posts"] == [long["name"]] and long["posts_places"] == 1
+    place, name = long["posts_where"]
+    assert name == middle and place == pytest.approx(60.0, abs=1.0) and long["posts_at"] < 0.3
+    start = state["supports"][long["supports"][0]]["name"]
+    assert f"{place:.0f} m from {start} where {middle} stands, and were not measured" in long["reasons"][0]
 
 
-@pytest.mark.parametrize("gap", [0.2, 0.6, 1.0])
-@pytest.mark.parametrize("aside", [0.0, 1.2])
-def test_the_pole_of_a_line_that_crosses(tmp_path, gap, aside):
+@pytest.mark.parametrize("gap, aside, turn", [(0.2, 0.0, 90), (0.6, 0.0, 90), (1.0, 1.2, 90), (0.2, 1.2, 60), (0.36, 0.0, 45),
+                                              (0.36, 0.0, 30)])
+def test_the_pole_of_a_line_that_crosses(tmp_path, gap, aside, turn):
     """Its top stands close under a cable. It is a support of the result, of
     another line: an object that was not measured, however narrow and near."""
     scene = plain((0, 180), top=18)
     truth = scene.cables[1][2]
     low = truth[np.argmin(np.abs(truth[:, 0] - 70.0))]
     top, y = low[2] - gap, low[1] + aside
-    poles = [scene.support(70.0, y + d, 0, top) for d in (-45, 0, 45)]
+    way = np.array([np.cos(np.radians(turn)), np.sin(np.radians(turn))])
+    poles = [scene.support(70.0 + d * way[0], y + d * way[1], 0, top) for d in (-45, 0, 45)]
     for a, b, start, end in ((poles[0], poles[1], -45, 0), (poles[1], poles[2], 0, 45)):
-        scene.cable(a, b, (70.0, y + start, top - 0.1), (70.0, y + end, top - 0.1), 300.0)
+        scene.cable(a, b, (70.0 + start * way[0], y + start * way[1], top - 0.1), (70.0 + end * way[0], y + end * way[1], top - 0.1),
+                    300.0)
     result, state, _, _, _ = measure(tmp_path, scene)
     span = max(state["spans"], key=lambda s: s["length"])
-    assert span["length"] > 150 and span["status"] == "partly measured" and span["part"] == ["posts"] and span["passes"] == []
-    assert result["spans_posts"] == [span["name"]]
+    assert span["length"] > 150 and span["status"] == "partly measured" and span["part"] == ["posts"]
+    assert span["name"] in result["spans_posts"]
+    foreign = state["supports"][min(range(len(state["supports"])), key=lambda i: math.hypot(
+        state["supports"][i]["x"] + state["origin"][0] - 500070.0, state["supports"][i]["y"] + state["origin"][1] - 4000000.0 - y))]
+    assert span["posts_where"][1] == foreign["name"]
     pole = scene.points(15)
     pole = pole[np.hypot(pole[:, 0] - 70.0, pole[:, 1] - y) < 1.0]
     near = np.vstack([np.column_stack([np.interp(np.linspace(0, 1, 20000), np.linspace(0, 1, len(c[2])), c[2][:, i])
@@ -2014,8 +2023,9 @@ def test_a_tree_without_a_class_beside_a_pole(tmp_path):
     assert span["status"] == "partly measured" and span["unlisted_at"] == pytest.approx(4.05, abs=0.1)
     assert span["unlisted_held"] == pytest.approx(0.5, abs=0.05)
     said = rules.in_unit(span["reasons"][0], "m")
-    assert f"away from its supports, the closest at {span['unlisted_at']:.2f} m (beside a support they come to " \
-           f"{span['unlisted_held']:.2f} m, where insulators and arms look the same), and were not measured" in said
+    place, start = span["unlisted_where"][0], state["supports"][span["supports"][0]]["name"]
+    assert (f"away from its supports, the closest at {span['unlisted_at']:.2f} m, {place:.0f} m from {start} (beside a support "
+            f"they come to {span['unlisted_held']:.2f} m, where insulators and arms look the same), and were not measured") in said
 
 
 @pytest.mark.parametrize("turn, arm, string", [(0, 7.0, 3.0), (30, 7.0, 3.5), (45, 7.0, 3.0), (60, 5.0, 3.0)])
