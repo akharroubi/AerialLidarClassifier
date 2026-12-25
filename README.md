@@ -309,7 +309,16 @@ downloads:
 It usually takes 5 to 15 minutes, and QGIS stays usable meanwhile. Everything
 is stored under `~/.qgis_aerial_lidar_classifier/` (the weights under the
 QGIS profile) and can be removed at any time. The licence file of the
-members' models is not in that folder (see *Members' models*).
+members' models is not in that folder (see *Members' models*). The package
+installer `uv` also keeps the packages it downloaded in a cache of its own, on
+the drive of your user profile: `AppData\Local\uv\cache` on Windows,
+`~/.cache/uv` on Linux and macOS. It can be deleted too; to keep it on another
+drive, set the environment variable `UV_CACHE_DIR` before starting QGIS.
+
+On a slow line the download of PyTorch for an NVIDIA GPU (about 2.5 GB) can
+take hours. Setup goes on as long as something arrives and stops when nothing
+has arrived for 30 minutes. Packages that had arrived completely are kept for
+the next try, in the plugin's folder, and removed once Setup has succeeded.
 
 If the GPU installation fails, the Setup panel offers **Install the CPU version
 instead** (the Airborne classifier with its standard engine on the CPU). The plugin
@@ -1441,13 +1450,16 @@ environment of the classifiers instead, as a separate process.
 
 ## Hardware and platform support
 
-| Environment | Status for 1.4.0 |
-|-------------|------------------|
-| Windows 10, QGIS 3.44.10 LTR (Qt 5.15), Python 3.12, RTX 3090 | Tested: the four classifiers and all four NVIDIA GPU models on CUDA, the Airborne classifier's standard engine on the CPU, the three tools (3D buildings with roofer's Windows build), dock, Processing, Graphical Modeler, `qgis_process`, data-integrity suite, upgrade from earlier versions |
+| Environment | Status for 1.8 |
+|-------------|----------------|
+| Windows 10, QGIS 3.44.10 LTR (Qt 5.15), Python 3.12, RTX 3090 | Tested: the four classifiers and all four NVIDIA GPU models on CUDA, the Airborne classifier's standard engine on the CPU, the eight tools (3D buildings with roofer's Windows build), dock, Processing, Graphical Modeler, `qgis_process`, data-integrity suite, upgrade from earlier versions |
 | Windows 10, QGIS 4.2.2 (Qt 6.11, PyQt 6.11), Python 3.12, RTX 3090 | Tested: the same as QGIS 3.44 |
 | Windows 10, QGIS 4.4.1 (Qt 6.11, PyQt 6.12), Python 3.12, RTX 3090 | Tested for 1.8.0: the panels, the Processing batch, the NVIDIA GPU models and every QGIS check suite |
-| Linux x86_64 | Not tested for 1.4.0 (for 1.3.0, the installer and runtime were tested outside the QGIS GUI under WSL, Python 3.10) |
+| Linux x86_64 | Not tested for 1.8 (for 1.3.0, the installer and runtime were tested outside the QGIS GUI under WSL, Python 3.10) |
 | macOS, Apple Silicon (MPS) | Code path present, not tested; reports welcome |
+| macOS, QGIS for Intel Macs | Not tested. The last PyTorch for Intel Macs needs Python 3.12 or older and NumPy 1: in a QGIS with NumPy 2, Setup says so and stops before it downloads anything |
+| Python of QGIS | 3.9 to 3.13. With Python 3.14 or newer there is no `spconv` yet: the NVIDIA GPU models and the forest tools are not available, and the Airborne classifier runs its standard engine |
+| NumPy of QGIS | 1.21 or newer (Ubuntu 22.04 has 1.21.5, Debian 12 has 1.24.2). Setup chooses the other packages to match it. Older than 1.26: the choice of packages was checked, an installation on those systems was not run |
 | GPUs under 8 GB, other GPU generations | Not tested on real hardware; a smaller-crop path and out-of-memory retries exist |
 
 **The NVIDIA GPU models need an NVIDIA GPU and compatible PyTorch and `spconv`
@@ -1567,6 +1579,17 @@ automatically (see below).
 | 6           | Fences      | 1          | Unclassified \*      |
 | 7           | Poles       | 15         | Transmission Tower   |
 | 8           | Buildings   | 6          | Building             |
+
+**Power lines classifier** (editable codes):
+
+| Model class | Name        | ASPRS code | Meaning              |
+|------------:|-------------|-----------:|----------------------|
+| 1           | Ground      | 2          | Ground               |
+| 2           | Vegetation  | 5          | High Vegetation      |
+| 3           | Building    | 6          | Building             |
+| 4           | Wire        | 14         | Wire, Conductor      |
+| 5           | Pole        | 15         | Transmission Tower   |
+| 6           | Other       | 1          | Unclassified \*      |
 
 **Airborne classifier**, standard engine:
 
@@ -1780,7 +1803,9 @@ under the **LiDAR AI Classifier** tag: start there.
 *Plugins > LiDAR AI Classifier > Repair dependencies* opens the Setup panel.
 If the classifier was already used in this QGIS session, restart QGIS first
 (Windows keeps the loaded libraries locked), then run Repair before opening the
-classifier.
+classifier. When everything is installed the panel says so: *Reinstall
+Dependencies* then asks first, because it removes the present installation
+before it downloads the new one.
 
 ### The GPU installation failed
 
@@ -1873,8 +1898,8 @@ installed already works with them.
 They download through the QGIS network stack, which uses the proxy and
 certificates set in *Settings > Options > Network*. On a machine without
 internet access, download the `.pth` file from [Model weights](#model-weights)
-elsewhere, then use the folder icon next to the model selector to import it;
-the plugin copies it into
+elsewhere, then import it with the folder icon at the top right of the
+classifier's panel, beside the name of the classifier; the plugin copies it into
 `<QGIS profile>/AerialLidarClassifier/models/<model id>/` and checks its
 SHA-256.
 
@@ -2024,7 +2049,7 @@ And, optionally, the plugin itself:
                   railway and power line LiDAR point clouds},
   year         = {2026},
   url          = {https://github.com/akharroubi/AerialLidarClassifier},
-  version      = {1.7.0},
+  version      = {1.8.1},
   note         = {GPL-3.0-or-later}
 }
 ```
