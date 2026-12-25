@@ -58,6 +58,17 @@ def _notice_style(ink: str, paper: str) -> str:
     )
 
 
+def _device_line(found, info) -> str:
+    """What a model for NVIDIA GPUs needs, and what this computer has
+    (``found`` None: not known yet)."""
+    if found is None:
+        return "This model needs an NVIDIA GPU."
+    if not found:
+        return ("This model needs an NVIDIA GPU, and none was found on this computer: "
+                "it would not run here.")
+    return f"This model needs an NVIDIA GPU. Found here: {info.get('name') or 'an NVIDIA GPU'}."
+
+
 def access_url(classifier):
     """The page that presents the licence of ``classifier``, as it is opened:
     the plain address, without any tag or identifier."""
@@ -111,6 +122,7 @@ class LockNotice(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._classifier = None
+        self._probe = None
         self.setObjectName("lockNotice")
         self.ink = QColor(0, 0, 0)
         self.paper = QColor(255, 255, 255)
@@ -134,6 +146,13 @@ class LockNotice(QWidget):
         self.text.setAlignment(Qt.AlignmentFlag.AlignHCenter)
         self.text.setWordWrap(True)
         layout.addWidget(self.text)
+
+        # What the model needs and whether this computer has it, before anybody buys.
+        self.device = QLabel("")
+        self.device.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        self.device.setWordWrap(True)
+        self.device.hide()
+        layout.addWidget(self.device)
 
         layout.addSpacing(6)
         self.button = QPushButton("")
@@ -217,6 +236,7 @@ class LockNotice(QWidget):
             return
         from ..core import licence_config
         self.title.setText(classifier.display_name)
+        self._show_device(classifier)
         has_key = licence_config.available()
         self.key_button.setVisible(has_key)
         self.key_button.setText(licence_config.KEY_BUTTON)
@@ -241,6 +261,32 @@ class LockNotice(QWidget):
             "Opens the checkout of this licence in your browser: what it includes, its "
             f"terms and its price. Your key is shown after the payment.\n{page}")
         self._same_width()
+
+    def _show_device(self, classifier):
+        """The line about the GPU: from what is known already, and again when
+        the driver has answered (asked away from the QGIS window: it can take
+        seconds)."""
+        primary = getattr(classifier, "primary", None)
+        needs_gpu = primary is not None and not primary.supports_device("cpu")
+        self.device.setVisible(needs_gpu)
+        if not needs_gpu:
+            return
+        from ..utils import venv_manager
+        known = venv_manager._gpu_detect_cache
+        self.device.setText(_device_line(*(known or (None, {}))))
+        if known is None and self._probe is None:
+            from ..dialogs.deps_install_dialog import _GpuProbe
+            from ..utils.thread_lifetime import retain_thread
+            self._probe = retain_thread(_GpuProbe())
+            self._probe.detected.connect(self._gpu_answered)
+            self._probe.start()
+
+    def _gpu_answered(self, found, info):
+        self._probe = None
+        self.device.setText(_device_line(bool(found), info))
+        self.updateGeometry()
+        if isinstance(self.parentWidget(), LockOverlay):
+            self.parentWidget()._place()        # the card is as tall as its lines need
 
     def buttons_width(self) -> int:
         """The width the shown step buttons need, borders included."""

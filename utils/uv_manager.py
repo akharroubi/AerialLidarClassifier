@@ -309,7 +309,9 @@ def verify_uv():
     except proc.TimeoutExpired:
         return False, "uv verification timed out"
     except Exception as e:
-        return False, f"Verification error: {str(e)[:100]}"
+        from .venv_manager import blocked_by_policy
+        _log(f"uv verification failed: {e}", Qgis.MessageLevel.Warning)
+        return False, blocked_by_policy(e) or f"Verification error: {str(e)[:300]}"
 
 
 def remove_uv():

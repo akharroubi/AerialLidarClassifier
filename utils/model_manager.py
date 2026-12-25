@@ -53,6 +53,9 @@ def _source_label(url: str) -> str:
 # How a message names the folder of the weights: the folder of one model is
 # named after its internal id, the folder that holds them all is not.
 _MODELS_FOLDER = "the models folder of the plugin"
+# Where a weights file is imported: the button as the user sees it.
+_IMPORT_BUTTON = ("the folder icon at the top right of the classifier's panel, beside the name "
+                  "of the classifier")
 
 
 def _sha256_of(path: Path) -> str:
@@ -233,8 +236,7 @@ class ModelManager:
             return False, (
                 f"The {self.spec.short_name} weights are missing or failed "
                 "their SHA-256 check, and no download URL is configured. "
-                "Import its weights file (.pth) with the folder icon "
-                "next to the model selector."
+                f"Import its weights file (.pth) with {_IMPORT_BUTTON}."
             )
         log_info(
             f"{self.spec.short_name}: weights not found locally; "
@@ -276,14 +278,14 @@ class ModelManager:
                 if getattr(self.spec, "licensed", False) and not self.spec.weights_urls:
                     elsewhere = (
                         "If the model already runs in another QGIS profile or QGIS version "
-                        "on this computer, import its weights file with the folder icon next "
-                        "to the model selector: the .pth file of this model in the "
+                        f"on this computer, import its weights file with {_IMPORT_BUTTON}: "
+                        "the .pth file of this model in the "
                         "AerialLidarClassifier/models folder of that profile (another "
                         "file is refused)."
                     )
                 else:
-                    elsewhere = ("On an offline machine, import the weights file with the "
-                                 "folder icon next to the model selector.")
+                    elsewhere = ("On an offline machine, import the weights file with "
+                                 f"{_IMPORT_BUTTON}.")
                 advice = (
                     "The next run downloads the whole file again from the beginning. "
                     "If this happens again, a proxy, a "
@@ -302,8 +304,8 @@ class ModelManager:
                     "itself from the part already received. The model needs the "
                     "internet once per QGIS profile, at its first run there. If it "
                     "already runs in another QGIS profile or QGIS version on this "
-                    "computer, import its weights file with the folder icon next to the "
-                    "model selector: the .pth file of this model in the "
+                    f"computer, import its weights file with {_IMPORT_BUTTON}: "
+                    "the .pth file of this model in the "
                     "AerialLidarClassifier/models folder of that profile (another file "
                     "is refused)."
                 )
@@ -311,8 +313,7 @@ class ModelManager:
                 advice = (
                     "Check the internet connection or the proxy in Settings > "
                     "Options > Network, then run again. On an offline "
-                    "machine, import the weights file with the folder icon "
-                    "next to the model selector."
+                    f"machine, import the weights file with {_IMPORT_BUTTON}."
                 )
             return False, (
                 f"Could not get the {self.spec.short_name} weights: "
