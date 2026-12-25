@@ -462,7 +462,7 @@ class RerunChecks(unittest.TestCase):
 
     def test_the_record_of_a_folder_removes_nothing_outside_it(self):
         """A folder somebody else made: its record names files that lie elsewhere."""
-        import hashlib
+        algorithm = q.module("processing.footprints_algorithm")
         top = Path(tempfile.mkdtemp(prefix="alc_record_"))
         folder = top / "results"
         (folder / "n_shp").mkdir(parents=True)
@@ -484,8 +484,7 @@ class RerunChecks(unittest.TestCase):
         """Python programs, and the worker processes they start, look for
         modules in their working folder."""
         from unittest.mock import patch
-        from importlib import import_module
-        process = import_module(ROOT.name + ".utils.tool_process")
+        algorithm, process = q.module("processing.footprints_algorithm"), q.module("utils.tool_process")
         seen = []
 
         def run_tool(cmd, on_line, cancelled, env=None, cwd=None, warn=None):
