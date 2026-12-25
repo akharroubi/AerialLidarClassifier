@@ -735,7 +735,7 @@ class ClassificationTask(QgsTask):
         """Say so, per file, when the forced input units contradict the
         unit the file's CRS states (the dock reports the files at the end).
         Without a forced unit: say so when the file states none and metres
-        are assumed (a file in feet would then be read 3.28 times too small)."""
+        are assumed (a file in feet would then be read 3.28 times too large)."""
         if (self.units_override or "auto") == "auto":
             try:
                 units = resolve_units(header, "auto")

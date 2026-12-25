@@ -266,8 +266,8 @@ viewing copy when loading the result.
 ### From the QGIS plugin repository (recommended)
 
 1. *Plugins > Manage and Install Plugins...*
-2. Search for **LiDAR Classifier** (the plugin was called *Aerial LiDAR
-   Classifier* before version 1.2).
+2. Search for **LiDAR** and choose **LiDAR AI Classifier** (the list may still
+   show its first name, *Aerial LiDAR Classifier*).
 3. Click **Install Plugin**.
 
 ### From source
@@ -664,7 +664,8 @@ the plugin, after the tool has been checked against it.
 - `<name>_buildings.gpkg`, layer `buildings`: the outline used for each
   building, with `modelled`, the review fields, `roof_type`, heights (floor,
   roof percentiles, ridge), `height`, `volume`, `roof_planes`, `pt_density`,
-  `nodata_frac` and `rmse` (distance between the model and the roof points),
+  `nodata_frac` and `rmse` (distance between the model and the points of the
+  building),
   `lod` (the level of the model delivered: 1.1 for a simple block) and
   `lod_requested` (the level asked for).
 - Same file, layer `surfaces_3d`: each roof, wall and ground surface as a 3D
@@ -1386,6 +1387,7 @@ environment of the classifiers instead, as a separate process.
 |-------------|------------------|
 | Windows 10, QGIS 3.44.10 LTR (Qt 5.15), Python 3.12, RTX 3090 | Tested: the four classifiers and all four NVIDIA GPU models on CUDA, the Airborne classifier's standard engine on the CPU, the three tools (3D buildings with roofer's Windows build), dock, Processing, Graphical Modeler, `qgis_process`, data-integrity suite, upgrade from earlier versions |
 | Windows 10, QGIS 4.2.2 (Qt 6.11, PyQt 6.11), Python 3.12, RTX 3090 | Tested: the same as QGIS 3.44 |
+| Windows 10, QGIS 4.4.1 (Qt 6.11, PyQt 6.12), Python 3.12, RTX 3090 | Tested for 1.8.0: the panels, the Processing batch, the NVIDIA GPU models and every QGIS check suite |
 | Linux x86_64 | Not tested for 1.4.0 (for 1.3.0, the installer and runtime were tested outside the QGIS GUI under WSL, Python 3.10) |
 | macOS, Apple Silicon (MPS) | Code path present, not tested; reports welcome |
 | GPUs under 8 GB, other GPU generations | Not tested on real hardware; a smaller-crop path and out-of-memory retries exist |
@@ -1565,7 +1567,7 @@ the log says why and the classified file is unaffected.
 ## Coordinate units
 
 The models work in **metres**. Most US LiDAR is delivered in US survey feet;
-fed to a model unconverted, every distance is 3.28 times too small, buildings
+fed to a model unconverted, every distance is 3.28 times too large, buildings
 come out as *Wire, Conductor* and *Transmission Tower*, and the run is about 13
 times slower.
 

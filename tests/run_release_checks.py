@@ -141,7 +141,7 @@ MIN_EXECUTED = {
     "qgis_download_resume_checks.py": 13,
     "qgis_tools_checks.py": 48,
     "qgis_footprints_mosaic_checks.py": 13,
-    "qgis_tool_panel_message_checks.py": 11,
+    "qgis_tool_panel_message_checks.py": 15,
     "qgis_licence_checks.py": 74,
     "qgis_licence_process_checks.py": 7,
     "qgis_allocator_snapshot_checks.py": 9,

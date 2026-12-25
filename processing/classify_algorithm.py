@@ -731,7 +731,7 @@ class _ClassifyAlgorithmBase(QgsProcessingAlgorithm):
             feedback.pushWarning(self.tr(f"{input_path.name}: {conflict}"))
         elif planned_units is not None and not planned_units.detected and not planned_units.angular:
             # Metres assumed for a file that states no unit: a file in feet would
-            # be read 3.28 times too small. Shown as a warning, not an info line.
+            # be read 3.28 times too large. Shown as a warning, not an info line.
             feedback.pushWarning(self.tr(
                 f"{input_path.name}: {planned_units.source}. If its coordinates are in feet, "
                 "set 'Input units' and run again."))

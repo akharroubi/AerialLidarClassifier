@@ -43,6 +43,11 @@ A new tool, Power line clearance.
   with the loading. The labels are the same, point by point. Runs from the
   panels and on the processor were not affected. After updating the plugin,
   restart QGIS if a classification ran on the graphics card in that session.
+- **The tool panels load their results in QGIS 4.4.** A run from a tool's panel
+  wrote all its files, but none of them came into the project, and the message
+  bar said that a layer could not be loaded. QGIS 4.4 moved the function that
+  loads results. Runs from the Processing toolbox and the panels of the
+  classifiers were not affected.
 - **The tools take paths relative to the start folder.** With `qgis_process`
   or in a script, `INPUT=survey.laz` stopped *Class from polygons*, *Building
   footprints*, *3D buildings*, *Forest inventory*, *Wood and leaf separation*,

@@ -97,6 +97,8 @@ changelog=
         - Fixed: on an NVIDIA card, a Processing batch of Classify LiDAR
           Point Cloud could stop QGIS at its second file. The labels are
           unchanged. Restart QGIS after this update.
+        - Fixed: in QGIS 4.4 the panels of the tools load their results
+          into the project.
         - Fixed: the tools take relative paths in qgis_process and
           scripts, and Forest inventory takes COPC files.
     1.7.0

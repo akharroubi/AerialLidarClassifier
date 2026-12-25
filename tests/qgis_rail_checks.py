@@ -521,7 +521,8 @@ class RailChecks(unittest.TestCase):
     def test_graphical_modeler_editor_keeps_the_chosen_model(self):
         """Opening and accepting a saved model step keeps its model or classifier.
 
-        Uses QGIS's own ModelerParametersDialog, as a user editing a step does.
+        Uses QGIS's own ModelerParametersDialog, as a user editing a step does. QGIS 4.4
+        does not open that dialog to Python: there, the fields it is made of.
         """
         from qgis.core import (QgsApplication, QgsProcessingModelAlgorithm,
                                QgsProcessingModelChildAlgorithm,
@@ -531,7 +532,32 @@ class RailChecks(unittest.TestCase):
             sys.path.insert(0, str(plugins_dir))
         from processing.core.Processing import Processing
         Processing.initialize()
-        from processing.modeler.ModelerParametersDialog import ModelerParametersDialog
+        try:
+            from processing.modeler.ModelerParametersDialog import ModelerParametersDialog
+        except ImportError:
+            ModelerParametersDialog = None
+
+        def sources_after_editing(algorithm, model):
+            """The values of the step 'step' after its editor was opened and accepted."""
+            if ModelerParametersDialog is not None:
+                dialog = ModelerParametersDialog(algorithm, model, 'step')
+                try:
+                    return dialog.widget.widget.createAlgorithm().parameterSources()
+                finally:
+                    dialog.close()
+            from qgis.gui import QgsGui
+            context, answer = QgsProcessingContext(), {}
+            for key, sources in model.childAlgorithm('step').parameterSources().items():
+                definition = algorithm.parameterDefinition(key)
+                if definition is None or definition.isDestination():
+                    answer[key] = sources
+                    continue
+                field = QgsGui.processingGuiRegistry().createModelerParameterWidget(
+                    model, 'step', definition, context)
+                field.setWidgetValue(sources)
+                value = field.value()
+                answer[key] = value if isinstance(value, list) else [value]
+            return answer
         provider = module('processing.provider').AerialLidarProvider()
         registry_ = QgsApplication.processingRegistry()
         if registry_.providerById(provider.id()) is None:
@@ -555,13 +581,8 @@ class RailChecks(unittest.TestCase):
                                    'DEVICE': 0, 'FIELD_NAME': 'classification'}.items():
                     child.addParameterSources(key, [QgsProcessingModelChildParameterSource.fromStaticValue(value)])
                 model.addChildAlgorithm(child)
-                dialog = ModelerParametersDialog(algorithm, model, 'step')
-                try:
-                    edited = dialog.widget.widget.createAlgorithm()
-                finally:
-                    dialog.close()
-                values = {key: sources[0].staticValue()
-                          for key, sources in edited.parameterSources().items() if sources}
+                values = {key: sources[0].staticValue() for key, sources
+                          in sources_after_editing(algorithm, model).items() if sources}
                 self.assertEqual(int(values[name]), index, values)
                 other = 'CLASSIFIER' if name == 'MODEL' else 'MODEL'
                 self.assertNotIn(other, values)

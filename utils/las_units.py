@@ -2,7 +2,7 @@
 
 The inference backends require coordinates in metres. Most
 US LiDAR is delivered in US survey feet; fed as-is, every distance is
-3.28 times too small for the model, buildings come out as wires and
+3.28 times too large for the model, buildings come out as wires and
 towers (GitHub issue #5) and there are about ten times more voxel
 blocks to run (issue #2). The plugin therefore reads the units from the
 LAS header (WKT CRS or GeoTIFF keys), converts the coordinates it hands

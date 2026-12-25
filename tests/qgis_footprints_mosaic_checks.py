@@ -630,6 +630,7 @@ class MosaicChecks(unittest.TestCase):
     def test_30_dock_with_several_tiles(self):
         from qgis.core import QgsPointCloudLayer
         from qgis.gui import QgsMapCanvas, QgsMessageBar
+        from qgis.PyQt.QtCore import QCoreApplication, QEvent
         from qgis.PyQt.QtWidgets import QMainWindow
         panel_module = module("gui.tool_panel")
         icons = module("gui.icons")
@@ -699,6 +700,9 @@ class MosaicChecks(unittest.TestCase):
         self.assertEqual(dock.parameter_values()["TILES"], None)
         dock.shutdown()
         dock.deleteLater()
+        # Now, while the window is there: in QGIS it outlives the panels, and QGIS 4.4
+        # crashes when Python deletes a window in the middle of its last panel.
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
 
 if __name__ == "__main__":

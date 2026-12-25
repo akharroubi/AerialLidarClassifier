@@ -3020,7 +3020,9 @@ class ToolChecks(unittest.TestCase):
         def folder(label, length):
             path = base / label
             while len(str(path)) < length:
-                path = path / ("d" * min(50, length - len(str(path)) - 1 or 1))
+                left = length - len(str(path)) - 1            # after the separator
+                # Never one character over: a folder needs its separator and a name.
+                path = path / ("d" * (min(50, left) - (left - min(50, left) == 1)))
             self.assertEqual(len(str(path)), length)
             return path
 
@@ -3118,6 +3120,7 @@ class ToolChecks(unittest.TestCase):
 
     def test_30_tool_panels_build_from_the_algorithms(self):
         from qgis.gui import QgsMapCanvas, QgsMessageBar
+        from qgis.PyQt.QtCore import QCoreApplication, QEvent
         from qgis.PyQt.QtWidgets import QMainWindow
         panel_module = module("gui.tool_panel")
         icons = module("gui.icons")
@@ -3178,6 +3181,9 @@ class ToolChecks(unittest.TestCase):
             self.assertEqual(values["OUTPUT"], str(self.out / "mine.laz"))
             dock.shutdown()
             dock.deleteLater()
+            # Now, while the window is there: in QGIS it outlives the panels, and QGIS 4.4
+            # crashes when Python deletes a window in the middle of its last panel.
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         for name in ("airborne", "mobile_mapping", "railway", "power_lines", "footprints",
                      "polygon_class", "buildings3d", "lock"):
             self.assertFalse(icons.tool_icon(name).isNull(), name)
