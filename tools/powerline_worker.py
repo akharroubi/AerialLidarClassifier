@@ -85,7 +85,7 @@ INSULATORS = 16                 # "wire-structure connector" of the standard: pa
 HELD_ALONG = 5.0                # so far along a cable from its support, insulators and arms stand around it
 GOES_ON = 5.0                   # what goes on from there without a gap for no more than this is the support's too
 STRING_LEAST = 8.0              # a cable that ends closer than this to its support hangs from a string there
-AFTER_STRING, ON_STRING = 2.0, 1.0      # its yoke ends no farther behind the first point of the wire, and as close to the curve
+AFTER_STRING, ON_STRING = 2.0, 0.5      # its yoke ends no farther behind the first point of the wire, and as close to the curve
 
 
 def load_module(name, path):

@@ -740,11 +740,11 @@ def closest_of(span, what, supports) -> str:
     """Of objects that a span only counts: in how many places, how close, and where the closest is."""
     places, where = span.get(f"{what}_places") or 1, span.get(f"{what}_where")
     text = (f" in {places} places" if places > 1 else "") + f", the closest at {span.get(f'{what}_at') or 0.0:.2f} m"
-    if not where:                                     # (a result of an earlier version)
-        return text
     first, last = span["supports"]
-    start = (f"from {supports[first]['name']}" if first >= 0 else "from the open end" if last >= 0 else "along the span")
-    return text + f", {where[0]:.0f} m {start}" + (f" where {where[1]} stands" if where[1] else "")
+    if where and max(first, last) >= 0:               # (from which end would it be, when no support is known?)
+        start = supports[first]["name"] if first >= 0 else "the open end"
+        text += f", {max(where[0], 0.0):.0f} m from {start}"
+    return text + (f" where {where[1]} stands" if where and where[1] else "")
 
 
 def judge(state, line_of, measured, wire, known=None):

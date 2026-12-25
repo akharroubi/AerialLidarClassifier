@@ -2055,6 +2055,38 @@ def test_strings_without_a_class_at_a_corner(tmp_path, turn, arm, string):
     assert result["unlisted"]["1"]["at_support"] > 200 and result["spans_unlisted"] == []
 
 
+def test_a_small_object_where_the_wire_begins_late(tmp_path):
+    """On the cable 6.4 m from a pole, with no wire point up to there: too
+    wide for a string of insulators, so it is told."""
+    scene = plain((0, 180), offsets=((0, 0),))
+    truth = scene.cables[0][2]
+    ball(scene, truth[np.argmin(np.abs(truth[:, 0] - 6.4))], radius=0.9, count=400, code=1)
+    scene.parts[14] = [q[q[:, 0] > 5.9] for q in scene.parts[14]]
+    result, state, _, _, _ = measure(tmp_path, scene)
+    span = state["spans"][0]
+    assert span["status"] == "partly measured" and span["unlisted"] > 100 and result["spans_unlisted"] == [span["name"]]
+
+
+@pytest.mark.parametrize("turn", [0.0, 45.0, 120.0, 200.0])
+def test_no_place_without_a_support(tmp_path, turn):
+    """Both ends of the span are open: from which end would the metres be? The
+    note gives the distance alone, and never a place below zero."""
+    a = np.radians(turn)
+    scene = scenes_module.line_scene([(-3, 0.5), (0, 0), (3, 0.5)], [0.0, 300.0 * np.cos(a)], [30, 30], 1500.0, seed=8,
+                                     bends=[0.0, 300.0 * np.sin(a)], classified=False)
+    way = np.array([np.cos(a), np.sin(a)])
+    for code in scene.parts:
+        scene.parts[code] = [q[np.abs(q[:, :2] @ way - 150.0) < 100.0] for q in scene.parts[code]]
+    low = scene.cables[1][2][120]
+    ball(scene, low + [0, 0, -2.0], radius=0.5, count=200, code=1)
+    _, state, _, _, _ = measure(tmp_path, scene)
+    span, = [s for s in state["spans"] if s["unlisted"]]
+    assert span["supports"] == [-1, -1]
+    said = rules.in_unit(next(r for r in span["reasons"] if "points of class 1" in r), "m")
+    assert f"the closest at {span['unlisted_at']:.2f} m, and were not measured" in said and "along the span" not in said
+    assert "-" not in rules.closest_of(dict(span, supports=[0, -1], unlisted_where=[-3.7, None]), "unlisted", [{"name": "S1"}])
+
+
 def test_a_crown_with_the_pole_class_at_a_pole(tmp_path):
     """Up to about 10 m from a support nothing tells it from an arm or a
     stay: the run names the span, and one that goes on farther is told."""
