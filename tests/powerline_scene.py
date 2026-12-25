@@ -207,13 +207,14 @@ def score(scene, lines, near=0.12):
 
 
 def survey(folder, name="scene", unit=1.0, keys=None, wkt=None, tiles=1, down=False, classes=None,
-           origin=(500000.0, 4000000.0), gap=None):
+           origin=(500000.0, 4000000.0), gap=None, taken=None):
     """A line of two spans over trees, on disk: the scene and its files.
 
     2 m under the middle cable of the first span stands a crown, another is
     4 m beside an outer cable of the second; at (90, -17) a tree of 24 m can
     reach the line, at (60, -17) one of 12 m cannot. ``gap``: (from, to)
-    along the line, where no cable has a point."""
+    along the line, where no cable has a point. ``taken``: "outer" gives the
+    points of one outer cable the building class, "all" those of every cable."""
     scene = line_scene([(-3, 0.5), (0, 0), (3, 0.5)], [0, 180, 350], [16, 16, 16], 600.0, seed=8)
     scene.ground((-20, -50), (370, 50), 1.0)
     rng = scene.rng
@@ -228,6 +229,11 @@ def survey(folder, name="scene", unit=1.0, keys=None, wkt=None, tiles=1, down=Fa
     scene.add(VEGETATION, np.column_stack([rng.normal(60, .5, 300), rng.normal(-17, .5, 300), rng.uniform(3, 12, 300)]))
     if gap:
         scene.parts[WIRE] = [p[(p[:, 0] < gap[0]) | (p[:, 0] > gap[1])] for p in scene.parts[WIRE]]
+    if taken:
+        wire = scene.points(WIRE)
+        mine = (wire[:, 1] > 1.5) | (taken == "all")
+        scene.parts[WIRE] = [wire[~mine]]
+        scene.add(BUILDING, wire[mine])
     return scene, write(scene, folder, name, unit, keys, wkt, tiles, down, classes, origin)
 
 

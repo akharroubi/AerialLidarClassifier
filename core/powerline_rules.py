@@ -32,6 +32,7 @@ ONE_CURVE = 0.3                 # parts of one cable lie this close to one curve
 # beside, below and above its cables), when they do not lie on a surface.
 CLOSE_BY = 1.5
 CORRIDOR, BELOW, ABOVE = 6.0, 8.0, 10.0         # (an earth wire hangs well above the others)
+AIR_LEAST = 10.0                # metres of a span beside which building points hang in the air
 STRETCH, IN_STRETCH, APART = 10.0, 3, 0.3       # a cable in pieces has some in many stretches of the span
 ALONG_LEAST = 0.25
 AT_SUPPORT = 3.0                # insulators and jumpers with the wire class lie this close to a support
@@ -798,7 +799,7 @@ def judge(state, line_of, measured, wire, known=None):
     named = {c["span"] for c in conductors if not c.get("deleted")}
     for i, (span, out) in enumerate(zip(spans, found)):
         records = [conductors[k] for k in members.get(i, [])]
-        hard, questions, part, short, notes, near, other, unnamed, masts, guess = ([] for _ in range(10))
+        hard, questions, part, short, notes, near, other, unnamed, masts, guess, air = ([] for _ in range(11))
         left, on, along, far, objects, object_at, clear = wire(i)
         if not records and i not in named and min(span["supports"]) < 0:
             hard.append("its cables were joined with those of another span")
@@ -828,11 +829,16 @@ def judge(state, line_of, measured, wire, known=None):
             questions.append({"kind": WIRE, "percent": percent, "along": share,
                               "text": f"{where} are on no conductor: one may be missing"})
         goes_on = sum(bool(r.get("goes_on")) for r in records)
+        taken = sum(bool(r.get("goes_on") and r.get("taken")) for r in records)
         if records and min(span["supports"]) < 0 and state.get("assumes"):
             guess.append("the support at its open end was not seen: the assumed sag and swing are estimated there, and "
                          "can be too small or too large")
-        if goes_on:
-            short.append(f"{goes_on} conductor(s) stop inside the point cloud: what lies beyond was not measured")
+        if goes_on > taken:
+            short.append(f"{goes_on - taken} conductor(s) stop inside the point cloud: what lies beyond was not measured")
+        if taken:
+            short.append(f"{taken} conductor(s) stop where points of another class, such as building, go on along the "
+                         "cable: a classifier can take a part of a cable for something else, and what lies beyond was "
+                         "not measured")
         if out["bare"]:
             short.append(f"a cable is not drawn over {out['bare']:.0f} m of the span: what is close to it there was "
                          "not measured")
@@ -847,6 +853,10 @@ def judge(state, line_of, measured, wire, known=None):
             near.append(f"nothing was scanned {reach} beside the cables, on one or both sides, along "
                         f"{100.0 * (1.0 - aside):.0f} % of the span (longest stretch {span.get('side_gap') or 0.0:.0f} m): "
                         "what is close there is not known")
+        if records and (span.get("air") or 0.0) >= AIR_LEAST:
+            air.append(f"points of the building class hang in the air beside the conductors along {span['air']:.0f} m of the "
+                       "span: conductors that a classifier took for a building look like that; no conductor was drawn "
+                       "there, and what is close to them is not known")
         if records and objects:
             other.append(f"{objects} wire points that are not on a cable, the closest about {object_at:.1f} m from a "
                          "conductor, were not measured: a tree or a roof with the wire class looks like that")
@@ -884,16 +894,16 @@ def judge(state, line_of, measured, wire, known=None):
         out["open"] = still
         # Why a span is measured in part: its cables, what is below or beside them, or objects of a wrong class or none.
         out["part"] = [name for name, some in (("cables", short), ("below", part), ("assumed", guess), ("beside", near),
-                                               ("objects", other),
+                                               ("air", air), ("objects", other),
                                                ("unlisted", unnamed), ("posts", masts)) if some]
         gone = no_line(span)
         asked = [q["text"] + ("" if q in still else ANSWERED[q["kind"] == EMPTY and gone]) for q in questions]
-        out["reasons"] = (hard + ([f"{check} conductor(s) to check"] if check else []) + short + part + guess + near + other + unnamed
+        out["reasons"] = (hard + ([f"{check} conductor(s) to check"] if check else []) + short + part + guess + near + air + other + unnamed
                           + masts + notes + remarks + asked)
         if hard or not records:
             out["status"] = NOT_ASSESSED
         elif check or still:
             out["status"] = TO_CHECK
         else:
-            out["status"] = PARTLY if short or part or guess or near or other or unnamed or masts else MEASURED
+            out["status"] = PARTLY if short or part or guess or near or air or other or unnamed or masts else MEASURED
     return found

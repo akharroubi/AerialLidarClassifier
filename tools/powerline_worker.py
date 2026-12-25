@@ -80,7 +80,15 @@ AHEAD, FARTHER = (4.0, 7.0, 10.0), (15.0, 20.0, 27.0, 35.0)
 # A wall reaches this close to the height of a cable that ends at it, and is this close to its continuation.
 AT_WALL, WALL_ASIDE = 0.3, 0.6
 HELD = 1.5
+# The way of a cable beyond its end, a place per metre. Points of another class
+# on it (within ON_WAY), with something seen well below, are the cable itself
+# where they make a thin row: a classifier can take a part of it for a building.
+# A roof or its edge fills the strips beside the way. So many places tell it.
+ONWARD, ON_WAY, WELL_BELOW, UNDER_WAY, ONWARD_LEAST = np.arange(1.5, 9.0), 0.5, 1.2, 1.0, 3
+STRIP, STRIPS, FILLED, THIN = 0.25, 12, 0.42, 0.27
+OF_CABLE = 0.3                  # and points this close to its way are the cable, not a wall, nor anything beside another one
 NOISE_CLASSES = (7, 18)
+ON_CABLE = 1.0                  # a cell of building points this close to a conductor holds returns of the cable itself
 INSULATORS = 16                 # "wire-structure connector" of the standard: part of the line, no object beside it
 HELD_ALONG = 5.0                # so far along a cable from its support, insulators and arms stand around it
 GOES_ON = 5.0                   # what goes on from there without a gap for no more than this is the support's too
@@ -257,8 +265,12 @@ def usable(points):
         return np.ones(len(points), dtype=bool)
 
 
-def read_lines(survey, classes, progress, cancelled):
-    """The wire and the pole points of every file, and the points per class."""
+def read_lines(survey, classes, progress, cancelled, air=None):
+    """The wire and the pole points of every file, and the points per class.
+    ``air``: gets the points of buildings and what tells the height below."""
+    layer = np.ones(256, dtype=np.int64)
+    layer[classes["building"]] = 0
+    layer[classes["wire"] + classes["pole"] + list(NOISE_CLASSES)] = -1
     wire = np.isin(np.arange(256), classes["wire"])
     pole = np.isin(np.arange(256), classes["pole"])
     counts = np.zeros(256, np.int64)
@@ -272,6 +284,9 @@ def read_lines(survey, classes, progress, cancelled):
         extents[entry["path"]] = (low, high)
         codes = np.asarray(points.classification, dtype=np.uint8)
         counts += np.bincount(codes, minlength=256)
+        if air is not None and classes["building"]:
+            air.add(survey.metres(np.asarray(points.x), np.asarray(points.y), np.asarray(points.z)),
+                    np.where(usable(points), layer[codes], -1))
         for name, table in (("wire", wire), ("pole", pole)):
             mask = table[codes]
             if mask.any():
@@ -419,6 +434,7 @@ def run(job, report=None, cancelled=None):
                 stored_near = (stored["near"], stored["near_code"])
                 on_surface = (stored["wire_surface"] if "wire_surface" in stored.files
                               else np.zeros(len(wire), dtype=bool))
+                in_air = stored["air"].astype(np.float64) if "air" in stored.files else np.empty((0, 3))
         except Refused:
             raise
         except Exception as exc:
@@ -431,13 +447,17 @@ def run(job, report=None, cancelled=None):
         _forget_spans(state)
         report("info", f"Conductors taken from the review: {len(state['conductors'])}.")
     else:
-        survey = Survey(job)
-        wire, pole, counts = read_lines(survey, classes, lambda s: report("progress", 20.0 * s), cancelled)
+        survey, air = Survey(job), clearance.InTheAir()
+        wire, pole, counts = read_lines(survey, classes, lambda s: report("progress", 18.0 * s), cancelled, air)
+        in_air = air.cells(lambda s: report("progress", 18.0 + 2.0 * s), cancelled)
         present = {int(c): int(n) for c, n in enumerate(counts) if n}
         if len(wire) < 30:
             wanted = ", ".join(map(str, classes["wire"]))
+            hanging = float(air.rows(in_air)[2].sum())
             raise Refused(f"NO_WIRE The point cloud has {len(wire)} points of the wire class ({wanted}). "
-                          f"Classes found: {', '.join(f'{c} ({n:,})' for c, n in present.items())}.")
+                          f"Classes found: {', '.join(f'{c} ({n:,})' for c, n in present.items())}."
+                          + (f" Points of the building class hang in the air in long rows, {hanging:.0f} m in all: "
+                             "conductors that a classifier took for a building look like that." if hanging else ""))
         report("info", f"{len(wire):,} wire points and {len(pole):,} pole points read.")
         state, on_surface = new_network(wire, pole, report, cancelled)
         if not any(c["kind"] == "conductor" for c in state["conductors"]):
@@ -521,9 +541,15 @@ def run(job, report=None, cancelled=None):
             "swing": line.curve.swing, "scatter_z": line.curve.scatter_z, "scatter_v": line.curve.scatter_v,
             "measured": k in is_measured})
 
-    # 3. What is around the conductors.
+    # 3. What is around the conductors. Building points in the air, but not on a conductor that is measured.
+    if len(in_air) and measured:
+        away = rules().nearest_curve(in_air, [lines[k] for k in measured],
+                                     [state["conductors"][k]["drawn"] for k in measured])[0]
+        air = clearance.InTheAir.rows(in_air[~(away < ON_CABLE)])
+    else:
+        air = clearance.InTheAir.rows(in_air)
     result = _surroundings(job, survey, state, lines, measured, own_u, classes, values, clearance, work,
-                           stored_near, pole_points, report, cancelled)
+                           stored_near, pole_points, air[0], report, cancelled)
     state["origin"] = [float(v) for v in survey.origin]
     state["xy_to_m"], state["z_to_m"] = survey.xy_m, survey.z_m
     state["version"] = STATE_VERSION
@@ -535,7 +561,7 @@ def run(job, report=None, cancelled=None):
     (work / STATE).write_text(json.dumps(_clean(state), allow_nan=False), encoding="utf-8")
     np.savez(work / POINTS, wire=wire.astype(np.float32), wire_owner=owner, wire_surface=on_surface,
              pole=np.asarray(pole_points, np.float32), near=result.pop("sample_xyz"),
-             near_code=result.pop("sample_code"))
+             near_code=result.pop("sample_code"), air=in_air.astype(np.float32))
     report("progress", 100.0)
     units = survey.units
     result.update({
@@ -545,7 +571,7 @@ def run(job, report=None, cancelled=None):
         "length": float(sum(state["conductors"][k]["length"] for k in measured)),
         "to_check": sum(state["conductors"][k]["status"] == "to check" for k in measured),
         "wire_points": int(len(wire)), "wire_used": int(np.isin(owner, measured).sum()),
-        "wire_apart": apart,
+        "wire_apart": apart, "air": _in_the_air(survey, *air),
         # (Class 13 is the shield wire of the standard; None: a review does not read the classes.)
         "class_13": int(counts[13]) if counts is not None and not any(13 in codes for codes in classes.values()) else 0,
         "class_counts": None if counts is None else {str(c): int(n) for c, n in enumerate(counts) if n},
@@ -712,13 +738,24 @@ class Group:
         """Where points lie along the span, on one axis for all its cables."""
         return self.axis.local(xyz)[0]
 
+    def beside(self, cells, drawn, reach, step=2.0):
+        """Along how many metres of the span ``cells`` lie beside a cable (not on it, nor beyond its ends)."""
+        cells = cells[((cells >= self.low) & (cells <= self.high)).all(axis=1)]
+        if len(cells) == 0:
+            return 0.0
+        distance, owner, u, _place = self.curves.nearest(cells, reach)
+        there = np.flatnonzero(np.isfinite(distance) & (distance > ON_CABLE))
+        low, high = np.array([drawn[n] for n in self.members], dtype=np.float64)[owner[there]].T
+        there = there[(u[there] > low + 0.5) & (u[there] < high - 0.5)]
+        return float(step * len(np.unique(np.floor(self.metre(cells[there]) / step))))
+
     def around(self, tiles):
         """Numbers of the points in the box around the span."""
         return tiles.inside(self.low, self.high)
 
 
 def _surroundings(job, survey, state, lines, measured, own_u, classes, values, clearance, work, stored_near,
-                  pole_points, report, cancelled):
+                  pole_points, air, report, cancelled):
     """Distances, places and trees; fills the spans of ``state``."""
     records = state["conductors"]
     here = [lines[k] for k in measured]
@@ -731,11 +768,12 @@ def _surroundings(job, survey, state, lines, measured, own_u, classes, values, c
     for span in state["spans"]:
         span.update({"unlisted": 0, "unlisted_at": None, "unlisted_places": 0, "unlisted_where": None,
                      "unlisted_classes": [], "unlisted_held": None,
-                     "posts": 0, "posts_at": None, "posts_places": 0, "posts_where": None, "posts_own": 0})
+                     "posts": 0, "posts_at": None, "posts_places": 0, "posts_where": None, "posts_own": 0,
+                     "air": 0.0})
     if not measured:
         # Every conductor was rejected: nothing is measured, and it is said.
         for record in records:
-            record["goes_on"] = record["at_building"] = False
+            record["goes_on"] = record["at_building"] = record["taken"] = False
             if record["status"] not in ("approved", "rejected"):
                 record["status"] = "to check" if record["reasons"] else "ok"
         _spans(state, lines, measured, {}, {}, {}, values)
@@ -788,6 +826,9 @@ def _surroundings(job, survey, state, lines, measured, own_u, classes, values, c
     ends_tree = cKDTree(np.array([end for _k, _side, end in ends])) if ends else None
     ends_around = cKDTree(ends_tree.data[:, :2]) if ends else None
     other_ends = [lines[k].world(np.array([records[k]["drawn"][1 - side]]))[0] for k, side, _end in ends]
+    onward = Onward([lines[k].world(records[k]["drawn"][side] + (-ONWARD if side == 0 else ONWARD),
+                                    v=np.full(len(ONWARD), float(lines[k].curve.v(records[k]["drawn"][side]))))
+                     for k, side, _end in ends], kind_of, classes, sections)
     ground, tops = clearance.Ground(), clearance.Highest()
     present, below = clearance.Presence(2.0), clearance.Presence(2.0)
     sample = clearance.Sample()
@@ -837,13 +878,16 @@ def _surroundings(job, survey, state, lines, measured, own_u, classes, values, c
             ground.add(xyz[kind == KINDS.index("ground")])
             present.add(xyz)
             below.add(xyz[codes_seen[codes]])
+            onward.add(xyz, codes)
             if ends_tree is not None and not (held & walled).all():
                 # The ends of cables that are fixed to a building.
                 walls = xyz[kind == KINDS.index("building")]
                 walls = walls[np.isfinite(ends_around.query(walls[:, :2], distance_upper_bound=HELD)[0])]
+                walls = walls[onward.on_way_of(walls) < 0]
                 if len(walls):
-                    held |= np.isfinite(cKDTree(walls).query(ends_tree.data, distance_upper_bound=HELD)[0])
                     walls_at = cKDTree(walls[:, :2]).query_ball_point(ends_tree.data[:, :2], HELD)
+                    held |= np.array([bool(some) and _off_the_way(walls[some], end, other)
+                                      for some, (_k, _side, end), other in zip(walls_at, ends, other_ends)])
                     walled |= np.array([bool(some) and _wall_ahead(walls[some], end, other)
                                         for some, (_k, _side, end), other in zip(walls_at, ends, other_ends)])
             # Points on a cable that have another class: whether they are
@@ -978,6 +1022,7 @@ def _surroundings(job, survey, state, lines, measured, own_u, classes, values, c
             for found in (nameless.unlisted, posts.posts):
                 state["spans"][span].update(found(number, lambda metre, a=first, b=step: float(a + b * metre),
                                                   state["supports"]))
+            state["spans"][span]["air"] = groups[number].beside(air, drawn, values["search"])
 
     # Lowest height above ground over every position of the conductor, and
     # what was seen right below the surveyed one.
@@ -1007,7 +1052,7 @@ def _surroundings(job, survey, state, lines, measured, own_u, classes, values, c
     # Cables that stop while the cloud goes on.
     hangs = {}                                    # support -> the directions of the cables that hang there
     for k in measured:
-        records[k]["goes_on"] = records[k]["at_building"] = False
+        records[k]["goes_on"] = records[k]["at_building"] = records[k]["taken"] = False
         for s in state["spans"][records[k]["span"]]["supports"] if records[k]["span"] >= 0 else ():
             if s >= 0:
                 hangs.setdefault(s, []).append(lines[k].axis[:2])
@@ -1016,12 +1061,16 @@ def _surroundings(job, survey, state, lines, measured, own_u, classes, values, c
         out = -1.0 if side == 0 else 1.0
         near, far = (present.has(line.world(np.array([u + out * d for d in some]),
                                             v=np.full(len(some), float(line.curve.v(u))))) for some in (AHEAD, FARTHER))
-        # A cable held by a wall ends there; one that ends over a roof does not, when a pole stands ahead.
+        # A cable held by a wall ends there; one that ends over a roof does not, when a pole stands ahead, and none
+        # whose own points go on in another class.
         mates_ends = np.array([place for m, _side, place in ends if records[m]["span"] == records[k]["span"]])
-        fixed = fixed and (wall or not _pole_ahead(pole_points, end, other_ends[n], state["supports"], hangs, mates_ends))
+        taken = onward.goes_on(n)
+        records[k]["taken"] = records[k]["taken"] or taken
+        fixed = fixed and not taken and (
+            wall or not _pole_ahead(pole_points, end, other_ends[n], state["supports"], hangs, mates_ends))
         records[k]["at_building"] = records[k]["at_building"] or bool(fixed)
         # (A shadow right behind the end does not hide that the cloud goes on.)
-        if not fixed and (np.count_nonzero(near) >= 2 or np.count_nonzero(far) >= 3):
+        if taken or not fixed and (np.count_nonzero(near) >= 2 or np.count_nonzero(far) >= 3):
             records[k]["goes_on"] = True
     mates, known = {}, {}
     for k in measured:
@@ -1066,6 +1115,108 @@ def _surroundings(job, survey, state, lines, measured, own_u, classes, values, c
                  "kinds": {name: int(kinds_seen[i]) for i, name in enumerate(KINDS)},
                  "trees_lost": lost,
                  "no_ground": not bool(kinds_seen[KINDS.index("ground")])}, **_counts(state))
+
+
+class Onward:
+    """Whether a cable goes on beyond its end as points of another class: a
+    classifier can take a part of it for a building, and that is no wall it is
+    fixed to. ``places``: per end, the places of ONWARD on its way."""
+
+    def __init__(self, places, kind_of, classes, sections):
+        self.places = np.vstack(places) if places else np.empty((0, 3))
+        self.on = np.zeros(len(self.places), dtype=bool)
+        self.strips = np.zeros((len(self.places), STRIPS), dtype=bool)
+        self.lowest = np.full(len(self.places), np.inf)
+        self.sums = np.zeros((len(places), 6))         # n, s, a, ss, sa, aa: along and across the way
+        # Not of vegetation, which grows around a cable, and not of the poles.
+        self.seen, self.strayed = np.ones(256, dtype=bool), kind_of != KINDS.index("vegetation")
+        self.seen[list(NOISE_CLASSES)] = False
+        self.strayed[classes["wire"] + classes["pole"] + list(NOISE_CLASSES)] = False
+        if places:
+            ways = np.array([np.append(way[0, :2], way[-1, :2]) for way in places])
+            self.around = sections.CorridorMask(ways, 0.5 * STRIP * STRIPS + 0.5)
+            self.tree, self.flat = cKDTree(self.places), cKDTree(self.places[:, :2])
+            way = ways[:, 2:] - ways[:, :2]
+            self.way = way / np.linalg.norm(way, axis=1)[:, None]
+            self.rise = np.concatenate([np.gradient(way[:, 2], ONWARD) for way in places])
+            # The ways from the ends on, in small steps.
+            back = np.arange(0.0, ONWARD[0], 0.2)[:, None]
+            steps = np.arange(ONWARD[0], ONWARD[-1] + 0.3, 0.2)
+            fine = [np.vstack([way[0] + (back - ONWARD[0]) * (way[1] - way[0]) / (ONWARD[1] - ONWARD[0]),
+                               np.column_stack([np.interp(steps, ONWARD, way[:, i]) for i in range(3)])]) for way in places]
+            self.ways, self.of = cKDTree(np.vstack(fine)), np.repeat(np.arange(len(places)), len(fine[0]))
+
+    def on_way_of(self, xyz):
+        """On the way beyond which end each point lies; -1: of none."""
+        if len(self.places) == 0 or len(xyz) == 0:
+            return np.full(len(xyz), -1, dtype=np.int64)
+        distance, index = self.ways.query(xyz, distance_upper_bound=OF_CABLE)
+        return np.where(np.isfinite(distance), self.of[np.minimum(index, len(self.of) - 1)], -1)
+
+    def add(self, xyz, codes):
+        if len(self.places) == 0 or len(xyz) == 0:
+            return
+        index = np.flatnonzero(self.around.near(xyz[:, 0], xyz[:, 1]) & self.seen[codes])
+        if len(index) == 0:
+            return
+        some = self._few(xyz[index])
+        which, place = self._pairs(self.flat, some[:, :2], UNDER_WAY)
+        np.minimum.at(self.lowest, place, some[which, 2])
+        some = self._few(xyz[index[self.strayed[codes[index]]]])
+        wide = 0.5 * STRIP * STRIPS
+        which, place = self._pairs(self.tree, some, float(np.sqrt(wide ** 2 + 0.25 + ON_WAY ** 2)))
+        end = place // len(ONWARD)
+        # The cables beside this one are no roof.
+        other = self.on_way_of(some)[which]
+        mine = (other < 0) | (other == end) | ((self.way[other] * self.way[end]).sum(axis=1) < 0.7)
+        which, place, end = which[mine], place[mine], end[mine]
+        off, way = some[which] - self.places[place], self.way[end]
+        s, a = off[:, 0] * way[:, 0] + off[:, 1] * way[:, 1], off[:, 1] * way[:, 0] - off[:, 0] * way[:, 1]
+        near = (np.abs(s) <= 0.5) & (np.abs(a) < wide) & (np.abs(off[:, 2] - s * self.rise[place]) <= ON_WAY)
+        self.strips[place[near], np.floor((a[near] + wide) / STRIP).astype(np.int64)] = True
+        near &= np.abs(a) <= ON_WAY
+        place, end, s, a = place[near], end[near], s[near], a[near]
+        self.on[place] = True
+        s = s + ONWARD[place % len(ONWARD)]
+        for i, value in enumerate((np.ones(len(s)), s, a, s * s, s * a, a * a)):
+            self.sums[:, i] += np.bincount(end, weights=value, minlength=len(self.sums))
+
+    @staticmethod
+    def _few(xyz, cube=0.1):
+        """One point per small cube: enough to see what is thin and what is wide."""
+        key = np.floor(xyz / cube).astype(np.int64) & 0x1FFFFF
+        return xyz[np.unique((key[:, 0] << 42) | (key[:, 1] << 21) | key[:, 2], return_index=True)[1]]
+
+    @staticmethod
+    def _pairs(tree, points, reach):
+        """(number of the point, number of the place) of all that are this close."""
+        found = tree.query_ball_point(points, reach) if len(points) else []
+        count = np.fromiter((len(f) for f in found), np.int64, len(found))
+        if not count.any():
+            return np.empty(0, np.int64), np.empty(0, np.int64)
+        return np.repeat(np.arange(len(found)), count), np.concatenate([f for f in found if f]).astype(np.int64)
+
+    def goes_on(self, n) -> bool:
+        mine = slice(n * len(ONWARD), (n + 1) * len(ONWARD))
+        on = self.on[mine]
+        if np.count_nonzero(on & (self.lowest[mine] < self.places[mine, 2] - WELL_BELOW)) < ONWARD_LEAST:
+            return False
+        _count, s, a, ss, sa, aa = self.sums[n] / self.sums[n, 0]
+        spread = aa - a * a - (sa - s * a) ** 2 / max(ss - s * s, 1e-9)
+        return bool(spread < THIN ** 2 and self.strips[mine][on].mean() <= FILLED)
+
+
+def _off_the_way(walls, end, inner) -> bool:
+    """Whether points of a building hold the ``end`` of a cable whose other
+    end is ``inner``: closer than HELD, and not all of them on its own way."""
+    walls = walls[np.linalg.norm(walls - end, axis=1) <= HELD]
+    length = float(np.hypot(*(end - inner)[:2]))
+    if length < 1.0:
+        return len(walls) > 0
+    way = (end - inner)[:2] / length
+    off = walls[:, :2] - end[:2]
+    aside = np.abs(off[:, 1] * way[0] - off[:, 0] * way[1])
+    return bool((aside > ON_WAY).any() or (np.abs(walls[:, 2] - end[2]) > ON_WAY + 0.35 * np.abs(off @ way)).any())
 
 
 def _wall_ahead(walls, end, inner) -> bool:
@@ -1169,6 +1320,7 @@ def _counts(state):
             "spans_part_cables": sum(s["status"] == "partly measured" and "cables" in s["part"] for s in spans),
             "spans_part_below": sum(s["status"] == "partly measured" and "below" in s["part"] for s in spans),
             "spans_side": sum("beside" in s["part"] for s in spans),
+            "spans_air": [s["name"] for s in spans if "air" in s["part"]],
             "spans_objects": [s["name"] for s in spans if "objects" in s["part"]],
             "wire_objects": sum(s["wire_objects"] for s in spans if "objects" in s["part"]),
             "spans_unlisted": [s["name"] for s in spans if "unlisted" in s["part"]],
@@ -1177,6 +1329,18 @@ def _counts(state):
             "spans_assumed": sum("assumed" in s["part"] for s in spans),
             "spans_checked": status("measured"), "spans_part": status("partly measured"),
             "spans_to_check": status("to check"), "spans_not": status("not assessed")}
+
+
+def _in_the_air(survey, cells, row, length) -> dict:
+    """What the summary says about rows of building points in the air: metres, and where the longest one is."""
+    if len(length) == 0:
+        return {"rows": 0, "length": 0.0, "longest": 0.0, "x": None, "y": None}
+    longest = int(np.argmax(length))
+    mine = cells[np.asarray(row) == longest]
+    middle = mine[np.argmin(np.linalg.norm(mine[:, :2] - mine[:, :2].mean(axis=0), axis=1))]
+    x, y, _z = survey.back(middle)
+    return {"rows": len(length), "length": float(np.sum(length)), "longest": float(length[longest]),
+            "x": float(x), "y": float(y)}
 
 
 def _held_at(state, measured, lines, ways, own_u) -> tuple:

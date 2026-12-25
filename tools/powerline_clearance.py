@@ -708,6 +708,120 @@ class Presence(Cells):
         return self.tree.query(xyz[:, :2], distance_upper_bound=distance + 0.7 * self.cell)[0] < np.inf
 
 
+class InTheAir:
+    """Long thin rows of building points high above everything else that was
+    seen there: conductors that a classifier took for a building look like
+    that. Kept: the lowest and the highest building point per square metre,
+    and the lowest point of anything else per cell of two metres, in tiles of
+    a grid that are made where there are points."""
+
+    SIDE = 256                     # metres
+    FREE = 4.0                     # so much is free below the lowest building point of a cell
+    ROW, GAP = 30.0, 6.5           # a row is this long, and its cells are this close
+    AREA, WIDE = 100, 11           # so many cells of a square of 11 m: a canopy or a wide bridge, no row
+    BESIDE, LEVEL = 3.2, 0.8       # a cell of a cable has two others this close, at the same height; stray points do not
+    EDGE = 12                      # metres of the tiles around that decide about a cell
+
+    def __init__(self):
+        self.built, self.tops, self.other = {}, {}, {}
+
+    def add(self, xyz, which):
+        """``which``: 0 for points of buildings, 1 for those that show what lies below, -1 for the others."""
+        for value, tiles, cell, sign in ((0, self.built, 1, 1), (0, self.tops, 1, -1), (1, self.other, 2, 1)):
+            mine = np.flatnonzero(which == value)
+            if len(mine) == 0:
+                continue
+            side = self.SIDE // cell
+            x, y = (np.floor(xyz[mine, i] / cell).astype(np.int64) for i in (0, 1))
+            tile_x, tile_y = x // side, y // side
+            place, z = (x - tile_x * side) * side + y - tile_y * side, (sign * xyz[mine, 2]).astype(np.float32)
+            first_x, first_y, wide = int(tile_x.min()), int(tile_y.min()), int(np.ptp(tile_y)) + 1
+            number = (tile_x - first_x) * wide + tile_y - first_y
+            # (Small whole numbers are sorted much faster.)
+            order = np.argsort(number.astype(np.uint16) if number.max() < 2 ** 16 else number, kind="stable")
+            cuts = np.flatnonzero(np.diff(number[order], prepend=-1, append=-1))
+            for low, high in zip(cuts[:-1], cuts[1:]):
+                here = order[low:high]
+                one = divmod(int(number[here[0]]), wide)
+                tile = tiles.setdefault((one[0] + first_x, one[1] + first_y), np.full(side * side, np.inf, dtype=np.float32))
+                np.minimum.at(tile, place[here], z[here])
+
+    def _with_edge(self, tiles, x, y, cell):
+        """A tile with the cells around it."""
+        side, edge = self.SIDE // cell, self.EDGE // cell
+        out = np.full((3 * side, 3 * side), np.inf, dtype=np.float32)
+        for i in range(3):
+            for j in range(3):
+                tile = tiles.get((x + i - 1, y + j - 1))
+                if tile is not None:
+                    out[i * side:(i + 1) * side, j * side:(j + 1) * side] = tile.reshape(side, side)
+        return out[side - edge:2 * side + edge, side - edge:2 * side + edge]
+
+    @staticmethod
+    def _around(mask, wide):
+        """How many cells are marked in the square of ``wide`` cells around each cell."""
+        half = wide // 2
+        total = np.pad(mask.astype(np.int32), (half + 1, half)).cumsum(axis=0).cumsum(axis=1)
+        return total[wide:, wide:] - total[:-wide, wide:] - total[wide:, :-wide] + total[:-wide, :-wide]
+
+    def cells(self, progress=None, cancelled=None):
+        """x, y and height of the building points that hang in the air, away
+        from real buildings: the lowest of each square metre, and the highest
+        when it is another one (a cable above a cable)."""
+        found, inner = [np.empty((0, 3))], slice(self.EDGE, -self.EDGE)
+        for n, (x, y) in enumerate(sorted(self.built)):
+            if cancelled is not None and cancelled():
+                raise RuntimeError("Cancelled")
+            if progress is not None:
+                progress(n / len(self.built))
+            low = self._with_edge(self.built, x, y, 1)
+            other = self._with_edge(self.other, x, y, 2).repeat(2, axis=0).repeat(2, axis=1)
+            built = np.isfinite(low)
+            free = built & (np.where(built, low, 0.0) - other >= self.FREE)
+            # A building stands on the ground, or hides what lies below it: such cells are together, also in a wall
+            # that is one cell wide, and those at its edge belong to it.
+            stands = built & ~free & np.isfinite(other)
+            hides = built & ~np.isfinite(other)
+            solid = (stands & (self._around(stands, 3) >= 3)) | (hides & (self._around(stands | hides, 3) >= 4))
+            area = self._around(free, self.WIDE) >= self.AREA
+            row = free & (self._around(solid, 7) == 0) & (self._around(area, self.WIDE + 2) == 0)
+            i, j = np.nonzero(row[inner, inner])
+            if len(i):
+                low = low[inner, inner][i, j]
+                high = -self.tops[(x, y)].reshape(self.SIDE, self.SIDE)[i, j]
+                place = np.column_stack([x * self.SIDE + i + 0.5, y * self.SIDE + j + 0.5])
+                found += [np.column_stack([place, low]), np.column_stack([place, high])[high - low > 1.0]]
+        return np.vstack(found)
+
+    @classmethod
+    def rows(cls, cells):
+        """(the cells that make up long rows, the number of their row, the length of each row)."""
+        if len(cells):
+            place = cells * [1.0, 1.0, cls.BESIDE / cls.LEVEL]
+            cells = cells[cKDTree(place).query_ball_point(place, cls.BESIDE, return_length=True) > 2]
+        if len(cells) == 0:
+            return np.empty((0, 3)), np.empty(0, np.int64), np.empty(0)
+        row = cls._joined(cells[:, :2])
+        number = int(row.max()) + 1
+        low, high = np.full((number, 2), np.inf), np.full((number, 2), -np.inf)
+        np.minimum.at(low, row, cells[:, :2])
+        np.maximum.at(high, row, cells[:, :2])
+        length = np.hypot(*(high - low).T) + 1.0
+        long = length >= cls.ROW
+        keep = long[row]
+        return cells[keep], (np.cumsum(long) - 1)[row[keep]], length[long]
+
+    @classmethod
+    def _joined(cls, xy):
+        """Number of the row of each place: those closer than GAP are in one."""
+        from scipy.sparse import coo_matrix
+        from scipy.sparse.csgraph import connected_components
+        coarse, inverse = np.unique(np.floor(xy / 2.0).astype(np.int64), axis=0, return_inverse=True)
+        pairs = cKDTree(2.0 * coarse).query_pairs(cls.GAP, output_type="ndarray")
+        graph = coo_matrix((np.ones(len(pairs), np.int8), (pairs[:, 0], pairs[:, 1])), shape=(len(coarse),) * 2)
+        return connected_components(graph, directed=False)[1][inverse.ravel()]
+
+
 class Highest(Cells):
     """The highest point of each cell."""
 

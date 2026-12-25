@@ -1221,9 +1221,14 @@ never modifies the point cloud.
 
 **Free, without a licence key.** The tool works on a point cloud that any
 program has classified, as long as it has a wire class. The free Airborne and
-Mobile mapping classifiers of this plugin give one. Only the *Power lines
-classifier*, the model made for line corridors, is a members' model and needs
-its licence.
+Mobile mapping classifiers of this plugin have one. In our tests the Airborne
+classifier found 98 % of the conductor points of a distribution line scanned by
+drone with its NVIDIA GPU engine, and 66 % with the standard engine. It was not
+made for high lines: there it lost between a quarter and nearly all conductor
+points, mostly to the building class, and took lattice towers for vegetation.
+The run warns when it sees cables with the building class (see below). Only the
+*Power lines classifier*, the model made for line corridors, is a members'
+model and needs its licence.
 
 > **What the result means.** Distances are measured to the conductors as they
 > hung when the point cloud was recorded. Other temperatures, loads, ice and
@@ -1277,12 +1282,25 @@ leaves the point cloud there, or its cables end inside it (then the span is
 service drop, is taken as whole. So is one that ends over a roof, unless its
 next pole stands ahead.
 
+**Cables with the building class.** A classifier can take a part of a cable, or
+a whole one, for a building. A cable whose points go on in another class beyond
+its end is *partly measured*. Building points that hang in the air in a long
+row, with the ground or anything else seen only metres below them, are named in
+the log and in the report, with the place of the longest row, and the spans
+beside them are *partly measured*. (A footbridge, a narrow roof or a row of
+trees with the building class looks the same. Cables in another class than
+building are only seen where they go on from a conductor or come close to
+one.) Look at the building class there in a 3D view. To correct
+it, draw a polygon around the line, without the houses near it, and run
+[Class from polygons](#class-from-polygons) with *Class to give* 14 and
+*Classes that may change* 6. Then run this tool on the new file.
+
 **Status of a span**, with the reason in its `note`:
 
 | Status | Meaning |
 |---|---|
 | Measured | The cables were seen, and so was what lies below and beside them |
-| Partly measured | Something is not known: the cables stop inside the point cloud, one is drawn over a part of the span only, no ground (or no point at all) was seen under more than a tenth of the span or 10 m of it, nothing was scanned beside the cables (the edge of the cloud, or a hole in it), wire points that are not on a cable lie close to it (a tree or a roof with the wire class, whose distance was not measured), objects of a class that is in none of the lists, or of the pole class away from the supports, do, or an assumed sag or swing had to be estimated because the support at an open end was not seen |
+| Partly measured | Something is not known: the cables stop inside the point cloud, one is drawn over a part of the span only, no ground (or no point at all) was seen under more than a tenth of the span or 10 m of it, nothing was scanned beside the cables (the edge of the cloud, or a hole in it), wire points that are not on a cable lie close to it (a tree or a roof with the wire class, whose distance was not measured), objects of a class that is in none of the lists, or of the pole class away from the supports, do, or an assumed sag or swing had to be estimated because the support at an open end was not seen, or points of the building class look like cables: they go on where a cable stops, or hang in the air beside the span |
 | To check | A conductor needs a look, or one may be missing (the span next to it has more, or wire points along the span are on no conductor). When a line carries fewer cables on three or more of its last spans, the note says so and the span is not *to check* |
 | Not assessed | Too little was seen, every conductor was rejected, or no conductor was found between two supports where a line seems to go on. An empty result on such a span says nothing |
 

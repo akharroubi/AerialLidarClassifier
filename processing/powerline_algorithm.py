@@ -47,7 +47,7 @@ from qgis.core import (
 )
 
 from ..config import PLUGIN_NAME, PLUGIN_VERSION
-from ..core.powerline_rules import assumed_text, classes_in_words
+from ..core.powerline_rules import assumed_text, classes_in_words, in_unit
 from ..utils import powerline_outputs as outputs
 from ..utils import powerline_report
 from ..utils import profile_plan
@@ -90,6 +90,7 @@ CLASSIFY = ("Automatic: classify first with the Power lines classifier if the fi
             "Classify first with the Power lines classifier")
 DISTANCE_UNITS = (("m", "Metres", 1.0), ("ft", "Feet", 0.3048))
 START_NEAR, START_FAR = 3.0, 5.0
+IN_THE_AIR = "hang in the air"          # what the engine says about conductors with the building class
 NOT_A_RULE = (
     "The distances used, {near:g} and {far:g} {unit}{also}, are the starting values of this tool. They "
     "are not a rule of any operator or country: set 'Closest distance' and 'Second distance' to "
@@ -482,9 +483,12 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
             "classes make the result complete. The class numbers are in the advanced parameters.</p>"
             "<p><b>Free, without a licence key.</b> The tool works on a point cloud that any program has "
             "classified, as long as it has a wire class. The free Airborne and Mobile mapping "
-            "classifiers of this plugin give one. Only the Power lines classifier, the model made for "
-            "line corridors, is a members' model and needs its licence: when it is unlocked on this "
-            "computer, a file without wire points is classified with it first.</p>"
+            "classifiers of this plugin have one. The Airborne classifier was not made for high lines: it "
+            "can take many of their conductors for buildings. The run warns when it sees that, and <i>Class "
+            "from polygons</i> can give these points the wire class. Only the "
+            "Power lines classifier, the model made for line corridors, is a members' model and needs its "
+            "licence: when it is unlocked on this computer, a file without wire points is classified with it "
+            "first.</p>"
             "<p><b>Conductors.</b> Each is a catenary fitted to its points, in a plane that may "
             "lean with the wind. Cables of a stack or a bundle are separated when the points show "
             "a gap between them. A conductor says how good it is: scatter of its points, share of "
@@ -988,7 +992,7 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
                     text = str(exc)
                     if "NO_WIRE " not in text:
                         raise
-                    reason = text.split("NO_WIRE ", 1)[1].split("\n")[0]
+                    reason = in_unit(text.split("NO_WIRE ", 1)[1].split("\n")[0], job["table_unit"])
             if attempt or classify != CLASSIFY_AUTO:
                 raise QgsProcessingException(
                     f"{reason} Without wire points there is no conductor to find. Set 'Wire classes' "
@@ -996,12 +1000,19 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
                     "first with a classifier that has a wire class. Nothing was written.")
             _index, open_here = self._power_lines()
             if not open_here:
+                locked = ("It is a members' model with a licence, and it is locked on this computer (plugin menu, \"Licence "
+                          "of the members' models\"). Nothing was written.")
+                if IN_THE_AIR in reason:
+                    raise QgsProcessingException(
+                        f"{reason} Give these points the wire class (the free tool 'Class from polygons' does it inside a "
+                        "polygon around the line), or classify the point cloud with a classifier made for power lines, "
+                        f"such as the Power lines classifier of this plugin. {locked}")
                 raise QgsProcessingException(
-                    f"{reason} Set 'Wire classes' (advanced parameters) to the class of the conductors, or "
-                    "classify the point cloud first: the free Airborne and Mobile mapping classifiers of this plugin "
-                    "have a wire class. The Power lines classifier finds conductors, poles, vegetation, buildings and "
-                    "ground in one run. It is a members' model with a licence, and it is locked on this computer (plugin "
-                    "menu, \"Licence of the members' models\"). Nothing was written.")
+                    f"{reason} Set 'Wire classes' (advanced parameters) to the class of the conductors, or classify the "
+                    "point cloud first. The free Airborne and Mobile mapping classifiers of this plugin have a wire class; "
+                    "the Airborne classifier can take conductors, above all those of high lines, for buildings. The "
+                    "Power lines classifier is made for power lines, and finds conductors, poles, "
+                    f"vegetation, buildings and ground in one run. {locked}")
             feedback.pushWarning(f"{reason} The point cloud is classified first with the Power lines classifier.")
             sources[:] = self._classify_first(sources, output_folder, context, feedback)
         raise QgsProcessingException("The point cloud could not be read. Nothing was written.")
@@ -1057,7 +1068,7 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
                 "spans", "spans_checked", "spans_part", "spans_to_check", "spans_missing", "spans_not", "spans_empty",
                 "spans_part_cables", "spans_part_below", "spans_rejected", "trees_lost", "trees_guessed", "supports",
                 "conductors", "rejected", "loose", "to_check", "wire_points", "wire_used",
-                "wire_apart", "wire_objects", "spans_side", "spans_assumed", "spans_unlisted", "spans_posts",
+                "wire_apart", "wire_objects", "air", "spans_air", "spans_side", "spans_assumed", "spans_unlisted", "spans_posts",
                 "spans_goes_on", "places", "nearer", "ground_places",
                 "trees", "own_returns", "own_returns_spans", "kinds", "unlisted")},
             "length_of_conductors": places.length(summary["length"], 1), "units_of_the_point_cloud": summary["units"],
@@ -1142,6 +1153,13 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
         if summary["loose"]:
             facts.append(("Short pieces of wire in no span, not measured",
                           f"{summary['loose']}: what is close to them is not in the result"))
+        if summary["air"]["length"]:
+            found = summary["air"]
+            facts.append(("Rows of building points in the air, without a conductor",
+                          f"{text(found['length'], 0)} in all, the longest ({text(found['longest'], 0)}) around x "
+                          f"{found['x']:.0f}, y {found['y']:.0f}: conductors that a classifier took for a building look like "
+                          "that, and a line or some of its cables can be missing in this result. A footbridge, a narrow "
+                          "roof or a row of trees with the building class looks the same"))
         if summary["wire_apart"] >= max(50, 0.005 * summary["wire_points"]):
             facts.append(("Wire points on no conductor and along no span",
                           f"{summary['wire_apart']:,}: a line of which too little was seen may be missing"))
@@ -1270,6 +1288,16 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
                 f"{summary['spans_side']}. The line runs along the edge of the point cloud there, or beside a hole in it: "
                 "what is close there is not known (field 'note' of the spans). Add the other tiles of the survey if there "
                 "are any.")
+        if summary["air"]["length"]:
+            found = summary["air"]
+            feedback.pushWarning(
+                f"Points of the building class hang in the air in long rows, {text(found['length'], 0)} in all, with nothing "
+                "for metres below them. Conductors that a classifier took for a building look like that. No conductor was "
+                "drawn there: a line, or some of its cables, can be missing from this result. (A footbridge, a narrow roof "
+                "or a row of trees with the building class looks the same.) The longest row, "
+                f"{text(found['longest'], 0)}, is around x {found['x']:.0f}, y {found['y']:.0f}: look at the building class "
+                "there in a 3D view. 'Class from polygons' can give such points the wire class."
+                + (f" Spans beside such rows: {some(summary['spans_air'])}." if summary["spans_air"] else ""))
         if summary["spans_objects"]:
             names = summary["spans_objects"]
             feedback.pushWarning(

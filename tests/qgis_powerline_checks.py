@@ -82,8 +82,8 @@ SCENE_TOOL = Path(__file__).resolve().parent / "powerline_scene.py"
 UTM = [[1024, 1], [1025, 1], [3072, 32631], [3076, 9001]]
 NEW_YORK = [[1024, 1], [1025, 1], [3072, 2263]]        # US survey feet, known by its code
 FOOT = 1200.0 / 3937.0
-CLOUD, FEET, NO_CRS, UNCLASSIFIED, FEET_NO_CRS, GAP, DATED = (WORK / f"{name}_0.las" for name in (
-    "line", "feet", "nocrs", "plain", "feetnocrs", "gap", "2026.03.07_line"))
+CLOUD, FEET, NO_CRS, UNCLASSIFIED, FEET_NO_CRS, GAP, TAKEN, ALL_TAKEN, DATED = (WORK / f"{name}_0.las" for name in (
+    "line", "feet", "nocrs", "plain", "feetnocrs", "gap", "taken", "alltaken", "2026.03.07_line"))
 TILES = [WORK / f"tile_{i}.las" for i in range(3)]
 
 
@@ -109,6 +109,8 @@ def write_surveys():
     make(name="plain", keys=UTM, classes=1)
     make(name="feetnocrs", unit=FOOT, origin=[1000000.0, 200000.0])
     make(name="gap", keys=UTM, gap=[60, 125])
+    make(name="taken", keys=UTM, taken="outer")
+    make(name="alltaken", keys=NEW_YORK, unit=FOOT, origin=[1000000.0, 200000.0], taken="all")
     make(name="2026.03.07_line", keys=UTM)
 
 
@@ -314,7 +316,8 @@ class Clearance(unittest.TestCase):
             with self.assertRaises(QgsProcessingException) as caught:
                 run(self.base("plain_locked", INPUT=str(UNCLASSIFIED)))
             for part in ("0 points of the wire class", "locked on this computer", "Nothing was written",
-                         "the free Airborne and Mobile mapping classifiers of this plugin have a wire class",
+                         "The free Airborne and Mobile mapping classifiers of this plugin have a wire class; the",
+                         "above all those of high lines, for buildings", "is made for power lines",
                          "a members' model with a licence"):
                 self.assertIn(part, str(caught.exception))
             self.assertFalse((self.out / "plain_locked").exists())
@@ -788,6 +791,43 @@ class Clearance(unittest.TestCase):
         self.assertNotIn(">None<", page)
         self.assertIn("Short pieces of wire in no span, not measured</td><td class=\"text\">1: what is close to them is "
                       "not in the result", page)
+
+    def test_92_cables_with_the_building_class(self):
+        """A classifier took an outer cable for a building: the log, the report
+        and the spans beside it say so. With every cable taken there is no
+        wire, and the refusal names the reason and not the way that led there."""
+        result, feedback = run(self.base("taken", INPUT=str(TAKEN)))
+        folder = Path(result["OUTPUT"])
+        said, = [w for w in feedback.warnings if "hang in the air in long rows" in w]
+        for part in ("350 m in all", "Conductors that a classifier took for a building look like that",
+                     "a line, or some of its cables, can be missing", "look at the building class there in a 3D view",
+                     "'Class from polygons' can give such points the wire class",
+                     "Spans beside such rows: L1 S1-S2, L1 S2-S3."):
+            self.assertIn(part, said)
+        self.assertRegex(said, r"The longest row, 35\d m, is around x 5001\d\d, y 400000[234]:")
+        spans, _ = rows(result["GEOPACKAGE"], "spans")
+        for row, _g in spans:
+            self.assertIn(row["status"], ("partly measured", "to check"))
+            self.assertRegex(row["note"], r"points of the building class hang in the air beside the conductors along 1\d\d m "
+                                          r"of the span: conductors that a classifier took for a building look like that")
+        page = (folder / "report.html").read_text(encoding="utf-8")
+        self.assertRegex(page, r"Rows of building points in the air, without a conductor</td><td class=\"text\">35\d m in all, "
+                               r"the longest \(35\d m\) around x 5001\d\d, y 400000[234]:")
+        counts = json.loads((folder / "run.json").read_text(encoding="utf-8"))["counts"]
+        self.assertEqual((counts["air"]["rows"], counts["spans_air"]), (1, [r["span"] for r, _g in spans]))
+        algorithm = algorithm_module.PowerLineClearanceAlgorithm
+        kept = algorithm._power_lines
+        try:
+            algorithm._power_lines = staticmethod(lambda: (3, False))
+            with self.assertRaises(QgsProcessingException) as caught:
+                run(self.base("all_taken", INPUT=str(ALL_TAKEN), DISTANCE_UNIT=1))
+            for part in ("0 points of the wire class", "hang in the air in long rows, 11", " ft in all",
+                         "Give these points the wire class (the free tool 'Class from polygons' does it",
+                         "locked on this computer", "Nothing was written"):
+                self.assertIn(part, str(caught.exception))
+            self.assertNotIn("free Airborne", str(caught.exception))
+        finally:
+            algorithm._power_lines = kept
 
     def test_98_the_log_gives_distances_as_they_were_typed(self):
         result, feedback = run(self.base("typed", NEAR=2.25, FAR=4.75, GROUND_LIMIT=8.76, VEGETATION_CLASSES=""))

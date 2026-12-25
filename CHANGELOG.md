@@ -31,6 +31,9 @@ A new tool, Power line clearance.
   uncertainty of its height). Every span has a status: measured, partly
   measured, to check or not assessed. An empty result is only shown as
   measured where cables and ground were seen.
+- The tool sees when a classifier took a cable, or a part of it, for a
+  building. The log and the report say how many metres and where, and the spans
+  concerned are partly measured.
 
 ### Fixed
 - **A batch of *Classify LiDAR Point Cloud* no longer stops at its second

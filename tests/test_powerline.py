@@ -1579,6 +1579,204 @@ def test_a_wall_that_comes_later_in_the_file(tmp_path, monkeypatch):
     assert len(drop) == 1 and drop[0]["reasons"] == ["1 conductor(s) end at a building"], drop
 
 
+@pytest.mark.parametrize("part, code", [("half", 6), ("outer", 6), ("middle", 6), ("start", 6), ("half", 2), ("half", 1)])
+def test_a_cable_that_goes_on_in_another_class(tmp_path, part, code):
+    """A classifier took a part of the cables for a building: that is no wall
+    they end at, and the tree under that part is not in the result."""
+    scene = plain((0, 180, 350, 520))
+    wire = scene.points(14)
+    x, y = wire[:, 0], wire[:, 1]
+    gone = {"half": (x > 240) & (x < 349), "outer": (y > 2) & (x > 90) & (x < 178),
+            "middle": (x > 70) & (x < 110), "start": (x > 2) & (x < 90)}[part]
+    scene.parts[14] = [wire[~gone]]
+    scene.add(code, wire[gone])
+    lost = wire[gone]
+    ball(scene, lost[np.argmin(np.abs(lost[:, 0] - np.median(lost[:, 0])))] + [0, 0, -2.3])
+    _, state, _, _, _ = measure(tmp_path, scene)
+    cut = [s for s in state["spans"] if min(s["supports"]) < 0]
+    assert cut and all(s["status"] == "partly measured" and s["part"][0] == "cables" for s in cut), state["spans"]
+    assert all("stop where points of another class, such as building, go on along the cable" in s["reasons"][0] for s in cut)
+    assert not any("end at a building" in reason for s in state["spans"] for reason in s["reasons"])
+
+
+def cut_before_the_last_pole(offsets, back=22.0, xs=(0, 40, 80), top=9, constant=300.0):
+    """A line whose cables have the building class over the last ``back`` metres."""
+    scene = plain(xs, offsets=offsets, top=top, constant=constant)
+    wire = scene.points(14)
+    gone = (wire[:, 0] > xs[-1] - back) & (wire[:, 0] < xs[-1] - 0.5)
+    scene.parts[14] = [wire[~gone]]
+    scene.add(6, wire[gone])
+    return scene, wire[gone]
+
+
+def without_ground(scene, x0, x1, y0, y1):
+    ground = scene.points(2)
+    scene.parts[2] = [ground[~((ground[:, 0] > x0) & (ground[:, 0] < x1) & (ground[:, 1] > y0) & (ground[:, 1] < y1))]]
+
+
+@pytest.mark.parametrize("offsets", [((-0.6, 0), (-0.2, 0), (0.2, 0), (0.6, 0)), ((-0.5, 0), (0, 0), (0.5, 0)),
+                                     ((0, 0), (0, 0.4), (0, 0.8), (0, 1.2))])
+def test_cables_side_by_side_are_no_roof(tmp_path, offsets):
+    """Close to each other, and cut at one place: the others are neither the
+    roof that one of them ends at, nor the wall."""
+    scene, _ = cut_before_the_last_pole(offsets)
+    _, state, _, _, _ = measure(tmp_path, scene)
+    last = [s for s in state["spans"] if min(s["supports"]) < 0]
+    assert last and all(s["status"] == "partly measured" and s["part"][0] == "cables" for s in last), state["spans"]
+
+
+@pytest.mark.parametrize("house", ["roof below", "eaves beside"])
+def test_a_cable_that_passes_a_house_does_not_end_there(tmp_path, house):
+    """Its own points have the building class there, 22 m before the pole."""
+    scene, gone = cut_before_the_last_pole(((0, 0),))
+    height = float(gone[np.argmin(np.abs(gone[:, 0] - 62)), 2])
+    y0, y1 = (-4.0, 6.0) if house == "roof below" else (0.7, 6.7)
+    x, y = (v.ravel() for v in np.meshgrid(np.arange(56, 70, 0.3), np.arange(y0, y1, 0.3)))
+    scene.add(6, np.column_stack([x, y, np.full(len(x), height - 0.8) if house == "roof below" else height + 0.5 * (y - 0.7)]))
+    without_ground(scene, 56, 70, y0, y1)
+    _, state, _, _, _ = measure(tmp_path, scene)
+    last, = [s for s in state["spans"] if min(s["supports"]) < 0]
+    assert last["status"] == "partly measured" and "end at a building" not in " ".join(last["reasons"]), last
+
+
+def test_cables_over_a_river(tmp_path):
+    """Three cables 1.4 m apart have the building class over the water, where
+    nothing was seen below them."""
+    scene = plain((0, 90, 180), offsets=((-1.4, 0), (0, 0), (1.4, 0)), top=12, constant=500.0)
+    wire = scene.points(14)
+    gone = (wire[:, 0] > 98) & (wire[:, 0] < 164)
+    scene.parts[14] = [wire[~gone]]
+    scene.add(6, wire[gone])
+    without_ground(scene, 97, 165, -61, 61)
+    _, state, _, _, _ = measure(tmp_path, scene)
+    banks = [s for s in state["spans"] if min(s["supports"]) < 0]
+    assert len(banks) == 2 and all(s["status"] == "partly measured" for s in banks), state["spans"]
+
+
+def test_a_circuit_above_mixed_points(tmp_path):
+    """The upper cables have the building class, and so has every second point
+    of the measured ones right below them."""
+    scene = plain((0, 180, 350))
+    wire = scene.points(14)
+    other = np.arange(len(wire)) % 2 == 0
+    scene.parts[14] = [wire[~other]]
+    scene.add(6, wire[other])
+    scene.add(6, wire + [0, 0, 8.0])
+    result, state, _, _, _ = measure(tmp_path, scene)
+    assert result["air"]["length"] > 300 and {tuple(s["part"]) for s in state["spans"]} == {("air",)}, state["spans"]
+
+
+def test_the_edge_of_a_roof_is_no_cable(tmp_path):
+    """A service drop ends at the gable of a house; the edge of the roof goes
+    on along its way, and the ground is seen beside it."""
+    scene = plain((0, 40, 80, 120), offsets=((0, 0),), top=9, constant=300.0)
+    scene.cable(1, 1, np.array([40.0, 0.0, 8.8]), np.array([40.5, 14.5, 5.5]), 400.0, per_m=20)
+    x, y = np.meshgrid(np.arange(40.2, 48, 0.25), np.arange(14.7, 26, 0.25))
+    ground = scene.points(2)
+    scene.parts[2] = [ground[~((ground[:, 0] > 40.2) & (ground[:, 0] < 48) & (ground[:, 1] > 14.7) & (ground[:, 1] < 26))]]
+    scene.add(6, np.column_stack([x.ravel(), y.ravel(), 5.3 - 0.2 * (y.ravel() - 14.7)]))
+    result, state, _, _, _ = measure(tmp_path, scene)
+    drop = [s for s in state["spans"] if min(s["supports"]) < 0]
+    assert len(drop) == 1 and drop[0]["reasons"] == ["1 conductor(s) end at a building"], drop
+    assert result["air"]["length"] == 0.0 and result["spans_air"] == []
+
+
+@pytest.mark.parametrize("above", [3.0, 8.0])
+def test_a_circuit_taken_for_a_building(tmp_path, above):
+    """The upper cables of a line have the building class everywhere: the
+    spans say that something hangs there, also after a review, and a cable
+    that is measured has none beside it."""
+    scene = plain((0, 180, 350))
+    upper = scenes_module.line_scene([(-3, 0.5 - above), (0, -above), (3, 0.5 - above)], [0, 180, 350], [16] * 3, 600.0, seed=5)
+    scene.add(6, np.vstack(upper.parts[14]))
+    result, state, _, paths, first = measure(tmp_path, scene)
+    assert result["air"]["rows"] == 1 and result["air"]["length"] == pytest.approx(350, abs=5)
+    assert 500_100 < result["air"]["x"] < 500_250                      # in the middle of the line, as the file counts
+    assert [s["part"] for s in state["spans"]] == [["air"]] * 2 and result["spans_air"] == [s["name"] for s in state["spans"]]
+    assert all(s["status"] == "partly measured" and s["air"] > 150 for s in state["spans"])
+    job, _ = job_of(tmp_path, paths, near_points=False, review=str(first))
+    again = worker.run(job)
+    assert again["air"] == pytest.approx(result["air"]) and again["spans_air"] == result["spans_air"]
+
+
+def test_returns_of_a_cable_are_no_missing_cable(tmp_path):
+    """Every fourth point of the cables has the building class: they lie on
+    conductors that are measured."""
+    scene = plain((0, 180, 350))
+    wire = scene.points(14)
+    other = np.arange(len(wire)) % 4 == 0
+    scene.parts[14] = [wire[~other]]
+    scene.add(6, wire[other])
+    result, state, _, _, _ = measure(tmp_path, scene)
+    assert result["air"]["length"] == 0.0 and {s["status"] for s in state["spans"]} == {"measured"}, state["spans"]
+
+
+def test_no_wire_but_cables_in_the_building_class(tmp_path):
+    scene = plain((0, 180, 350))
+    scene.add(6, np.vstack(scene.parts.pop(14)))
+    scene.parts[14] = []
+    paths = scenes_module.write(scene, tmp_path, "scene")
+    job, _ = job_of(tmp_path, paths, near_points=False)
+    with pytest.raises(worker.Refused, match="NO_WIRE.*0 points of the wire class.*hang in the air in long rows, 35. m in all"):
+        worker.run(job)
+
+
+def rows_of(built, ground):
+    air = clearance.InTheAir()
+    for some, layer in ((built, 0), (ground, 1)):
+        for part in np.array_split(some, 3):                    # as blocks of a file
+            air.add(part, np.full(len(part), layer))
+    return air.rows(air.cells())
+
+
+def covered(boxes, height, per, rng):
+    """Roofs, and the ground around them."""
+    ground = np.column_stack([rng.uniform(-60, 360, (int(420 * 420 * per), 2)), np.zeros(int(420 * 420 * per))])
+    roofs = []
+    for x0, x1, y0, y1 in boxes:
+        n = int((x1 - x0) * (y1 - y0) * per)
+        roofs.append(np.column_stack([rng.uniform(x0, x1, n), rng.uniform(y0, y1, n), np.full(n, height)]))
+        ground = ground[~((ground[:, 0] > x0 + 0.3) & (ground[:, 0] < x1 - 0.3) & (ground[:, 1] > y0 + 0.3) & (ground[:, 1] < y1 - 0.3))]
+    return np.vstack(roofs), ground
+
+
+@pytest.mark.parametrize("per", [1.0, 4.0])
+def test_buildings_are_no_rows_in_the_air(per):
+    rng = np.random.default_rng(3)
+    for boxes in ([(x, x + 10, y, y + 8) for x in range(0, 300, 16) for y in (0, 30)],
+                  [(x, x + 5.5, y, y + 5.5) for x in range(0, 300, 9) for y in (0, 12)], [(0, 200, 0, 9)]):
+        roofs, ground = covered(boxes, 6.5, per, rng)
+        assert len(rows_of(roofs, ground)[2]) == 0
+    # A street front along the grid, scanned from the street, with balconies and a cornice.
+    x = rng.uniform(0, 120, 40_000)
+    front = np.column_stack([x, np.full(len(x), 10.3), rng.uniform(0, 14, len(x))])
+    far = np.column_stack([rng.uniform(0, 120, 9000), rng.uniform(9.2, 10.3, 9000), rng.choice([5.0, 8.0, 14.0], 9000)])
+    ground = np.column_stack([rng.uniform(-10, 130, 30_000), rng.uniform(0, 10.2, 30_000), np.zeros(30_000)])
+    assert len(rows_of(np.vstack([front, far]), ground)[2]) == 0
+    # Stray points high above a street, one after the other.
+    stray = np.column_stack([np.sort(rng.uniform(0, 200, 160)), rng.uniform(0, 6, 160), rng.uniform(20, 45, 160)])
+    assert len(rows_of(stray, ground)[2]) == 0
+    # A wall from top to bottom; and a wide canopy, with the ground seen below it.
+    wall = np.column_stack([rng.uniform(0, 80, 6000), rng.normal(5, 0.05, 6000), rng.uniform(0, 12, 6000)])
+    _, ground = covered([(0, 1, 0, 1)], 6.5, per, rng)
+    assert len(rows_of(wall, ground)[2]) == 0
+    if per > 1:
+        assert len(rows_of(covered([(0, 60, 0, 25)], 7.0, per, rng)[0], ground)[2]) == 0
+
+
+@pytest.mark.parametrize("apart, turn", [(0.0, 0.0), (1.0, 37.0), (2.0, 90.0), (3.0, 215.0), (7.0, 300.0)])
+def test_cables_in_the_building_class_are_rows(apart, turn):
+    """Also across the tiles of the grid, and at negative coordinates."""
+    rng, a = np.random.default_rng(4), np.radians(turn)
+    x = np.tile(np.sort(rng.uniform(0, 600, 1200)), 3)
+    y = np.repeat([0.0, apart, 2 * apart], 1200) + rng.normal(0, 0.05, 3600)
+    wire = np.column_stack([x * np.cos(a) - y * np.sin(a), x * np.sin(a) + y * np.cos(a), 14 + (x - 300) ** 2 / 9000])
+    ground = np.column_stack([rng.uniform(-620, 620, (1_600_000, 2)), np.zeros(1_600_000)])
+    cells, row, length = rows_of(wire, ground)
+    assert length.sum() > 540 and length.max() < 620 and len(cells) == len(row) and set(row) == set(range(len(length)))
+    assert np.abs(-cells[:, 0] * np.sin(a) + cells[:, 1] * np.cos(a) - apart).max() < apart + 1.0
+
+
 def test_a_tree_at_a_support_counts_for_both_spans(tmp_path):
     scene = plain((0, 150, 300))
     ball(scene, [150, 5.5, 15.5], 0.7)
