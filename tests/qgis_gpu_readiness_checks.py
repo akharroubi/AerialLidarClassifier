@@ -575,18 +575,52 @@ class GpuReadiness(unittest.TestCase):
                 self.assertEqual(panel.classifier_id, "mobile_mapping")
                 self.assertFalse(panel.run_btn.isEnabled())
 
-    def test_closing_the_dock_during_a_run_lets_the_reopened_dock_run(self):
+    def test_airborne_is_not_ready_without_pytorch(self):
+        """1.8.1: the Airborne panel said 'Ready · standard engine' when
+        PyTorch did not load; that engine needs it too."""
+        panel = self._panel({"available": False, "reason": "torch_import_failed"},
+                            model_id=registry.LITEPT_L_DALES.id)
+        self.assertEqual(panel.classifier_id, "airborne")
+        panel.files = [Path("tile.las")]
+        panel.output_widget.setFilePath(str(Path.home()))
+        self.assertFalse(panel.model_gate_ok)
+        self.assertIn("PyTorch not loaded", panel.model_label.text())
+        self.assertFalse(panel.run_btn.isEnabled())
+        self.assertIn("Repair dependencies", panel.current_file_label.text())
+        self.assertNotIn("meanwhile", panel.model_label.toolTip())
+        # A repair put it right: the panel looks again when it is shown.
+        panel_module = module("gui.main_panel")
+        panel.show()
+        with patch.object(panel_module, "get_gpu_info", return_value={"available": False, "reason": "no_gpu"}):
+            panel.close()
+            panel.show()
+        self.assertTrue(panel.model_gate_ok, panel.model_gate_message)
+        self.assertTrue(panel.run_btn.isEnabled(), panel.current_file_label.text())
+
+    def test_closing_the_dock_during_a_run_keeps_the_run(self):
+        """1.8.1: closing the panel for more room cancelled the run. It now
+        hides the panel, as its toolbar button does."""
         from unittest.mock import MagicMock
         panel = self._panel({"available": True, "backend": "cuda", "name": "NVIDIA RTX 3090", "mem": 24.})
         task = MagicMock()
         task.isCanceled.return_value = False
         panel.task, panel._running = task, True
         panel.cancel_btn.setEnabled(True)
+        panel.show()
         panel.close()
+        self.assertFalse(panel.isVisible())
+        task.cancel.assert_not_called()
+        self.assertIs(panel.task, task)
+        self.assertTrue(panel._running)
+        self.assertTrue(panel.cancel_btn.isEnabled())
+        self.assertTrue(panel._log_connected)
+        panel.show()
+        panel._cancel()
         task.cancel.assert_called_once()
+        # The run over, closing stops listening to the log and lets the task go.
+        panel._running = False
+        panel.close()
         self.assertIsNone(panel.task)
-        self.assertFalse(panel._running)
-        self.assertFalse(panel.cancel_btn.isEnabled())
         self.assertFalse(panel._log_connected)
         panel.show()
         self.assertTrue(panel._log_connected)

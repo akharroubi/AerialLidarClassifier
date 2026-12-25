@@ -75,7 +75,8 @@ from ..utils.class_mapping import supports_output_codes, validate_model_output_f
 from ..utils.las_units import resolve_units
 from ..utils.las_utils import strip_copc_vlrs as _strip_copc_from_header
 from ..utils.logger import log_info, log_warning
-from ..utils.output_safety import (atomic_output_path, validate_output_paths, validate_label_field, validate_waveform_storage,
+from ..utils.output_safety import (atomic_output_path, require_writable_folder, validate_output_paths,
+                                   validate_label_field, validate_waveform_storage,
                                    checked_predictions, label_values, assign_labels, add_label_metadata,
                                    upgrade_header_preserving_fields, convert_points_preserving_fields,
                                    extra_dim_description, file_signature, output_record_length,
@@ -257,7 +258,9 @@ def streaming_tiled_classify(
     # usually on C:, often the smallest and fullest drive, while the output
     # folder is where the user expects large files to land.
     workroot = Path(output_path).parent
-    workroot.mkdir(parents=True, exist_ok=True)
+    # (Checked first: in a folder of Windows that takes no new folder, mkdtemp
+    # below would try names without an end.)
+    require_writable_folder(workroot, subfolder=True)
     _check_temp_space(workroot, n_points, tiles, buffer_m, emit_warning,
                       output_bytes=output_bytes, chunk_size=chunk_size)
 

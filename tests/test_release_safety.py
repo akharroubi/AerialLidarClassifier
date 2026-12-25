@@ -2,6 +2,7 @@
 import hashlib
 import os
 from pathlib import Path
+import stat
 import tempfile
 import types
 import unittest
@@ -10,6 +11,7 @@ from unittest.mock import patch
 import laspy
 import numpy as np
 from _load import load_plugin_module
+from read_only_folder import read_only_folder
 
 safety = load_plugin_module('utils.output_safety')
 weights = load_plugin_module('utils.weights')
@@ -30,6 +32,105 @@ class ReleaseSafety(unittest.TestCase):
                 safety.validate_output_paths([a], [b, b])
             self.assertEqual(a.read_bytes(), b'a')
             self.assertEqual(b.read_bytes(), b'b')
+
+    def test_two_inputs_with_one_result_are_both_named(self):
+        """1.8.1: 'Use separate output folders' named neither of them, and the
+        panel has one output folder."""
+        with tempfile.TemporaryDirectory() as folder:
+            tile, copy = Path(folder) / 'tile_1.laz', Path(folder) / 'tile_1.copc.laz'
+            result = Path(folder) / 'tile_1_classified.laz'
+            with self.assertRaises(ValueError) as caught:
+                safety.validate_output_paths([tile, copy], [result, result])
+            said = str(caught.exception)
+            self.assertIn('Two inputs have the same output: tile_1.laz and tile_1.copc.laz', said)
+            self.assertIn('Remove one of them from the list', said)
+            # The same name in two folders: told apart by their folders.
+            one, other = Path(folder) / 'a' / 't.laz', Path(folder) / 'b' / 't.laz'
+            with self.assertRaises(ValueError) as caught:
+                safety.validate_output_paths([one, other], [result, result])
+            self.assertIn(f'{one} and {other}', str(caught.exception))
+
+    def test_every_path_of_a_batch_is_resolved_once(self):
+        """1.8.1: every file was compared with every other one, two paths
+        resolved on the disk each time: more than ten minutes for 300 tiles."""
+        with tempfile.TemporaryDirectory() as folder:
+            inputs = [Path(folder) / f'tile_{n}.laz' for n in range(12)]
+            outputs = [Path(folder) / 'out' / f'tile_{n}_classified.laz' for n in range(12)]
+            resolved = []
+            real = Path.resolve
+
+            def resolve(path, *args, **kwargs):
+                resolved.append(path)
+                return real(path, *args, **kwargs)
+            with patch.object(Path, 'resolve', resolve):
+                safety.validate_output_paths(inputs, outputs)
+            self.assertLessEqual(len(resolved), len(inputs) + len(outputs))
+            # Cancel is looked at meanwhile.
+            with self.assertRaises(InterruptedError):
+                safety.validate_output_paths(inputs, outputs, lambda: True)
+
+    def test_a_folder_that_takes_no_file_is_refused_at_once(self):
+        """1.8.1: on Windows tempfile tried two thousand million names in such
+        a folder (here twenty, so that this check ends with the old code)."""
+        with tempfile.TemporaryDirectory() as folder, patch.object(tempfile, 'TMP_MAX', 20):
+            shared = Path(folder) / 'shared'
+            shared.mkdir()
+            target = shared / 'result.laz'
+            target.write_bytes(b'good')
+            with read_only_folder(shared):
+                with self.assertRaises(PermissionError) as caught:
+                    with safety.atomic_output_path(target) as temporary:
+                        temporary.write_bytes(b'new')
+                self.assertIn(str(shared), str(caught.exception))
+                self.assertIn('Choose another output folder', str(caught.exception))
+                for subfolder in (False, True):
+                    with self.assertRaises(safety.OutputFolderError):
+                        safety.require_writable_folder(shared, subfolder=subfolder)
+                # A folder that would have to be made in it.
+                with self.assertRaises(safety.OutputFolderError):
+                    safety.require_writable_folder(shared / 'results')
+            self.assertEqual(target.read_bytes(), b'good')
+            for subfolder in (False, True):
+                safety.require_writable_folder(shared / 'made' / 'now', subfolder=subfolder)
+            self.assertEqual(list((shared / 'made' / 'now').iterdir()), [])
+            self.assertEqual(sorted(path.name for path in shared.iterdir()), ['made', 'result.laz'])
+
+    def test_a_result_has_the_permissions_of_any_new_file(self):
+        """1.8.1: on Linux and macOS only its maker could read a result (the
+        file of tempfile.mkstemp), and a file the group could read became
+        private when it was written again."""
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / 'result.laz'
+            with patch.object(tempfile, 'mkstemp', side_effect=AssertionError('private file')):
+                with safety.atomic_output_path(target) as temporary:
+                    temporary.write_bytes(b'one')
+            if os.name == 'nt':
+                # Stand-in for the other systems: what is asked of them.
+                target.write_bytes(b'one')
+                asked = []
+                new = Path(folder) / 'new.laz'
+                new.write_bytes(b'two')
+                with patch.object(safety.os, 'chmod', lambda path, mode: asked.append((path, mode))):
+                    safety._keep_permissions(new, target, system='nt')
+                    self.assertEqual(asked, [])
+                    safety._keep_permissions(new, target, system='posix')
+                    self.assertEqual(asked, [(str(new), stat.S_IMODE(os.stat(target).st_mode))])
+                    asked.clear()
+                    safety._keep_permissions(new, Path(folder) / 'none.laz', system='posix')
+                    self.assertEqual(asked, [])        # nothing is replaced: a new file
+                with patch.object(safety.os, 'chmod', side_effect=PermissionError('no modes here')):
+                    safety._keep_permissions(new, target, system='posix')      # not a failure
+                return
+            mask = os.umask(0o022)
+            try:
+                for expected in (0o644, 0o664, 0o600):
+                    if expected != 0o644:
+                        os.chmod(target, expected)
+                    with safety.atomic_output_path(target) as temporary:
+                        temporary.write_bytes(b'two')
+                    self.assertEqual(stat.S_IMODE(os.stat(target).st_mode), expected)
+            finally:
+                os.umask(mask)
 
     def test_atomic_failure_retains_existing_output(self):
         with tempfile.TemporaryDirectory() as folder:

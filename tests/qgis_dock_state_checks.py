@@ -538,13 +538,303 @@ class RunState(PanelCase):
         self.assertTrue(panel.set_classifier('airborne'))
         self.assertEqual(self.enabled(panel), before)
 
-    def test_closing_the_panel_during_a_run_gives_the_controls_back(self):
+    def bar_texts(self):
+        return [item.text() for item in self.iface.bar.items()]
+
+    def test_closing_the_panel_during_a_run_keeps_the_run(self):
+        """1.8.1: the X of the panel cancelled a run of hours, and only the
+        panel that was just closed said so."""
         panel = self.panel()
         task, before = self.start(panel)
+        panel.show()
         panel.close()
-        self.assertTrue(task.isCanceled())
+        self.assertFalse(task.isCanceled())
+        self.assertTrue(panel._running)
+        self.assertIs(panel.task, task)
+        self.assertEqual(len([text for text in self.bar_texts() if 'goes on' in text]), 1, self.bar_texts())
+        # The end reaches the closed panel and the message bar of QGIS.
+        task.taskCompleted.emit()
         self.assert_idle_again(panel, before)
-        self.assertIn('closed', panel.current_file_label.text())
+        self.assertTrue([text for text in self.bar_texts() if 'Classification complete' in text], self.bar_texts())
+        # Nothing runs: closing says nothing.
+        self.iface.bar.clearWidgets()
+        panel.show()
+        panel.close()
+        self.assertEqual(self.bar_texts(), [])
+
+    def shown_more(self, panel):
+        """What the last message of QGIS's bar shows under "Show more"."""
+        buttons = [b for b in self.iface.bar.findChildren(panel_module.QPushButton) if b.text() == 'Show more']
+        self.assertTrue(buttons)
+        with patch.object(panel, '_show_details') as details:
+            buttons[-1].click()
+        return details.call_args.args[0]
+
+    def test_a_failed_run_shows_the_whole_reason(self):
+        """1.8.1: the status line said 'see the Log', and the message bar was
+        cut after 200 characters, just before the advice."""
+        panel = self.panel()
+        task, before = self.start(panel)
+        reason = ('Failed on USGS_LPC_CA_SanFrancisco_B23_10SEG0045.laz: Not enough memory to classify '
+                  'USGS_LPC_CA_SanFrancisco_B23_10SEG0045.laz in one piece: 350,000,000 points need about '
+                  '98.6 GB of memory in one piece and 20.1 GB is available. '
+                  "Tick 'Tile large files' (Advanced parameters) & run again: <advice>")
+        task.error_message = reason + '\nTraceback (most recent call last):\n  File "x.py", line 1'
+        task.taskTerminated.emit()
+        self.assert_idle_again(panel, before)
+        shown = panel.current_file_label.text()
+        self.assertTrue(shown.startswith('Error: Failed on USGS'), shown)
+        self.assertIn('& run again: <advice>', shown)
+        self.assertNotIn('Traceback', shown)
+        self.assertEqual(self.bar_texts()[-1:], [panel_module._BAR_LONG_FAILURE])
+        self.assertIn(reason, self.shown_more(panel))
+        # A short reason stands in the bar itself (which reads HTML).
+        self.iface.bar.clearWidgets()
+        task, before = self.start(panel)
+        task.error_message = 'CUDA <out> of memory'
+        task.taskTerminated.emit()
+        self.assertEqual(self.bar_texts()[-1:], ['Classification failed: CUDA &lt;out&gt; of memory'])
+
+    def finished(self, task, total, done, failures=()):
+        """What a batch of ``total`` files leaves in its task."""
+        out = Path(self.folder.name)
+        task.files = [out / f'tile_{n}.las' for n in range(1, total + 1)]
+        task.output_files = [out / f'tile_{n}_classified.las' for n in done]
+        task.result_sources = dict(zip(task.output_files, [out / f'tile_{n}.las' for n in done]))
+        task.failures = [(out / f'tile_{n}.las', why) for n, why in failures]
+
+    def test_a_batch_with_failures_says_which_and_loads_the_others(self):
+        panel = self.panel()
+        task, before = self.start(panel)
+        self.finished(task, 5, (1, 3, 5), ((2, 'cut <short>'), (4, 'in degrees')))
+        task.files_begun = 5
+        task.current_file_name, task.files_processed = 'tile_5.las', 4
+        panel._on_progress(80)
+        self.assertIn('2 failed so far', panel.current_file_label.text())
+        with patch.object(panel, '_load_output_layers') as load:
+            task.taskCompleted.emit()
+        self.assert_idle_again(panel, before)
+        self.assertEqual([path.name for path in load.call_args.args[0]],
+                         [path.name for path in task.output_files])
+        shown = panel.current_file_label.text()
+        self.assertIn('3 of 5 files were classified', shown)
+        self.assertIn('2 failed: tile_2.las, tile_4.las', shown)
+        self.assertIn('tile_2.las: cut <short>', panel.log_text.toPlainText())
+        item = self.iface.bar.items()[-1]
+        self.assertEqual(item.level(), panel_module.Qgis.MessageLevel.Warning)      # not a success
+        self.assertEqual(item.text(), '3 of 5 files were classified. 2 failed.')
+        self.assertEqual([b.text() for b in item.findChildren(panel_module.QPushButton)],
+                         ['Open folder', 'Show more'])
+        more = self.shown_more(panel)
+        for words in ('tile_2.las: cut <short>', 'tile_4.las: in degrees', 'tile_3_classified.las'):
+            self.assertIn(words, more)
+
+    def test_a_batch_that_stopped_says_what_is_finished(self):
+        panel = self.panel()
+        task, before = self.start(panel)
+        self.finished(task, 200, range(1, 37), ((37, 'No space left on device'),))
+        task.files_begun = 37
+        task.error_message = ('Failed on tile_37.las: No space left on device. The run stopped here. '
+                              'The disk of the output folder is full')
+        with patch.object(panel, '_load_output_layers') as load:
+            task.taskTerminated.emit()
+        self.assert_idle_again(panel, before)
+        self.assertEqual(len(load.call_args.args[0]), 36)
+        rest = (f'36 of 200 files were classified and kept in {Path(self.folder.name)}. '
+                '163 were not started.')
+        self.assertEqual(panel.current_file_label.text(), f'Error: {task.error_message}. {rest}')
+        self.assertEqual(self.iface.bar.items()[-1].text(), f'The classification stopped. {rest}')
+        more = self.shown_more(panel)
+        self.assertIn('Not started: 163 file(s).', more)
+        self.assertIn('tile_36_classified.las', more)
+        self.assertIn('tile_36_classified.las', panel.log_text.toPlainText())
+        # Stopped before the first file (a folder that takes nothing): the reason only.
+        task, before = self.start(panel)
+        self.finished(task, 3, ())
+        task.files_begun, task.error_message = 0, 'The output folder cannot be written.'
+        task.taskTerminated.emit()
+        self.assertEqual(panel.current_file_label.text(), 'Error: The output folder cannot be written.')
+        # Loading is the user's choice, here as after a complete run.
+        panel.load_result_check.setChecked(False)
+        task, before = self.start(panel)
+        self.finished(task, 2, (1,), ((2, 'why'),))
+        task.error_message = 'why'
+        with patch.object(panel, '_load_output_layers') as load:
+            task.taskTerminated.emit()
+        load.assert_not_called()
+
+
+class FilesAndFolder(PanelCase):
+    """1.8.1: which files are taken, where the results go, and that a result
+    of another survey is not replaced without a question."""
+
+    def survey(self, name, *files):
+        folder = Path(self.folder.name) / name
+        folder.mkdir(exist_ok=True)
+        for file in files:
+            (folder / file).write_bytes(b'x')
+        return folder
+
+    def empty_panel(self):
+        with patch.object(panel_module, 'get_gpu_info', return_value={'available': False, 'reason': 'no_gpu'}):
+            panel = panel_module.ClassifierDockWidget(self.iface, self.iface.window)
+        self.addCleanup(self._close, panel)
+        self.addCleanup(panel._stop_background_work)
+        return panel
+
+    def asked(self, panel, answer=False):
+        """Run, and what the user was asked before it (None: nothing)."""
+        # (create: with the code before 1.8.1 nothing is asked.)
+        with patch.object(panel_module.ClassifierDockWidget, '_confirm_replace', create=True,
+                          return_value=answer) as question:
+            before = len(FakeTask.made)
+            panel._run()
+        started = len(FakeTask.made) > before
+        if not question.called:
+            self.assertTrue(started)
+            return None
+        self.assertEqual(started, answer)
+        return [path.name for path in question.call_args.args[0]]
+
+    def test_the_folder_follows_the_files_until_the_user_chooses_one(self):
+        first = self.survey('survey_A', 'cloud_merged.las')
+        second = self.survey('survey_B', 'cloud_merged.las')
+        third = self.survey('survey_C', 'cloud_merged.las')
+        panel = self.empty_panel()
+        panel._on_files_dropped([first / 'cloud_merged.las'])
+        self.assertEqual(Path(panel.output_widget.filePath()), first)
+        self.assertNotIn('The results go to', panel.current_file_label.text())
+        self.assertIsNone(self.asked(panel))
+        FakeTask.made[-1].taskCompleted.emit()
+        panel._on_files_dropped([third / 'cloud_merged.las'])       # the same list
+        self.assertEqual(Path(panel.output_widget.filePath()), first)
+        panel._clear_files()
+        panel._on_files_dropped([second / 'cloud_merged.las'])
+        self.assertEqual(Path(panel.output_widget.filePath()), second)
+        panel._save_settings()
+        # The next session shows the last folder, and follows a new list too.
+        later = self.empty_panel()
+        self.assertEqual(Path(later.output_widget.filePath()), second)
+        later._on_files_dropped([third / 'cloud_merged.las'])
+        self.assertEqual(Path(later.output_widget.filePath()), third)
+        # A folder the user chose stays, in this session and the next one, and is named.
+        chosen = self.survey('results')
+        later.output_widget.setFilePath(str(chosen))
+        later._clear_files()
+        later._on_files_dropped([first / 'cloud_merged.las'])
+        self.assertEqual(Path(later.output_widget.filePath()), chosen)
+        self.assertIn(f'The results go to {chosen}', later.current_file_label.text())
+        later._save_settings()
+        last = self.empty_panel()
+        last._on_files_dropped([second / 'cloud_merged.las'])
+        self.assertEqual(Path(last.output_widget.filePath()), chosen)
+
+    def test_a_folder_saved_by_an_older_version_stays(self):
+        kept, new = self.survey('kept'), self.survey('new', 'tile.las')
+        Settings.store[f'{panel_module.SETTINGS_PREFIX}/output_dir'] = str(kept)
+        panel = self.empty_panel()
+        panel._on_files_dropped([new / 'tile.las'])
+        self.assertEqual(Path(panel.output_widget.filePath()), kept)
+        self.assertIn(f'The results go to {kept}', panel.current_file_label.text())
+
+    def test_a_list_made_during_a_run_gets_its_folder_after_it(self):
+        first, second = self.survey('a', 'tile.las'), self.survey('b', 'tile.las')
+        panel = self.empty_panel()
+        panel._on_files_dropped([first / 'tile.las'])
+        self.assertIsNone(self.asked(panel))
+        panel._clear_files()
+        panel._on_files_dropped([second / 'tile.las'])
+        self.assertEqual(Path(panel.output_widget.filePath()), first)       # that of the run
+        FakeTask.made[-1].taskCompleted.emit()
+        self.assertEqual(Path(panel.output_widget.filePath()), second)
+
+    def test_results_of_another_survey_are_replaced_only_after_a_question(self):
+        old = self.survey('2021', 'tile_1_classified.las', 'tile_2_classified.las')
+        new = self.survey('2024', 'tile_1.las', 'tile_2.las', 'tile_3.las')
+        panel = self.empty_panel()
+        panel.output_widget.setFilePath(str(old))
+        panel._on_files_dropped([new / f'tile_{n}.las' for n in (1, 2, 3)])
+        self.assertEqual(self.asked(panel, answer=False), ['tile_1_classified.las', 'tile_2_classified.las'])
+        self.assertFalse(panel._running)
+        self.assertTrue(panel.run_btn.isEnabled())
+        panel.suffix_edit.setText('_2024')
+        self.assertIsNone(self.asked(panel))                # nothing of that name
+        task = FakeTask.made[-1]
+        task.taskCompleted.emit()
+        panel.suffix_edit.setText('_classified')
+        self.assertEqual(len(self.asked(panel, answer=True)), 2)
+        # The same files again: the results are this panel's own.
+        task = FakeTask.made[-1]
+        task.output_files = [old / f'tile_{n}_classified.las' for n in (1, 2, 3)]
+        task.result_sources = {old / f'tile_{n}_classified.las': new / f'tile_{n}.las' for n in (1, 2, 3)}
+        for path in task.output_files:
+            path.write_bytes(b'result')
+        panel.load_result_check.setChecked(False)
+        task.taskCompleted.emit()
+        self.assertIsNone(self.asked(panel))
+        FakeTask.made[-1].taskCompleted.emit()
+        # One was changed since (corrected by hand): asked again, for that one.
+        (old / 'tile_2_classified.las').write_bytes(b'corrected by hand')
+        self.assertEqual(self.asked(panel, answer=False), ['tile_2_classified.las'])
+
+    def test_the_question_names_the_files_and_keeps_them_by_default(self):
+        panel = self.empty_panel()
+        panel.files = [Path(self.folder.name) / f'tile_{n}.las' for n in range(1, 9)]
+        seen = []
+
+        def answer(box, press):
+            seen.append(box)
+            button = [b for b in box.buttons() if b.text().replace('&', '') == press][0]
+            button.click()
+        for press, expected in (('Replace', True), ('Cancel', False)):
+            with patch.object(panel_module.QMessageBox, 'exec', lambda box, p=press: answer(box, p)):
+                self.assertIs(panel._confirm_replace(
+                    [Path(f'tile_{n}_classified.las') for n in range(1, 6)], 'D:\\2021'), expected)
+        text = seen[0].text()
+        self.assertIn('5 of the 8 results already exist in D:\\2021', text)
+        self.assertIn('tile_3_classified.las and 2 more', text)
+        self.assertEqual(seen[0].defaultButton().text().replace('&', ''), 'Cancel')
+
+    def test_display_copies_of_qgis_are_left_out_and_named(self):
+        folder = self.survey('tiles', 'tile_1.laz', 'tile_1.copc.laz', 'tile_2.las', 'tile_2.copc.laz',
+                             'TILE_3.LAZ', 'delivered.copc.laz', 'x.0123456789ab.qgis-view.copc.laz', 'notes.txt')
+        from fnmatch import fnmatchcase
+        panel = self.empty_panel()
+
+        def glob(path, pattern, **_options):        # as on Linux: the case counts
+            return [p for p in path.iterdir() if fnmatchcase(p.name, pattern)]
+        with patch.object(panel_module.QFileDialog, 'getExistingDirectory', return_value=str(folder)), \
+                patch.object(Path, 'glob', glob):
+            panel._add_folder()
+        self.assertEqual({path.name for path in panel.files},
+                         {'tile_1.laz', 'tile_2.las', 'TILE_3.LAZ', 'delivered.copc.laz'})
+        said = [item.text() for item in panel.message_bar.items()]
+        self.assertEqual(len(said), 1, said)
+        for words in ('2 display copies left out', 'tile_1.copc.laz', 'tile_2.copc.laz'):
+            self.assertIn(words, said[0])
+        self.assertIsNone(self.asked(panel))
+        # The whole folder marked and dropped: the same.
+        panel._clear_files()
+        panel._on_files_dropped(sorted(p for p in folder.iterdir() if p.suffix == '.laz'))
+        self.assertNotIn('tile_1.copc.laz', [path.name for path in panel.files])
+        # One added by itself is the user's choice.
+        panel._on_files_dropped([folder / 'tile_1.copc.laz'])
+        self.assertIn('tile_1.copc.laz', [path.name for path in panel.files])
+
+    def test_a_layer_on_the_viewing_copy_gives_the_result_itself(self):
+        folder = self.survey('out', 'tile_classified.laz', 'tile_classified.0123456789ab.qgis-view.copc.laz',
+                             'gone.0123456789ab.qgis-view.copc.laz')
+
+        class Layer:
+            def __init__(self, name): self.name = name
+            def source(self): return str(folder / self.name)
+        path = panel_module.ClassifierDockWidget._layer_source_path
+        self.assertEqual(path(Layer('tile_classified.0123456789ab.qgis-view.copc.laz')),
+                         folder / 'tile_classified.laz')
+        self.assertEqual(path(Layer('tile_classified.laz')), folder / 'tile_classified.laz')
+        self.assertIsNone(path(Layer('gone.0123456789ab.qgis-view.copc.laz')))
+        self.assertIsNone(path(Layer('missing.laz')))
+        self.assertIsNone(path(None))
 
 
 class LinuxThemeFileIcon(QProxyStyle):
@@ -654,7 +944,8 @@ class FileToolbarSize(PanelCase):
 
 if __name__ == '__main__':
     suite = unittest.TestSuite()
-    for case in (IconsFollowTheTheme, UpgradeKeepsTheAirborneField, RunState, FileToolbarSize):
+    for case in (IconsFollowTheTheme, UpgradeKeepsTheAirborneField, RunState, FilesAndFolder,
+                 FileToolbarSize):
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(case))
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     app.exitQgis()

@@ -387,7 +387,7 @@ qgis_process run aeriallidar:classify_point_cloud -- \
 | `OUTPUT_CODES_JSON` | mobile mapping (IDs 1-9), railway (1-7) and power lines (1-6), optional: codes keyed by model class ID, e.g. `{"5":70,"6":71,"7":72}`; blank keeps the defaults |
 | `LOAD_AS_LAYER` | add the result to the project |
 | `TILE_ENABLED`, `TILE_SIZE_M`, `TILE_BUFFER_M` | tiling; size `0` is automatic (about 10 M points per tile); buffer `0` (default) is the context the model needs (see *Tiling, streaming and large files*) |
-| `TILE_STREAMING` | always stream from disk (with or without `TILE_ENABLED`); otherwise a file is streamed automatically when it does not fit in RAM |
+| `TILE_STREAMING` | always stream from disk (with or without `TILE_ENABLED`). Without it, a file that does not fit in RAM is streamed automatically when `TILE_ENABLED` is on, and refused with that advice when it is off |
 | `UNITS` | `0` auto-detect, `1` metres, `2` international feet, `3` US survey feet |
 
 For example, mobile mapping with your own user-defined codes for poles,

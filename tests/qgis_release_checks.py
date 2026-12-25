@@ -24,7 +24,9 @@ from unittest.mock import patch  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT.parent))
+sys.path.insert(1, str(Path(__file__).resolve().parent))
 sys.path.append(str(Path.home() / '.qgis_aerial_lidar_classifier/venv_py3.12/Lib/site-packages'))
+from read_only_folder import read_only_folder  # noqa: E402
 import laspy
 import numpy as np
 
@@ -468,6 +470,212 @@ class ReleaseChecks(unittest.TestCase):
             with patch.object(memory, 'available_memory_bytes', return_value=10 ** 6):
                 mode, reason = algorithm_module.plan_processing(len(original.points), 30, True)
             self.assertEqual(mode, 'streaming')
+
+    # ---- a batch of files (1.8.1) ------------------------------------------
+    class BatchBackend:
+        """A stand-in model that fails on the files it is told to (known by
+        their first X coordinate, in metres: 1000 for the first file)."""
+        def __init__(self, fail=None):
+            self.fail, self.seen = fail or {}, []
+        def load(self, device): pass
+        def unload(self): pass
+        def predict(self, xyz, cb=None, cancel=None):
+            number = int(round(xyz[0, 0] / 1000))
+            self.seen.append(number)
+            if number in self.fail:
+                error = self.fail[number]
+                if callable(error): return error(cancel)
+                raise error
+            return np.ones(len(xyz), dtype=np.int32)
+
+    def _batch(self, folder, count, cut=(), degrees=(), empty=()):
+        """``count`` small LAS files tile_1.las ...; some cut short, in degrees or empty."""
+        files = []
+        for number in range(1, count + 1):
+            path = Path(folder) / 'in' / f'tile_{number}.las'
+            path.parent.mkdir(exist_ok=True)
+            h = laspy.LasHeader(point_format=6, version='1.4')
+            h.scales, h.offsets = [.01] * 3, [0.] * 3
+            if number in degrees:
+                from laspy.vlrs.known import WktCoordinateSystemVlr
+                h.vlrs.append(WktCoordinateSystemVlr('GEOGCS["WGS 84",UNIT["degree",0.0174532925199433]]'))
+            d = laspy.LasData(h)
+            if number not in empty:
+                d.x = 1000. * number + np.arange(30) % 6
+                d.y, d.z = np.arange(30) // 6, np.zeros(30)
+            d.write(path)
+            if number in cut:
+                path.write_bytes(path.read_bytes()[:-45])
+            files.append(path)
+        return files
+
+    def _run_batch(self, folder, files, backend, device='cpu', torch=None, **options):
+        task = tasks.ClassificationTask(files, Path(folder) / 'out', '_c',
+                                        module('core.registry').SEGFORMER3D_URBANFILTERING.id if device == 'cpu'
+                                        else spec.id, device, 'classification', units_override='metre', **options)
+        manager_module = module('utils.model_manager')
+        with patch.object(tasks, '_get_torch', return_value=torch or types.SimpleNamespace()), \
+             patch.object(tasks, '_empty_gpu_cache_safe'), \
+             patch.object(tasks, 'create_backend', return_value=backend), \
+             patch.object(manager_module.ModelManager, 'is_model_available', return_value=True):
+            task.ended = task.run()
+        return task
+
+    def test_one_bad_file_does_not_end_the_batch(self):
+        """1.8.1: 200 tiles over night, and the run ended at the first one that was cut."""
+        with tempfile.TemporaryDirectory() as folder:
+            files = self._batch(folder, 7, cut=(2,), degrees=(4,), empty=(5,))
+            backend = self.BatchBackend({6: MemoryError()})
+            # tile_4 says degrees in its CRS, whatever unit is forced.
+            task = self._run_batch(folder, files, backend)
+            self.assertTrue(task.ended, task.error_message)
+            self.assertIsNone(task.error_message)
+            self.assertEqual([p.name for p in task.output_files],
+                             ['tile_1_c.las', 'tile_3_c.las', 'tile_7_c.las'])
+            self.assertEqual([task.result_sources[p] for p in task.output_files],
+                             [files[0], files[2], files[6]])
+            self.assertEqual([path.name for path, _why in task.failures],
+                             ['tile_2.las', 'tile_4.las', 'tile_6.las'])
+            reasons = [why for _path, why in task.failures]
+            self.assertIn('tile_2.las', reasons[0])              # (cut inside a point)
+            self.assertIn('truncated or damaged', reasons[0])
+            self.assertIn('degrees', reasons[1])
+            self.assertEqual(reasons[2], 'MemoryError')          # never an empty reason
+            self.assertEqual((task.files_begun, task.files_processed), (7, 7))
+            self.assertTrue([n for n in task.notices if 'tile_5.las' in n and 'no points' in n], task.notices)
+            for path in task.output_files:
+                self.assertEqual(set(np.asarray(laspy.read(path).classification)), {2})
+            self.assertEqual(sorted(p.name for p in (Path(folder) / 'out').iterdir()),
+                             ['tile_1_c.las', 'tile_3_c.las', 'tile_7_c.las'])
+
+    def test_a_single_or_every_failed_file_is_a_failed_run(self):
+        with tempfile.TemporaryDirectory() as folder:
+            files = self._batch(folder, 3, cut=(1, 2, 3))
+            one = self._run_batch(folder, files[:1], self.BatchBackend())
+            self.assertFalse(one.ended)
+            self.assertTrue(one.error_message.startswith('Failed on tile_1.las: '), one.error_message)
+            self.assertNotIn('The run stopped', one.error_message)
+            every = self._run_batch(folder, files, self.BatchBackend())
+            self.assertFalse(every.ended)
+            self.assertTrue(every.error_message.startswith('None of the 3 files could be classified. '
+                                                           'First one: tile_1.las: '), every.error_message)
+            self.assertEqual(len(every.failures), 3)
+            self.assertNotIn('Traceback', every.error_message)
+
+    def test_an_error_that_meets_every_file_stops_the_batch(self):
+        """No memory on the card, a full disk, a card that is gone, a folder
+        that takes nothing any more, a model that does not work."""
+        import errno
+        torch = types.SimpleNamespace(ones=lambda *a, **k: np.ones(8))
+
+        def gone(*args, **kwargs): raise RuntimeError('CUDA error: device lost')
+
+        class OutOfMemoryError(RuntimeError): pass
+        full = OSError(errno.ENOSPC, 'No space left on device')
+        wrapped = RuntimeError('IoError: There is not enough space on the disk. (os error 112)')
+        cases = (
+            # name, model errors, torch, files classified, files begun, words
+            ('card memory', {2: OutOfMemoryError('CUDA out of memory. Tried to allocate 2 MiB')},
+             torch, 1, 2, 'same memory of the graphics card'),
+            ('card memory of the plugin', {1: RuntimeError('The Airborne model ran out of GPU memory even with '
+                                                           '5,000-point crops.')},
+             torch, 0, 1, 'same memory of the graphics card'),
+            ('card gone', {2: RuntimeError('CUDA error: unspecified launch failure')},
+             types.SimpleNamespace(ones=gone), 1, 2, 'no longer answers'),
+            ('full disk', {3: full}, torch, 2, 3, 'is full'),
+            ('full disk said by the LAZ writer', {3: wrapped}, torch, 2, 3, 'is full'),
+            ('model', {number: RuntimeError('nvrtc compile failed') for number in range(1, 7)},
+             torch, 0, 2, 'two files in a row'),
+        )
+        for name, errors, torch_used, classified, begun, words in cases:
+            with self.subTest(name), tempfile.TemporaryDirectory() as folder:
+                files = self._batch(folder, 6)
+                task = self._run_batch(folder, files, self.BatchBackend(errors), 'cuda', torch_used)
+                self.assertFalse(task.ended)
+                self.assertIn(words, task.error_message)
+                self.assertIn(f'Failed on tile_{begun}.las', task.error_message)
+                self.assertEqual((len(task.output_files), task.files_begun), (classified, begun))
+
+    def test_a_model_error_on_one_file_does_not_end_the_batch(self):
+        torch = types.SimpleNamespace(ones=lambda *a, **k: np.ones(8))
+        with tempfile.TemporaryDirectory() as folder:
+            files = self._batch(folder, 6, cut=(3,))
+            # 2 and 5 fail in the model, each followed by a file that works
+            # (3 is cut: refused before the model runs, it says nothing).
+            task = self._run_batch(folder, files, self.BatchBackend(
+                {2: RuntimeError('odd'), 5: RuntimeError('odd')}), 'cuda', torch)
+            self.assertTrue(task.ended, task.error_message)
+            self.assertEqual([p.name for p, _why in task.failures],
+                             ['tile_2.las', 'tile_3.las', 'tile_5.las'])
+            # Files with odd points, one after the other: the others are tried
+            # until three in a row cost the time of the model for nothing.
+            odd = {number: ValueError('odd points') for number in (1, 2, 4, 5, 6)}
+            task = self._run_batch(folder, self._batch(folder, 6), self.BatchBackend(odd), 'cuda', torch)
+            self.assertEqual((task.files_begun, len(task.output_files)), (6, 1))
+            odd[3] = ValueError('odd points')
+            task = self._run_batch(folder, self._batch(folder, 6, cut=(3,)), self.BatchBackend(odd), 'cuda', torch)
+            self.assertEqual(task.files_begun, 4)               # (tile_3 is cut here)
+            self.assertIn('Three files in a row', task.error_message)
+
+    def test_an_output_folder_that_takes_nothing_is_said_before_the_model_runs(self):
+        """1.8.1: everything was computed, then the run stood at 92 % for ever
+        (twenty names here instead of two thousand million)."""
+        with tempfile.TemporaryDirectory() as folder, patch.object(tempfile, 'TMP_MAX', 20):
+            files = self._batch(folder, 2)
+            out = Path(folder) / 'out'
+            out.mkdir()
+            backend = self.BatchBackend()
+            with read_only_folder(out):
+                task = self._run_batch(folder, files, backend)
+            self.assertFalse(task.ended)
+            self.assertEqual(backend.seen, [])
+            self.assertIn(f'The output folder {out} cannot be written', task.error_message)
+            self.assertIn('Choose another output folder', task.error_message)
+            self.assertNotIn('Traceback', task.error_message)
+            self.assertEqual(task.files_begun, 0)
+
+            # Not writable any more during the run: the other files are not
+            # computed for nothing.
+            lock = read_only_folder(out)
+
+            def locked(_cancel):
+                lock.__enter__()
+                return np.ones(30, dtype=np.int32)
+            backend = self.BatchBackend({2: locked})
+            try:
+                task = self._run_batch(folder, self._batch(folder, 4), backend)
+            finally:
+                lock.__exit__(None, None, None)
+            self.assertFalse(task.ended)
+            self.assertEqual(backend.seen, [1, 2])
+            self.assertEqual([p.name for p in task.output_files], ['tile_1_c.las'])
+            self.assertIn('cannot be written', task.error_message)
+            # Streaming keeps its temporary tile files in that folder.
+            with read_only_folder(out), self.assertRaises(PermissionError):
+                streaming.streaming_tiled_classify(files[0], out / 'x.las', lambda xyz, cb: None, 'cpu',
+                                                   spec.class_mapping, laspy, lambda p: None, lambda: False,
+                                                   units_override='metre')
+
+    def test_cancel_during_a_batch_is_not_an_error(self):
+        with tempfile.TemporaryDirectory() as folder:
+            files = self._batch(folder, 4, cut=(1,))
+            task = None
+
+            def cancel(_cancel):
+                tasks.QgsTask.cancel(holder[0])
+                return None                         # what a cancelled tile gives
+            holder = []
+            real = tasks.ClassificationTask._process_one
+
+            def process_one(self, *args):
+                holder[:] = [self]
+                return real(self, *args)
+            with patch.object(tasks.ClassificationTask, '_process_one', process_one):
+                task = self._run_batch(folder, files, self.BatchBackend({3: cancel}))
+            self.assertFalse(task.ended)
+            self.assertIsNone(task.error_message)
+            self.assertEqual([p.name for p in task.output_files], ['tile_2_c.las'])
+            self.assertEqual([p.name for p, _why in task.failures], ['tile_1.las'])
 
     def test_streaming_refuses_a_temp_folder_that_cannot_hold_the_sidecars(self):
         with tempfile.TemporaryDirectory() as folder:

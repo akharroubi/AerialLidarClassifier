@@ -254,8 +254,10 @@ class KeyEndsDuringARun(PluginCase):
 
     def test_removed_then_panel_closed(self):
         def finish(dock, task):
-            dock.close()
-            self.assertTrue(task.isCanceled())
+            dock.close()                        # hidden: the run goes on
+            self.assertFalse(task.isCanceled())
+            self.assertTrue(dock._running)
+            task.taskCompleted.emit()
             dock.show()
         self.removed_during_run(finish)
 
@@ -496,7 +498,11 @@ class UnloadDuringARun(PluginCase):
         dock = self.open('airborne')
         task = self.start_run(dock)
         dock.close()
-        self.assertTrue(task.isCanceled())
+        self.assertFalse(task.isCanceled())      # 1.8.1: closed is hidden
+        self.assertTrue([text for text in self.window_messages() if 'goes on' in text], self.window_messages())
+        task.taskCompleted.emit()
+        pump()
+        self.assertFalse(dock._running)
         self.iface.bar.clearWidgets()
         self.plugin.unload()
         self.plugin = None
