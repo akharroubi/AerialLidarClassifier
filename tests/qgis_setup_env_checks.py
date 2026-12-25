@@ -1337,6 +1337,10 @@ class ProxyOfQgisChecks(unittest.TestCase):
         # pip finds it in its environment.
         self.assertEqual(venv._get_clean_env_for_venv()["HTTPS_PROXY"],
                          "http://anna:test-secret@proxy.example:8080")
+        # The proxy of QGIS stays the one pip uses when the user has set another.
+        with patch.dict(os.environ, {"HTTPS_PROXY": "http://another.example:1"}):
+            self.assertEqual(venv._get_clean_env_for_venv()["PIP_PROXY"],
+                             "http://anna:test-secret@proxy.example:8080")
 
 
 class UnsupportedComputerChecks(unittest.TestCase):

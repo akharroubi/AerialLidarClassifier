@@ -1268,6 +1268,8 @@ def _get_clean_env_for_venv(proxy: bool = True) -> dict:
     if proxy_url:
         env.setdefault("HTTP_PROXY", proxy_url)
         env.setdefault("HTTPS_PROXY", proxy_url)
+        # pip follows this one before the two above, which the user may have set.
+        env["PIP_PROXY"] = proxy_url
     return env
 
 
@@ -1395,7 +1397,7 @@ def _proxy_login_of_qgis(host: str) -> Optional[Tuple[str, str]]:
 
 def _get_pip_proxy_args() -> List[str]:
     """Options of pip for the proxy of QGIS: none. pip takes the proxy from
-    HTTPS_PROXY, which _get_clean_env_for_venv sets. On the command line its
+    PIP_PROXY, which _get_clean_env_for_venv sets. On the command line its
     password could be read by every account of the computer."""
     proxy_url = _get_qgis_proxy_settings()
     if proxy_url:
