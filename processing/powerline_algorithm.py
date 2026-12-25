@@ -46,7 +46,7 @@ from qgis.core import (
 )
 
 from ..config import PLUGIN_NAME, PLUGIN_VERSION
-from ..core.powerline_rules import assumed_text
+from ..core.powerline_rules import assumed_text, classes_in_words
 from ..utils import powerline_outputs as outputs
 from ..utils import powerline_report
 from ..utils import profile_plan
@@ -493,7 +493,8 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
             "<i>Partly measured</i>: something is not known, and the note says what: the cables stop inside the point "
             "cloud, one is drawn over a part of the span only, no ground (or no point at all) was seen under more "
             "than a tenth of the span or 10 m of it, nothing was scanned beside the cables, a tree or a "
-            "roof with the wire class lies close to them, or objects of a class that is in none of the lists do. <i>To "
+            "roof with the wire class lies close to them, or objects of a class that is in none of the lists, or of the "
+            "pole class away from the supports, do. <i>To "
             "check</i>: a conductor needs a look, or one may be missing (the span next to it has more, or "
             "wire points are left over). "
             "<i>Not assessed</i>: too little was seen, or no conductor was found between two supports where a line seems "
@@ -504,7 +505,8 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
             "ground below it: a broad crown can give several. It is listed when its height, plus the margin you give, "
             "is at least the distance from its foot to the conductor (feet up to 60 m from a line are looked at). This "
             "is geometry only: it says nothing "
-            "about the health or the lean of a tree.</p>"
+            "about the health or the lean of a tree. Only the vegetation classes are looked at.</p>"
+            "<p>The distance between two conductors, of one line or of two lines that cross, is not measured.</p>"
             "<p><b>Assumed positions</b> (advanced). An extra sag at mid-span and a swing to both "
             "sides can be typed in. Distances and heights are then the smallest over the surveyed position "
             "and all positions up to the assumed ones, and the tables and the report say so. The tool does "
@@ -1044,7 +1046,7 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
                 "spans", "spans_checked", "spans_part", "spans_to_check", "spans_missing", "spans_not", "spans_empty",
                 "spans_part_cables", "spans_part_below", "spans_rejected", "trees_lost", "trees_guessed", "supports",
                 "conductors", "rejected", "loose", "to_check", "wire_points", "wire_used",
-                "wire_apart", "wire_objects", "spans_side", "spans_unlisted", "places", "nearer", "ground_places",
+                "wire_apart", "wire_objects", "spans_side", "spans_unlisted", "spans_posts", "places", "nearer", "ground_places",
                 "trees", "own_returns", "own_returns_spans", "kinds", "unlisted")},
             "length_of_conductors": places.length(summary["length"], 1), "units_of_the_point_cloud": summary["units"],
             "parameters": self._parameters_to_repeat(parameters, context),
@@ -1107,6 +1109,8 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
 
         facts = [("Point cloud", ", ".join(path.name for path in sources[:6]) + (", ..." if len(sources) > 6 else "")),
                  ("CRS", crs.authid() or crs.description() or "none"),
+                 ("Units of the point cloud", (summary["units"].get("text") or "") if summary["units"].get("detected") else
+                  "not stated by the file: metres are assumed, and every distance is wrong when they are not"),
                  ("Distances set", f"{text(job['near'])} and {text(job['far'])}"
                   + {0: "", 1: " (one of them is the starting value of the tool, not a rule)",
                      2: ", the starting values of the tool, not a rule"}[len(starting_values(job, places.factor))]),
@@ -1129,7 +1133,8 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
             facts.append(("Wire points on no conductor and along no span",
                           f"{summary['wire_apart']:,}: a line of which too little was seen may be missing"))
         if job["trees"]:
-            facts.append(("Treetops that could reach a conductor by falling", str(summary["trees"])))
+            facts.append(("Treetops that could reach a conductor by falling",
+                          f"{summary['trees']}, looked for in {classes_in_words(job['classes']['vegetation'])}"))
         if job["ground_limit"]:
             facts.append(("Lowest height above ground asked for",
                           f"{text(job['ground_limit'])}; the ground is closer than that in "
@@ -1172,8 +1177,9 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
                 "Look at them in a 3D view: a line of which too little was seen is not in the result.")
         feedback.pushInfo(
             f"{summary['places']} places closer than {text(job['far'])}, {summary['nearer']} of them closer than "
-            f"{text(job['near'])}. " + (f"{summary['trees']:,} treetops could reach a conductor by falling (a broad crown "
-                                        "can give several)." if job["trees"] else ""))
+            f"{text(job['near'])}. "
+            + (f"{summary['trees']:,} treetops could reach a conductor by falling (a broad crown can give several). They were "
+               f"looked for in {classes_in_words(job['classes']['vegetation'])}." if job["trees"] else ""))
         if summary["ground_places"]:
             feedback.pushWarning(f"The ground is closer than {text(job['ground_limit'])} to a conductor, the lowest height "
                                  f"you asked for, in {summary['ground_places']} place(s).")
@@ -1245,6 +1251,12 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
                 f"Wire points that are not on a cable, closer than {text(job['far'])} to a conductor: "
                 f"{summary['wire_objects']:,}, on {', '.join(names[:12])}{', ...' if len(names) > 12 else ''}. A tree or a "
                 "roof with the wire class looks like that: their distance was not measured.")
+        if summary["spans_posts"]:
+            names = summary["spans_posts"]
+            feedback.pushWarning(
+                f"Points of the pole class closer than {text(job['far'])} to a conductor, away from its supports, on "
+                f"{', '.join(names[:12])}{', ...' if len(names) > 12 else ''}. A lamp, another pole or a tree with the pole "
+                "class looks like that: their distance was not measured.")
         if summary["class_13"]:
             feedback.pushInfo(
                 f"The point cloud has {summary['class_13']:,} points of class 13, the shield or earth wire of the "
@@ -1294,8 +1306,9 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
     def _say_unlisted(feedback, unlisted, spans, far, text) -> None:
         """Points near the conductors that were not measured, for their class.
         ``spans``: the names of those where enough lie together for an object."""
-        noise = {"7", "18"}
-        listed = sorted(((code, found) for code, found in unlisted.items() if found["points"] and code not in noise),
+        noise, insulators = {"7", "18"}, "16"
+        known = noise | {insulators}
+        listed = sorted(((code, found) for code, found in unlisted.items() if found["points"] and code not in known),
                         key=lambda item: item[1]["closest"])
         total = sum(found["points"] for _code, found in listed)
         words = ", ".join(f"class {code} ({found['points']:,}, the closest at {text(found['closest'], 2)})"
@@ -1303,19 +1316,24 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
         if total >= 10:
             feedback.pushWarning(
                 f"Points closer than {far} to a conductor whose class is in none of the lists were not measured: {words}"
-                + (f", above all on {', '.join(spans[:12])}{', ...' if len(spans) > 12 else ''}" if spans else "") + ". "
+                + (f". Enough of them for an object lie on {', '.join(spans[:12])}{', ...' if len(spans) > 12 else ''}"
+                   if spans else "") + ". "
                 "If they are vegetation, buildings or other objects, add their class numbers in the advanced "
                 "parameters and run again; if they are cables, such as earth wires in class 13, add it to 'Wire classes'.")
         elif total:
             feedback.pushInfo(f"A few points close to a conductor were not measured, because their class is in none of "
                               f"the lists: {words}.")
-        held = [(code, found) for code, found in unlisted.items() if found["at_support"] and code not in noise]
+        held = [(code, found) for code, found in unlisted.items() if found["at_support"] and code not in known]
         if held:
             words = ", ".join(f"class {code} ({found['at_support']:,}, the closest at {text(found['held'], 2)})"
                               for code, found in sorted(held, key=lambda item: item[1]["held"])[:6])
             feedback.pushWarning(
                 f"Points of classes in none of the lists lie within 5 m of a support and close to a conductor: {words}. "
                 "Insulators and arms often have no class of their own; vegetation there was not measured.")
+        if insulators in unlisted:
+            many = unlisted[insulators]["points"] + unlisted[insulators]["at_support"]
+            feedback.pushInfo(f"{many:,} points close to a conductor are in class 16, the insulators of the standard, and "
+                              "were not measured.")
         noisy = sum(unlisted[code]["points"] for code in noise if code in unlisted)
         if noisy:
             feedback.pushInfo(f"{noisy:,} points close to a conductor are in the noise classes (7, 18) and were not "

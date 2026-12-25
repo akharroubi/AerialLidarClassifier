@@ -1029,7 +1029,7 @@ def test_the_edge_of_the_cloud_beside_a_line(tmp_path):
         scene.parts[code] = [p[p[:, 1] > -4.0] for p in scene.parts[code]]
     result, state, _, _, _ = measure(tmp_path, scene)
     assert {s["status"] for s in state["spans"]} == {"partly measured"} and result["spans_side"] == 2
-    assert all("nothing was scanned 5.0 m beside the cables, on one or both sides, along 100 %" in s["reasons"][0]
+    assert all("nothing was scanned 5 m beside the cables, on one or both sides, along 100 %" in s["reasons"][0]
                for s in state["spans"])
 
 
@@ -1691,9 +1691,9 @@ def test_a_class_in_no_list_is_said(tmp_path):
     assert result["spans_unlisted"] == [span["name"]] and other["status"] == "measured" and other["unlisted"] == 0
     assert span["status"] == "partly measured" and span["part"] == ["unlisted"] and span["unlisted_classes"] == [1]
     assert span["unlisted"] == result["unlisted"]["1"]["points"]
-    assert span["reasons"] == [f"{span['unlisted']} points of class 1 lie closer than 5.0 m to a conductor, the closest at "
-                               "2.0 m, and were not measured: their class is in none of the lists"]
-    assert "closer than 16.4 ft to a conductor, the closest at 6.6 ft," in rules.in_unit(span["reasons"][0], "ft")
+    assert span["reasons"] == [f"{span['unlisted']} points of class 1 lie closer than 5 m to a conductor, the closest at "
+                               f"{span['unlisted_at']:.2f} m, and were not measured: their class is in none of the lists"]
+    assert span["unlisted_at"] == pytest.approx(2.0, abs=0.1)
     # With the class in a list it is measured, and nothing is left to say.
     job, work = job_of(tmp_path, scenes_module.write(scene, tmp_path, "listed"), near_points=False)
     job["classes"]["vegetation"] = [1, 3, 4, 5]
@@ -1720,6 +1720,159 @@ def test_points_without_a_class_that_are_no_object(tmp_path):
     result, state, _, _, _ = measure(tmp_path, scene)
     assert result["unlisted"]["1"]["points"] == 18 and result["unlisted"]["7"]["points"] > 100
     assert [(s["status"], s["unlisted"]) for s in state["spans"]] == [("measured", 0)] and result["spans_unlisted"] == []
+
+
+@pytest.mark.parametrize("arm, code", [(2.0, 1), (6.0, 1), (6.0, 16), (6.0, 15), (9.0, 15)])
+def test_insulators_and_arms_belong_to_the_support(tmp_path, arm, code):
+    """However far from the middle of the tower the cables hang."""
+    scene = scenes_module.line_scene([(-arm, 4.0), (0.0, 4.0), (arm, 4.0)], [0, 300, 600], [36] * 3, 1100.0, seed=8,
+                                     lattice=True)
+    scene.ground((-25, -60), (625, 60), 1.0)
+    rng = scene.rng
+    for x in (0, 300, 600):
+        for y in (-arm, 0.0, arm):
+            scene.add(15, np.column_stack([x + rng.normal(0, 0.3, 200), rng.uniform(min(0, y), max(0, y), 200),
+                                           35.2 + rng.normal(0, 0.2, 200)]))
+            scene.add(code, np.column_stack([x + rng.normal(0, 0.08, 60), y + rng.normal(0, 0.08, 60),
+                                             rng.uniform(32.0, 35.0, 60)]))
+    result, state, _, _, _ = measure(tmp_path, scene)
+    assert [(s["status"], s["reasons"]) for s in state["spans"]] == [("measured", [])] * 2
+    assert result["spans_unlisted"] == result["spans_posts"] == []
+    if code != 15:
+        found = result["unlisted"][str(code)]
+        assert found["points"] == 0 and found["at_support"] > 200
+
+
+def test_tension_strings_without_a_class(tmp_path):
+    """Strings of 3 m in line with the cables, whose wire class begins behind
+    them: they belong to the support, a tree behind them does not."""
+    def scene():
+        out = plain((0, 200), top=20)
+        wire, parts = out.parts[14], []
+        for points in wire:
+            here = np.minimum(points[:, 0], 200 - points[:, 0]) < 3.0
+            parts.append(points[here])
+        out.parts[14] = [p[np.minimum(p[:, 0], 200 - p[:, 0]) >= 3.0] for p in wire]
+        out.add(1, np.vstack(parts) + out.rng.normal(0, 0.1, (sum(map(len, parts)), 3)))
+        return out
+    result, state, _, _, _ = measure(tmp_path, scene())
+    assert [s["unlisted"] for s in state["spans"]] == [0] and result["spans_unlisted"] == []
+    with_tree = scene()
+    truth = with_tree.cables[1][2]
+    ball(with_tree, truth[np.argmin(np.abs(truth[:, 0] - 12.0))] + [0, 0, -2.8], code=1)
+    result, state, _, _, _ = measure(tmp_path, with_tree, "tree")
+    assert result["spans_unlisted"] == [state["spans"][0]["name"]]
+    assert state["spans"][0]["unlisted_at"] == pytest.approx(2.0, abs=0.1)
+
+
+def test_the_pole_class_away_from_the_supports(tmp_path):
+    """A lamp under the line, and a tree that was classified as a pole beside
+    it: each span says it, with the closest distance; its own poles are none."""
+    scene = plain((0, 180, 350))
+    rng = scene.rng
+    low = scene.cables[1][2][len(scene.cables[1][2]) // 2]
+    scene.add(15, np.column_stack([low[0] + rng.normal(0, 0.05, 300), low[1] + rng.normal(0, 0.05, 300),
+                                   rng.uniform(0, low[2] - 1.2, 300)]))
+    beside = scene.cables[-1][2][len(scene.cables[-1][2]) // 2]
+    ball(scene, beside + [0, 3.6, 0], code=15)
+    result, state, _, _, _ = measure(tmp_path, scene)
+    assert [s["status"] for s in state["spans"]] == ["partly measured"] * 2
+    assert [s["part"] for s in state["spans"]] == [["posts"]] * 2 and [s["unlisted"] for s in state["spans"]] == [0, 0]
+    assert [s["posts_at"] for s in state["spans"]] == pytest.approx([1.2, 2.8], abs=0.1)
+    assert result["spans_posts"] == [s["name"] for s in state["spans"]] and state["places"] == []
+    for span in state["spans"]:
+        assert span["reasons"] == [f"{span['posts']} points of the pole class lie closer than 5 m to a conductor away from "
+                                   f"its supports, the closest at {span['posts_at']:.2f} m, and were not measured: a lamp, "
+                                   "another pole or a tree with the pole class looks like that"]
+    # Without them the same line is measured.
+    result, state, _, _, _ = measure(tmp_path, plain((0, 180, 350)), "own")
+    assert [(s["status"], s["posts"], s["posts_at"]) for s in state["spans"]] == [("measured", 0, None)] * 2
+
+
+def test_what_goes_on_from_a_support_is_its_own():
+    own = np.array([0, 1, 5, 60, 64], dtype=float)
+    #                   a string, a lamp, a hedge from the far support on, one that ends soon
+    cell = np.array([0, 1, 2, 4, 5, 6, 8, 20, 21, 40, 42, 44, 46, 48, 50, 52, 54, 56, 58, 60, 64, 66], dtype=float)
+    keep = worker._not_of_the_supports(cell, np.isin(cell, own))
+    assert cell[keep].tolist() == [20, 21, 40, 42, 44, 46, 48, 50, 52, 54, 56, 58]
+    assert worker._not_of_the_supports(cell, np.zeros(len(cell), dtype=bool)).all()
+    assert not worker._not_of_the_supports(cell, np.ones(len(cell), dtype=bool)).any()
+
+
+def test_a_long_string_with_the_pole_class(tmp_path):
+    """Strings of 7 m that are poles for the classifier, in line with the
+    cables, and a lamp 14 m from the support: only the lamp is told."""
+    def scene(lamp):
+        out = plain((0, 200), top=20)
+        wire = out.parts[14]
+        apart = [np.minimum(p[:, 0], 200 - p[:, 0]) for p in wire]
+        strings = np.vstack([p[(a > 3.0) & (a < 7.0)] for p, a in zip(wire, apart)])
+        out.add(15, np.repeat(strings, 4, axis=0) + out.rng.normal(0, 0.1, (4 * len(strings), 3)))
+        if lamp:
+            truth = out.cables[1][2]
+            top = truth[np.argmin(np.abs(truth[:, 0] - 14.0))]
+            out.add(15, np.column_stack([14 + out.rng.normal(0, 0.05, 300), top[1] + out.rng.normal(0, 0.05, 300),
+                                         out.rng.uniform(0, top[2] - 1.5, 300)]))
+        return out
+    result, state, _, _, _ = measure(tmp_path, scene(False), "strings")
+    assert [(s["posts"], s["status"]) for s in state["spans"]] == [(0, "measured")]
+    result, state, _, _, _ = measure(tmp_path, scene(True), "lamp")
+    assert state["spans"][0]["posts"] > 50 and state["spans"][0]["posts_at"] == pytest.approx(1.5, abs=0.1)
+    assert result["spans_posts"] == [state["spans"][0]["name"]]
+
+
+def test_a_tree_at_the_pole_of_another_line(tmp_path):
+    """Four metres from a pole, but in mid-span of this line: no insulator."""
+    scene = plain((0, 180, 350))
+    low = scene.cables[2][2][len(scene.cables[2][2]) // 2]
+    other = [scene.support(x, 8.5, 0, 9.0) for x in (15, 90, 165)]
+    for a, b, start, end in ((other[0], other[1], 15, 90), (other[1], other[2], 90, 165)):
+        scene.cable(a, b, (start, 8.5, 8.8), (end, 8.5, 8.8), 500.0)
+    ball(scene, [90.0, low[1] + 1.8, low[2]], radius=1.0, code=1)
+    result, state, _, _, _ = measure(tmp_path, scene)
+    span = min(state["spans"], key=lambda s: s["unlisted_at"] if s["unlisted_at"] is not None else 99.0)
+    assert span["conductors"] == 3 and span["status"] == "partly measured" and span["name"] in result["spans_unlisted"]
+    assert span["unlisted_at"] == pytest.approx(0.8, abs=0.1)
+
+
+@pytest.mark.parametrize("noise", [7, 18])
+def test_noise_around_a_cable_makes_no_object_of_its_returns(tmp_path, noise):
+    """Returns of the cable that were left in class 1, in a cloud with noise
+    points around the cable: they stay returns."""
+    scene = plain((0, 180))
+    truth = scene.cables[1][2]
+    own = truth[(truth[:, 0] > 60) & (truth[:, 0] < 90)]
+    scene.add(1, own[np.linspace(0, len(own) - 1, 90).astype(int)] + scene.rng.normal(0, 0.02, (90, 3)))
+    turn, far = scene.rng.uniform(0, 2 * np.pi, 150), scene.rng.uniform(0.27, 0.6, 150)
+    around = own[scene.rng.integers(0, len(own), 150)]
+    scene.add(noise, around + np.column_stack([np.zeros(150), far * np.cos(turn), far * np.sin(turn)]))
+    result, state, _, _, _ = measure(tmp_path, scene)
+    assert result["own_returns"] == 90 and result["spans_unlisted"] == []
+    assert [(s["status"], s["unlisted"]) for s in state["spans"]] == [("measured", 0)]
+    assert result["unlisted"][str(noise)]["points"] == 150
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_an_object_between_cables_that_begin_at_different_places(tmp_path, seed):
+    """No support in the cloud, and its edges cut the line at 60 degrees: the
+    points of one object are counted together, whichever cable is closest."""
+    scene = plain((0, 300), top=30, constant=1500.0)
+    slope = np.tan(np.radians(60.0))
+    for code in scene.parts:
+        scene.parts[code] = [p[np.abs(p[:, 0] - 150.0 - slope * p[:, 1]) < 60.0] for p in scene.parts[code]]
+    scene.parts[15] = []
+    rng, low = np.random.default_rng(seed), scene.cables[1][2][len(scene.cables[1][2]) // 2]
+    scene.add(1, [low[0], 1.5, low[2] - 2.0] + rng.normal(0, 0.3, (16, 3)))
+    result, state, _, _, _ = measure(tmp_path, scene)
+    assert [s["supports"] for s in state["spans"]] == [[-1, -1]] and state["spans"][0]["conductors"] == 3
+    assert state["spans"][0]["unlisted"] == 16 and result["spans_unlisted"] == [state["spans"][0]["name"]]
+
+
+@pytest.mark.parametrize("feet", [10, 15, 16.4, 12.5])
+def test_the_distance_of_the_user_comes_back_as_typed(feet):
+    assert rules.in_unit(f"closer than {rules.as_typed(feet * 0.3048)} to", "ft") == f"closer than {feet:g} ft to"
+    assert rules.in_unit("the closest at 3.03 m, 12 points", "ft") == "the closest at 9.94 ft, 12 points"
+    assert rules.as_typed(5.0) == "5 m" and rules.as_typed(2.5) == "2.5 m" and rules.in_unit("5 m", "m") == "5 m"
 
 
 def test_a_tree_without_a_class_beside_two_spans(tmp_path):

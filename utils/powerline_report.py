@@ -223,7 +223,7 @@ def write_report(path, review, unit, title, meaning, facts, note="", cancelled=N
                    f"<td>{row['places']}</td>"
                    + (f"<td class=\"{'near' if row['low_ground'] else ''}\">{row['low_ground']}</td>"
                       if state["settings"]["ground_limit"] else "")
-                   + f"<td>{row['treetops']}</td></tr>")
+                   + f"<td>{'' if row['treetops'] is None else row['treetops']}</td></tr>")
     out.append("</table>")
     apart = [k for k, c in enumerate(state["conductors"]) if c["span"] < 0 and c["measured"]]
     if apart:

@@ -1264,7 +1264,7 @@ next pole stands ahead.
 | Status | Meaning |
 |---|---|
 | Measured | The cables were seen, and so was what lies below and beside them |
-| Partly measured | Something is not known: the cables stop inside the point cloud, one is drawn over a part of the span only, no ground (or no point at all) was seen under more than a tenth of the span or 10 m of it, nothing was scanned beside the cables (the edge of the cloud, or a hole in it), wire points that are not on a cable lie close to it (a tree or a roof with the wire class, whose distance was not measured), or objects of a class that is in none of the lists do |
+| Partly measured | Something is not known: the cables stop inside the point cloud, one is drawn over a part of the span only, no ground (or no point at all) was seen under more than a tenth of the span or 10 m of it, nothing was scanned beside the cables (the edge of the cloud, or a hole in it), wire points that are not on a cable lie close to it (a tree or a roof with the wire class, whose distance was not measured), or objects of a class that is in none of the lists, or of the pole class away from the supports, do |
 | To check | A conductor needs a look, or one may be missing (the span next to it has more, or wire points along the span are on no conductor). When a line carries fewer cables on three or more of its last spans, the note says so and the span is not *to check* |
 | Not assessed | Too little was seen, every conductor was rejected, or no conductor was found between two supports where a line seems to go on. An empty result on such a span says nothing |
 
@@ -1330,9 +1330,13 @@ a support, or between two lines, is listed for each span it is close to. Points
 close to a conductor whose class is in none of the lists are not measured, and
 the run warns with their class numbers and the closest distance. Where ten or
 more of them lie in one stretch, away from the supports, the span is *partly
-measured* and its note says so: a tree without a class looks like that. The
-insulators and arms of a support, which often have no class of their own, the
+measured* and its note says so: a tree without a class looks like that. What
+stands within 5 m along the cable from its support, such as insulators and arms
+without a class of their own, class 16 (the insulators of the standard), the
 noise classes 7 and 18 and returns from the cable itself do not count there.
+Points of the pole class are told in the same way where they lie close to a
+conductor away from its supports: a lamp, another pole, or a tree that was
+classified as one.
 
 **How well it works.** On 16 synthetic lines with known cables (long and steep
 spans, bundles, stacks of cables 28 to 32 cm apart, wind, gaps, sparse and
@@ -1365,8 +1369,10 @@ on a slope, and the note of the span says so.
 
 **What it does not do.** It does not predict the sag of a hot, loaded or iced
 conductor, does not know the voltage or the type of a line, and does not tell
-phases, earth wires and telecom cables apart. A tall tree in the list is
-geometry only: it says nothing about its health or lean.
+phases, earth wires and telecom cables apart. It does not measure the distance
+between two conductors, of one line or of two lines that cross. A tall tree in
+the list is geometry only: it says nothing about its health or lean. Trees that
+could fall are looked for in the vegetation classes only.
 
 ### The tools' own Python environment
 

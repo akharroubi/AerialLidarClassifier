@@ -295,6 +295,8 @@ class Clearance(unittest.TestCase):
         text = " ".join(feedback.warnings)
         self.assertIn("has no CRS", text)
         self.assertIn("does not state its units", text)
+        page = (Path(result["OUTPUT"]) / "report.html").read_text(encoding="utf-8")
+        self.assertIn("not stated by the file: metres are assumed, and every distance is wrong when they are not", page)
         result, feedback = run(self.base("given", INPUT=str(NO_CRS), CRS="EPSG:32631"))
         self.assertEqual(rows(result["GEOPACKAGE"], "spans")[1], "32631")
 
@@ -742,22 +744,32 @@ class Clearance(unittest.TestCase):
         self.assertTrue(told)
         for row in told:
             self.assertEqual(row["status"], "partly measured")
-            self.assertRegex(row["note"], r"^\d+ points of class 5 lie closer than 5\.0 m to a conductor, the closest at "
-                                          r"[234]\.\d m, and were not measured: their class is in none of the lists$")
+            self.assertRegex(row["note"], r"^\d+ points of class 5 lie closer than 5 m to a conductor, the closest at "
+                                          r"[234]\.\d\d m, and were not measured: their class is in none of the lists$")
             self.assertIn(row["note"], page.split("<h2>Remarks</h2>")[1])
         with open(folder / "spans.csv", encoding="utf-8-sig", newline="") as handle:
             self.assertEqual([r["span"] for r in csv.DictReader(handle) if "were not measured" in r["note"]],
                              [r["span"] for r in told])
         warning = next(w for w in feedback.warnings if "in none of the lists were not measured" in w)
-        self.assertIn(", above all on " + ", ".join(r["span"] for r in told) + ". If they are", warning)
+        self.assertIn(". Enough of them for an object lie on " + ", ".join(r["span"] for r in told) + ". If they are",
+                      warning)
         record = json.loads((folder / "run.json").read_text(encoding="utf-8"))
         self.assertEqual(record["counts"]["spans_unlisted"], [r["span"] for r in told])
+        self.assertEqual(record["counts"]["spans_posts"], [])
+        # What the first table says of the units, and where trees were looked for.
+        self.assertRegex(page, r"Units of the point cloud</td><td class=\"text\">[^<]*metre")
+        self.assertRegex(page, r"by falling</td><td class=\"text\">\d+, looked for in class 3</td>")
         self.assertNotIn("Short pieces of wire", page)
         state = json.loads((folder / "powerline_state.json").read_text(encoding="utf-8"))
         state["conductors"][0].update({"span": -1, "kind": "short", "status": "to check", "name": "loose 1"})
         (folder / "powerline_state.json").write_text(json.dumps(state), encoding="utf-8")
-        again, _ = run(self.base("with_a_piece", REVIEW=str(folder)))
+        self.assertTrue(all(isinstance(r["treetops"], int) for r, _g in spans))
+        again, _ = run(self.base("with_a_piece", REVIEW=str(folder), TREES=False))
+        # Trees that were not looked for: no 0, which would say that there is none.
+        self.assertEqual({r["treetops"] for r, _g in rows(again["GEOPACKAGE"], "spans")[0]}, {None})
         page = (Path(again["OUTPUT"]) / "report.html").read_text(encoding="utf-8")
+        self.assertNotIn("Treetops that could reach a conductor by falling</td>", page)
+        self.assertNotIn(">None<", page)
         self.assertIn("Short pieces of wire in no span, not measured</td><td class=\"text\">1: what is close to them is "
                       "not in the result", page)
 

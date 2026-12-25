@@ -3179,18 +3179,36 @@ class ToolChecks(unittest.TestCase):
             values["INPUT"] = str(SOURCE)
             self.assertEqual(dock._propose_outputs(values), [])
             self.assertEqual(values["OUTPUT"], str(self.out / "mine.laz"))
-            # Without its folder: beside the point cloud, said and shown in the form,
-            # not in the folder QGIS was started in.
-            for typed in ("mine.laz", os.path.join("results", "mine.laz")):
-                values["OUTPUT"] = typed
+            # Without its beginning: beside the point cloud, said and shown in the form,
+            # not in the folder QGIS was started in; beside another input when that is chosen.
+            dock.set_value("INPUT", str(SOURCE))
+            elsewhere = self.out / "elsewhere"
+            elsewhere.mkdir(exist_ok=True)
+            shutil.copyfile(SOURCE, elsewhere / "second.las")
+            for typed in (os.path.join("results", "mine.laz"), os.path.join("..", "mine.laz"), "Q:results\\mine.laz"):
                 dock.set_value("OUTPUT", typed)
+                values = dock.parameter_values()
                 notes = dock._propose_outputs(values)
-                complete = str(SOURCE.parent / typed)
-                self.assertEqual(values["OUTPUT"], complete)
+                rest = typed.split(":")[-1]
+                complete = os.path.normpath(os.path.join(str(SOURCE.parent), rest))
+                self.assertEqual((values["OUTPUT"], dock.parameter_values()["OUTPUT"]), (complete, complete))
+                self.assertEqual(notes, [f"Output '{typed}': using {complete}, next to the point cloud"])
+                self.assertEqual(dock._propose_outputs(dock.parameter_values()), [])
+                dock.set_value("INPUT", str(elsewhere / "second.las"))
+                self.assertEqual(dock.parameter_values()["OUTPUT"], os.path.normpath(os.path.join(str(elsewhere), rest)))
+                dock.set_value("INPUT", str(SOURCE))
                 self.assertEqual(dock.parameter_values()["OUTPUT"], complete)
-                self.assertEqual(len(notes), 1)
-                self.assertIn(complete, notes[0])
-                self.assertEqual(dock._propose_outputs(values), [])
+            # A bare name is completed by QGIS (the output folder of the Processing options).
+            dock.set_value("OUTPUT", "mine.laz")
+            values = dock.parameter_values()
+            self.assertTrue(os.path.isabs(values["OUTPUT"]), values["OUTPUT"])
+            self.assertEqual((dock._propose_outputs(values), Path(values["OUTPUT"]).name), ([], "mine.laz"))
+            # Spaces and quotation marks around a complete path are no part of it.
+            for around in ("  {} ", '"{}"', ' "{}" '):
+                dock.set_value("OUTPUT", around.format(self.out / "mine.laz"))
+                values = dock.parameter_values()
+                self.assertEqual((dock._propose_outputs(values), values["OUTPUT"]), ([], str(self.out / "mine.laz")))
+                self.assertEqual(dock.parameter_values()["OUTPUT"], str(self.out / "mine.laz"))
             dock.shutdown()
             dock.deleteLater()
             # Now, while the window is there: in QGIS it outlives the panels, and QGIS 4.4

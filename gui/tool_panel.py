@@ -404,6 +404,7 @@ class ToolDock(QDockWidget):
         self._warnings = []
         self._errors = []
         self._proposed = {}
+        self._typed = {}                # output: (as typed, the complete path the panel made of it)
         self.form_at_last_run = None               # (what the form held, the output folder) of the last good run
         self._form_then = None
         self._started = 0.0
@@ -760,9 +761,10 @@ class ToolDock(QDockWidget):
             self.wrappers[name].setParameterValue(value, self._generator.processingContext())
 
     def _propose_outputs(self, values: dict) -> list:
-        """Fill empty destinations next to the input file, and place a name
-        typed without its folder there too. Returns the messages to show
-        (which path was chosen)."""
+        """Fill empty destinations next to the input file, and place a path
+        typed without its beginning ("results/line_5") there too; a bare name
+        is completed by QGIS, with the output folder of the Processing options.
+        Returns the messages to show (which path was chosen)."""
         notes = []
         for name, (source, pattern) in DEFAULT_OUTPUTS.get(self.algorithm_id, {}).items():
             definition = self.algorithm.parameterDefinition(name)
@@ -770,27 +772,41 @@ class ToolDock(QDockWidget):
                                            QgsProcessingParameterFolderDestination)):
                 continue
             current = values.get(name)
-            text = "" if current is None else str(current).strip()
+            # (Without the quotation marks that "Copy as path" of Windows puts around it.)
+            text = "" if current is None else str(current).strip().strip('"').strip()
             # A value the panel proposed itself is not the user's choice: it
             # is proposed again (for the current input, and never over a file
             # that exists).
+            typed, placed = self._typed.get(name, ("", ""))
+            if placed and text == placed:
+                text = typed                    # placed by the panel: again for the current input
             chosen = bool(text) and text != "TEMPORARY_OUTPUT" and text != self._proposed.get(name)
             if chosen and os.path.isabs(text):
+                if text != str(current):
+                    self._fill(name, text)
+                values[name] = text
                 continue
             origin = _strip_file(values.get(source))
             if not origin:
                 # No single input: the first of the tiles names the output.
                 origin = next((_strip_file(entry) for tiles in self.tile_lists
                                for entry in (values.get(tiles) or []) if _strip_file(entry)), "")
+            if chosen:
+                # Not in the folder QGIS was started in, which nobody sees.
+                checked = str(values.get("REVIEW") or "")          # a result that is measured again
+                beside = os.path.dirname(origin or (checked if os.path.isdir(checked) else ""))
+                if beside:
+                    placed = os.path.normpath(os.path.join(beside, os.path.splitdrive(text)[1]))
+                    self._typed[name] = (text, placed)
+                    values[name] = placed
+                    if str(current).strip() != placed:
+                        self._fill(name, placed)
+                        notes.append(f"Output '{text}': using {placed}, next to the "
+                                     f"{'point cloud' if origin else 'result that is measured again'}")
+                continue
             if not origin:
                 continue
             origin = Path(origin)
-            if chosen:
-                # Not in the folder QGIS was started in, which nobody sees.
-                values[name] = os.path.normpath(os.path.join(str(origin.parent), text))
-                self._fill(name, values[name])
-                notes.append(f"Output '{text}' has no folder: using {values[name]}, next to the point cloud")
-                continue
             stem = origin.name
             for ending in (".copc.laz", ".laz", ".las"):
                 if stem.lower().endswith(ending):
@@ -881,6 +897,12 @@ class ToolDock(QDockWidget):
         self.log.clear()
         for note in notes:
             self._append("info", note)
+        # Where the result goes, however it was typed: QGIS completes a bare name itself.
+        for name, value in values.items():
+            if (isinstance(algorithm.parameterDefinition(name), (QgsProcessingParameterFileDestination,
+                                                                 QgsProcessingParameterFolderDestination))
+                    and value and value != "TEMPORARY_OUTPUT" and not any(str(value) in note for note in notes)):
+                self._append("info", f"Output: {os.path.abspath(str(value))}")
         self.progress.setValue(0)
         self.progress.show()
         self.run_button.setEnabled(False)

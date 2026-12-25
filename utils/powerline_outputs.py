@@ -122,7 +122,8 @@ def span_rows(state, places):
             "closest_ground": places.length(span["closest_ground"]),
             "closest_other": places.length(span["closest_other"]),
             "places": span["places"], "places_nearer": span["nearer"], "low_ground": span.get("ground_places", 0),
-            "treetops": span["trees"],
+            # Empty when they were not looked for: 0 would say that there is none.
+            "treetops": span["trees"] if state["settings"].get("trees", True) else None,
             "seen_below_percent": round(100.0 * (span.get("cloud_seen") or 0.0)),
             "ground_seen_percent": round(100.0 * (span.get("ground_seen") or 0.0)),
             "conductor_position": position_text(state, places.unit),
