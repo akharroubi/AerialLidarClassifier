@@ -1243,8 +1243,8 @@ vegetation (3, 4, 5), building (6) and ground (2) classes make the result
 complete, and more classes can be measured as other objects. A file without
 wire points is classified first with the Power lines classifier, when it is
 unlocked on the computer; otherwise the run says what to do. After the Mobile
-mapping classifier, set *Pole classes* to the code of its pole-like class
-(64 unless you changed it).
+mapping classifier, set *Pole and tower classes* (advanced) to the code of its
+pole-like class (64 unless you changed it).
 
 **Parameters**
 
