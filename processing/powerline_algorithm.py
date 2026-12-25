@@ -91,6 +91,15 @@ CLASSIFY = ("Automatic: classify first with the Power lines classifier if the fi
 DISTANCE_UNITS = (("m", "Metres", 1.0), ("ft", "Feet", 0.3048))
 START_NEAR, START_FAR = 3.0, 5.0
 IN_THE_AIR = "hang in the air"          # what the engine says about conductors with the building class
+
+
+def repair_of(classes) -> str:
+    """How such points get the wire class, with the settings that leave everything else as it is."""
+    return (f"The free tool 'Class from polygons' can give these points the wire class: a polygon around the line, without "
+            f"the houses near it, 'Class to give' {classes['wire'][0]} and 'Classes that may change' "
+            f"{', '.join(map(str, classes['building']))}.")
+
+
 NOT_A_RULE = (
     "The distances used, {near:g} and {far:g} {unit}{also}, are the starting values of this tool. They "
     "are not a rule of any operator or country: set 'Closest distance' and 'Second distance' to "
@@ -1004,9 +1013,8 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
                           "of the members' models\"). Nothing was written.")
                 if IN_THE_AIR in reason:
                     raise QgsProcessingException(
-                        f"{reason} Give these points the wire class (the free tool 'Class from polygons' does it inside a "
-                        "polygon around the line), or classify the point cloud with a classifier made for power lines, "
-                        f"such as the Power lines classifier of this plugin. {locked}")
+                        f"{reason} {repair_of(job['classes'])} Or classify the point cloud with a classifier made for power "
+                        f"lines, such as the Power lines classifier of this plugin. {locked}")
                 raise QgsProcessingException(
                     f"{reason} Set 'Wire classes' (advanced parameters) to the class of the conductors, or classify the "
                     "point cloud first. The free Airborne and Mobile mapping classifiers of this plugin have a wire class; "
@@ -1292,11 +1300,11 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
             found = summary["air"]
             feedback.pushWarning(
                 f"Points of the building class hang in the air in long rows, {text(found['length'], 0)} in all, with nothing "
-                "for metres below them. Conductors that a classifier took for a building look like that. No conductor was "
+                f"for {text(4.0, 0)} or more below them. Conductors that a classifier took for a building look like that. No conductor was "
                 "drawn there: a line, or some of its cables, can be missing from this result. (A footbridge, a narrow roof "
                 "or a row of trees with the building class looks the same.) The longest row, "
                 f"{text(found['longest'], 0)}, is around x {found['x']:.0f}, y {found['y']:.0f}: look at the building class "
-                "there in a 3D view. 'Class from polygons' can give such points the wire class."
+                "there in a 3D view. " + repair_of(job["classes"])
                 + (f" Spans beside such rows: {some(summary['spans_air'])}." if summary["spans_air"] else ""))
         if summary["spans_objects"]:
             names = summary["spans_objects"]

@@ -716,7 +716,7 @@ class InTheAir:
     a grid that are made where there are points."""
 
     SIDE = 256                     # metres
-    FREE = 4.0                     # so much is free below the lowest building point of a cell
+    FREE, STANDS = 4.0, 1.5        # so much is free below the lowest building point of a cell; less than that: it stands
     ROW, GAP = 30.0, 6.5           # a row is this long, and its cells are this close
     AREA, WIDE = 100, 11           # so many cells of a square of 11 m: a canopy or a wide bridge, no row
     BESIDE, LEVEL = 3.2, 0.8       # a cell of a cable has two others this close, at the same height; stray points do not
@@ -777,11 +777,12 @@ class InTheAir:
             low = self._with_edge(self.built, x, y, 1)
             other = self._with_edge(self.other, x, y, 2).repeat(2, axis=0).repeat(2, axis=1)
             built = np.isfinite(low)
-            free = built & (np.where(built, low, 0.0) - other >= self.FREE)
+            above = np.where(built, low, 0.0) - other
+            free = built & (above >= self.FREE)
             # A building stands on the ground, or hides what lies below it: such cells are together, also in a wall
-            # that is one cell wide, and those at its edge belong to it.
-            stands = built & ~free & np.isfinite(other)
+            # that is one cell wide, and those at its edge belong to it. (A cable can pass 2 m above a tree.)
             hides = built & ~np.isfinite(other)
+            stands = built & ~hides & (above < self.STANDS)
             solid = (stands & (self._around(stands, 3) >= 3)) | (hides & (self._around(stands | hides, 3) >= 4))
             area = self._around(free, self.WIDE) >= self.AREA
             row = free & (self._around(solid, 7) == 0) & (self._around(area, self.WIDE + 2) == 0)

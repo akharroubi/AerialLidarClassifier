@@ -1666,6 +1666,63 @@ def test_a_circuit_above_mixed_points(tmp_path):
     assert result["air"]["length"] > 300 and {tuple(s["part"]) for s in state["spans"]} == {("air",)}, state["spans"]
 
 
+def connection(wires, end, slope=0.0, lamp=False):
+    """A street line and a house 8 m wide whose gable stands at y = 14.6: the
+    ``wires`` (metres aside) end there at the height ``end``. The ridge is at
+    8 m and the roof falls to both sides, or it is flat."""
+    scene = plain((0, 40, 80, 120), offsets=((0, 0),), top=9, constant=300.0)
+    for aside in wires:
+        scene.cable(1, 1, np.array([40.0 + aside, 0.0, 8.8]), np.array([40.0 + aside, 14.5, end]), 400.0, per_m=20)
+    x, y = (v.ravel() for v in np.meshgrid(np.arange(36, 44, 0.3), np.arange(14.7, 26, 0.3)))
+    scene.add(6, np.column_stack([x, y, 8.0 - slope * np.abs(x - 40.0)]))
+    without_ground(scene, 36, 44, 14.7, 26)
+    if lamp:
+        scene.add(15, np.column_stack([np.full(100, 40.3), np.full(100, 55.0), np.linspace(0, 8, 100)])
+                  + scene.rng.normal(0, 0.05, (100, 3)))
+    return scene
+
+
+@pytest.mark.parametrize("wires, end, slope, lamp", [((0.0,), 7.4, 1.2, False), ((-0.2, 0.2), 7.2, 1.5, False),
+                                                     ((-0.6, -0.2, 0.2, 0.6), 7.9, 0.0, True), ((-0.5, 0.0, 0.5), 8.1, 0.0, True)])
+def test_wires_that_end_at_a_house(tmp_path, wires, end, slope, lamp):
+    """Below the ridge of a steep roof, which goes on along their way; and at
+    the height of a flat roof, with a lamp behind the house."""
+    result, state, _, _, _ = measure(tmp_path, connection(wires, end, slope, lamp))
+    drops = [s for s in state["spans"] if min(s["supports"]) < 0 and s["conductors"] and s["length"] < 30]
+    assert drops and all(s["status"] == "measured" for s in drops), drops
+    assert sum(int(s["reasons"][0].split()[0]) for s in drops) == len(wires) and result["air"]["length"] == 0.0
+
+
+def test_a_cable_between_two_that_are_building_everywhere(tmp_path):
+    """The outer cables have no conductor, and are no wall for the middle one."""
+    scene = plain((0, 40, 80), offsets=((-0.5, 0), (0, 0), (0.5, 0)), top=9, constant=300.0)
+    wire = scene.points(14)
+    gone = (np.abs(wire[:, 1]) > 0.25) | ((wire[:, 0] > 58) & (wire[:, 0] < 79.5))
+    scene.parts[14] = [wire[~gone]]
+    scene.add(6, wire[gone])
+    _, state, _, _, _ = measure(tmp_path, scene)
+    assert all(s["status"] == "partly measured" for s in state["spans"] if min(s["supports"]) < 0), state["spans"]
+    assert not any("end at a building" in reason for s in state["spans"] for reason in s["reasons"])
+
+
+def test_a_lost_cable_above_trees(tmp_path):
+    """The second cable has the building class; dense crowns 2 m below it hide
+    the ground at places."""
+    scene = plain((0, 100, 200), offsets=((0, 0), (5.5, 0)))
+    wire = scene.points(14)
+    lost = wire[:, 1] > 2.5
+    scene.parts[14] = [wire[~lost]]
+    scene.add(6, wire[lost])
+    for x in range(12, 200, 25):
+        below = float(np.median(wire[lost][np.abs(wire[lost][:, 0] - x) < 1.0][:, 2])) - 2.0
+        a, r = scene.rng.uniform(0, 2 * np.pi, 900), 3.0 * np.sqrt(scene.rng.uniform(0, 1, 900))
+        scene.add(5, np.column_stack([x + r * np.cos(a), 5.5 + r * np.sin(a), below - 0.15 * r ** 2]))
+        ground = scene.points(2)
+        scene.parts[2] = [ground[np.hypot(ground[:, 0] - x, ground[:, 1] - 5.5) > 3.0]]
+    result, state, _, _, _ = measure(tmp_path, scene)
+    assert result["air"]["length"] > 150 and result["spans_air"] == [s["name"] for s in state["spans"]], result["air"]
+
+
 def test_the_edge_of_a_roof_is_no_cable(tmp_path):
     """A service drop ends at the gable of a house; the edge of the roof goes
     on along its way, and the ground is seen beside it."""

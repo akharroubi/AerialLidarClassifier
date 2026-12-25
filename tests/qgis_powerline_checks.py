@@ -801,7 +801,7 @@ class Clearance(unittest.TestCase):
         said, = [w for w in feedback.warnings if "hang in the air in long rows" in w]
         for part in ("350 m in all", "Conductors that a classifier took for a building look like that",
                      "a line, or some of its cables, can be missing", "look at the building class there in a 3D view",
-                     "'Class from polygons' can give such points the wire class",
+                     "'Class to give' 14 and 'Classes that may change' 6.", "with nothing for 4 m or more below them",
                      "Spans beside such rows: L1 S1-S2, L1 S2-S3."):
             self.assertIn(part, said)
         self.assertRegex(said, r"The longest row, 35\d m, is around x 5001\d\d, y 400000[234]:")
@@ -822,7 +822,8 @@ class Clearance(unittest.TestCase):
             with self.assertRaises(QgsProcessingException) as caught:
                 run(self.base("all_taken", INPUT=str(ALL_TAKEN), DISTANCE_UNIT=1))
             for part in ("0 points of the wire class", "hang in the air in long rows, 11", " ft in all",
-                         "Give these points the wire class (the free tool 'Class from polygons' does it",
+                         "The free tool 'Class from polygons' can give these points the wire class: a polygon around the",
+                         "'Class to give' 14 and 'Classes that may change' 6. Or classify the point cloud",
                          "locked on this computer", "Nothing was written"):
                 self.assertIn(part, str(caught.exception))
             self.assertNotIn("free Airborne", str(caught.exception))

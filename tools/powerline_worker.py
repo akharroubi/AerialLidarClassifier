@@ -83,10 +83,12 @@ HELD = 1.5
 # The way of a cable beyond its end, a place per metre. Points of another class
 # on it (within ON_WAY), with something seen well below, are the cable itself
 # where they make a thin row: a classifier can take a part of it for a building.
-# A roof or its edge fills the strips beside the way. So many places tell it.
-ONWARD, ON_WAY, WELL_BELOW, UNDER_WAY, ONWARD_LEAST = np.arange(1.5, 9.0), 0.5, 1.2, 1.0, 3
+# A roof or its edge fills the strips beside the way, and beside the ridge of a
+# steep one the roof is seen not so far below. So many places tell it.
+ONWARD, ON_WAY, WELL_BELOW, UNDER_WAY, ONWARD_LEAST = np.arange(1.5, 9.0), 0.5, 2.5, 1.0, 3
 STRIP, STRIPS, FILLED, THIN = 0.25, 12, 0.42, 0.27
 OF_CABLE = 0.3                  # and points this close to its way are the cable, not a wall, nor anything beside another one
+LEVEL = 0.25                    # unless a flat roof lies there: points this close to the height of the ends, on both sides
 NOISE_CLASSES = (7, 18)
 ON_CABLE = 1.0                  # a cell of building points this close to a conductor holds returns of the cable itself
 INSULATORS = 16                 # "wire-structure connector" of the standard: part of the line, no object beside it
@@ -549,7 +551,7 @@ def run(job, report=None, cancelled=None):
     else:
         air = clearance.InTheAir.rows(in_air)
     result = _surroundings(job, survey, state, lines, measured, own_u, classes, values, clearance, work,
-                           stored_near, pole_points, air[0], report, cancelled)
+                           stored_near, pole_points, air[0], clearance.InTheAir.rows(in_air)[0], report, cancelled)
     state["origin"] = [float(v) for v in survey.origin]
     state["xy_to_m"], state["z_to_m"] = survey.xy_m, survey.z_m
     state["version"] = STATE_VERSION
@@ -755,8 +757,10 @@ class Group:
 
 
 def _surroundings(job, survey, state, lines, measured, own_u, classes, values, clearance, work, stored_near,
-                  pole_points, air, report, cancelled):
-    """Distances, places and trees; fills the spans of ``state``."""
+                  pole_points, air, rows, report, cancelled):
+    """Distances, places and trees; fills the spans of ``state``. ``rows``:
+    the building points that hang in the air in long rows, ``air`` those of
+    them without a conductor."""
     records = state["conductors"]
     here = [lines[k] for k in measured]
     drawn = [records[k]["drawn"] for k in measured]
@@ -822,9 +826,7 @@ def _surroundings(job, survey, state, lines, measured, own_u, classes, values, c
     groups = [Group(clearance, members, here, drawn, values, limits, hung) for members in by_span.values()]
     surveyed = clearance.Lines(here, drawn)
     ends = rules().open_ends(state, measured, lines.__getitem__)
-    held, walled = np.zeros(len(ends), dtype=bool), np.zeros(len(ends), dtype=bool)
-    ends_tree = cKDTree(np.array([end for _k, _side, end in ends])) if ends else None
-    ends_around = cKDTree(ends_tree.data[:, :2]) if ends else None
+    ends_around, walls_near = cKDTree(np.array([end[:2] for _k, _side, end in ends])) if ends else None, []
     other_ends = [lines[k].world(np.array([records[k]["drawn"][1 - side]]))[0] for k, side, _end in ends]
     onward = Onward([lines[k].world(records[k]["drawn"][side] + (-ONWARD if side == 0 else ONWARD),
                                     v=np.full(len(ONWARD), float(lines[k].curve.v(records[k]["drawn"][side]))))
@@ -879,17 +881,11 @@ def _surroundings(job, survey, state, lines, measured, own_u, classes, values, c
             present.add(xyz)
             below.add(xyz[codes_seen[codes]])
             onward.add(xyz, codes)
-            if ends_tree is not None and not (held & walled).all():
+            if ends_around is not None:
                 # The ends of cables that are fixed to a building.
                 walls = xyz[kind == KINDS.index("building")]
-                walls = walls[np.isfinite(ends_around.query(walls[:, :2], distance_upper_bound=HELD)[0])]
-                walls = walls[onward.on_way_of(walls) < 0]
-                if len(walls):
-                    walls_at = cKDTree(walls[:, :2]).query_ball_point(ends_tree.data[:, :2], HELD)
-                    held |= np.array([bool(some) and _off_the_way(walls[some], end, other)
-                                      for some, (_k, _side, end), other in zip(walls_at, ends, other_ends)])
-                    walled |= np.array([bool(some) and _wall_ahead(walls[some], end, other)
-                                        for some, (_k, _side, end), other in zip(walls_at, ends, other_ends)])
+                walls_near.append(Onward.few(walls[np.isfinite(
+                    ends_around.query(walls[:, :2], distance_upper_bound=HELD)[0])]))
             # Points on a cable that have another class: whether they are
             # returns from it is decided when all points around are known.
             on_cable = np.zeros(len(xyz), dtype=bool)
@@ -1049,7 +1045,18 @@ def _surroundings(job, survey, state, lines, measured, own_u, classes, values, c
             seen[(n, name)] = (1.0 - float(missing.mean()), rules().longest_run(missing, step))
         report("progress", 86.0 + 6.0 * (n + 1) / len(here))
 
-    # Cables that stop while the cloud goes on.
+    # Cables that stop while the cloud goes on. A long row in the air is no wall, nor what lies on the way of a cable.
+    walls = np.vstack(walls_near) if walls_near else np.empty((0, 3))
+    if len(walls) and len(rows):
+        walls = walls[~np.isfinite(cKDTree(rows).query(walls, distance_upper_bound=ON_CABLE)[0])]
+    if len(walls):
+        walls = walls[onward.are_walls(walls)]
+    held = walled = np.zeros(len(ends), dtype=bool)
+    if len(walls):
+        walls_at = cKDTree(walls[:, :2]).query_ball_point(ends_around.data, HELD)
+        held, walled = (np.array([bool(some) and test(walls[some], end, other)
+                                  for some, (_k, _side, end), other in zip(walls_at, ends, other_ends)])
+                        for test in (_off_the_way, _wall_ahead))
     hangs = {}                                    # support -> the directions of the cables that hang there
     for k in measured:
         records[k]["goes_on"] = records[k]["at_building"] = records[k]["taken"] = False
@@ -1145,6 +1152,7 @@ class Onward:
             fine = [np.vstack([way[0] + (back - ONWARD[0]) * (way[1] - way[0]) / (ONWARD[1] - ONWARD[0]),
                                np.column_stack([np.interp(steps, ONWARD, way[:, i]) for i in range(3)])]) for way in places]
             self.ways, self.of = cKDTree(np.vstack(fine)), np.repeat(np.arange(len(places)), len(fine[0]))
+            self.ends = np.array([way[0] for way in fine])
 
     def on_way_of(self, xyz):
         """On the way beyond which end each point lies; -1: of none."""
@@ -1153,16 +1161,45 @@ class Onward:
         distance, index = self.ways.query(xyz, distance_upper_bound=OF_CABLE)
         return np.where(np.isfinite(distance), self.of[np.minimum(index, len(self.of) - 1)], -1)
 
+    def are_walls(self, xyz):
+        """Which building points can be a wall: those on no way, and all of a
+        flat roof at the height of the ends, which has points at that height
+        on both sides of all the cables that end there."""
+        of = self.on_way_of(xyz)
+        walls, free = of < 0, xyz[of < 0]
+        if walls.all() or not len(free):
+            return walls
+        pairs = cKDTree(self.ends).query_pairs(HELD, output_type="ndarray")
+        pairs = pairs[(self.way[pairs[:, 0]] * self.way[pairs[:, 1]]).sum(axis=1) > 0.7]
+        group = np.arange(len(self.ends))
+        while True:                                            # (the ends of the cables that stop side by side)
+            lowest = group.copy()
+            np.minimum.at(lowest, pairs[:, 0], group[pairs[:, 1]])
+            np.minimum.at(lowest, pairs[:, 1], group[pairs[:, 0]])
+            if (lowest == group).all():
+                break
+            group = lowest
+        near = cKDTree(free[:, :2])
+        for one in np.unique(group[of[~walls]]):
+            mine = np.flatnonzero(group == one)
+            roof = free[sorted(set().union(*near.query_ball_point(self.ends[mine, :2], HELD)))]
+            roof = roof[np.abs(roof[:, 2] - self.ends[mine, 2].mean()) < LEVEL]
+            side = np.array([-self.way[one][1], self.way[one][0]])
+            own, across = (self.ends[mine, :2] - self.ends[one, :2]) @ side, (roof[:, :2] - self.ends[one, :2]) @ side
+            if (across < own.min()).any() and (across > own.max()).any():
+                walls |= np.isin(of, mine)
+        return walls
+
     def add(self, xyz, codes):
         if len(self.places) == 0 or len(xyz) == 0:
             return
         index = np.flatnonzero(self.around.near(xyz[:, 0], xyz[:, 1]) & self.seen[codes])
         if len(index) == 0:
             return
-        some = self._few(xyz[index])
+        some = self.few(xyz[index])
         which, place = self._pairs(self.flat, some[:, :2], UNDER_WAY)
         np.minimum.at(self.lowest, place, some[which, 2])
-        some = self._few(xyz[index[self.strayed[codes[index]]]])
+        some = self.few(xyz[index[self.strayed[codes[index]]]])
         wide = 0.5 * STRIP * STRIPS
         which, place = self._pairs(self.tree, some, float(np.sqrt(wide ** 2 + 0.25 + ON_WAY ** 2)))
         end = place // len(ONWARD)
@@ -1182,7 +1219,7 @@ class Onward:
             self.sums[:, i] += np.bincount(end, weights=value, minlength=len(self.sums))
 
     @staticmethod
-    def _few(xyz, cube=0.1):
+    def few(xyz, cube=0.1):
         """One point per small cube: enough to see what is thin and what is wide."""
         key = np.floor(xyz / cube).astype(np.int64) & 0x1FFFFF
         return xyz[np.unique((key[:, 0] << 42) | (key[:, 1] << 21) | key[:, 2], return_index=True)[1]]

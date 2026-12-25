@@ -1221,9 +1221,9 @@ never modifies the point cloud.
 
 **Free, without a licence key.** The tool works on a point cloud that any
 program has classified, as long as it has a wire class. The free Airborne and
-Mobile mapping classifiers of this plugin have one. In our tests the Airborne
-classifier found 98 % of the conductor points of a distribution line scanned by
-drone with its NVIDIA GPU engine, and 66 % with the standard engine. It was not
+Mobile mapping classifiers of this plugin have one. In our tests on a
+distribution line, scanned by drone, the Airborne classifier found 98 % of the
+conductor points on an NVIDIA GPU, and 66 % with its standard engine. It was not
 made for high lines: there it lost between a quarter and nearly all conductor
 points, mostly to the building class, and took lattice towers for vegetation.
 The run warns when it sees cables with the building class (see below). Only the
@@ -1284,8 +1284,8 @@ next pole stands ahead.
 
 **Cables with the building class.** A classifier can take a part of a cable, or
 a whole one, for a building. A cable whose points go on in another class beyond
-its end is *partly measured*. Building points that hang in the air in a long
-row, with the ground or anything else seen only metres below them, are named in
+its end is *partly measured*. Building points that hang in the air in a row of
+30 m or more, at least 4 m above anything else that was seen there, are named in
 the log and in the report, with the place of the longest row, and the spans
 beside them are *partly measured*. (A footbridge, a narrow roof or a row of
 trees with the building class looks the same. Cables in another class than
