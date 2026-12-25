@@ -1554,6 +1554,11 @@ class ForestPanel(unittest.TestCase):
         before = {name: (output / name).stat().st_mtime_ns for name in written}
         time.sleep(1.1)
         self.dock.set_value("ACCEPT_LICENCE", False)
+        # The panel proposes a free folder now; the same one is the user's choice.
+        values = self.dock.parameter_values()
+        self.dock._propose_outputs(values)
+        self.assertEqual(Path(str(values["OUTPUT"])).name, "plot_2_forest")
+        self.dock.set_value("OUTPUT", str(output))
         self.assertTrue(self._run())
         status = self.dock.status.text()
         self.assertIn("Finished in", status, self.dock.log.toPlainText()[-1500:])
@@ -1587,7 +1592,7 @@ class ForestPanel(unittest.TestCase):
         self.assertTrue(wait_for(lambda: self.dock._task is None, 120))
         print(f"PANEL cancel: returned in {time.monotonic() - started:.1f} s; status "
               f"'{self.dock.status.text()}'; output folder exists={output.exists()}")
-        self.assertEqual(self.dock.status.text(), "Cancelled.")
+        self.assertIn("Cancelled: no result was written", self.dock.status.text())
         self.assertFalse(output.exists())
         if sys.platform == "win32":
             left = own_workers()

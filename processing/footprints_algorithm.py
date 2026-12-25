@@ -74,7 +74,7 @@ from ..core import footprints_config as fp_config
 from ..utils.compat import scoped_enum
 from .tool_common import (
     POINT_CLOUD_FILTER, TOOLS_DIR, force_layer_name, full_path, las_header_crs, las_info,
-    place_in_group, point_cloud_file, prepare_tools, primary_of_view,
+    open_sqlite, place_in_group, point_cloud_file, prepare_tools, primary_of_view,
     register_point_cloud_output,
 )
 from ..utils.pointcloud_view import is_view_file
@@ -626,21 +626,23 @@ _COUNT_FLAG = ("SELECT count(*) FROM \"wall_footprint\" "
                "WHERE instr(';' || coalesce(\"qa_flags\", '') || ';', ?) > 0")
 
 
-def count_rows(geopackage, query, parameters=()) -> int:
-    """The result of one of the fixed counting queries above on a delivered GeoPackage (0
-    when the layer or a field is missing). Read with sqlite3, not through a QGIS layer:
-    reading the features of a layer leaves the file open for a minute afterwards (OGR keeps
-    the connection in a pool), and a run into the same folder meanwhile would find the
-    delivery in use."""
+def count_rows(geopackage, query, parameters=()):
+    """The result of one of the fixed counting queries above on a delivered GeoPackage: 0 when
+    it has no layer of buildings, None when the file cannot be read (the caller says so). Read
+    with sqlite3, not through a QGIS layer: reading the features of a layer leaves the file open
+    for a minute afterwards (OGR keeps the connection in a pool), and a run into the same folder
+    meanwhile would find the delivery in use."""
     import sqlite3
     from contextlib import closing
     try:
-        uri = Path(geopackage).resolve().as_uri() + "?mode=ro"
-        with closing(sqlite3.connect(uri, uri=True)) as database:
-            row = database.execute(query, tuple(parameters)).fetchone()
-        return int(row[0])
+        with closing(open_sqlite(geopackage)) as database:
+            if not database.execute("SELECT count(*) FROM sqlite_master WHERE name = "
+                                    "'wall_footprint'").fetchone()[0]:
+                return 0
+            return int(database.execute(query, tuple(parameters)).fetchone()[0])
     except (sqlite3.Error, OSError, ValueError, TypeError):
-        return 0
+        _LOG.warning("The buildings of %s could not be counted", geopackage, exc_info=True)
+        return None
 
 
 def _layer_names(geopackage) -> list:
@@ -1348,7 +1350,12 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
         wall_uri = f"{final}|layername=wall_footprint"
         roof_uri = f"{final}|layername=roof_outline"
         to_review = count_rows(final, _COUNT_REVIEW)
-        if buildings:
+        if to_review is None:
+            feedback.pushWarning(
+                f"How many buildings are flagged for review could not be read from {final.name}. "
+                "Look at the layer 'review worklist', or at the field review of the wall "
+                "footprints.")
+        elif buildings:
             feedback.pushInfo(
                 f"{to_review:,} of {buildings:,} buildings are flagged for review. The others "
                 "have no automatic flag; they are not verified. Work through the layer "
@@ -1443,8 +1450,8 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
         return record.get("ok") is True and (Path(folder) / f"{name}.gpkg").is_file()
 
     @staticmethod
-    def _count_flag(geopackage, flag) -> int:
-        """Buildings whose qa_flags (separated by ';') hold ``flag``."""
+    def _count_flag(geopackage, flag):
+        """Buildings whose qa_flags (separated by ';') hold ``flag`` (None: not readable)."""
         return count_rows(geopackage, _COUNT_FLAG, (f";{flag};",))
 
     def _process_set(self, sources, parameters, context, feedback):
@@ -1728,6 +1735,11 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
                 f"of another tile; {stats.get('clipped', 0):,} cut where they overlapped "
                 "another (flag OVERLAP_CLIPPED, to review).")
         incomplete = self._count_flag(final, "SEAM_INCOMPLETE")
+        if incomplete is None:
+            feedback.pushWarning(
+                f"{final.name} could not be read to count the buildings cut at the borders of the "
+                "tiles. Look for the flags SEAM_INCOMPLETE (not completed across the tiles, the "
+                "outline may be cut) and TILE_EDGE (at the outer edge) in the worklist.")
         if incomplete:
             feedback.pushWarning(
                 f"{incomplete:,} building(s) could not be completed across the tiles (flag "

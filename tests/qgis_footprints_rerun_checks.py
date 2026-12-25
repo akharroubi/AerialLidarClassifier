@@ -31,7 +31,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import qgis_footprints_mosaic_checks as q  # noqa: E402  (starts QGIS and registers the provider)
 
-from qgis.core import QgsProcessingException  # noqa: E402
+from qgis.core import QgsProcessingContext, QgsProcessingException  # noqa: E402
 
 import hashlib  # noqa: E402
 import json  # noqa: E402
@@ -42,6 +42,7 @@ import tempfile  # noqa: E402
 import time  # noqa: E402
 import unittest  # noqa: E402
 from contextlib import closing  # noqa: E402
+from unittest import mock  # noqa: E402
 
 ROOT = q.ROOT
 WORK = q.WORK
@@ -459,6 +460,57 @@ class RerunChecks(unittest.TestCase):
             "nn_other.gpkg": {"sha256": "w"}})), encoding="utf-8")
         self.assertEqual(sorted(algorithm.recorded_outputs(folder, "n")), ["n.gpkg", "n_wall_shp/a.shp"])
         self.assertEqual(algorithm.recorded_outputs(folder, "none"), {})
+
+    def test_buildings_are_counted_on_a_network_drive_and_an_unreadable_file_is_said(self):
+        """The numbers of buildings to review and of outlines cut at the borders of the tiles,
+        from a delivery whose path names a server; and None, never 0, when it cannot be read."""
+        algorithm = q.module("processing.footprints_algorithm")
+        counted = algorithm.BuildingFootprintsAlgorithm
+        delivery = self.out / "count" / "tile_delivery.gpkg"
+        delivery.parent.mkdir()
+        with closing(sqlite3.connect(str(delivery))) as database:
+            database.execute("CREATE TABLE wall_footprint (review INTEGER, qa_flags TEXT)")
+            database.executemany("INSERT INTO wall_footprint VALUES (?, ?)", [
+                (1, "SEAM_INCOMPLETE;LOW"), (1, "TILE_EDGE"), (0, None)])
+            database.commit()
+
+        def numbers(path):
+            return (algorithm.count_rows(path, algorithm._COUNT_REVIEW),
+                    counted._count_flag(path, "SEAM_INCOMPLETE"), counted._count_flag(path, "TILE_EDGE"))
+
+        connect = sqlite3.connect
+
+        def no_server_name(database, *args, **kwargs):          # (what SQLite answers on a network drive)
+            if kwargs.get("uri"):
+                raise sqlite3.OperationalError("invalid uri authority: server")
+            return connect(database, *args, **kwargs)
+
+        with mock.patch.object(sqlite3, "connect", no_server_name):
+            self.assertEqual(numbers(delivery), (2, 1, 1))
+        shared = Path(f"//127.0.0.1/{delivery.drive[:1]}$") / delivery.relative_to(delivery.anchor)
+        if sys.platform == "win32" and os.path.exists(shared):  # for real, by the network name of this computer
+            self.assertEqual(numbers(shared), (2, 1, 1))
+        self.assertEqual(numbers(self.out / "count" / "missing.gpkg"), (None, None, None))
+        self.assertFalse((self.out / "count" / "missing.gpkg").exists())
+        junk = self.out / "count" / "junk.gpkg"
+        junk.write_bytes(b"not a GeoPackage at all" * 100)
+        self.assertEqual(numbers(junk), (None, None, None))
+        # A delivery without buildings has no such layer: that is 0, not unknown.
+        empty = self.out / "count" / "empty.gpkg"
+        with closing(sqlite3.connect(str(empty))) as database:
+            database.execute("CREATE TABLE review_queue (task_id TEXT)")
+            database.commit()
+        self.assertEqual(numbers(empty), (0, 0, 0))
+        # The report of a run says it, and gives no number.
+        feedback, told = q.Feedback(), counted()
+        told.initAlgorithm()
+        with mock.patch.object(algorithm, "_layer_names", lambda _path: []):
+            outputs = told._report(junk, "tile", {"n_buildings": 3}, junk.parent, {"LOAD_AS_LAYER": False},
+                                   QgsProcessingContext(), feedback)
+        self.assertIsNone(outputs["TO_REVIEW"])
+        self.assertFalse([line for line in feedback.infos if "flagged for review" in line], feedback.infos)
+        self.assertTrue([line for line in feedback.warnings if "could not be read from junk.gpkg" in line],
+                        feedback.warnings)
 
     def test_the_record_of_a_folder_removes_nothing_outside_it(self):
         """A folder somebody else made: its record names files that lie elsewhere."""

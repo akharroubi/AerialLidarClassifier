@@ -127,8 +127,8 @@ from .polygon_class_algorithm import (
     _FILE, _FLAG_ADVANCED, _METERS, _NUMBER_DOUBLE, _NUMBER_INTEGER, _POLYGON_GEOMETRY,
 )
 from .tool_common import (
-    POINT_CLOUD_FILTER, TOOLS_DIR, force_layer_name, full_path, las_info, point_cloud_crs,
-    point_cloud_file, prepare_tools, tool_output_lock,
+    POINT_CLOUD_FILTER, TOOLS_DIR, force_layer_name, full_path, las_info, open_sqlite,
+    point_cloud_crs, point_cloud_file, prepare_tools, tool_output_lock,
 )
 
 _LOG = logging.getLogger(__name__)
@@ -417,7 +417,7 @@ def epsg_unit(code):
         if database is None:
             raise LookupError("PROJ's database was not found")
         try:
-            connection = sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)
+            connection = open_sqlite(database)
             try:
                 row = connection.execute(
                     "SELECT name, type, conv_factor FROM unit_of_measure "

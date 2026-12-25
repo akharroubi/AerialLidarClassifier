@@ -309,6 +309,25 @@ COMPANIONS = {
 }
 
 
+# The file that says that a folder holds a result of the tool, for the tools
+# that would replace it without a word: a folder the panel proposes for them is
+# a free one, like a file. (The others keep their folder: they refuse to
+# replace layers that are loaded, or carry over what was written by hand.)
+RESULT_RECORDS = {
+    "aeriallidar:forestinventory": "*_run.json",
+    "aeriallidar:profiles": "run.json",
+}
+
+
+def holds_result(algorithm_id, folder) -> bool:
+    """Whether ``folder`` holds a result of the tool ``algorithm_id``."""
+    pattern = RESULT_RECORDS.get(algorithm_id)
+    try:
+        return bool(pattern) and next(Path(folder).glob(pattern), None) is not None
+    except OSError:
+        return False
+
+
 # A button some tools have next to Run: (text, tooltip, the file that says
 # that a folder holds a result it can open). The plugin says what it does.
 RESULT_BUTTONS = {
@@ -837,11 +856,16 @@ class ToolDock(QDockWidget):
                 return [path] + [path.with_name(companion.format(name=path.stem))
                                  for companion in companions]
 
-            target = origin.parent / pattern.format(stem=stem)
+            def taken(path):
+                if isinstance(definition, QgsProcessingParameterFileDestination):
+                    return any(file.exists() for file in files_of(path))
+                return holds_result(self.algorithm_id, path)
+
+            target, earlier = origin.parent / pattern.format(stem=stem), ""
             number = 2
-            while (isinstance(definition, QgsProcessingParameterFileDestination)
-                   and any(path.exists() for path in files_of(target))):
-                # Never replace a file the user did not name.
+            while taken(target):
+                # Never replace a file, or a result, the user did not name.
+                earlier = str(target)
                 target = origin.parent / pattern.format(stem=f"{stem}_{number}")
                 number += 1
             values[name] = str(target)
@@ -850,8 +874,11 @@ class ToolDock(QDockWidget):
                 continue
             self._fill(name, str(target))
             also = [path.name for path in files_of(target)[1:]]
+            kept = ("" if not earlier or isinstance(definition, QgsProcessingParameterFileDestination) else
+                    f". {Path(earlier).name} holds an earlier result, which stays as it is: to replace "
+                    "it, choose that folder yourself")
             notes.append(f"Output not set: using {target}"
-                         + (f" (and {', '.join(also)} next to it)" if also else ""))
+                         + (f" (and {', '.join(also)} next to it)" if also else "") + kept)
         return notes
 
     def _fill(self, name, path):
@@ -1008,6 +1035,9 @@ class ToolDock(QDockWidget):
             self._append("info", "Cancel requested...")
             self._feedback.cancel()
         if self._task is not None:
+            # A tool may need a while to stop (it clears or puts back files).
+            self.cancel_button.setEnabled(False)
+            self._set_status("Cancelling...")
             try:
                 self._task.cancel()
             except Exception:
@@ -1038,6 +1068,8 @@ class ToolDock(QDockWidget):
             self._errors.append(text)
         if self._task is None or kind == "console":
             return
+        if self._feedback is not None and self._feedback.isCanceled():
+            return                              # "Cancelling..." stays until the run has ended
         line = next((part.strip() for part in reversed(text.splitlines()) if part.strip()), "")
         if line:
             self._set_status(line if len(line) <= 140 else line[:137] + "...")
@@ -1062,11 +1094,12 @@ class ToolDock(QDockWidget):
             cancelled = feedback is not None and feedback.isCanceled()
             # In full: the status line wraps, however long the refusal is.
             reason = _first_error(self._errors)
-            text = "Cancelled." if cancelled else (reason or "The run failed: see the log.")
-            self._set_status(text, None if cancelled else "#c62828")
-            if not cancelled:
-                self.log_button.setChecked(True)
-                self._push_failure(reason)
+            if cancelled:
+                self._say_cancelled(reason)
+                return
+            self._set_status(reason or "The run failed: see the log.", "#c62828")
+            self.log_button.setChecked(True)
+            self._push_failure(reason)
             return
         summary = self._result_summary(results)
         self._errors = []
@@ -1087,22 +1120,42 @@ class ToolDock(QDockWidget):
             self._set_status(f"Finished in {seconds} s with {count} warning(s): read the "
                              f"log. {summary}".strip(), "#b26a00")
             self.log_button.setChecked(True)
-            if count == 1:
-                # (The bar reads its text as HTML, and a warning can quote a file: "Show more" is plain text.)
-                self.iface.messageBar().pushMessage(
-                    self.title, html.escape(f"Finished with 1 warning: {self._warnings[0]}", quote=False),
-                    level=Qgis.MessageLevel.Warning, duration=0)
-            else:
-                # Every warning under the bar's "Show more" button, not only the first.
-                self.iface.messageBar().pushMessage(
-                    self.title, html.escape(f"Finished with {count} warnings. First: {self._warnings[0]}", quote=False),
-                    "\n\n".join(f"{number}. {text}" for number, text
-                                in enumerate(self._warnings, 1)),
-                    level=Qgis.MessageLevel.Warning, duration=0)
+            self._push_warnings("Finished")
         else:
             self._set_status(f"Finished in {seconds} s. {summary}".strip(), "#2e7d32")
             self.iface.messageBar().pushMessage(
                 self.title, "Finished.", level=Qgis.MessageLevel.Success, duration=6)
+
+    def _say_cancelled(self, reason):
+        """The end of a cancelled run: what the tool says became of the
+        results, and its warnings where they are seen. One of them can name
+        the only copy of an earlier result."""
+        text = reason or "Cancelled."
+        if not text.lower().startswith("cancel"):
+            text = f"Cancelled. {text}"
+        if not self._warnings:
+            self._set_status(text)
+            return
+        count = len(self._warnings)
+        self._set_status(f"{text} {count} warning(s): read the log.", "#b26a00")
+        self.log_button.setChecked(True)
+        self._push_warnings("Cancelled")
+
+    def _push_warnings(self, ended):
+        """The warnings of a run that ``ended`` in the QGIS message bar."""
+        count = len(self._warnings)
+        if count == 1:
+            # (The bar reads its text as HTML, and a warning can quote a file: "Show more" is plain text.)
+            self.iface.messageBar().pushMessage(
+                self.title, html.escape(f"{ended} with 1 warning: {self._warnings[0]}", quote=False),
+                level=Qgis.MessageLevel.Warning, duration=0)
+        else:
+            # Every warning under the bar's "Show more" button, not only the first.
+            self.iface.messageBar().pushMessage(
+                self.title, html.escape(f"{ended} with {count} warnings. First: {self._warnings[0]}", quote=False),
+                "\n\n".join(f"{number}. {text}" for number, text
+                            in enumerate(self._warnings, 1)),
+                level=Qgis.MessageLevel.Warning, duration=0)
 
     def _push_failure(self, reason):
         """The reason of a failed run in the QGIS message bar. The bar shows

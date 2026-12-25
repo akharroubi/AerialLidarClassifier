@@ -33,6 +33,7 @@ from qgis.core import (
     QgsGeometry,
     QgsLineSymbol,
     QgsPalLayerSettings,
+    QgsPointCloudLayer,
     QgsProcessing,
     QgsProcessingAlgorithm,
     QgsProcessingContext,
@@ -67,7 +68,7 @@ from .footprints_algorithm import _entries, file_stem, same_file_key, tile_file
 from .forest_algorithm import _Layers, replaceable
 from .tool_common import (
     POINT_CLOUD_FILTER, force_layer_name, full_path, geopackage_layers, las_header_crs, place_in_group,
-    point_cloud_file, prepare_tools, refuse_unwritable, tool_output_lock,
+    point_cloud_file, prepare_tools, refuse_unwritable, tool_output_lock, units_of_crs,
 )
 
 _LOG = logging.getLogger(__name__)
@@ -375,6 +376,8 @@ class ProfilesAlgorithm(QgsProcessingAlgorithm):
     def __init__(self):
         super().__init__()
         self._layers = None
+        self._drawn = False         # the lines were drawn with the button of the panel
+        self._shown = None          # the CRS of the layer that shows the point cloud
 
     def createInstance(self):  # noqa: N802
         return type(self)()
@@ -659,7 +662,34 @@ class ProfilesAlgorithm(QgsProcessingAlgorithm):
                 self._layers = _Layers(project)
             except Exception:
                 _LOG.debug("Ignored non-fatal error", exc_info=True)
+            look = getattr(self, "_look_at_the_map", None)      # (the power line tool has no lines)
+            if look is not None:
+                look(parameters, context, project)
         return True
+
+    def _look_at_the_map(self, parameters, context, project) -> None:
+        """Whether the lines were drawn on the map with the button of the
+        panel, and the CRS in which the map shows the point cloud: that of
+        its layer (not valid when the layer has none: QGIS then shows the
+        coordinates of the file as they are), None when no layer shows it."""
+        from ..gui.line_draw_tool import DRAWN_PROPERTY
+        self._drawn, self._shown = False, None
+        try:
+            lines = self.parameterAsVectorLayer(parameters, self.LINES, context)
+            self._drawn = lines is not None and bool(lines.customProperty(DRAWN_PROPERTY))
+            wanted = {same_file_key(path) for path in self.point_clouds(parameters, context)}
+        except Exception:
+            _LOG.debug("The lines and the point cloud are looked at by the run", exc_info=True)
+            return
+        for layer in project.mapLayers().values():
+            if not isinstance(layer, QgsPointCloudLayer):
+                continue
+            try:
+                if same_file_key(tile_file(layer, context)) in wanted:
+                    self._shown = QgsCoordinateReferenceSystem(layer.crs())
+                    return
+            except QgsProcessingException:
+                continue                                # (not a LAS / LAZ file of this computer)
 
     # ------------------------------------------------------------------
     def processAlgorithm(self, parameters, context, feedback):  # noqa: N802
@@ -759,16 +789,35 @@ class ProfilesAlgorithm(QgsProcessingAlgorithm):
             return declared
         return QgsCoordinateReferenceSystem()
 
-    def _lines(self, parameters, context, feedback, cloud_crs):
+    def _lines(self, parameters, context, feedback, cloud_crs, in_file=True):
         """[(name or None, single line in the coordinates of the point cloud)]
-        of the line layer, and whether the lines were reprojected."""
+        of the line layer, and whether the lines were reprojected.
+        ``in_file``: the CRS of the point cloud is written in its file."""
         source = self.parameterAsSource(parameters, self.LINES, context)
         if source is None:
             raise QgsProcessingException("The line layer could not be read.")
         line_crs = source.sourceCrs()
         transform = None
         densify = 0.0
-        if cloud_crs.isValid() and line_crs.isValid() and line_crs != cloud_crs:
+        over_raw = False
+        if self._drawn and not in_file:
+            # A line drawn on the map lies where the map shows the point
+            # cloud: in the CRS of its layer, or, without one, at the
+            # coordinates of the file as they are.
+            if self._shown is not None:
+                over_raw = not self._shown.isValid()
+                cloud_crs = self._shown if self._shown.isValid() else cloud_crs
+            else:
+                over_raw = not cloud_crs.isValid()
+        if over_raw and self._shown is not None:
+            feedback.pushInfo(
+                "The line was drawn on the map, which shows this point cloud without a CRS, at "
+                "the coordinates of its file: the coordinates of the line are used as they are.")
+        elif over_raw:
+            feedback.pushWarning(
+                "The point cloud has no CRS, and the line was drawn on the map: its coordinates "
+                "are used as they are. That is right when it was drawn over this point cloud.")
+        elif cloud_crs.isValid() and line_crs.isValid() and line_crs != cloud_crs:
             transform = QgsCoordinateTransform(line_crs, cloud_crs, context.transformContext())
             if line_crs.isGeographic():
                 densify = _DENSIFY_DEGREES
@@ -933,6 +982,15 @@ class ProfilesAlgorithm(QgsProcessingAlgorithm):
                                  scratch, feedback, share=(0.0, 1.0))
         files = probe["files"]
         cloud_crs = self._cloud_crs(parameters, context, feedback, files)
+        in_file = any(las_header_crs(info).isValid() for info in files)
+        origin = "from the CRS parameter"
+        if (not cloud_crs.isValid() and self._shown is not None and self._shown.isValid()
+                and not self._shown.isGeographic()):
+            cloud_crs, origin = self._shown, "from the CRS of its layer"
+            feedback.pushWarning(
+                f"The file has no CRS: the one of its layer in the project is used, "
+                f"{_name(cloud_crs)}. If the coordinates are in another one, set 'CRS of the "
+                "point cloud' (advanced parameters).")
         if cloud_crs.isValid() and cloud_crs.isGeographic():
             raise QgsProcessingException(
                 f"The point cloud is in geographic coordinates ({_name(cloud_crs)}, degrees). "
@@ -941,8 +999,19 @@ class ProfilesAlgorithm(QgsProcessingAlgorithm):
                 "management > Reproject), then run the tool again. Nothing was run.")
         epsg_units = {str(code): list(las_units.epsg_units(int(code)))
                       for info in files for code in info.get("epsg_codes") or []}
+        crs_units = None
         try:
             units = cloud_units(files[0], units_value)
+            if units_value is None and not units.detected and cloud_crs.isValid() and not in_file:
+                # The file states none: those of the CRS that was given.
+                units = units_of_crs(cloud_crs)
+                if units is None:
+                    raise ValueError(f"the unit of {_name(cloud_crs)} is not known")
+                crs_units = [units.xy_to_m, units.z_to_m]
+                feedback.pushInfo(
+                    "The file does not state its units: lengths in "
+                    f"{las_units.unit_plural(units.xy_to_m)}, heights in "
+                    f"{las_units.unit_plural(units.z_unit_m)} ({origin}).")
         except ValueError as exc:
             raise QgsProcessingException(
                 f"The units of the point cloud could not be read ({exc}). Choose them in "
@@ -959,7 +1028,7 @@ class ProfilesAlgorithm(QgsProcessingAlgorithm):
         output_folder = Path(output_folder)
         targets = [PREVIEW] if plan_only else list(DELIVERY)
         self._refuse_own_input(parameters, context, output_folder, targets)
-        lines, _reprojected = self._lines(parameters, context, feedback, cloud_crs)
+        lines, _reprojected = self._lines(parameters, context, feedback, cloud_crs, in_file)
         profiles = self._plan(parameters, context, lines, feet, feedback)
         over = self._over_the_cloud(profiles, files)
         crosses = sum(1 for profile in profiles if profile["kind"] == "cross")
@@ -1011,8 +1080,8 @@ class ProfilesAlgorithm(QgsProcessingAlgorithm):
                         self.PROFILES: len(profiles), self.COMPLETE: 0, self.PARTIAL: 0,
                         self.EMPTY: 0}
             return self._deliver(parameters, context, feedback, python, sources, classes,
-                                 units_value, epsg_units, cloud_crs, profiles, staging,
-                                 output_folder, name, mode, started)
+                                 units_value, epsg_units, crs_units, cloud_crs, profiles,
+                                 staging, output_folder, name, mode, started)
         except profile_outputs.OutputError as exc:
             if feedback.isCanceled():
                 raise QgsProcessingException("Cancelled: no output was written.") from None
@@ -1145,7 +1214,8 @@ class ProfilesAlgorithm(QgsProcessingAlgorithm):
                               f"them: {', '.join(removed)} (of an earlier run).")
 
     def _deliver(self, parameters, context, feedback, python, sources, classes, units_value,
-                 epsg_units, cloud_crs, profiles, staging, output_folder, name, mode, started):
+                 epsg_units, crs_units, cloud_crs, profiles, staging, output_folder, name,
+                 mode, started):
         write_csv = self.parameterAsBoolean(parameters, self.WRITE_CSV, context)
         write_dxf = self.parameterAsBoolean(parameters, self.WRITE_DXF, context)
         write_3d = self.parameterAsBoolean(parameters, self.WRITE_DXF_3D, context)
@@ -1162,6 +1232,7 @@ class ProfilesAlgorithm(QgsProcessingAlgorithm):
             "ground_spacing": spacing,
             "tolerance": tolerance, "max_points": max_points, "table_step": table_step,
             "write_csv": write_csv, "units": units_value, "epsg_units": epsg_units,
+            "crs_units": crs_units,
             "profiles": [{key: profile[key] for key in
                           ("id", "kind", "axis", "station", "label", "path", "origin", "base",
                            "marks")} for profile in profiles],

@@ -11,10 +11,12 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from qgis.core import (
+    Qgis,
     QgsCoordinateReferenceSystem,
     QgsProcessingContext,
     QgsProcessingException,
     QgsProcessingUtils,
+    QgsUnitTypes,
 )
 
 from ..utils.pointcloud_view import VIEW_SUFFIX, is_view_file
@@ -30,6 +32,20 @@ _POINT_CLOUD_HINT = getattr(
 
 
 TOOLS_DIR = Path(__file__).resolve().parent.parent / "tools"
+QGIS_VERSION = Qgis.QGIS_VERSION_INT
+
+
+def field_type(kind):
+    """The type of a field ("double", "int" or "text") as QgsField takes it
+    in this QGIS: a QMetaType.Type from 3.38 on, a QVariant.Type before (it
+    refuses the other one with a TypeError). The version decides, not the
+    names that exist: PyQt5 has QMetaType.Type in every QGIS."""
+    if QGIS_VERSION >= 33800:
+        from qgis.PyQt.QtCore import QMetaType
+        return {"double": QMetaType.Type.Double, "int": QMetaType.Type.Int,
+                "text": QMetaType.Type.QString}[kind]
+    from qgis.PyQt.QtCore import QVariant
+    return {"double": QVariant.Double, "int": QVariant.Int, "text": QVariant.String}[kind]
 
 
 def prepare_tools(feedback, packages=None, label="the tools' packages", requirements=None):
@@ -150,6 +166,27 @@ def las_header_crs(info) -> QgsCoordinateReferenceSystem:
     return QgsCoordinateReferenceSystem()
 
 
+def units_of_crs(crs):
+    """The units of coordinates in ``crs``, for a point cloud whose file does
+    not state its own: a utils.las_units.LinearUnits (the heights in the unit
+    of the vertical part or the third axis when the CRS has one). None for a
+    CRS in degrees, or whose unit cannot be told."""
+    from ..utils import las_units
+    try:
+        text = crs.toWkt(Qgis.CrsWktVariant.Wkt2_2019)
+    except AttributeError:                      # QGIS before 3.36
+        text = crs.toWkt(QgsCoordinateReferenceSystem.WKT2_2019)
+    found = las_units.units_from_wkt(text)
+    if found is None and not crs.isGeographic():
+        try:
+            metres = Qgis.DistanceUnit.Meters
+        except AttributeError:
+            metres = QgsUnitTypes.DistanceMeters
+        factor = float(QgsUnitTypes.fromUnitToUnitFactor(crs.mapUnits(), metres))
+        found = las_units.LinearUnits(factor, factor, "CRS") if factor > 0 else None
+    return None if found is None or found.angular else found
+
+
 def point_cloud_crs(path, layer, declared, info, label="point cloud"):
     """The CRS the coordinates of ``path`` are in, and where it comes from.
 
@@ -217,15 +254,26 @@ def place_in_group(details, group, order=None) -> None:
         _LOG.debug("Ignored non-fatal error", exc_info=True)
 
 
+def open_sqlite(path):
+    """A connection to the existing GeoPackage (or other SQLite file)
+    ``path``, to read it; the caller closes it. It is opened by its plain
+    path. An address (file:...?mode=ro) cannot name a file on a network drive
+    of Windows: SQLite refuses the name of the server in it, and
+    Path.resolve() turns the letter of such a drive into that name.
+    FileNotFoundError when there is no file (SQLite would make an empty one)."""
+    import sqlite3
+    if not Path(path).is_file():
+        raise FileNotFoundError(f"there is no file {path}")
+    return sqlite3.connect(str(path))
+
+
 def geopackage_layers(path) -> list:
     """The names of the layers of a GeoPackage (empty when it cannot be read),
     read from its table of contents without opening it as a layer."""
     import sqlite3
-    if not Path(path).is_file():
-        return []
     try:
-        connection = sqlite3.connect(str(path))
-    except sqlite3.Error:
+        connection = open_sqlite(path)
+    except (OSError, sqlite3.Error):
         return []
     try:
         return [name for (name,) in connection.execute("SELECT table_name FROM gpkg_contents")]
