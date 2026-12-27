@@ -40,7 +40,7 @@ from qgis.core import (
 
 from ..utils.compat import scoped_enum
 from .tool_common import (
-    POINT_CLOUD_FILTER, full_path, las_info, point_cloud_crs, point_cloud_file, prepare_tools,
+    POINT_CLOUD_FILTER, check_output_folder, full_path, las_info, point_cloud_crs, point_cloud_file, prepare_tools,
     register_point_cloud_output, tool_output_lock,
 )
 
@@ -332,6 +332,7 @@ class ClassFromPolygonsAlgorithm(QgsProcessingAlgorithm):
         output = Path(full_path(self.parameterAsFileOutput(parameters, self.OUTPUT, context)))
         if output.suffix.lower() not in (".las", ".laz"):
             output = output.with_name(output.name + ".laz")
+        check_output_folder(output)
         with tool_output_lock(output, "Class from polygons", "this output file", feedback):
             return self._process(parameters, context, feedback)
 

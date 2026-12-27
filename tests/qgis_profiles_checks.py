@@ -658,6 +658,114 @@ class ProfileChecks(unittest.TestCase):
                                4.0 / 0.3048, 6)
         self.assertFalse(any("metres are assumed" in text for text in feedback.warnings))
 
+    def test_32_the_units_of_the_crs_that_was_given_are_used(self):
+        """A point cloud in feet whose file says nothing, with its CRS given in the form: the
+        same ground as the file that states that CRS. The heights can have a unit of their own."""
+        bare = WORK / "scene_ft_bare.las"
+        make_scene([(bare, -1.0, 1000.0)], origin=[FX0, FY0], keys=None, unit=FOOT)
+        layer = axis_layer((FX0, FY0), FOOT, "EPSG:2263")
+        sizes = dict(LINES=layer, INTERVAL=10.0 / FOOT, LEFT=10.0 / FOOT, RIGHT=12.0 / FOOT,
+                     TOLERANCE=0.03 / FOOT, WRITE_DXF=True)
+        stated, _feedback = run(self.base("said_ft", INPUT=str(FEET), **sizes))
+        given, feedback = run(self.base("given_ft", INPUT=str(bare),
+                                        CRS=QgsCoordinateReferenceSystem("EPSG:2263"), **sizes))
+        self.assertEqual([given[key] for key in ("PROFILES", "COMPLETE", "PARTIAL", "EMPTY")],
+                         [stated[key] for key in ("PROFILES", "COMPLETE", "PARTIAL", "EMPTY")],
+                         feedback.text())
+        for table in ("profile_points.csv", "profiles.dxf"):
+            # (The drawing names its point cloud.)
+            self.assertEqual((self.out / "given_ft" / table).read_bytes().replace(b"scene_ft_bare", b"scene_feet"),
+                             (self.out / "said_ft" / table).read_bytes(), table)
+        record = json.loads((self.out / "given_ft" / "run.json").read_text(encoding="utf-8"))
+        self.assertEqual((record["units"]["xy"], record["units"]["z"]),
+                         ("US survey feet", "US survey feet"))
+        self.assertAlmostEqual(record["settings"]["longest_triangle_side"], 2.0 / FOOT, 6)
+        self.assertFalse(any("metres are assumed" in text for text in feedback.warnings),
+                         feedback.warnings)
+        self.assertTrue(any("lengths in US survey feet" in text and "CRS parameter" in text
+                            for text in feedback.infos), feedback.infos)
+        # What was chosen in 'Units of the point cloud' comes before the CRS.
+        _results, feedback = run(self.base("forced_ft", INPUT=str(bare), UNITS=1,
+                                           CRS=QgsCoordinateReferenceSystem("EPSG:2263"), **sizes))
+        record = json.loads((self.out / "forced_ft" / "run.json").read_text(encoding="utf-8"))
+        self.assertEqual(record["settings"]["longest_triangle_side"], 2.0)
+        units = module("processing.tool_common").units_of_crs
+        for code, xy, z in (("EPSG:32631", 1.0, 1.0), ("EPSG:2263", FOOT, FOOT),
+                            ("EPSG:8357", 1.0, 1.0)):
+            crs = QgsCoordinateReferenceSystem(code)
+            if crs.isValid() and not crs.isGeographic():
+                found = units(crs)
+                self.assertAlmostEqual(found.xy_to_m, xy, 12, code)
+                self.assertAlmostEqual(found.z_to_m, z, 12, code)
+        self.assertIsNone(units(QgsCoordinateReferenceSystem("EPSG:4326")))
+
+    def test_34_files_this_tool_did_not_make_are_not_replaced(self):
+        kind = algorithm_module.ProfilesAlgorithm
+        folder = WORK / f"names_of_others_{int(time.time())}"
+        folder.mkdir()
+        drawing, record = folder / "profiles.dxf", folder / "run.json"
+        kind()._refuse_other_files(folder, algorithm_module.DELIVERY)
+        drawing.write_text("a drawing of the user", encoding="utf-8")
+        for text, refused in ((None, ["profiles.dxf"]),
+                              ({"tool": "Power line clearance", "files": ["profiles.dxf", "run.json"]},
+                               ["profiles.dxf", "run.json"]),
+                              ({"tool": algorithm_module.TOOL, "files": ["profiles.gpkg", "run.json"]}, ["profiles.dxf"]),
+                              ({"tool": algorithm_module.TOOL, "files": ["profiles.dxf", "run.json"]}, [])):
+            if text is not None:
+                record.write_text(json.dumps(text), encoding="utf-8")
+            if not refused:
+                kind()._refuse_other_files(folder, algorithm_module.DELIVERY)
+                self.assertIn("profiles.dxf", kind._own_files(folder))
+                continue
+            with self.assertRaises(QgsProcessingException) as caught:
+                kind()._refuse_other_files(folder, algorithm_module.DELIVERY)
+            for name in refused:
+                self.assertIn(name, str(caught.exception))
+        self.assertEqual(drawing.read_text(encoding="utf-8"), "a drawing of the user")
+
+    def test_33_a_line_drawn_over_a_point_cloud_without_crs(self):
+        """The map shows a point cloud without a CRS at the coordinates of its file: a line
+        drawn on it with the button of the panel has those coordinates, whatever the CRS of the
+        project. Without a CRS anywhere, and with the CRS given in the form."""
+        from qgis.core import QgsPointCloudLayer
+        plain, _feedback = run(self.base("drawn_utm"))
+        expected = (self.out / "drawn_utm" / "profile_points.csv").read_bytes()
+        project = QgsProject.instance()
+
+        def drawn():
+            return draw_module.store_drawn_line(
+                project, QgsGeometry.fromPolylineXY([QgsPointXY(X0 + 5, Y0), QgsPointXY(X0 + 115, Y0)]),
+                QgsCoordinateReferenceSystem("EPSG:4326"), "Profile line (drawn)")
+
+        # Not a layer of the project: the coordinates are used, with a warning.
+        results, feedback = run(self.base("drawn_1", INPUT=str(NO_CRS), LINES=drawn()))
+        self.assertEqual(results["PROFILES"], plain["PROFILES"])
+        self.assertEqual((self.out / "drawn_1" / "profile_points.csv").read_bytes(), expected)
+        self.assertTrue(any("the line was drawn on the map" in text for text in feedback.warnings),
+                        feedback.warnings)
+        # Shown by the project without a CRS; then its CRS is given in the form.
+        shown = QgsPointCloudLayer(str(NO_CRS), "no_crs", "pdal")
+        shown.setCrs(QgsCoordinateReferenceSystem())
+        project.addMapLayer(shown)
+        for name, more in (("drawn_2", {}),
+                           ("drawn_3", {"CRS": QgsCoordinateReferenceSystem("EPSG:32631")})):
+            _results, feedback = run(self.base(name, INPUT=str(NO_CRS), LINES=drawn(), **more))
+            self.assertEqual((self.out / name / "profile_points.csv").read_bytes(), expected, name)
+            self.assertTrue(any("shows this point cloud without a CRS" in text
+                                for text in feedback.infos), feedback.text())
+        # The layer was given a CRS in QGIS: it is that of the coordinates, and it is said.
+        shown.setCrs(QgsCoordinateReferenceSystem("EPSG:32631"))
+        _results, feedback = run(self.base("drawn_4", INPUT=str(NO_CRS)))
+        self.assertEqual((self.out / "drawn_4" / "profile_points.csv").read_bytes(), expected)
+        self.assertTrue(any("the one of its layer in the project is used" in text
+                            for text in feedback.warnings), feedback.warnings)
+        qgis_layers.settle()
+        project.removeMapLayer(shown.id())
+        # A line of another layer still needs a CRS on both sides.
+        with self.assertRaises(QgsProcessingException) as caught:
+            run(self.base("drawn_5", INPUT=str(NO_CRS)))
+        self.assertIn("no coordinate reference system", str(caught.exception))
+
     # ---- refusals, cancel, earlier results ---------------------------------
     def test_40_refusals_say_why_and_write_nothing(self):
         with self.assertRaises(QgsProcessingException) as caught:
@@ -996,7 +1104,7 @@ class ProfilePanel(unittest.TestCase):
         self.assertIsNotNone(self.dock._task)
         self.dock._cancel()
         self.assertTrue(wait_for(lambda: self.dock._task is None, 120), "the run did not end")
-        self.assertEqual(self.dock.status.text(), "Cancelled.")
+        self.assertRegex(self.dock.status.text(), "^Cancelled")     # (then what the tool says of its files)
         self.assertFalse(output.exists())
 
     def test_64_a_panel_that_was_shut_down_no_longer_follows_the_project(self):

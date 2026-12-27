@@ -142,6 +142,9 @@ HIGH_RELIEF_M = 60.0
 # A plot larger than this (in plan) is warned: the model was made for plots of
 # a few hectares, and the run looks at every cylinder of the area.
 LARGE_AREA_HA = 5.0
+# More cylinders than this are never a plot (18 km x 18 km at the step of 4 m): a few points lie
+# far from all the others, and the list of the cylinders alone would fill the memory.
+MAX_CYLINDERS = 20_000_000
 
 # ---- Resources ----------------------------------------------------------------
 # Memory the worker asks of the computer per million points (points, votes,

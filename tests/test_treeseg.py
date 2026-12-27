@@ -28,6 +28,26 @@ torch = pytest.importorskip("torch")
 parts = treeseg._torch_parts()
 
 
+def test_a_point_far_from_the_plot_is_named_before_the_memory_is_filled():
+    """One point at 0, 0 in a survey in UTM: 700 km x 5,600 km of empty land."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "alc_treeseg_worker", Path(__file__).resolve().parents[1] / "tools" / "treeseg_worker.py")
+    worker = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(worker)
+    rng = np.random.default_rng(1)
+    plot = np.column_stack([rng.uniform(700000, 700040, 5000), rng.uniform(5600000, 5600040, 5000),
+                            rng.uniform(200, 230, 5000)])
+    cloud = np.vstack([plot[:2500], [[0.0, 0.0, 0.0]], plot[2500:]])
+    span = cloud[:, :2].max(0) - cloud[:, :2].min(0)
+    assert (span // 4 + 1).prod() > config.MAX_CYLINDERS > (np.array([15000, 15000]) // 4 + 1).prod()
+    text = worker.far_points(cloud, cloud, span)
+    assert "1 point(s) lie more than 1 km from the others, the first one at X 0.00, Y 0.00" in text
+    assert "700 km x 5,600 km" in text
+    wide = np.column_stack([rng.uniform(0, 90000, 5000), rng.uniform(0, 90000, 5000), np.zeros(5000)])
+    assert "more than 1 km from the others" not in worker.far_points(wide, wide, np.array([90000.0, 90000.0]))
+
+
 # ---- literal copies of the reference ------------------------------------------
 def ref_cylinder_centers(coord, step):
     x_min, x_max = coord[:, 0].min().item(), coord[:, 0].max().item()

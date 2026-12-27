@@ -223,6 +223,125 @@ class LongRefusal(unittest.TestCase):
         dock.shutdown()
         dock.deleteLater()
 
+    def cancelled_run(self, warnings, sentence):
+        """Run the real algorithm from the panel and click Cancel: its work ends with
+        ``warnings`` and ``sentence``. Returns the panel and what it showed meanwhile."""
+        started = threading.Event()
+
+        def work(algorithm, parameters, context, feedback):
+            started.set()
+            while not feedback.isCanceled():
+                time.sleep(0.01)
+            feedback.pushInfo("Clearing the work folder...")
+            time.sleep(0.3)
+            for text in warnings:
+                feedback.pushWarning(text)
+            raise QgsProcessingException(sentence)
+        dock = panel_module.ToolDock(self.iface, ALG, "Building footprints", "Summary",
+                                     icons.tool_icon("footprints"), self.iface.window)
+        self.iface.window.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock)
+        dock.show()
+        dock.set_value("OUTPUT", str(self.folder / "out"))
+        algorithm_class = algorithm_module.BuildingFootprintsAlgorithm
+        with patch.object(algorithm_class, "checkParameterValues", lambda *args: (True, "")), \
+                patch.object(algorithm_class, "processAlgorithm", work):
+            dock._run()
+            self.assertTrue(dock.cancel_button.isEnabled())
+            limit = time.monotonic() + 60
+            while not started.is_set() and time.monotonic() < limit:
+                app.processEvents()
+                time.sleep(0.01)
+            dock.cancel_button.click()
+            seen = {(dock.status.text(), dock.cancel_button.isEnabled())}
+            deadline = time.monotonic() + 120
+            while dock._task is not None and time.monotonic() < deadline:
+                app.processEvents()
+                if dock._task is not None:
+                    seen.add((dock.status.text(), dock.cancel_button.isEnabled()))
+                time.sleep(0.02)
+        self.assertIsNone(dock._task, "the run did not end")
+        return dock, seen
+
+    def test_a_cancelled_run_says_what_became_of_the_results(self):
+        """The sentence the tool ends with is shown, not the bare word; between the click and
+        the end the panel says that it is stopping; a warning (it can name the only copy of an
+        earlier result) opens the log and is on the message bar."""
+        kept = "Do not delete .previous_1: it holds results of the previous run."
+        for warnings, sentence, status in (
+                ([], "Cancelled: no result was written; the folder is as it was.",
+                 "Cancelled: no result was written; the folder is as it was."),
+                ([], "No output was written; the existing output file is unchanged.",
+                 "Cancelled. No output was written; the existing output file is unchanged."),
+                ([], "", "Cancelled."),
+                ([kept], "Cancelled: the results could not all be put back.",
+                 "Cancelled: the results could not all be put back. 1 warning(s): read the log."),
+                ([kept, "Second."], "Cancelled.", "Cancelled. 2 warning(s): read the log.")):
+            del self.iface.bar.pushed[:]
+            dock, seen = self.cancelled_run(warnings, sentence)
+            try:
+                self.assertEqual(seen, {("Cancelling...", False)})
+                self.assertEqual(dock.status.text(), status)
+                self.assertNotIn("#c62828", dock.status.styleSheet())
+                self.assertEqual(dock.log_button.isChecked(), bool(warnings))
+                self.assertTrue(dock.run_button.isEnabled())
+                self.assertFalse(dock.cancel_button.isEnabled())
+                self.assertEqual(len(self.iface.bar.pushed), 1 if warnings else 0)
+                if warnings:
+                    args, kwargs = self.iface.bar.pushed[0]
+                    self.assertIn(kept, " ".join(args))
+                    self.assertEqual(kwargs.get("duration"), 0)
+                    self.assertIn(kept, dock.log.toPlainText())
+            finally:
+                dock.shutdown()
+                dock.deleteLater()
+
+    def test_a_proposed_folder_that_holds_a_result_is_not_replaced(self):
+        """The folder the panel proposes itself is a free one at the second run of the two
+        tools that would replace the earlier result without a word. The others keep their folder;
+        a folder the user names is used as it is."""
+        source = self.folder / "cloud.las"
+        source.write_bytes(b"")
+        for name, ending, record, free in (
+                ("forestinventory", "forest", "cloud_run.json", True),
+                ("profiles", "profiles", "run.json", True),
+                ("buildingfootprints", "footprints", "cloud_run.json", False),
+                ("buildings3d", "buildings3d", "cloud_buildings_run.json", False),
+                ("powerlineclearance", "powerlines", "run.json", False)):
+            dock = panel_module.ToolDock(self.iface, "aeriallidar:" + name, "Tool", "Summary",
+                                         icons.tool_icon("footprints"), self.iface.window)
+
+            def proposed():
+                values = dock.parameter_values()
+                notes = dock._propose_outputs(values)
+                self.assertEqual(dock.parameter_values()["OUTPUT"], values["OUTPUT"])
+                return Path(values["OUTPUT"]), " ".join(notes)
+
+            try:
+                first, second = self.folder / f"cloud_{ending}", self.folder / f"cloud_2_{ending}"
+                dock.set_value("INPUT", str(source))
+                self.assertEqual(proposed()[0], first, name)
+                # A folder without a result (a run that was cancelled, files of the user): the same.
+                first.mkdir()
+                (first / "notes.txt").write_text("mine", encoding="utf-8")
+                self.assertEqual(proposed()[0], first, name)
+                (first / record).write_text("{}", encoding="utf-8")
+                found, notes = proposed()
+                if not free:
+                    self.assertEqual(found, first, name)
+                    continue
+                self.assertEqual(found, second, name)
+                self.assertIn(f"cloud_{ending} holds an earlier result, which stays as it is", notes)
+                self.assertEqual(proposed()[0], second, "kept while it is free")
+                second.mkdir()
+                (second / record).write_text("{}", encoding="utf-8")
+                self.assertEqual(proposed()[0], self.folder / f"cloud_3_{ending}", name)
+                # The user's own choice is kept, also a folder that holds a result.
+                dock.set_value("OUTPUT", str(first))
+                self.assertEqual(proposed()[0], first, name)
+            finally:
+                dock.shutdown()
+                dock.deleteLater()
+
     def test_a_refusal_of_several_lines_keeps_them_and_drops_a_trace(self):
         lines = ["The tiles do not form one set.", "tile_ne.las and tile_se.las overlap.",
                  "Nothing was written."]

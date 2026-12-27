@@ -56,19 +56,19 @@ TOOLS = (
     ("forest", "Forest inventory", "forest", "aeriallidar:forestinventory",
      "Segment the trees of a forest point cloud from a tripod (TLS) or a mobile or "
      "handheld scanner (MLS) and measure stems, heights, crowns, crown volumes and stand "
-     "figures. Drone and airborne scans are coming."),
+     "figures. Drone and airborne scans are coming. Needs a computer with an NVIDIA GPU."),
     ("woodleaf", "Wood and leaf separation", "woodleaf", "aeriallidar:woodleafseparation",
      "Give every point of a dense forest point cloud the class ground, wood (stems and "
      "branches) or leaf. For terrestrial, mobile, handheld or dense drone scans where the "
      "stems are visible; sparse airborne data is not suitable. On leaf-off (winter) scans "
-     "the fine branches come out as leaf."),
+     "the fine branches come out as leaf. Needs a computer with an NVIDIA GPU."),
     ("profiles", "Profiles and cross-sections", "profiles", "aeriallidar:profiles",
      "Draw the ground along an axis and at cross-sections from a classified point cloud: "
      "terrain lines as vector layers, a table of points and CAD drawings (DXF)."),
     ("treeseg", "Tree segmentation", "treeseg", "aeriallidar:treesegmentation",
      "Separate the individual trees of a forest point cloud (a number per tree) and give "
      "every point the class ground, wood or leaf, with tree tops and crown outlines as "
-     "layers. For terrestrial, mobile, handheld or drone scans of forest plots."),
+     "layers. For terrestrial, mobile, handheld or drone scans of forest plots. Needs a computer with an NVIDIA GPU."),
     ("powerlines", "Power line clearance", "powerlines", "aeriallidar:powerlineclearance",
      "Find the conductors, supports and spans of overhead lines in a classified point cloud "
      "and measure how close trees, buildings and the ground are to them. Check and correct "

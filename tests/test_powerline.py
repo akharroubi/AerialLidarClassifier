@@ -2428,6 +2428,35 @@ def test_a_very_tall_tree_far_away(tmp_path):
     assert any(t["height"] > 50 and t["foot"] < t["height"] for t in state["trees"])
 
 
+def test_poles_in_the_class_of_the_mobile_mapping_classifier_are_named(tmp_path):
+    """The free Mobile mapping classifier writes poles as class 64. The warning that no pole
+    was found names that class and the setting, unless the user said what class 64 is."""
+    laspy = pytest.importorskip("laspy")
+    paths = scenes_module.write(plain(), tmp_path, "street", formats=[6])
+    cloud = laspy.read(paths[0])
+    codes = np.asarray(cloud.classification).copy()
+    poles = int((codes == 15).sum())
+    assert poles > 0
+    codes[codes == 15] = 64
+    cloud.classification = codes
+    cloud.write(paths[0])
+
+    def told(**classes):
+        job, _work = job_of(tmp_path, paths, near_points=False,
+                            classes={"wire": [14], "pole": [15], "ground": [2], **classes})
+        said = []
+        worker.run(job, lambda kind, value: said.append(value) if kind == "warning" else None)
+        return " ".join(said)
+
+    text = told()
+    assert "no point of the pole class" in text
+    assert f"Class 64 has {poles:,} points: the Mobile mapping classifier" in text
+    assert "set 'Pole and tower classes' (advanced parameters) to 64" in text
+    text = told(other=[64])
+    assert "no point of the pole class" in text and "Class 64 has" not in text
+    assert "no point of the pole class" not in told(pole=[64])
+
+
 def test_tiles_of_different_point_formats(tmp_path):
     laspy = pytest.importorskip("laspy")
     scene = plain()

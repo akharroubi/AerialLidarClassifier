@@ -458,6 +458,9 @@ def run(job) -> dict:
     # of a COPC file describe the order of its own points, and the writer
     # refuses a header that has them, after all the work.
     load_module("alc_woodleaf_worker", PLUGIN / "tools" / "woodleaf_worker.py").strip_copc(las.header)
+    # Nor does it write LAS 1.0, or a text that is not ASCII.
+    for note in safety.make_writable(las.header, records_in_ascii=True, texts_in_ascii=True):
+        emit(warning=note)
     lost = records_not_copied(las)
     xyz = np.column_stack([las.x * crs.h_to_m, las.y * crs.h_to_m, las.z * crs.v_to_m])
     boundary = job.get("boundary")
@@ -591,6 +594,7 @@ def run(job) -> dict:
             run_record["products"] = list(products)
             run_record["products_not_written"] = not_written
             run_record["files"] = {key: str(folder / name) for key, name in names.items()}
+            run_record["files_kept"] = files_kept(folder, built["run"].name, names.values())
             part = built["run"].with_name(built["run"].name + ".part")
             part.write_text(json.dumps(run_record, indent=2, default=str), encoding="utf-8")
             os.replace(part, built["run"])
@@ -749,6 +753,18 @@ def keep_layers(path, layers) -> None:
         connection.execute("VACUUM")
     finally:
         connection.close()
+
+
+def files_kept(folder: Path, record_name: str, written) -> list:
+    """The files of earlier runs of this tool that stay in ``folder`` next to
+    those this run writes: the products that are not ticked this time."""
+    try:
+        record = json.loads((folder / record_name).read_text(encoding="utf-8"))
+        names = [Path(str(path)).name for path in record["files"].values()]
+        names += [str(name) for name in record.get("files_kept") or []]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return []
+    return sorted({name for name in names if name not in set(written) and (folder / name).is_file()})
 
 
 def publish(stage: Path, folder: Path, names, committed=None) -> None:

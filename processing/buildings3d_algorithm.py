@@ -127,8 +127,8 @@ from .polygon_class_algorithm import (
     _FILE, _FLAG_ADVANCED, _METERS, _NUMBER_DOUBLE, _NUMBER_INTEGER, _POLYGON_GEOMETRY,
 )
 from .tool_common import (
-    POINT_CLOUD_FILTER, TOOLS_DIR, force_layer_name, full_path, las_info, point_cloud_crs,
-    point_cloud_file, prepare_tools, tool_output_lock,
+    POINT_CLOUD_FILTER, TOOLS_DIR, being_edited, force_layer_name, full_path, las_info, open_sqlite,
+    point_cloud_crs, point_cloud_file, prepare_tools, tool_output_lock,
 )
 
 _LOG = logging.getLogger(__name__)
@@ -150,10 +150,13 @@ def default_jobs(cores) -> int:
 
 
 def replaceable(path) -> bool:
-    """False when ``path`` exists and cannot be replaced now (open in a program)."""
+    """False when ``path`` exists and cannot be replaced now (open in a program, or, on every
+    system, a GeoPackage that is being edited)."""
     path = Path(path)
     if not path.exists():
         return True
+    if being_edited(path):
+        return False
     try:
         os.rename(path, path)
     except OSError:
@@ -417,7 +420,7 @@ def epsg_unit(code):
         if database is None:
             raise LookupError("PROJ's database was not found")
         try:
-            connection = sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)
+            connection = open_sqlite(database)
             try:
                 row = connection.execute(
                     "SELECT name, type, conv_factor FROM unit_of_measure "
@@ -1730,13 +1733,16 @@ def deliver(files, output_folder, cancelled, retire=()) -> list:
                 raise QgsProcessingException("Cancelled.")
             temporary = output_folder / deliver_temporary(token, position)
             moved.append(temporary)
+            # Copied, not moved: a moved file keeps the rights of the private work folder it was
+            # made in, and colleagues could not open the result in a shared folder.
             try:
-                os.replace(staged, temporary)
-            except OSError:
                 if staged.is_dir():
                     copy_tree(staged, temporary, cancelled)
                 else:
                     copy_file(staged, temporary, cancelled)
+            except OSError:                         # (no room for a copy, for example)
+                _discard(temporary)
+                os.replace(staged, temporary)
     except OSError as exc:
         for temporary in moved:
             _discard(temporary)

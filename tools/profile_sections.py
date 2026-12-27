@@ -47,6 +47,8 @@ folder of the job. The job file is JSON:
     units           null (read from the files), "metre", "foot", "us_foot"
     epsg_units      {EPSG code: [metres per unit, axis points down]} of the
                     codes "probe" listed, read inside QGIS
+    crs_units       [plan, height] in metres of the CRS given by the user, for
+                    files that do not state their units (null: none)
 
 How a line is made. The terrain surface is the Delaunay triangulation, in
 plan, of the points of the ground classes; a triangle carries the line
@@ -794,7 +796,11 @@ def _units_of(header, job, units_module):
     units_module.use_epsg_units(
         {int(code): tuple(value) for code, value in (job.get("epsg_units") or {}).items()})
     try:
-        return units_module.resolve_units(header, job.get("units") or None)
+        units = units_module.resolve_units(header, job.get("units") or None)
+        if not units.detected and job.get("crs_units"):
+            units = units_module.LinearUnits(*map(float, job["crs_units"]),
+                                             "the CRS that was given")
+        return units
     except ValueError as exc:
         raise Refused(
             f"The units of the point cloud could not be read ({exc}). Choose them in "

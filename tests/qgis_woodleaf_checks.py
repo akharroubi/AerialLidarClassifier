@@ -42,6 +42,7 @@ import re  # noqa: E402
 import shutil  # noqa: E402
 import time  # noqa: E402
 import unittest  # noqa: E402
+from unittest import mock  # noqa: E402
 
 import qgis_layers  # noqa: E402
 
@@ -307,6 +308,34 @@ class WoodLeafChecks(unittest.TestCase):
                 os.environ[config.LOCAL_ASSETS_VARIABLE] = saved
 
     @needs_model
+    def test_04_without_an_nvidia_gpu_nothing_is_downloaded_or_set_up(self):
+        """The three tools of the tree models say it first: the Setup installs the library
+        their models need only with such a GPU."""
+        venv = module("utils.venv_manager")
+        downloads = [mock.patch.object(module(f"utils.{name}"), "ensure", side_effect=AssertionError("a download"))
+                     for name in ("woodleaf_model", "treeseg_model", "forest_engine")]
+        for patch in downloads:
+            patch.start()
+            self.addCleanup(patch.stop)
+        tools = ((ALGORITHM, {}), ("aeriallidar:treesegmentation", {}),
+                 ("aeriallidar:forestinventory", {"PLATFORM": 1, "ACCEPT_LICENCE": False}))
+        for name, settings in tools:
+            output = WORK / f"never_{name.split(':')[1]}"
+            if "forest" not in name:
+                output = output.with_suffix(".las")
+            parameters = dict({"INPUT": str(self.dense), "OUTPUT": str(output)}, **settings)
+            with mock.patch.object(venv, "_read_install_marker", return_value=None), \
+                    mock.patch.object(venv, "detect_nvidia_gpu", return_value=(False, {})), \
+                    mock.patch.object(venv, "get_venv_status", side_effect=AssertionError("asked for the Setup")), \
+                    self.assertRaises(QgsProcessingException) as caught:
+                processing.run(name, parameters, feedback=Feedback(), context=QgsProcessingContext())
+            self.assertIn("needs a computer with an NVIDIA GPU", str(caught.exception), name)
+            self.assertIn("Nothing was downloaded", str(caught.exception), name)
+            self.assertFalse(output.is_file())
+        help_text = " ".join(QgsApplication.processingRegistry().algorithmById(name).shortHelpString()
+                             for name, _settings in tools)
+        self.assertNotIn("the processor (CPU) works", help_text)
+
     def test_10_gpu_or_automatic_run_keeps_every_point_and_field(self):
         output = WORK / "dense_wood_leaf.laz"
         output.unlink(missing_ok=True)

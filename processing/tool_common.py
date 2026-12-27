@@ -11,10 +11,12 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from qgis.core import (
+    Qgis,
     QgsCoordinateReferenceSystem,
     QgsProcessingContext,
     QgsProcessingException,
     QgsProcessingUtils,
+    QgsUnitTypes,
 )
 
 from ..utils.pointcloud_view import VIEW_SUFFIX, is_view_file
@@ -30,6 +32,20 @@ _POINT_CLOUD_HINT = getattr(
 
 
 TOOLS_DIR = Path(__file__).resolve().parent.parent / "tools"
+QGIS_VERSION = Qgis.QGIS_VERSION_INT
+
+
+def field_type(kind):
+    """The type of a field ("double", "int" or "text") as QgsField takes it
+    in this QGIS: a QMetaType.Type from 3.38 on, a QVariant.Type before (it
+    refuses the other one with a TypeError). The version decides, not the
+    names that exist: PyQt5 has QMetaType.Type in every QGIS."""
+    if QGIS_VERSION >= 33800:
+        from qgis.PyQt.QtCore import QMetaType
+        return {"double": QMetaType.Type.Double, "int": QMetaType.Type.Int,
+                "text": QMetaType.Type.QString}[kind]
+    from qgis.PyQt.QtCore import QVariant
+    return {"double": QVariant.Double, "int": QVariant.Int, "text": QVariant.String}[kind]
 
 
 def prepare_tools(feedback, packages=None, label="the tools' packages", requirements=None):
@@ -150,6 +166,77 @@ def las_header_crs(info) -> QgsCoordinateReferenceSystem:
     return QgsCoordinateReferenceSystem()
 
 
+def units_of_crs(crs):
+    """The units of coordinates in ``crs``, for a point cloud whose file does
+    not state its own: a utils.las_units.LinearUnits (the heights in the unit
+    of the vertical part or the third axis when the CRS has one). None for a
+    CRS in degrees, or whose unit cannot be told."""
+    from ..utils import las_units
+    try:
+        text = crs.toWkt(Qgis.CrsWktVariant.Wkt2_2019)
+    except AttributeError:                      # QGIS before 3.36
+        text = crs.toWkt(QgsCoordinateReferenceSystem.WKT2_2019)
+    found = las_units.units_from_wkt(text)
+    if found is None and not crs.isGeographic():
+        try:
+            metres = Qgis.DistanceUnit.Meters
+        except AttributeError:
+            metres = QgsUnitTypes.DistanceMeters
+        factor = float(QgsUnitTypes.fromUnitToUnitFactor(crs.mapUnits(), metres))
+        found = las_units.LinearUnits(factor, factor, "CRS") if factor > 0 else None
+    return None if found is None or found.angular else found
+
+
+def classifier_units(name, info, crs, wrong=False) -> int:
+    """The choice of 'Input units' for a classifier of the plugin that reads
+    the point cloud ``name``, whose file states no CRS (``info``: its
+    las_info), or a wrong one (``wrong``): the unit of ``crs``, the CRS the
+    user gave. 0, as the file says, when there is nothing to tell. Refuses a
+    CRS a classifier cannot be told: it takes one unit for X, Y and Z."""
+    from ..utils import las_units
+    if not crs.isValid() or (info.get("crs_record") and not wrong):
+        return 0
+    units, label = units_of_crs(crs), crs.authid() or crs.description()
+    if units is None:
+        raise QgsProcessingException(
+            f"{name} has to be classified first, which needs a CRS in metres or feet: {label} is in "
+            "degrees, or its unit is not known. Reproject the point cloud to a projected CRS "
+            "(Processing > Point cloud data management > Reproject), then run the tool again. "
+            "Nothing was classified.")
+    choice = las_units.override_choice(units)
+    if not choice:
+        raise QgsProcessingException(
+            f"{name} has to be classified first, and a classifier can be told one unit for X, Y and "
+            f"Z. {label} has {units.describe()}, which a classifier reads only from the file: write "
+            "this CRS into the file (Processing > Point cloud data management > Assign projection), "
+            "then run the tool again. Nothing was classified.")
+    return choice
+
+
+def refuse_without_nvidia(tool, model) -> None:
+    """Refuse a tool whose model needs the library spconv on a computer that
+    cannot have it, before the Setup is asked for or anything is downloaded:
+    the Setup installs spconv only with an NVIDIA GPU, and the model needs it
+    for a run on the processor as well."""
+    from ..utils import venv_manager
+    marker = venv_manager._read_install_marker() or {}
+    if marker.get("cuda_mode") == "cuda" or venv_manager.detect_nvidia_gpu()[0]:
+        return
+    raise QgsProcessingException(
+        f"The {tool} tool needs a computer with an NVIDIA GPU, and none was found on this one. "
+        f"{model} needs a library (spconv) that the Setup of the plugin installs only with such a "
+        "GPU, also for a run on the processor. Nothing was downloaded or run.")
+
+
+def being_edited(path) -> bool:
+    """Whether the GeoPackage ``path`` is being edited in QGIS or another
+    program: SQLite then keeps the edits in a file <name>-wal next to it. A
+    new file put in the place of the first would take in what that file
+    holds, and the edits would be lost. Windows refuses to replace an open
+    file; Linux and macOS do not."""
+    return os.path.lexists(f"{path}-wal")
+
+
 def point_cloud_crs(path, layer, declared, info, label="point cloud"):
     """The CRS the coordinates of ``path`` are in, and where it comes from.
 
@@ -194,6 +281,29 @@ def refuse_unwritable(folder) -> None:
             "written.") from exc
 
 
+def check_output_folder(path) -> None:
+    """Before the work of a tool that writes the file ``path``: its folder, or
+    the one it will be made in, takes a new file."""
+    folder = Path(path).parent
+    while not folder.is_dir() and folder != folder.parent:
+        folder = folder.parent
+    refuse_unwritable(folder)
+
+
+def check_outputs(*paths) -> None:
+    """Before the work of a tool that writes the files ``paths``: their folder
+    takes a new file, and none of them is open in a program that keeps it
+    from being replaced (Windows)."""
+    from .forest_algorithm import replaceable
+    check_output_folder(paths[0])
+    held = [Path(path).name for path in paths if not replaceable(path)]
+    if held:
+        raise QgsProcessingException(
+            f"{' and '.join(held)} cannot be replaced: open in QGIS or another program. Remove the "
+            "layers from the project (or close the program), or choose another output file, then "
+            "run the tool again. Nothing was run.")
+
+
 def force_layer_name(details) -> None:
     """Keep the name given to a result layer even when the Processing option
     "Use filename as layer name" is on (four layers of one GeoPackage would
@@ -217,15 +327,26 @@ def place_in_group(details, group, order=None) -> None:
         _LOG.debug("Ignored non-fatal error", exc_info=True)
 
 
+def open_sqlite(path):
+    """A connection to the existing GeoPackage (or other SQLite file)
+    ``path``, to read it; the caller closes it. It is opened by its plain
+    path. An address (file:...?mode=ro) cannot name a file on a network drive
+    of Windows: SQLite refuses the name of the server in it, and
+    Path.resolve() turns the letter of such a drive into that name.
+    FileNotFoundError when there is no file (SQLite would make an empty one)."""
+    import sqlite3
+    if not Path(path).is_file():
+        raise FileNotFoundError(f"there is no file {path}")
+    return sqlite3.connect(str(path))
+
+
 def geopackage_layers(path) -> list:
     """The names of the layers of a GeoPackage (empty when it cannot be read),
     read from its table of contents without opening it as a layer."""
     import sqlite3
-    if not Path(path).is_file():
-        return []
     try:
-        connection = sqlite3.connect(str(path))
-    except sqlite3.Error:
+        connection = open_sqlite(path)
+    except (OSError, sqlite3.Error):
         return []
     try:
         return [name for (name,) in connection.execute("SELECT table_name FROM gpkg_contents")]

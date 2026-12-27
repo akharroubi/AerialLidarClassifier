@@ -541,7 +541,7 @@ not verified**.
 | `LOAD_WALL`, `LOAD_ROOF`, `LOAD_REVIEW` | Since 1.5.0: which layers are loaded, the wall footprints, the roof outlines and the two review layers (review worklist, building points without a building). All on by default, as before 1.5.0. They change no result. |
 | `LOAD_CLASSIFIED` | Since 1.5.0: also loads the classified point cloud, when the tool classified the file first (off by default). QGIS then writes an index file for its display next to the point cloud. |
 | `WORKERS` | Worker processes. 0 (default) chooses from the free memory: one per 5 GB, at most 8. The result does not depend on it. |
-| `CORE`, `CRS`, `CRS_OVERRIDE`, `PARAMS` | Advanced: the core extent of a mosaic tile (in any CRS; it is brought into the CRS of the point cloud), the CRS of a file that has none, and parameter overrides of the extraction. |
+| `CORE`, `CRS`, `CRS_OVERRIDE`, `PARAMS` | Advanced: the core extent of a mosaic tile (in any CRS; it is brought into the CRS of the point cloud), the CRS of a file that has none (asked for before a long classification, which then works in the units of that CRS), and parameter overrides of the extraction. |
 
 A script, a `qgis_process` call or a saved model written for 1.4.2 runs
 unchanged: no parameter or output of 1.4.2 was renamed or removed, and the
@@ -601,11 +601,15 @@ Things to know before relying on the result:
   brought from one datum to another; when the vertical CRS written in a file
   is wrong, give `CRS` with `CRS_OVERRIDE`.
 - **Running again into the same folder.** Remove the layers of the previous
-  result from the project first: a file still loaded in QGIS cannot be
-  replaced, and the run then stops before it starts, with nothing written.
+  result from the project first. On Windows a file still loaded in QGIS
+  cannot be replaced; on every system a layer that is being edited is not
+  replaced, so that no edit is lost. The run then stops before it starts,
+  with nothing written.
   The `status` and `note` written in `review_queue` are kept for the tasks
   that still exist; tasks that no longer exist go to `review_queue_closed`
-  with their notes. Shapefile copies of an earlier run are removed when the
+  with their notes. When the earlier delivery was changed by hand since it
+  was written, a copy of it is kept as `<name>_delivery_<date>.gpkg`:
+  outlines you corrected are not carried over to the new delivery. Shapefile copies of an earlier run are removed when the
   new run does not write them. One run at a time writes into an output
   folder.
 - **Time and memory.** A dense 1 km tile takes minutes to more than an hour.
@@ -748,8 +752,9 @@ metadata members: `+verticalReferenceSystem` (its address) and
   from the point cloud before roofer runs (about a tenth of the run time). An
   outline with fewer than 1 building point per square metre stays without a
   model.
-- A result whose layers are loaded in QGIS cannot be replaced on Windows: the
-  tool says so before it runs. Remove the layers or choose another folder.
+- A result whose layers are loaded in QGIS cannot be replaced on Windows, and
+  one that is being edited on no system: the tool says so before it runs.
+  Remove the layers or choose another folder.
 - The result replaces an earlier one as a whole or not at all. The metric
   copy of a point cloud in feet needs free space of the size of the file in
   the plugin's work folder during the run.
@@ -1025,7 +1030,8 @@ ground), runs on the processor, and never modifies the point cloud.
 1. Choose the point cloud (and the other tiles of the survey, if any).
 2. Choose the line layer, or click **Draw on the map** in the panel and click
    the points of the axis; right-click ends the line. Lines in another CRS
-   are reprojected to the point cloud.
+   are reprojected to the point cloud. A line drawn over a point cloud
+   without a CRS is used at the coordinates it was drawn at.
 3. Set the interval between cross-sections and the widths to the left and to
    the right of the axis, then Run.
 
@@ -1039,8 +1045,9 @@ Reverse the line to swap the sides.
 
 **Distances** (interval, widths, tolerance) are in the units of the point
 cloud: metres for a file in metres, feet for a file in feet. Stations are then
-written the way of the unit: `1+050` in metres, `10+50` in feet. A point cloud
-in degrees is refused: reproject it first.
+written the way of the unit: `1+050` in metres, `10+50` in feet. The unit of a
+file without a CRS comes from the CRS you give for it, or from the CRS of its
+layer in the project. A point cloud in degrees is refused: reproject it first.
 
 **The terrain line** is the exact cut of the surface made by joining the
 ground points into triangles: it follows the measured points and keeps sharp
@@ -1452,8 +1459,8 @@ environment of the classifiers instead, as a separate process.
 
 | Environment | Status |
 |-------------|--------|
-| Windows 10, QGIS 3.44.10 LTR (Qt 5.15), Python 3.12, RTX 3090 | Tested for 1.4.0: the four classifiers and all four NVIDIA GPU models on CUDA, the Airborne classifier's standard engine on the CPU, the three tools of that version (3D buildings with roofer's Windows build), dock, Processing, Graphical Modeler, `qgis_process`, data-integrity suite, upgrade from earlier versions |
-| Windows 10, QGIS 4.2.2 (Qt 6.11, PyQt 6.11), Python 3.12, RTX 3090 | Tested for 1.4.0: the same as QGIS 3.44 |
+| Windows 10, QGIS 3.44.10 LTR (Qt 5.15), Python 3.12, RTX 3090 | Tested for 1.8.1: the four classifiers and all four NVIDIA GPU models on CUDA, the Airborne classifier's standard engine on the CPU, the eight tools (3D buildings with roofer's Windows build), dock, Processing, Graphical Modeler, `qgis_process`, data-integrity suite, upgrade from 1.5.0, 1.6.0, 1.7.0 and 1.8.0 |
+| Windows 10, QGIS 4.2.2 (Qt 6.11, PyQt 6.11), Python 3.12, RTX 3090 | Tested for 1.8.1: the same as QGIS 3.44 |
 | Windows 10, QGIS 4.4.1 (Qt 6.11, PyQt 6.12), Python 3.12, RTX 3090 | Tested for 1.8.0: the panels, the Processing batch, the NVIDIA GPU models and every QGIS check suite |
 | Linux x86_64 | Not tested since 1.3.0 (for 1.3.0, the installer and runtime were tested outside the QGIS GUI under WSL, Python 3.10) |
 | macOS, Apple Silicon (MPS) | Code path present, not tested; reports welcome |

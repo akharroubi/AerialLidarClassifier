@@ -59,7 +59,7 @@ def _cloud(path, fields, n=200):
 
 def _with_converter(module, monkeypatch, view_fields):
     class Background:                              # writes the view untwine would write
-        def __init__(self, command, stdout, stderr):
+        def __init__(self, command, stdout, stderr, cwd=None):
             source = Path(command[command.index("--files") + 1])
             output = Path(command[command.index("--output_dir") + 1])
             _cloud(output, view_fields, n=int(laspy.open(str(source)).header.point_count))

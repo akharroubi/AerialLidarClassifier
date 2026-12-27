@@ -90,6 +90,23 @@ def choose_device(job) -> str:
     return device
 
 
+def far_points(xyz, xyz_file, span) -> str:
+    """Why a point cloud over such an extent cannot be run: nearly always a few points far from
+    all the others (at 0, 0), and the cylinders over the empty land between them would fill
+    the memory of the computer. ``xyz``: in metres; ``xyz_file``: as in the file."""
+    import numpy as np
+    low, high = np.percentile(xyz[:, :2], (1.0, 99.0), axis=0)
+    apart = np.flatnonzero(((xyz[:, :2] < low - 1000.0) | (xyz[:, :2] > high + 1000.0)).any(axis=1))
+    which = ""
+    if len(apart) and (high - low < np.asarray(span) / 2).any():        # (not a survey that is wide itself)
+        x, y = xyz_file[apart[0], :2]
+        which = (f" {len(apart):,} point(s) lie more than 1 km from the others, the first one at X {x:.2f}, "
+                 f"Y {y:.2f}.")
+    return (f"The points lie over {span[0] / 1000:,.0f} km x {span[1] / 1000:,.0f} km, far more than a forest "
+            f"plot.{which} Remove the points that lie apart, or clip the point cloud to the plot (Processing > "
+            "Point cloud data management > Clip), then run the tool again. Nothing was written.")
+
+
 def output_cloud(las, codes, tree_id, laspy, safety, config):
     """The output: every point and field of ``las``, the codes in the
     classification field, the input's classification and the tree numbers
@@ -195,6 +212,8 @@ def run(job) -> dict:
             "this point cloud."))
     area_ha = float(span[0] * span[1]) / 1e4
     cylinders = (int(span[0] // step) + 1) * (int(span[1] // step) + 1)
+    if cylinders > config.MAX_CYLINDERS:
+        raise WorkerError(far_points(xyz, xyz_file, span))
     if area_ha > config.LARGE_AREA_HA:
         emit(warning=(
             f"The point cloud covers about {area_ha:,.0f} ha ({span[0]:,.0f} m x "
@@ -285,8 +304,10 @@ def run(job) -> dict:
                 "the input. Nothing was published: report it on the issue tracker of the "
                 "plugin.")
 
+    for note in safety.make_writable(las.header):
+        emit(info=note)
     with safety.atomic_output_path(output, before_publish=check) as temporary:
-        las.write(str(temporary))
+        safety.write_las(las, temporary, laspy)
         with laspy.open(str(temporary)) as reader:
             out_points = int(reader.header.point_count)
             version = str(reader.header.version)

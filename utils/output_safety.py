@@ -141,6 +141,24 @@ def _new_partial_file(destination):
     raise _folder_refused(destination.parent, taken)
 
 
+def new_folder(parent, prefix) -> Path:
+    """A new empty folder in ``parent``, with the rights of ``parent``.
+
+    Not tempfile.mkdtemp: since Python 3.12.4 its folder is private on Windows
+    as well, and a result that is moved out of it keeps the rights it was made
+    with, so that colleagues could not open it in a shared folder. (And in a
+    folder of Windows that takes no new one it tries two thousand million
+    names.)"""
+    for _attempt in range(100):
+        folder = Path(parent) / f"{prefix}{uuid.uuid4().hex[:8]}"
+        try:
+            folder.mkdir()
+            return folder
+        except FileExistsError as error:
+            taken = error
+    raise taken
+
+
 def _keep_permissions(temporary, destination, system=os.name):
     """On Linux and macOS a result that replaces a file keeps the permissions
     of that file (a file the group could read stays readable). On Windows the
@@ -328,6 +346,90 @@ def require_unchanged(path, signature):
             f"The input file {Path(path).name} changed during the run (its size, times "
             "or sampled content differ), so the computed labels may not match its "
             "points; no output published. Run again once the file is no longer being written.")
+
+
+# laspy writes the user id of a record on 15 characters and its description
+# on 31 (16 and 32 bytes, the last one a null).
+USER_ID_CHARS, DESCRIPTION_CHARS = 15, 31
+
+
+def _plain_ascii(text, limit=None) -> str:
+    raw = text if isinstance(text, (bytes, bytearray)) else str(text).encode("utf-8", "replace")
+    return "".join(ch if 32 <= ord(ch) < 127 else "?" for ch in bytes(raw).decode("latin-1"))[:limit]
+
+
+def _is_ascii(text) -> bool:
+    raw = text if isinstance(text, (bytes, bytearray)) else str(text).encode("utf-8", "replace")
+    return all(byte < 128 for byte in bytes(raw))
+
+
+def make_writable(header, records_in_ascii=False, texts_in_ascii=False) -> list:
+    """Change in ``header``, read from an input, what laspy reads and cannot
+    write: its writer stops there, after all the work of a run. Returns what
+    changed, as sentences for the log.
+
+    A LAS 1.0 file becomes LAS 1.2 (laspy writes no 1.0; the points and their
+    fields are the same). The user id of a record and the description of an
+    extended one must be ASCII. The other texts keep their bytes in a file
+    opened with open_writer; ``records_in_ascii`` (the descriptions of all
+    records) and ``texts_in_ascii`` (the two texts of the header) are for a
+    writer that is opened in another way."""
+    notes, changed = [], []
+    version = getattr(header, "version", None)
+    if version is not None and (version.major, version.minor) == (1, 0):
+        header.version = type(version)(1, 2)
+        notes.append("The input is a LAS 1.0 file, a version that cannot be written: the result is LAS "
+                     "1.2, with the same points and fields.")
+    for kind in ("vlrs", "evlrs"):
+        for record in getattr(header, kind, None) or []:
+            if hasattr(record, "_user_id"):
+                user_id = record._user_id
+                writable = _plain_ascii(user_id, USER_ID_CHARS)
+                if writable != user_id:
+                    record._user_id = writable
+                    changed.append(f"'{user_id}' (record {getattr(record, 'record_id', '?')}) "
+                                   f"written as '{writable}'")
+            if hasattr(record, "_description") and (records_in_ascii or kind == "evlrs"):
+                description = record._description
+                writable = _plain_ascii(description, DESCRIPTION_CHARS)
+                if writable != description:
+                    record._description = writable
+                    shown = (description.decode("latin-1") if isinstance(description, (bytes, bytearray))
+                             else str(description))
+                    changed.append(f"description '{shown}' of record "
+                                   f"'{getattr(record, 'user_id', '')}' "
+                                   f"{getattr(record, 'record_id', '?')} written as '{writable}'")
+    if texts_in_ascii:
+        for name in ("system_identifier", "generating_software"):
+            text = getattr(header, name, "")
+            if not _is_ascii(text):
+                setattr(header, name, _plain_ascii(text))
+                changed.append(f"the text '{bytes(text).decode('latin-1') if isinstance(text, (bytes, bytearray)) else text}' "
+                               f"of the header written as '{getattr(header, name)}'")
+    if changed:
+        notes.append(f"{len(changed)} name(s) or description(s) of metadata records of the input can only be "
+                     "written shorter or in plain ASCII by the LAS library: " + "; ".join(changed[:3])
+                     + (f" (and {len(changed) - 3} more)" if len(changed) > 3 else "")
+                     + ". Check these records if another program relies on them.")
+    return notes
+
+
+def open_writer(path, header, laspy_module, **options):
+    """A laspy writer of ``path``. A text of the header that is not ASCII (an
+    accent in the name of a program, a company or a place) is written with the
+    bytes it has in the input; laspy stops at it otherwise."""
+    from inspect import signature
+    if "encoding_errors" in signature(laspy_module.open).parameters:
+        options.setdefault("encoding_errors", "ignore")
+    return laspy_module.open(str(path), mode="w", header=header, **options)
+
+
+def write_las(las, path, laspy_module, **options) -> None:
+    """Write ``las`` as LasData.write does, with open_writer."""
+    with open_writer(path, las.header, laspy_module, **options) as writer:
+        writer.write_points(las.points)
+        if las.header.version.minor >= 4 and las.evlrs is not None:
+            writer.write_evlrs(las.evlrs)
 
 
 def validate_label_field(point_format, name, laspy_module):

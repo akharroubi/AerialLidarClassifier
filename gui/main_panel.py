@@ -78,7 +78,7 @@ from ..core.registry import (
 from ..utils.class_mapping import (
     asprs_code_name, output_codes_json, output_model_spec, supports_output_codes,
 )
-from ..utils.helpers import get_gpu_info, truncate_name
+from ..utils.helpers import get_gpu_info, shorten_file_name, truncate_name
 from ..utils.las_units import UNIT_OVERRIDES
 from ..utils.las_utils import list_las_files, split_display_copies
 from ..utils.logger import LOG_TAG, log_error, log_info, log_warning, message_log_signal
@@ -1689,7 +1689,7 @@ class ClassifierDockWidget(QDockWidget):
             if f in self.files:
                 continue
             self.files.append(f)
-            item = QListWidgetItem(f"{truncate_name(f.name)}  -  loading...")
+            item = QListWidgetItem(f"{shorten_file_name(f.name)}  -  loading...")
             item.setToolTip(str(f))
             item.setData(Qt.ItemDataRole.UserRole, f)
             self.file_list.addItem(item)
@@ -1749,7 +1749,7 @@ class ClassifierDockWidget(QDockWidget):
             item = self.file_list.item(i)
             if item.data(Qt.ItemDataRole.UserRole) == filepath:
                 item.setText(
-                    f"{truncate_name(filepath.name)}  -  "
+                    f"{shorten_file_name(filepath.name)}  -  "
                     f"{point_count:,} pts  -  {file_size_mb:.1f} MB"
                 )
                 break

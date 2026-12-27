@@ -73,6 +73,7 @@ def describe(path, with_classes=False, chunk_points=2_000_000):
     with laspy.open(str(path)) as reader:
         header = reader.header
         wkt, epsg = crs_of(header)
+        keys = any(len(getattr(record, "geo_keys", None) or []) for record in _records(header))
         info = {
             "points": int(header.point_count),
             "point_format": int(header.point_format.id),
@@ -82,6 +83,8 @@ def describe(path, with_classes=False, chunk_points=2_000_000):
                                  for dimension in header.point_format.extra_dimensions],
             "wkt": wkt,
             "epsg": epsg,
+            # Also GeoTIFF keys without an EPSG code: the file says something about its CRS.
+            "crs_record": bool(wkt or epsg or keys),
         }
     if with_classes:
         # Point formats 6 and later store each field in its own layer of a

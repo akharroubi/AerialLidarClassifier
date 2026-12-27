@@ -39,7 +39,10 @@ from ..config import PLUGIN_NAME, ClassInfo
 from ..core import woodleaf_config
 from ..core.credits import forpt_model_credit, forpt_model_credit_html
 from ..utils.compat import scoped_enum
-from .tool_common import POINT_CLOUD_FILTER, full_path, point_cloud_file, register_point_cloud_output
+from .tool_common import (
+    POINT_CLOUD_FILTER, check_outputs, full_path, point_cloud_file, refuse_without_nvidia,
+    register_point_cloud_output,
+)
 
 _LOG = logging.getLogger(__name__)
 
@@ -178,9 +181,10 @@ class WoodLeafSeparationAlgorithm(QgsProcessingAlgorithm):
             "on square tiles with an overlap and every point takes the class of its cell. "
             "When a tile does not fit in the GPU memory, it is cut into smaller tiles and the "
             "run says so: classes near the edges of these tiles can differ slightly.</p>"
-            "<p><b>What it needs.</b> The AI environment of the classifiers (their Setup "
-            "installs it). An NVIDIA GPU is much faster; the processor (CPU) works too. The "
-            "whole file is read into memory: about "
+            "<p><b>What it needs.</b> A computer with an NVIDIA GPU, and the AI environment of "
+            "the classifiers (their Setup installs it). The model needs a library, spconv, that "
+            "the Setup installs only with such a GPU, also for a run on the processor (CPU), "
+            "which is slower. The whole file is read into memory: about "
             f"{woodleaf_config.HOST_GIB_PER_MILLION_POINTS:g} GB per million points, an "
             "estimate. The model (32 MB) is downloaded once, at the first run, and its "
             "checksum is verified.</p>"
@@ -282,6 +286,7 @@ class WoodLeafSeparationAlgorithm(QgsProcessingAlgorithm):
         if output.exists() and paths_alias(source_path, output):
             raise QgsProcessingException(
                 "The output would replace the input file. Choose another output file.")
+        refuse_without_nvidia("Wood and leaf separation", "The model")
         ready, status = get_venv_status()
         if not ready:
             from ..dialogs.deps_install_dialog import setup_button_label
@@ -292,6 +297,7 @@ class WoodLeafSeparationAlgorithm(QgsProcessingAlgorithm):
                 f"classifier from the toolbar opens it too) and click {setup_button_label()}. "
                 "Then run this tool again. Nothing was run.")
         python = get_venv_python_path()
+        check_outputs(output)
         try:
             weights = woodleaf_model.ensure(feedback.pushInfo, feedback.isCanceled)
         except woodleaf_model.WoodLeafModelUnavailable as exc:

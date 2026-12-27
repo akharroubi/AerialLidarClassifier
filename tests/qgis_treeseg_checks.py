@@ -44,8 +44,10 @@ import importlib  # noqa: E402
 import json  # noqa: E402
 import re  # noqa: E402
 import shutil  # noqa: E402
+import sqlite3  # noqa: E402
 import time  # noqa: E402
 import unittest  # noqa: E402
+from unittest import mock  # noqa: E402
 
 import qgis_layers  # noqa: E402
 
@@ -302,6 +304,32 @@ def gpkg_srs(geopackage) -> dict:
         connection.close()
 
 
+def network_path(path):
+    """``path`` of this computer by its name on the network, as a file on a
+    network drive has it; None where Windows does not offer that name."""
+    path = Path(path).resolve()
+    if sys.platform != "win32" or not path.drive.endswith(":"):
+        return None
+    shared = Path(f"//127.0.0.1/{path.drive[0]}$") / path.relative_to(path.anchor)
+    return shared if os.path.exists(shared) else None
+
+
+def no_server_name(connect):
+    """sqlite3.connect as it answers for a file on a network drive of Windows
+    (a stand-in): an address that names a server is refused, a path is opened."""
+    def opened(database, *args, **kwargs):
+        if kwargs.get("uri"):
+            raise sqlite3.OperationalError("invalid uri authority: server")
+        return connect(database, *args, **kwargs)
+    return opened
+
+
+TREES = [{"tree_id": number, "x": 10.0 * number, "y": 5.0, "hull": [[0, 0], [4, 0], [4, 4], [0, 4]],
+          "height_m": 12.5, "crown_area_m2": 16.0, "crown_diameter_m": 4.5, "points": 900,
+          "ground_points": 1, "wood_points": 300, "leaf_points": 599, "review": "", "score": 0.9,
+          "z_top": 112.5} for number in (1, 2, 3)]
+
+
 def add_notes_table(geopackage) -> None:
     """A table of the user's own in an existing GeoPackage (one row)."""
     from qgis.core import QgsCoordinateTransformContext, QgsFeature, QgsVectorFileWriter
@@ -406,6 +434,154 @@ class TreeSegmentationChecks(unittest.TestCase):
         finally:
             if saved is not None:
                 os.environ[config.LOCAL_ASSETS_VARIABLE] = saved
+
+    def test_04_the_tree_layers_are_written_where_a_field_takes_the_older_type(self):
+        """Before QGIS 3.38, QgsField takes a QVariant.Type and refuses a QMetaType.Type, which
+        PyQt5 has all the same. A stand-in with that signature, in the version it had it; the
+        layers are read back in every version."""
+        from qgis.core import Qgis, QgsCoordinateReferenceSystem, QgsField
+        from qgis.PyQt.QtCore import QVariant
+        common = module("processing.tool_common")
+        crs = QgsCoordinateReferenceSystem("EPSG:2154")
+
+        class OlderField(QgsField):
+            def __init__(self, name, kind):
+                if not isinstance(kind, QVariant.Type):
+                    raise TypeError("QgsField(): argument 2 has unexpected type 'Type'")
+                super().__init__(name, kind)
+
+        cases = [("this", Qgis.QGIS_VERSION_INT, algorithm_module.QgsField)]
+        if Qgis.QGIS_VERSION_INT < 40000:           # (no QGIS before 3.38 runs with Qt 6)
+            cases += [("older", 33400, OlderField), ("older", 33699, OlderField)]
+        for name, version, field in cases:
+            path = WORK / f"fields_{name}_{version}.gpkg"
+            path.unlink(missing_ok=True)
+            with mock.patch.object(common, "QGIS_VERSION", version, create=True), \
+                    mock.patch.object(algorithm_module, "QgsField", field):
+                algorithm_module.write_trees(path, TREES, crs)
+            found = tops_of(path)
+            self.assertEqual([(top["tree_id"], top["height_m"], top["points"], top["review"])
+                              for top in found], [(n, 12.5, 900, "") for n in (1, 2, 3)], version)
+            self.assertEqual(table_rows(path, "crowns"), 3)
+
+    def test_05_the_geopackage_on_a_network_drive_is_written_and_read_back(self):
+        """A file on a network drive has the name of a server in its path. For real through the
+        network name of this computer where Windows offers it, and with a stand-in."""
+        from qgis.core import QgsCoordinateReferenceSystem
+        crs = QgsCoordinateReferenceSystem("EPSG:2154")
+        folder = WORK / "network"
+        folder.mkdir(exist_ok=True)
+
+        def twice(place):
+            target = Path(place) / "plot_trees_trees.gpkg"
+            target.unlink(missing_ok=True)
+            for kept in ([], ["survey_notes"]):
+                if kept:
+                    add_notes_table(target)
+                staged, others = algorithm_module.stage_trees(target, TREES, crs)
+                self.assertEqual(others, kept)
+                os.replace(staged, target)
+                self.assertEqual(algorithm_module._feature_counts(target),
+                                 {"tree_tops": 3, "crowns": 3})
+                self.assertIn("crowns", algorithm_module.geopackage_tables(target))
+
+        with mock.patch.object(sqlite3, "connect", no_server_name(sqlite3.connect)):
+            twice(folder)
+        shared = network_path(folder)
+        print("NETWORK", shared, flush=True)
+        if shared is not None:
+            twice(shared)
+        # A file that is not there is not made by looking at it.
+        missing = folder / "missing.gpkg"
+        with self.assertRaises(QgsProcessingException):
+            algorithm_module.geopackage_tables(missing)
+        self.assertFalse(missing.exists())
+
+    def test_07_an_output_that_is_open_is_said_before_the_run(self):
+        """The model runs for minutes or hours; the files are replaced at its end."""
+        check = module("processing.tool_common").check_outputs
+        folder = WORK / "open_outputs"
+        folder.mkdir(exist_ok=True)
+        cloud, trees = folder / "plot_trees.las", folder / "plot_trees.gpkg"
+        check(cloud, trees)
+        check(folder / "not" / "made" / "yet.las")
+        self.assertFalse((folder / "not").exists())
+        trees.write_bytes(b"x")
+        check(cloud, trees)
+        if os.name != "nt":
+            return
+        with open(trees, "rb"):
+            with self.assertRaises(QgsProcessingException) as caught:
+                check(cloud, trees)
+        self.assertIn("plot_trees.gpkg cannot be replaced", str(caught.exception))
+        self.assertNotIn("plot_trees.las", str(caught.exception))
+
+    def test_06_a_finished_point_cloud_is_kept_when_its_trees_cannot_be_written(self):
+        """The model has run and every point was counted: whatever becomes of the tree layers,
+        that point cloud is not deleted, and no earlier result is replaced by half of a new one."""
+        from qgis.core import QgsCoordinateReferenceSystem
+        source = WORK / "kept.las"
+        source.write_bytes(b"a point cloud")
+        output, trees = WORK / "kept_trees.laz", WORK / "kept_trees_trees.gpkg"
+
+        def worker(_algorithm, _python, mode, job, _work, _feedback, _message=None, _stop=None):
+            answer = {"file": {"points": 3}, "torch": "2.9", "spconv": "2.3", "cuda": True}
+            if mode == "run":
+                Path(job["output"]).write_bytes(b"finished")
+                Path(job["trees_json"]).write_text("[]", encoding="utf-8")
+                answer = {"points": 3, "points_written": written[0], "trees": 0, "ground": 1,
+                          "wood": 1, "leaf": 1, "device": "cpu", "cylinders": 1, "step_m": 4.0,
+                          "model_seconds": 1}
+            return 0, {"result": answer, "error": "", "cancelled": False}
+
+        def attempt(stage, feedback=None):
+            for path in WORK.glob("kept_trees*"):
+                if path not in earlier:
+                    path.unlink()
+            kind = algorithm_module.TreeSegmentationAlgorithm
+            with mock.patch.object(kind, "_worker", worker), \
+                    mock.patch.object(venv_manager, "get_venv_status", lambda: (True, "ready")), \
+                    mock.patch.object(treeseg_model, "ensure", lambda *_: WORK / "weights"), \
+                    mock.patch.object(algorithm_module, "stage_trees", stage):
+                with self.assertRaises(QgsProcessingException) as caught:
+                    run({"INPUT": str(source), "OUTPUT": str(output)}, feedback)
+            self.assertFalse(list(WORK.glob(".kept_trees*")))
+            return str(caught.exception)
+
+        def unreadable(*_args):
+            raise sqlite3.OperationalError("unable to open database file")
+
+        def refused(*_args):
+            raise QgsProcessingException("The trees could not be written to kept.gpkg: disk full")
+
+        written, earlier = [3], []
+        for stage, words in ((unreadable, "unable to open database file"), (refused, "disk full")):
+            text = attempt(stage)
+            self.assertIn(words, text)
+            self.assertIn(f"is kept: {output}", text)
+            self.assertEqual(output.read_bytes(), b"finished")
+        # An earlier result stays as it is, both files of it.
+        output.write_bytes(b"earlier")
+        trees.unlink(missing_ok=True)
+        algorithm_module.write_trees(trees, TREES, QgsCoordinateReferenceSystem("EPSG:2154"))
+        earlier = [output, trees]
+        before = sha(trees)
+        text = attempt(unreadable)
+        self.assertIn(f"is kept: {WORK / 'kept_trees_2.laz'}", text)
+        self.assertEqual((WORK / "kept_trees_2.laz").read_bytes(), b"finished")
+        self.assertEqual((output.read_bytes(), sha(trees)), (b"earlier", before))
+        # Not kept: a run that was cancelled, and a point cloud with another number of points.
+        stopped = Feedback()
+
+        def stop(*_args):
+            stopped.cancel()
+            raise QgsProcessingException("Cancelled before the results replaced the output files")
+
+        self.assertNotIn("is kept", attempt(stop, stopped))
+        self.assertFalse((WORK / "kept_trees_2.laz").exists())
+        written[0] = 2
+        self.assertIn("Do not use it", attempt(unreadable))
+        self.assertFalse((WORK / "kept_trees_2.laz").exists())
 
     @needs_model
     def test_10_a_run_keeps_every_point_and_field_and_finds_the_trees(self):

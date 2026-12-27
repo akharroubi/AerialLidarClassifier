@@ -113,6 +113,33 @@ def _multiline_fstrings(source: str):
     return found
 
 
+def test_what_older_qgis_and_network_drives_refuse_is_not_used():
+    """Two mistakes that no run on this computer shows. The type of a QgsField: a
+    QMetaType.Type is refused before QGIS 3.38 although PyQt5 has it, so the version chooses it
+    in one place (processing/tool_common.field_type). And the address of an SQLite file
+    (uri=True): SQLite refuses the name of a server in it, which every file on a network drive
+    of Windows has."""
+    fields, types, addresses = [], [], []
+    for path in _plugin_sources():
+        name = path.relative_to(PLUGIN_ROOT).as_posix()
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Call):
+                called = getattr(node.func, "id", getattr(node.func, "attr", ""))
+                if called == "QgsField":
+                    kind = node.args[1] if len(node.args) > 1 else None
+                    if not (isinstance(kind, ast.Call)
+                            and getattr(kind.func, "id", "") == "field_type"):
+                        fields.append(f"{name}:{node.lineno}")
+                if any(word.arg == "uri" for word in node.keywords):
+                    addresses.append(f"{name}:{node.lineno}")
+            elif isinstance(node, ast.ImportFrom):
+                if any(alias.name == "QMetaType" for alias in node.names):
+                    types.append(name)
+    assert not fields, f"the type of a field must come from field_type(): {fields}"
+    assert sorted(set(types)) == ["processing/tool_common.py"], types
+    assert not addresses, f"an SQLite file is opened by its path: {addresses}"
+
+
 def test_every_file_compiles_on_this_python():
     failures = []
     for path in _plugin_sources():

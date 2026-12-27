@@ -80,6 +80,7 @@ from ..utils.output_safety import (atomic_output_path, require_writable_folder, 
                                    checked_predictions, label_values, assign_labels, add_label_metadata,
                                    upgrade_header_preserving_fields, convert_points_preserving_fields,
                                    extra_dim_description, file_signature, output_record_length,
+                                   make_writable, open_writer,
                                    promotion_crs_note, promotion_crs_warning, require_unchanged)
 import logging
 
@@ -957,6 +958,8 @@ def _pass4_write(
             emit_info(note)
         if model_spec is not None:
             add_label_metadata(out_header, model_spec, field_name)
+        for text in make_writable(out_header):
+            emit_info(text)
         out_pf = out_header.point_format
         out_scales = out_header.scales
         out_offsets = out_header.offsets
@@ -1000,12 +1003,12 @@ def _pass4_write(
             cls_dtype = np.int32
             target_field = field_name
 
-        kw = {"mode": "w", "header": out_header}
+        kw = {}
         if is_laz:
             kw["laz_backend"] = laspy_module.LazBackend.LazrsParallel
 
         with atomic_output_path(output_path, before_publish=before_publish) as temporary, \
-                laspy_module.open(str(temporary), **kw) as writer:
+                open_writer(temporary, out_header, laspy_module, **kw) as writer:
             n_points = int(reader.header.point_count)
             global_offset = 0
 

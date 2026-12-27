@@ -65,7 +65,7 @@ from ..core import forest_config
 from ..utils.compat import scoped_enum
 from .tool_common import (
     POINT_CLOUD_FILTER, force_layer_name, full_path, geopackage_layers as _layer_names, las_header_crs,
-    place_in_group, point_cloud_file, register_point_cloud_output,
+    place_in_group, point_cloud_file, refuse_without_nvidia, register_point_cloud_output,
 )
 
 _LOG = logging.getLogger(__name__)
@@ -1129,6 +1129,7 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
                 "output folder.")
 
         # ---- licence, environment, engine --------------------------------
+        refuse_without_nvidia("Forest inventory", "The tree model")
         if not forest_engine.licence_accepted():
             if not self.parameterAsBoolean(parameters, self.ACCEPT_LICENCE, context):
                 raise QgsProcessingException(LICENCE_MISSING)
@@ -1166,6 +1167,7 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
         except LockWaitCancelled:
             raise QgsProcessingException("Cancelled: nothing was run.") from None
 
+        self._refuse_other_files(output_folder, files)
         self._release_layers(feedback, output_folder, name, files)
         locked = [path.name for path in files.values() if not replaceable(path)]
         if locked:
@@ -1183,6 +1185,29 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
                              ToolCancelled, before, existed)
         finally:
             shutil.rmtree(work, ignore_errors=True)
+
+    @staticmethod
+    def _refuse_other_files(output_folder, files) -> None:
+        """Files with the names of this tool's results that it did not make (Tree segmentation
+        and Building footprints use some of the same names) are never replaced. The record of a
+        run lists its files and those of earlier runs it left there (since 1.8.1; the names in an
+        older record are taken to be ours, as before)."""
+        try:
+            record = json.loads(files["run"].read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            record = None
+        own = set()
+        if isinstance(record, dict) and {"stand", "stems", "segmentation"} & set(record):
+            listed, kept = record.get("files"), record.get("files_kept")
+            own = ({Path(str(path)).name for path in listed.values()} | set(map(str, kept))
+                   | {files["run"].name} if isinstance(listed, dict) and isinstance(kept, list) else
+                   {path.name for path in files.values()})
+        there = [path.name for path in files.values() if path.name not in own and path.exists()]
+        if there:
+            raise QgsProcessingException(
+                "The output folder holds files with the names of this tool's results that it did "
+                f"not make: {', '.join(there)}. Choose another output folder, so that they are not "
+                "replaced. Nothing was run.")
 
     def _leave_folder_as_it_was(self, output_folder, name, before, existed, feedback):
         """After a run that wrote no result: the output folder as before it.

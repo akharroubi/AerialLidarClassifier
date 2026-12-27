@@ -527,7 +527,8 @@ class MosaicChecks(unittest.TestCase):
         original = algorithm_class._classify_first
         calls = []
 
-        def stand_in(self, source_path, output_folder, context, feedback, suffix="_classified"):
+        def stand_in(self, source_path, output_folder, context, feedback, suffix="_classified",
+                     units=0):
             target = resolve(Path(source_path), Path(output_folder) / "classified", suffix)
             target.parent.mkdir(parents=True, exist_ok=True)
             calls.append((Path(source_path), target))

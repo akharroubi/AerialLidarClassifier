@@ -73,8 +73,8 @@ from qgis.core import (
 from ..core import footprints_config as fp_config
 from ..utils.compat import scoped_enum
 from .tool_common import (
-    POINT_CLOUD_FILTER, TOOLS_DIR, force_layer_name, full_path, las_header_crs, las_info,
-    place_in_group, point_cloud_file, prepare_tools, primary_of_view,
+    POINT_CLOUD_FILTER, TOOLS_DIR, being_edited, classifier_units, force_layer_name, full_path,
+    las_header_crs, las_info, open_sqlite, place_in_group, point_cloud_file, prepare_tools, primary_of_view,
     register_point_cloud_output,
 )
 from ..utils.pointcloud_view import is_view_file
@@ -204,6 +204,19 @@ _IN_USE_ADVICE = ("it is in use, most likely by its layers loaded in QGIS. Remov
                   "from the project (or choose another output folder) and run the tool again.")
 
 
+# The options of the tools (tools/footprints, tools/footprint_tools) by the name of their
+# setting in QGIS.
+_SETTINGS = (("--crs-override", "'The CRS in the file is wrong: use the one above'"),
+             ("--epsg", "'CRS (only if the file has none)'"))
+
+
+def in_words_of_the_panel(text) -> str:
+    """A message of the tools with the names their options have on the screen."""
+    for option, setting in _SETTINGS:
+        text = text.replace(option, setting)
+    return text
+
+
 def in_use_refusal(path) -> QgsProcessingException:
     """The refusal of a run whose earlier delivery is in use, found before anything is
     written."""
@@ -264,6 +277,8 @@ def check_replaceable(paths) -> None:
         path = Path(path)
         if not os.path.lexists(path):
             continue
+        if being_edited(path):
+            raise FilesInUse(path)
         probe = _free_name(path, "in_use_check")
         try:
             os.replace(path, probe)
@@ -530,6 +545,48 @@ def recorded_outputs(folder, name) -> dict:
         return {}
 
 
+def record_delivery(final, record_path) -> None:
+    """Write the SHA-256 of the delivered GeoPackage into the record of its run: the next run
+    into the folder sees by it whether somebody changed the file."""
+    record_path = Path(record_path)
+    part = record_path.with_name(f".{record_path.name}.part")
+    try:
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+        record["delivered"] = {"file": Path(final).name, "sha256": file_sha256(final)}
+        part.write_text(json.dumps(record, indent=2, default=str), encoding="utf-8")
+        os.replace(part, record_path)
+    except (OSError, ValueError, TypeError):
+        _LOG.warning("The state of %s was not recorded", final, exc_info=True)
+        part.unlink(missing_ok=True)
+
+
+def keep_changed_delivery(folder, name):
+    """A copy of the delivery ``name`` in ``folder`` when it is not (or cannot be told to be) as
+    its run wrote it, before a new run replaces it. Status and notes of the worklist are carried
+    over; outlines corrected by hand and layers that were added are not. Returns the path of
+    the copy, None when none is needed."""
+    folder = Path(folder)
+    delivery = folder / f"{name}_delivery.gpkg"
+    if not delivery.is_file():
+        return None
+    try:
+        record = json.loads((folder / f"{name}_run.json").read_text(encoding="utf-8"))
+        known = record["delivered"]["sha256"]
+    except (OSError, ValueError, KeyError, TypeError):
+        known = None
+    now = file_sha256(delivery)
+    if now == known:
+        return None
+    changed = time.strftime("%Y%m%d_%H%M%S", time.localtime(delivery.stat().st_mtime))
+    copy, number = folder / f"{name}_delivery_{changed}.gpkg", 2
+    while copy.exists() and file_sha256(copy) != now:
+        copy = folder / f"{name}_delivery_{changed}_{number}.gpkg"
+        number += 1
+    if not copy.exists():
+        shutil.copy2(delivery, copy)
+    return copy
+
+
 def _inside(path, folder) -> bool:
     """Whether a file lies in a folder, links followed: the record of a folder
     that somebody else made may name any file."""
@@ -626,21 +683,23 @@ _COUNT_FLAG = ("SELECT count(*) FROM \"wall_footprint\" "
                "WHERE instr(';' || coalesce(\"qa_flags\", '') || ';', ?) > 0")
 
 
-def count_rows(geopackage, query, parameters=()) -> int:
-    """The result of one of the fixed counting queries above on a delivered GeoPackage (0
-    when the layer or a field is missing). Read with sqlite3, not through a QGIS layer:
-    reading the features of a layer leaves the file open for a minute afterwards (OGR keeps
-    the connection in a pool), and a run into the same folder meanwhile would find the
-    delivery in use."""
+def count_rows(geopackage, query, parameters=()):
+    """The result of one of the fixed counting queries above on a delivered GeoPackage: 0 when
+    it has no layer of buildings, None when the file cannot be read (the caller says so). Read
+    with sqlite3, not through a QGIS layer: reading the features of a layer leaves the file open
+    for a minute afterwards (OGR keeps the connection in a pool), and a run into the same folder
+    meanwhile would find the delivery in use."""
     import sqlite3
     from contextlib import closing
     try:
-        uri = Path(geopackage).resolve().as_uri() + "?mode=ro"
-        with closing(sqlite3.connect(uri, uri=True)) as database:
-            row = database.execute(query, tuple(parameters)).fetchone()
-        return int(row[0])
+        with closing(open_sqlite(geopackage)) as database:
+            if not database.execute("SELECT count(*) FROM sqlite_master WHERE name = "
+                                    "'wall_footprint'").fetchone()[0]:
+                return 0
+            return int(database.execute(query, tuple(parameters)).fetchone()[0])
     except (sqlite3.Error, OSError, ValueError, TypeError):
-        return 0
+        _LOG.warning("The buildings of %s could not be counted", geopackage, exc_info=True)
+        return None
 
 
 def _layer_names(geopackage) -> list:
@@ -924,7 +983,7 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
             if in_use:
                 raise QgsProcessingException(
                     f"{what} could not replace {in_use}: {_IN_USE_ADVICE} Nothing was loaded.")
-            tail = "\n".join(line for line in lines[-25:] if line.strip())
+            tail = in_words_of_the_panel("\n".join(line for line in lines[-25:] if line.strip()))
             if code == 2:
                 raise QgsProcessingException(
                     f"{what} refused the input; nothing was written.\n{tail}")
@@ -941,9 +1000,10 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
         return Path(output_folder) / "classified" / f"{file_stem(source_path)}{suffix}{extension}"
 
     def _classify_first(self, source_path, output_folder, context, feedback,
-                        suffix="_classified"):
+                        suffix="_classified", units=0):
         """Classify ``source_path`` with the Airborne classifier; returns the
-        classified file (in <output>/classified, named with ``suffix``)."""
+        classified file (in <output>/classified, named with ``suffix``).
+        ``units``: the classifier's choice of input units (classifier_units)."""
         import processing
 
         target = output_folder / "classified"
@@ -954,16 +1014,17 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
             result = processing.run(
                 "aeriallidar:classify_point_cloud",
                 {"INPUT": str(source_path), "CLASSIFIER": 0, "OUTPUT_FOLDER": str(target),
-                 "SUFFIX": suffix, "LOAD_AS_LAYER": False},
+                 "SUFFIX": suffix, "UNITS": units, "LOAD_AS_LAYER": False},
                 context=context, feedback=feedback, is_child_algorithm=True)
         except QgsProcessingException as exc:
             if feedback.isCanceled():
                 raise QgsProcessingException(
                     f"Cancelled: the classification of {source_path.name} was stopped.") from None
             raise QgsProcessingException(
-                f"The point cloud could not be classified first: {exc}\nClassify it with "
-                "the Airborne classifier of the plugin (or another tool), then run this "
-                "tool with 'Use the classes of the file'.") from exc
+                f"The point cloud could not be classified first: {exc}\nClassify "
+                f"{source_path.name} in the panel of the Airborne classifier, which has every "
+                "option of the classification, or with another tool. Then give the classified "
+                "file to this tool.") from exc
         if feedback.isCanceled():
             raise QgsProcessingException(
                 f"Cancelled: the classification of {source_path.name} was stopped.")
@@ -1070,9 +1131,27 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
             if len(sources) > 1:
                 return self._process_set(sources, parameters, context, feedback)
             return self._process_one(sources[0], parameters, context, feedback)
+        except QgsProcessingException as exc:
+            if not self._classified:
+                raise
+            raise QgsProcessingException(f"{exc}\n{self._classified_are_kept()}") from exc
         finally:
             self._lock = None
             lock.release()
+
+    def _classified_are_kept(self) -> str:
+        """Where the point clouds are that a run classified before it stopped, and how to go
+        on without classifying them again (which can take hours)."""
+        names = [path.name for path in self._classified]
+        folder = self._classified[0].parent
+        if len(names) == 1:
+            return (f"The point cloud was classified before that, and the result is kept: "
+                    f"{self._classified[0]}. Give that file to the tool instead of the original "
+                    "to go on without classifying again.")
+        listed = ", ".join(names[:6]) + (f" and {len(names) - 6} more" if len(names) > 6 else "")
+        return (f"{len(names)} tiles were classified before that, and are kept in {folder}: "
+                f"{listed}. Give these files to the tool instead of the originals to go on "
+                "without classifying them again.")
 
     def _process_one(self, source_path, parameters, context, feedback):
         """One point cloud: the run as it has always been."""
@@ -1104,6 +1183,7 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
         # What the earlier run of this name wrote (its verification record), read before the
         # extraction replaces that record.
         earlier = recorded_outputs(output_folder, name)
+        self._keep_changed(output_folder, name, feedback)
 
         feedback.setProgress(1)
         if sys.version_info < fp_config.MIN_PYTHON:
@@ -1116,6 +1196,16 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
             label="the packages of the footprint tool (about 400 MB on disk)")
         tools = TOOLS_DIR / "footprint_tools"
         feedback.setProgress(4)
+
+        # ---- The CRS: known from the header, so checked before a classification
+        crs = self.parameterAsCrs(parameters, self.CRS, context)
+        crs_arguments = self._crs_arguments(parameters, context, feedback, files="file")
+        header = las_info(source_path, feedback)
+        if not header["crs_record"] and not crs.isValid():
+            raise QgsProcessingException(
+                f"{source_path.name} does not say which CRS its coordinates are in. Choose it in "
+                "'CRS (only if the file has none)' (advanced parameters) and run the tool again. "
+                "Nothing was written.")
 
         # ---- Which classification the extraction reads ----------------------
         classify = mode == CLASSIFICATION_FIRST
@@ -1134,10 +1224,18 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
                     f"The file has classes but no point in class {fp_config.BUILDING_CLASS} "
                     "(building): no footprint can be extracted from its classification. If "
                     "the file is only partly classified (ground only, for example), run "
-                    "again with 'Classify first with the Airborne classifier'.")
+                    "again with 'Classify first (Airborne classifier)'.")
         cloud_file = source_path
         if classify:
-            cloud_file = self._classify_first(source_path, output_folder, context, feedback)
+            units = classifier_units(
+                source_path.name, header, crs,
+                wrong=self.parameterAsBoolean(parameters, self.CRS_OVERRIDE, context))
+            with tempfile.TemporaryDirectory(prefix="alc_footprints_") as scratch:
+                # What the extraction would refuse in the header, before hours of classification.
+                self._plan(python, [{"id": name, "path": str(source_path)}],
+                           Path(scratch) / "index.json", crs_arguments, feedback)
+            cloud_file = self._classify_first(source_path, output_folder, context, feedback,
+                                              units=units)
             feedback.pushWarning(
                 "These footprints come from the plugin's own classification of the file: "
                 f"check the building class of {cloud_file.name} before relying on the "
@@ -1155,20 +1253,7 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
                                                         context) else "gpkg"
         cmd = [python, str(TOOLS_DIR / "run_footprints.py"), "extract", str(cloud_file), "-o",
                str(output_folder), "--scheme", scheme, "--name", name, "--formats", formats,
-               "--workers", str(workers)]
-        crs = self.parameterAsCrs(parameters, self.CRS, context)
-        if crs.isValid():
-            if not crs.authid().upper().startswith("EPSG:"):
-                raise QgsProcessingException(
-                    f"Only an EPSG CRS can be given ({crs.authid() or crs.description()}).")
-            cmd += ["--epsg", crs.authid().split(":")[1]]
-            if self.parameterAsBoolean(parameters, self.CRS_OVERRIDE, context):
-                cmd.append("--crs-override")
-                feedback.pushWarning("The CRS of the file is declared wrong: the CRS given "
-                                     f"({crs.authid()}) is used instead.")
-        elif self.parameterAsBoolean(parameters, self.CRS_OVERRIDE, context):
-            raise QgsProcessingException(
-                "'The CRS in the file is wrong' is ticked but no CRS is given.")
+               "--workers", str(workers)] + crs_arguments
         if parameters.get(self.CORE):
             # The extent may come from the map canvas, in the CRS of the
             # project: bring it into the coordinates of the point cloud.
@@ -1277,13 +1362,31 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
                 "run the tool again.")
         if outcome.get("audit_patches"):
             feedback.pushWarning(
-                "The audit found building points without any output. They are in "
-                "'rejected_groups' (reason audit_unexplained) and at the top of the "
+                "The audit found building points without any output. They are in the layer "
+                "'no building here (check)' (reason audit_unexplained) and at the top of the "
                 "worklist as possible misses.")
         return outcome
 
+    @staticmethod
+    def _keep_changed(output_folder, name, feedback) -> None:
+        """Keep a copy of the earlier delivery when it was changed by hand, and say so."""
+        try:
+            copy = keep_changed_delivery(output_folder, name)
+        except OSError as exc:
+            raise QgsProcessingException(
+                f"{name}_delivery.gpkg was changed since it was written, and could not be copied "
+                f"before the new delivery replaces it ({exc}). Copy it yourself or choose another "
+                "output folder. Nothing was written.") from exc
+        if copy is not None:
+            feedback.pushWarning(
+                f"{name}_delivery.gpkg of the earlier run was changed since (or comes from a "
+                f"version before 1.8.1, which does not tell). It is kept as {copy.name}: the new "
+                "delivery takes over the status and the notes of the worklist, not outlines "
+                "corrected by hand or layers that were added.")
+
     def _report(self, final, name, run_record, output_folder, parameters, context, feedback):
         """The numbers of the delivery in the log, the layers to load, the outputs."""
+        record_delivery(final, output_folder / f"{name}_run.json")
         buildings = int(run_record.get("n_buildings") or 0)
         # The layer is written only when there is something in it. It is opened by name
         # only when the delivery has it: asking OGR for a layer that is not there writes
@@ -1299,7 +1402,7 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
         if run_record.get("errors"):
             feedback.pushWarning(
                 f"{run_record['errors']} building group(s) failed during the extraction; they are "
-                f"listed in rejected_groups (reason error) and in {name}_run.json.")
+                f"in the layer 'no building here (check)' (reason error) and in {name}_run.json.")
         if run_record.get("ground_supported") is False:
             feedback.pushWarning(
                 "No ground class was available: heights above ground could not be "
@@ -1348,7 +1451,12 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
         wall_uri = f"{final}|layername=wall_footprint"
         roof_uri = f"{final}|layername=roof_outline"
         to_review = count_rows(final, _COUNT_REVIEW)
-        if buildings:
+        if to_review is None:
+            feedback.pushWarning(
+                f"How many buildings are flagged for review could not be read from {final.name}. "
+                "Look at the layer 'review worklist', or at the field review of the wall "
+                "footprints.")
+        elif buildings:
             feedback.pushInfo(
                 f"{to_review:,} of {buildings:,} buildings are flagged for review. The others "
                 "have no automatic flag; they are not verified. Work through the layer "
@@ -1371,7 +1479,7 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
         if feedback.isCanceled():
             raise QgsProcessingException(f"Cancelled before {step}.")
 
-    def _crs_arguments(self, parameters, context, feedback) -> list:
+    def _crs_arguments(self, parameters, context, feedback, files="files") -> list:
         """--epsg / --crs-override for the tools, from the CRS parameters."""
         crs = self.parameterAsCrs(parameters, self.CRS, context)
         override = self.parameterAsBoolean(parameters, self.CRS_OVERRIDE, context)
@@ -1382,7 +1490,7 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
             arguments = ["--epsg", crs.authid().split(":")[1]]
             if override:
                 arguments.append("--crs-override")
-                feedback.pushWarning("The CRS of the files is declared wrong: the CRS given "
+                feedback.pushWarning(f"The CRS of the {files} is declared wrong: the CRS given "
                                      f"({crs.authid()}) is used instead.")
             return arguments
         if override:
@@ -1404,11 +1512,13 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
         code = self._run(cmd, feedback, index_path.parent, allowed=(0, 2),
                          what="The check of the tiles")
         if code == 2:
-            reason = " ".join(line.split("tile set:", 1)[1].strip() for line in self._last_lines
-                              if "tile set:" in line)
+            reason = in_words_of_the_panel(" ".join(
+                line.split("tile set:", 1)[1].strip() for line in self._last_lines
+                if "tile set:" in line)) or "see the log"
             raise QgsProcessingException(
-                f"The tiles cannot be extracted together: {reason or 'see the log'} "
-                "Nothing was written.")
+                (f"The tiles cannot be extracted together: {reason} " if len(entries) > 1 else
+                 f"{Path(entries[0]['path']).name} cannot be used: {reason} ")
+                + "Nothing was written.")
         try:
             return json.loads(index_path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
@@ -1443,8 +1553,8 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
         return record.get("ok") is True and (Path(folder) / f"{name}.gpkg").is_file()
 
     @staticmethod
-    def _count_flag(geopackage, flag) -> int:
-        """Buildings whose qa_flags (separated by ';') hold ``flag``."""
+    def _count_flag(geopackage, flag):
+        """Buildings whose qa_flags (separated by ';') hold ``flag`` (None: not readable)."""
         return count_rows(geopackage, _COUNT_FLAG, (f";{flag};",))
 
     def _process_set(self, sources, parameters, context, feedback):
@@ -1481,6 +1591,7 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
             check_replaceable([tiles_dir] + delivery_targets(output_folder, name))
         except FilesInUse as exc:
             raise in_use_refusal(exc.path) from None
+        self._keep_changed(output_folder, name, feedback)
         feedback.pushInfo(f"{len(sources)} point clouds: one delivery for all of them "
                           f"({name}_delivery.gpkg).")
 
@@ -1539,7 +1650,9 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
             feedback.setProgress(5)
 
             # ---- Which classification each tile is read with ------------------
-            to_classify, without_buildings = [], []
+            crs = self.parameterAsCrs(parameters, self.CRS, context)
+            wrong = self.parameterAsBoolean(parameters, self.CRS_OVERRIDE, context)
+            to_classify, without_buildings, units = [], [], {}
             for number, tile in enumerate(tiles, start=1):
                 path = Path(tile["path"])
                 classify = mode == CLASSIFICATION_FIRST
@@ -1559,6 +1672,8 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
                     elif str(fp_config.BUILDING_CLASS) not in classes:
                         without_buildings.append(path.name)
                 if classify:
+                    units[tile["id"]] = classifier_units(path.name, las_info(path, feedback), crs,
+                                                         wrong=wrong)
                     to_classify.append(tile)
                 feedback.setProgress(5 + 2 * number / len(tiles))
             if without_buildings:
@@ -1566,7 +1681,7 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
                     f"These tiles have classes but no point in class {fp_config.BUILDING_CLASS} "
                     f"(building): {', '.join(without_buildings)}. No footprint can come from "
                     "them. If they are only partly classified (ground only, for example), run "
-                    "again with 'Classify first with the Airborne classifier'.")
+                    "again with 'Classify first (Airborne classifier)'.")
             classified = []
             if to_classify:
                 # Every classified file is named before any tile is classified, so that two
@@ -1578,7 +1693,7 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
                     self._check_cancel(feedback, f"the classification of {path.name}")
                     target, suffix = planned[tile["id"]]
                     cloud = self._classify_first(path, output_folder, context, feedback,
-                                                 suffix=suffix)
+                                                 suffix=suffix, units=units[tile["id"]])
                     if same_file_key(cloud) != same_file_key(target):
                         raise QgsProcessingException(
                             f"The Airborne classifier wrote {cloud} where {target} was expected; "
@@ -1728,6 +1843,11 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
                 f"of another tile; {stats.get('clipped', 0):,} cut where they overlapped "
                 "another (flag OVERLAP_CLIPPED, to review).")
         incomplete = self._count_flag(final, "SEAM_INCOMPLETE")
+        if incomplete is None:
+            feedback.pushWarning(
+                f"{final.name} could not be read to count the buildings cut at the borders of the "
+                "tiles. Look for the flags SEAM_INCOMPLETE (not completed across the tiles, the "
+                "outline may be cut) and TILE_EDGE (at the outer edge) in the worklist.")
         if incomplete:
             feedback.pushWarning(
                 f"{incomplete:,} building(s) could not be completed across the tiles (flag "
@@ -1909,6 +2029,8 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
             for _source, target in moves:
                 if os.path.lexists(target):
                     kept = backup / target.name
+                    if being_edited(target):
+                        raise FilesInUse(target)
                     try:
                         os.replace(target, kept)
                     except PermissionError as exc:

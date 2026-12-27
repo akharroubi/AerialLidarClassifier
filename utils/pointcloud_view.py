@@ -198,7 +198,8 @@ def prepare_qgis_view(source, *, laspy_module=None, cancel_callback=None,
         # Removed in the finally clause below, after the converter stopped; a
         # file still held by an antivirus scanner must not turn a published
         # view into a failure (TemporaryDirectory would raise on cleanup).
-        work = Path(tempfile.mkdtemp(prefix=".qgis-view-", dir=str(source.parent)))
+        from .output_safety import new_folder
+        work = new_folder(source.parent, ".qgis-view-")
         try:
             temporary = work / "view.copc.laz"
             stderr = work / "stderr.log"

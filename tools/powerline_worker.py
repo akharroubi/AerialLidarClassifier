@@ -70,6 +70,7 @@ STATE_VERSION = 1
 KINDS = ("vegetation", "building", "ground", "other")
 UNLISTED = len(KINDS)           # points of a class that is in none of the lists
 POLE = UNLISTED + 256           # the pole class, among the points on a cable
+MOBILE_POLES = 64               # poles of the Mobile mapping classifier (core/registry.py); a fence of the Railway one
 TREE_REACH = 60.0               # farthest foot of a tree that is looked at
 # The ground counts as seen below a conductor within this distance in plan,
 # and the foot of a tree or the ground under a branch within the other.
@@ -469,9 +470,14 @@ def run(job, report=None, cancelled=None):
                 "another object may have been classified as wire. Nothing was written.")
         pole_points = trace.thin(pole, 0.25)[0].astype(np.float32) if len(pole) else np.empty((0, 3), np.float32)
         if not len(pole):
+            named = {code for name in classes for code in classes[name]}
+            elsewhere = present.get(MOBILE_POLES, 0) if MOBILE_POLES not in named else 0
             report("warning", "The point cloud has no point of the pole class: the supports are "
                               "placed where conductors change spans, and the first and last spans "
-                              "of a line stay open.")
+                              "of a line stay open."
+                              + (f" Class {MOBILE_POLES} has {elsewhere:,} points: the Mobile mapping classifier of this "
+                                 "plugin writes poles there. If this point cloud comes from it, set 'Pole and tower "
+                                 f"classes' (advanced parameters) to {MOBILE_POLES} and run again." if elsewhere else ""))
     if survey.empty:
         report("info", f"Files without points were left out: {', '.join(survey.empty)}.")
     lines = [conductor.Conductor.from_record(c["curve"]) for c in state["conductors"]]
@@ -696,7 +702,9 @@ class NearWriter:
             description=f"to assumed positions ({unit})" if assumed else f"{text} ({unit})")
             for name, (_, text) in zip(self.names, self.FIELDS)])
         self.header = header
-        self.writer = laspy.open(str(path), mode="w", header=header)
+        safety = load_module("alc_output_safety", PLUGIN / "utils" / "output_safety.py")
+        safety.make_writable(header)
+        self.writer = safety.open_writer(path, header, laspy)
         self.count = 0
 
     def add(self, points, index, distance, horizontal, vertical):

@@ -330,7 +330,7 @@ class Clearance(unittest.TestCase):
             algorithm._power_lines = staticmethod(lambda: (3, True))
             asked = []
 
-            def classify(_self, sources, output_folder, context, feedback):
+            def classify(_self, sources, output_folder, context, feedback, units=0):
                 asked.append([p.name for p in sources])
                 return [CLOUD]
 
@@ -979,6 +979,7 @@ class Clearance(unittest.TestCase):
 
         def classify(_name, parameters, **_more):
             asked.append(parameters["SUFFIX"])
+            self.assertEqual(parameters["UNITS"], 0)            # as the file says
             made = self.out / f"made_{len(asked)}.las"
             shutil.copyfile(CLOUD, made)
             return {"OUTPUT_FILE": str(made)}
@@ -991,6 +992,13 @@ class Clearance(unittest.TestCase):
                                        QgsProcessingContext(), Feedback())
         finally:
             algorithm._power_lines, processing_module.run = kept, real
+            # The units set in this tool are those of the classification too.
+            context, setting = QgsProcessingContext(), algorithm.UNITS
+            made = QgsApplication.processingRegistry().createAlgorithmById(ALGORITHM)
+            for number in range(4):
+                self.assertEqual(made._input_units({setting: number}, context, Feedback(), [CLOUD]), number)
+            for cloud, number in ((CLOUD, 0), (NO_CRS, 3)):             # a CRS counts for a file without one
+                self.assertEqual(made._input_units({"CRS": "EPSG:2263"}, context, Feedback(), [cloud]), number)
         self.assertEqual(asked, ["_powerlines", "_powerlines_2", "_powerlines"])
         self.assertEqual(len(set(out)), 3)
         for path in out:
