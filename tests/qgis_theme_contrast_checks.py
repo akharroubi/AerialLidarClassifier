@@ -463,8 +463,8 @@ class ReadableUnderEveryTheme(unittest.TestCase):
             self.assertGreater(len(mine), 120, state["state"])
             self.assertGreater(sum(row["contrast"] > 1.5 for row in mine), 0.9 * len(mine), state["state"])
             card = [row for row in mine if row["what"] == "lock screen"]
-            # Title, line, button and link, in the panel and in the access notice.
-            self.assertEqual(len(card), 8, card)
+            # Title, line, line about the GPU, button and link, in the panel and in the access notice.
+            self.assertEqual(len(card), 10, card)
             self.assertEqual(len([row for row in mine if row["what"] == "padlock"]), 2)
             # The warning of a run in progress, in the bar of the panel.
             self.assertEqual(len([row for row in mine if row["what"] == "message of the panel"]), 1)
