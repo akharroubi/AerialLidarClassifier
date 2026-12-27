@@ -73,12 +73,15 @@ def _numpy_mismatch_hint():
 def _spconv_hint():
     """Why spconv is missing on this computer, from the install marker."""
     try:
-        from .venv_manager import _read_install_marker, _spconv_is_fallback
+        from .venv_manager import (
+            _read_install_marker, _spconv_is_fallback, newer_python_text, python_too_new_for_spconv)
         marker = _read_install_marker() or {}
     except Exception:
         return ""
     if marker.get("cuda_mode") != "cuda":
         return ""
+    if python_too_new_for_spconv():
+        return newer_python_text()
     error = marker.get("spconv_error")
     if error:
         build = marker.get("spconv_build") or "cuXXX"

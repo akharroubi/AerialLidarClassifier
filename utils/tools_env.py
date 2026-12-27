@@ -82,7 +82,7 @@ def _create(report: Callable[[str], None], cancelled: Callable[[], bool]) -> Non
     classifiers' Setup has not downloaded them yet."""
     from .python_manager import download_python_standalone, standalone_python_exists
     from .uv_manager import download_uv, uv_exists
-    from .venv_manager import CACHE_DIR, create_venv
+    from .venv_manager import CACHE_DIR, blocked_by_policy, create_venv
 
     try:
         os.makedirs(CACHE_DIR, exist_ok=True)
@@ -116,6 +116,8 @@ def _create(report: Callable[[str], None], cancelled: Callable[[], bool]) -> Non
         ok, message = download_uv(progress_callback=progress, cancel_check=cancelled)
         if cancelled():
             raise ToolSetupError("Installation cancelled.")
+        if not ok and blocked_by_policy(message):
+            raise ToolSetupError(blocked_by_policy(message))
         if not ok:
             raise ToolSetupError(
                 f"The package installer (uv) could not be downloaded: {message}. Check the "

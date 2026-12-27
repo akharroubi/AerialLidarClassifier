@@ -1,5 +1,6 @@
 """LAS / LAZ file utilities for the plugin."""
 
+import os
 from pathlib import Path
 from typing import List, Tuple
 
@@ -35,8 +36,9 @@ def strip_copc_vlrs(las_or_header) -> None:
         _filter_in_place(las_or_header.evlrs)
 
 
-def find_las_files(path):
-    """Find all LAS/LAZ files in a path. Avoids duplicates on case-insensitive filesystems.
+def list_las_files(path):
+    """The LAS / LAZ file ``path``, or those of the folder ``path``, whatever
+    the case of the ending (``TILE.LAZ`` is found on Linux and macOS too).
 
     Folder scans skip the plugin's own COPC viewing copies
     (``*.qgis-view.copc.laz``, see utils/pointcloud_view.py): they are
@@ -46,12 +48,42 @@ def find_las_files(path):
     if p.is_file() and p.suffix.lower() in ('.las', '.laz'):
         return [p]
     if p.is_dir():
-        files = set()
-        for ext in ('*.las', '*.laz'):
-            files.update(f for f in p.glob(ext)
-                         if not f.name.lower().endswith('.qgis-view.copc.laz'))
-        return sorted(files)
+        try:
+            entries = list(p.iterdir())
+        except OSError as exc:
+            log_warning(f"The folder {p} could not be read: {exc}")
+            return []
+        return sorted(f for f in entries
+                      if f.suffix.lower() in ('.las', '.laz')
+                      and not f.name.lower().endswith('.qgis-view.copc.laz'))
     return []
+
+
+def split_display_copies(files):
+    """``(inputs, copies)`` of ``files``, taken together.
+
+    QGIS writes ``tile.copc.laz`` beside a ``tile.laz`` or ``tile.las`` it has
+    shown. Such a copy holds the same points: it is left out when its original
+    is among ``files``. A ``.copc.laz`` without an original, or given by
+    itself, is an input like any other."""
+    def without_ending(path, ending):
+        return str(path.parent), os.path.normcase(path.name[:-len(ending)])
+
+    files = [Path(f) for f in files]
+    originals = {without_ending(f, f.suffix) for f in files
+                 if f.suffix.lower() in ('.las', '.laz') and not f.name.lower().endswith('.copc.laz')}
+    inputs, copies = [], []
+    for f in files:
+        copy = (f.name.lower().endswith('.copc.laz')
+                and without_ending(f, '.copc.laz') in originals)
+        (copies if copy else inputs).append(f)
+    return inputs, copies
+
+
+def find_las_files(path):
+    """The LAS / LAZ files to classify in ``path`` (a file or a folder): those
+    of list_las_files without the display copies QGIS made of them."""
+    return split_display_copies(list_las_files(path))[0]
 
 
 def get_las_info(filepath: Path) -> Tuple[int, float]:

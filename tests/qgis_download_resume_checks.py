@@ -295,7 +295,9 @@ class DownloadResumeChecks(unittest.TestCase):
         # The file and the folder are not named: their names say more than the user needs.
         self.assertNotIn(RAIL.weights_filename, message)
         self.assertNotIn(RAIL.id, message)
-        self.assertIn('folder icon', message)
+        # The button as it is on the screen: classifiers are chosen in the toolbar.
+        self.assertIn("folder icon at the top right of the classifier's panel", message)
+        self.assertNotIn('model selector', message)
         self.assertNotIn('—', message)
 
     def _child(self, name, **job):

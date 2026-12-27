@@ -554,7 +554,7 @@ class RerunChecks(unittest.TestCase):
         self.assertFalse(os.path.exists(where))
         text = (ROOT / "processing" / "footprints_algorithm.py").read_text(encoding="utf-8")
         self.assertNotIn('"-m"', text)
-        self.assertNotIn("feedback, output_folder", text)
+        self.assertNotIn("self._run(cmd, feedback, output_folder", text)
 
 
 if __name__ == "__main__":

@@ -66,6 +66,9 @@ REQUIRED_PACKAGES = [
 # every CUDA 12 torch wheel).
 _SPCONV_INDEXES = ("cu118", "cu121", "cu124", "cu126")
 _SPCONV_FALLBACK_BUILDS = {"cu128": "cu126"}
+# The newest Python spconv 2.3.8 has builds for (3.9 to 3.13). On a newer one
+# Setup installs PyTorch for the GPU without it and says so before it starts.
+_SPCONV_NEWEST_PYTHON = (3, 13)
 
 DEPS_HASH_FILE = os.path.join(VENV_DIR, "deps_hash.txt")
 CUDA_FLAG_FILE = os.path.join(VENV_DIR, "cuda_installed.txt")
@@ -214,6 +217,27 @@ def _check_rosetta_warning() -> Optional[str]:
         except Exception:
             _LOG.debug("Ignored non-fatal error", exc_info=True)
     return None
+
+
+def intel_mac_problem() -> str:
+    """Why no classifier can run in a QGIS for Intel Macs, "" when one can (and
+    on every other computer). The last PyTorch for Intel Macs is 2.2.2: it has
+    builds up to Python 3.12 and works with NumPy 1 only, and the classifiers
+    run with the NumPy that QGIS has loaded."""
+    if sys.platform != "darwin" or platform.machine().lower() not in ("x86_64", "amd64"):
+        return ""
+    numpy_version = _host_numpy_version() or ""
+    if (sys.version_info.major, sys.version_info.minor) > (3, 12):
+        why = f"Python {sys.version_info.major}.{sys.version_info.minor}"
+    elif numpy_version.split(".")[0].isdigit() and int(numpy_version.split(".")[0]) >= 2:
+        why = f"NumPy {numpy_version}"
+    else:
+        return ""
+    return (
+        f"The classifiers cannot run in this QGIS. It is a version for Intel Macs with {why}, and "
+        "the last PyTorch for Intel Macs needs Python 3.12 or older and NumPy 1. On a Mac with "
+        "an Apple processor, install the QGIS made for Apple Silicon. On an Intel Mac, use a "
+        "QGIS that has Python 3.12 or older and NumPy 1.")
 
 
 # ---------------------------------------------------------------------------
@@ -750,6 +774,15 @@ _NETWORK_ERROR_PATTERNS = [
     "network is unreachable",
     "temporary failure in name resolution",
     "name or service not known",
+    # uv
+    "error sending request",
+    "request failed after",
+    "network timeout",
+    "operation timed out",
+    "tcp connect error",
+    "dns error",
+    "error decoding response body",
+    "connection closed before message completed",
 ]
 
 # Windows NTSTATUS crash codes
@@ -826,9 +859,25 @@ def _is_network_error(output: str) -> bool:
         True if network errors detected (excluding SSL).
     """
     output_lower = output.lower()
-    if _is_ssl_error(output):
+    if _is_ssl_error(output) or _is_proxy_auth_error(output):
         return False
     return any(p in output_lower for p in _NETWORK_ERROR_PATTERNS)
+
+
+def _format_network_help(package_name: str) -> str:
+    return (
+        f"Failed to install {package_name}: network error. Check the internet connection and "
+        "the proxy of QGIS (Settings > Options > Network), then click Reinstall Dependencies. "
+        "Behind a company proxy or firewall, download.pytorch.org, pypi.org and "
+        "files.pythonhosted.org have to be reachable: when they are not, ask IT to allow them.")
+
+
+def _format_proxy_login_help(package_name: str) -> str:
+    return (
+        f"Failed to install {package_name}: the proxy asks for a user name and a password. "
+        "Enter them in QGIS under Settings > Options > Network: tick Use proxy for web access, "
+        "choose HttpProxy as proxy type, type the host and the port of the proxy, and the "
+        "user name and password under Authentication. Then click Reinstall Dependencies.")
 
 
 def _is_corrupted_venv_error(stderr: str) -> bool:
@@ -908,7 +957,20 @@ def _is_application_control_error(stderr: str) -> bool:
         or "blocked by your administrator" in s
         or "blocked by group policy" in s
         or "blocked by your organization" in s
+        # Windows 10, and the group policy in the languages of Windows
+        or "device guard" in s
+        or "stratégie de groupe" in s
+        or "gruppenrichtlinie" in s
+        or "directiva de grupo" in s
+        or "criteri di gruppo" in s
+        or "groepsbeleid" in s
     )
+
+
+def blocked_by_policy(reason) -> str:
+    """The text to send to IT when ``reason`` (an exception or a message) says
+    that a policy of the organisation blocks the program, else ""."""
+    return _format_application_control_help() if _is_application_control_error(str(reason)) else ""
 
 
 def _format_application_control_help() -> str:
@@ -1030,7 +1092,15 @@ def _verify_venv_python_runs(venv_dir: str) -> Tuple[bool, str]:
             timeout=10,
             **subprocess_kwargs,
         )
-    except FileNotFoundError:
+    except FileNotFoundError as exc:
+        # (proc.run says so for every program that does not start.)
+        if blocked_by_policy(exc):
+            return False, blocked_by_policy(exc)
+        if os.path.exists(python_path):
+            return False, (
+                f"Virtual environment Python at {python_path} could not be started ({exc}). A "
+                "security product or a rule of your organisation may block programs in "
+                f"{CACHE_DIR}: allow that folder, then reinstall.")
         return False, (
             "Virtual environment Python at {path} disappeared between "
             "creation and verification (typical antivirus quarantine "
@@ -1095,6 +1165,8 @@ def _is_proxy_auth_error(output: str) -> bool:
         "407 proxy authentication",
         "proxy authentication required",
         "proxyerror",
+        "proxy authorization required",         # uv
+        "status client error (407",
     ]
     return any(p in output_lower for p in patterns)
 
@@ -1196,6 +1268,8 @@ def _get_clean_env_for_venv(proxy: bool = True) -> dict:
     if proxy_url:
         env.setdefault("HTTP_PROXY", proxy_url)
         env.setdefault("HTTPS_PROXY", proxy_url)
+        # pip follows this one before the two above, which the user may have set.
+        env["PIP_PROXY"] = proxy_url
     return env
 
 
@@ -1226,22 +1300,37 @@ def _get_qgis_proxy_settings() -> Optional[str]:
         from urllib.parse import quote as url_quote
 
         settings = QgsSettings()
-        enabled = settings.value("proxy/proxyEnabled", False, type=bool)
-        if not enabled:
+        # QGIS 4.2 renamed its proxy settings (proxyHost is proxy-host there).
+        renamed = settings.contains("proxy/proxy-enabled")
+
+        def read(name, default="", kind=str):
+            if renamed:
+                name = {"authcfg": "auth-cfg"}.get(name) or re.sub(
+                    "[A-Z]", lambda letter: "-" + letter.group().lower(), name)
+            return settings.value("proxy/" + name, default, type=kind)
+
+        if not read("proxyEnabled", False, bool):
             return None
-        proxy_type = settings.value("proxy/proxyType", "HttpProxy", type=str)
+        proxy_type = read("proxyType", "HttpProxy")
         if proxy_type == "NoProxy":
             return None
         if proxy_type == "Socks5Proxy":
             raise RuntimeError("SOCKS proxies are not supported by this installer. Configure an HTTP proxy for package downloads.")
 
-        host = settings.value("proxy/proxyHost", "", type=str)
+        if proxy_type == "DefaultProxy":
+            # The proxy of the system, which an automatic configuration script
+            # may give: uv reads a fixed one only, so Qt is asked, as by QGIS.
+            host, port, user, password = _system_proxy()
+        else:
+            host, port = read("proxyHost"), read("proxyPort")
+            user, password = read("proxyUser"), read("proxyPassword")
+            if host and read("authcfg"):
+                # The login is kept in an authentication configuration of QGIS.
+                login = _proxy_login_of_qgis(host)
+                if login:
+                    user, password = login
         if not host:
             return None
-
-        port = settings.value("proxy/proxyPort", "", type=str)
-        user = settings.value("proxy/proxyUser", "", type=str)
-        password = settings.value("proxy/proxyPassword", "", type=str)
 
         proxy_url = "http://"
         if user:
@@ -1260,17 +1349,59 @@ def _get_qgis_proxy_settings() -> Optional[str]:
         return None
 
 
-def _get_pip_proxy_args() -> List[str]:
-    """Get pip --proxy argument if QGIS proxy is configured.
+# An address the installer downloads from: the question to a proxy script.
+_PROXY_QUESTION = "https://download.pytorch.org/whl/"
+_SYSTEM_PROXY_KEPT_S = 300.0
+_system_proxy_answer: dict = {}
 
-    Returns:
-        List with --proxy args, or empty list.
-    """
+
+def _system_proxy() -> Tuple[str, str, str, str]:
+    """(host, port, user, password) of the HTTP proxy the system gives for
+    the downloads, ("", "", "", "") when it gives none. Asking a configuration
+    script can take seconds and the installer asks for each program it
+    starts: the answer is kept for five minutes."""
+    kept = _system_proxy_answer.get("at")
+    if kept is not None and time.monotonic() - kept < _SYSTEM_PROXY_KEPT_S:
+        return _system_proxy_answer["proxy"]
+    from qgis.PyQt.QtCore import QUrl
+    from qgis.PyQt.QtNetwork import QNetworkProxy, QNetworkProxyFactory, QNetworkProxyQuery
+
+    kinds = getattr(QNetworkProxy, "ProxyType", QNetworkProxy)
+    answer = ("", "", "", "")
+    for proxy in QNetworkProxyFactory.systemProxyForQuery(QNetworkProxyQuery(QUrl(_PROXY_QUESTION))):
+        if proxy.type() in (kinds.HttpProxy, kinds.HttpCachingProxy) and proxy.hostName():
+            answer = (proxy.hostName(), str(proxy.port() or ""), proxy.user(), proxy.password())
+            _log(f"Proxy of the system for the downloads: {answer[0]}:{answer[1]}",
+                 Qgis.MessageLevel.Info)
+            break
+        if proxy.type() == kinds.NoProxy:
+            break                       # a direct connection comes first
+    _system_proxy_answer.update(at=time.monotonic(), proxy=answer)
+    return answer
+
+
+def _proxy_login_of_qgis(host: str) -> Optional[Tuple[str, str]]:
+    """(user, password) QGIS itself uses for the proxy ``host`` when they are
+    kept in an authentication configuration, None when QGIS has none (its
+    authentication database is locked, for example)."""
+    from qgis.core import QgsNetworkAccessManager
+
+    proxy = QgsNetworkAccessManager.instance().fallbackProxy()
+    if proxy.hostName() == host and proxy.user():
+        return proxy.user(), proxy.password()
+    _log("The login of the proxy is kept in an authentication configuration that QGIS could "
+         "not read. If the download fails, type the user name and the password in "
+         "Settings > Options > Network instead.", Qgis.MessageLevel.Warning)
+    return None
+
+
+def _get_pip_proxy_args() -> List[str]:
+    """Options of pip for the proxy of QGIS: none. pip takes the proxy from
+    PIP_PROXY, which _get_clean_env_for_venv sets. On the command line its
+    password could be read by every account of the computer."""
     proxy_url = _get_qgis_proxy_settings()
     if proxy_url:
-        safe_url = proxy_url.split("@")[-1] if "@" in proxy_url else proxy_url
-        _log(f"Using QGIS proxy for pip: {safe_url}", Qgis.MessageLevel.Info)
-        return ["--proxy", proxy_url]
+        _log(f"Using QGIS proxy for pip: {proxy_url.split('@')[-1]}", Qgis.MessageLevel.Info)
     return []
 
 
@@ -1960,6 +2091,8 @@ def create_venv(
                     except Exception as e:
                         _log(f"ensurepip exception: {e}", Qgis.MessageLevel.Warning)
                         _cleanup_partial_venv(venv_dir)
+                        if blocked_by_policy(e):
+                            return False, blocked_by_policy(e)
                         return (
                             False,
                             f"Failed to bootstrap pip: {str(e)[:200]}",
@@ -1997,8 +2130,12 @@ def create_venv(
         _log("Virtual environment creation timed out", Qgis.MessageLevel.Critical)
         _cleanup_partial_venv(venv_dir)
         return False, "Virtual environment creation timed out"
-    except FileNotFoundError:
+    except FileNotFoundError as exc:
         missing_executable = cmd[0] if cmd else system_python
+        if blocked_by_policy(exc):
+            _log(f"Venv creation: {exc}", Qgis.MessageLevel.Critical)
+            _cleanup_partial_venv(venv_dir)
+            return False, blocked_by_policy(exc)
         _log(
             f"Venv creation executable not found: {missing_executable}",
             Qgis.MessageLevel.Critical)
@@ -2058,6 +2195,54 @@ def _parse_pip_download_line(line: str) -> Optional[str]:
     return "Downloading {} ({})".format(pkg_name, size)
 
 
+# A download is stopped when nothing arrived for this long, looked at this often (s).
+_SILENCE_LIMIT_S = 1800
+_SILENCE_LOOK_S = 60
+# An install whose folders are not known (pip, the CPU version) may last this long (s).
+_TOTAL_LIMIT_S = 6 * 3600
+
+
+def _written_in(folders, stop: Optional[Callable[[], bool]] = None) -> Tuple[int, int]:
+    """(bytes, files) below ``folders``: it changes while something arrives.
+    ``os.stat`` of each file, because Windows lists a file that is being
+    written with the size it had when it was opened."""
+    size = count = 0
+    for folder in folders:
+        for base, _dirs, files in os.walk(folder):
+            if stop and stop():
+                return size, count
+            for name in files:
+                count += 1
+                with contextlib.suppress(OSError):
+                    size += os.stat(os.path.join(base, name)).st_size
+    return size, count
+
+
+def _download_cache_dir() -> str:
+    """Where uv keeps the PyTorch packages of the GPU version while Setup
+    runs. They stay there after a setup that was stopped, so that the next
+    one does not download again what had arrived; a setup that succeeds
+    removes the folder. One for each environment (two QGIS with different
+    Python versions can set up at the same time)."""
+    return os.path.join(CACHE_DIR, f"uv_cache_{PYTHON_VERSION}")
+
+
+def _forget_downloads(partial_only: bool = False) -> None:
+    """Remove the packages kept by ``_download_cache_dir``; ``partial_only``:
+    only the unfinished ones (uv starts such a package again)."""
+    folder = _download_cache_dir()
+    if not partial_only:
+        shutil.rmtree(folder, ignore_errors=True)
+        return
+    with contextlib.suppress(OSError):
+        for name in os.listdir(folder):
+            if name.startswith(".tmp"):
+                path = os.path.join(folder, name)
+                shutil.rmtree(path, ignore_errors=True)
+                with contextlib.suppress(OSError):
+                    os.remove(path)
+
+
 def _run_pip_install(
     cmd: List[str],
     timeout: int,
@@ -2068,12 +2253,14 @@ def _run_pip_install(
     progress_end: int,
     progress_callback: Optional[Callable[[int, str], None]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
+    watch: Tuple[str, ...] = (),
 ) -> _PipResult:
     """Run a pip/uv install command with real-time progress updates.
 
     Args:
         cmd: The install command to run.
-        timeout: Maximum time in seconds.
+        timeout: Maximum time in seconds. With ``watch`` it only paces the
+            progress bar.
         env: Environment variables dict.
         subprocess_kwargs: Platform-specific kwargs for subprocess.
         label: Human-readable label for progress messages
@@ -2082,6 +2269,9 @@ def _run_pip_install(
         progress_end: End percentage for this install's progress range.
         progress_callback: Optional progress callback.
         cancel_check: Optional cancellation check callback.
+        watch: Folders the command writes to. The run then has no limit on
+            its total time (2.5 GB take hours on a slow line): it is stopped
+            when nothing was written there for _SILENCE_LIMIT_S.
 
     Returns:
         _PipResult with returncode, stdout, and stderr.
@@ -2111,6 +2301,7 @@ def _run_pip_install(
 
         start_time = time.monotonic()
         last_download_status = ""
+        written, alive_at, look_at = None, start_time, start_time + _SILENCE_LOOK_S
 
         while not process.wait(poll_interval):
             elapsed = int(time.monotonic() - start_time)
@@ -2119,7 +2310,16 @@ def _run_pip_install(
                 process.stop()
                 return _PipResult(-1, "", "Installation cancelled")
 
-            if elapsed >= timeout:
+            if watch:
+                if time.monotonic() >= look_at:
+                    now_written = _written_in(watch, cancel_check)
+                    if now_written != written:
+                        written, alive_at = now_written, time.monotonic()
+                    look_at = time.monotonic() + _SILENCE_LOOK_S
+                if time.monotonic() - alive_at >= _SILENCE_LIMIT_S:
+                    process.stop()
+                    raise proc.TimeoutExpired(cmd, _SILENCE_LIMIT_S)
+            elif elapsed >= timeout:
                 process.stop()
                 raise proc.TimeoutExpired(cmd, timeout)
 
@@ -2143,7 +2343,7 @@ def _run_pip_install(
 
             progress_range = progress_end - progress_start
             if timeout > 0:
-                fraction = min(elapsed / timeout, 0.9)
+                fraction = min(elapsed / min(timeout, 3600), 0.9)
             else:
                 fraction = 0
             interpolated = progress_start + int(progress_range * fraction)
@@ -2277,6 +2477,27 @@ def _host_numpy_pin(venv_dir: str = None) -> Optional[str]:
     return f"numpy=={public}"
 
 
+def _older_than_numpy_range(version: str) -> bool:
+    """True when ``version`` (1.24.2) lies below the NumPy range of REQUIRED_PACKAGES."""
+    lower = re.search(r">=\s*(\d+)\.(\d+)", dict(REQUIRED_PACKAGES)["numpy"])
+    found = re.match(r"(\d+)\.(\d+)", version or "")
+    if lower is None or found is None:
+        return False
+    return tuple(map(int, found.groups())) < tuple(map(int, lower.groups()))
+
+
+def _with_host_numpy(packages: List[Tuple[str, str]], version: str) -> List[Tuple[str, str]]:
+    """``packages`` with exactly QGIS's NumPy ``version`` in place of the NumPy
+    range, when that NumPy is older than the range (1.21.5 on Ubuntu 22.04,
+    1.24.2 on Debian 12). Asked for together the two have no solution and Setup
+    can never finish; the plugin's code runs with either. Any other QGIS gets
+    ``packages`` as they are. REQUIRED_PACKAGES itself, and with it the hash
+    that is kept in the environments, does not depend on QGIS's NumPy."""
+    if not _older_than_numpy_range(version):
+        return list(packages)
+    return [(name, f"=={version}" if name == "numpy" else spec) for name, spec in packages]
+
+
 # Installed after torch and torchvision; resolved against QGIS's NumPy
 # when that exact NumPy cannot be installed (see _host_numpy_constraints).
 _TORCH_FAMILY = ("torch", "torchvision", "timm")
@@ -2346,7 +2567,8 @@ def _resolve_against_host_numpy(
     """
     import json
 
-    specs = [f"{name}{spec}" for name, spec in _get_required_packages()
+    specs = [f"{name}{spec}"
+             for name, spec in _with_host_numpy(_get_required_packages(), host_version)
              if name not in _TORCH_FAMILY]
     with tempfile.TemporaryDirectory(prefix="numpy_host_") as work:
         _write_numpy_stand_in(work, host_version)
@@ -2524,10 +2746,26 @@ def _is_cpu_torch_installed(
     return False
 
 
+def python_too_new_for_spconv() -> bool:
+    return (sys.version_info.major, sys.version_info.minor) > _SPCONV_NEWEST_PYTHON
+
+
+def newer_python_text() -> str:
+    """What a QGIS with a Python newer than spconv's builds can run."""
+    return (
+        f"This QGIS runs Python {sys.version_info.major}.{sys.version_info.minor}. The NVIDIA GPU "
+        "models and the forest tools need a QGIS with Python 3.9 to 3.13: the library they use "
+        "(spconv) has no build for a newer Python yet. The Airborne classifier runs here, with "
+        "its standard engine.")
+
+
 def _spconv_build_for(cuda_index: Optional[str]) -> Optional[str]:
     """The spconv build (``"cu126"``) installed with torch from
     ``cuda_index``: the matching build where spconv publishes one, the
-    fallback build for cu128 (RTX 50 series), ``None`` otherwise."""
+    fallback build for cu128 (RTX 50 series), ``None`` otherwise and on a
+    Python spconv has no build for."""
+    if python_too_new_for_spconv():
+        return None
     if cuda_index in _SPCONV_INDEXES:
         return cuda_index
     return _SPCONV_FALLBACK_BUILDS.get(cuda_index or "")
@@ -2590,7 +2828,7 @@ def _install_spconv(
     cmd.append(f"spconv-{cuda_index}")
     try:
         result = _run_pip_install(
-            cmd=cmd, timeout=900, env=env, subprocess_kwargs=subprocess_kwargs,
+            cmd=cmd, timeout=3600, env=env, subprocess_kwargs=subprocess_kwargs,
             label=f"spconv ({cuda_index})", progress_start=99, progress_end=100,
             progress_callback=None, cancel_check=cancel_check,
         )
@@ -2777,8 +3015,17 @@ def install_dependencies(
         venv_dir, python_path, env, subprocess_kwargs, use_uv, uv_path)
     if host_error:
         return False, host_error
-    if host_lines:
-        constraints_path = _write_torch_constraints(venv_dir, {}, host_lines)
+    # What torch and torchvision are installed under. A NumPy older than the
+    # range of the plugin is left out here: these two come from PyTorch's own
+    # index, which holds a few NumPy versions only. The batch below, from PyPI,
+    # puts that exact NumPy in place of the one torchvision brought.
+    torch_host_lines = host_lines
+    host_pin = next((line for line in host_lines if line.startswith("numpy==")), "")
+    if _older_than_numpy_range(host_pin.partition("==")[2]):
+        batch_packages = _with_host_numpy(batch_packages, host_pin.partition("==")[2])
+        torch_host_lines = [line for line in host_lines if line != host_pin]
+    if torch_host_lines:
+        constraints_path = _write_torch_constraints(venv_dir, {}, torch_host_lines)
         if constraints_path:
             phase_a_constraint_args = ["--constraint", constraints_path]
     if cuda_packages:
@@ -2882,11 +3129,17 @@ def install_dependencies(
                 pip_args.extend(phase_a_constraint_args)
                 pip_args.append(effective_spec)
 
+            watch: Tuple[str, ...] = ()
             if is_cuda_package:
                 pip_args.extend(["--index-url",
-                                 "https://download.pytorch.org/whl/{}".format(cuda_index),
-                                 "--no-cache" if use_uv else "--no-cache-dir",
-                                 ])
+                                 "https://download.pytorch.org/whl/{}".format(cuda_index)])
+                if use_uv:
+                    # What arrived is kept for the next try (see _download_cache_dir).
+                    _forget_downloads(partial_only=True)
+                    pip_args.extend(["--cache-dir", _download_cache_dir()])
+                    watch = (_download_cache_dir(), venv_dir)
+                else:
+                    pip_args.append("--no-cache-dir")
                 _log("Using CUDA {} index for {}".format(
                     cuda_index, package_name), Qgis.MessageLevel.Info, )
 
@@ -2933,10 +3186,12 @@ def install_dependencies(
             else:
                 base_cmd = [python_path, "-m", "pip"] + pip_args
 
-            install_failed = False
+            install_failed = stopped = False
             install_error_msg = ""
             last_returncode = None
-            pkg_timeout = 2400
+            # Without folders to watch: a limit on the total time, long enough for a slow
+            # line (uv and pip end by themselves when the server no longer answers).
+            pkg_timeout = 2400 if watch else _TOTAL_LIMIT_S
 
             try:
                 result = _run_pip_install(
@@ -2948,7 +3203,7 @@ def install_dependencies(
                     progress_start=pkg_start,
                     progress_end=pkg_end,
                     progress_callback=progress_callback,
-                    cancel_check=cancel_check,
+                    cancel_check=cancel_check, watch=watch,
                 )
 
                 if (
@@ -2975,7 +3230,7 @@ def install_dependencies(
                             progress_start=pkg_start,
                             progress_end=pkg_end,
                             progress_callback=progress_callback,
-                            cancel_check=cancel_check,
+                            cancel_check=cancel_check, watch=watch,
                         )
 
                 # Report certificate errors without retrying insecurely.
@@ -2990,7 +3245,7 @@ def install_dependencies(
                         progress_start=pkg_start,
                         progress_end=pkg_end,
                         progress_callback=progress_callback,
-                        cancel_check=cancel_check,
+                        cancel_check=cancel_check, watch=watch,
                     ),
                 )
 
@@ -3023,7 +3278,7 @@ def install_dependencies(
                                 progress_start=pkg_start,
                                 progress_end=pkg_end,
                                 progress_callback=progress_callback,
-                                cancel_check=cancel_check,
+                                cancel_check=cancel_check, watch=watch,
                             )
                             if result.returncode == 0:
                                 break
@@ -3058,8 +3313,14 @@ def install_dependencies(
                     Qgis.MessageLevel.Critical,
                 )
                 install_failed = True
-                install_error_msg = "Installation of {} timed out".format(
-                    package_name)
+                stopped = True
+                install_error_msg = (
+                    f"nothing was received for {_SILENCE_LIMIT_S // 60} minutes, so the download "
+                    "was stopped. Check the internet connection, then click Reinstall "
+                    "Dependencies: packages that had arrived completely are kept."
+                    if watch else
+                    f"it was not finished after {_TOTAL_LIMIT_S // 3600} hours and was stopped. "
+                    "Check the internet connection, then click Reinstall Dependencies.")
             except Exception as e:
                 _log(
                     "Exception installing {}: {}".format(package_spec, e),
@@ -3083,14 +3344,12 @@ def install_dependencies(
                         ),
                     )
                 if _is_proxy_auth_error(install_error_msg):
-                    return (
-                        False,
-                        "Failed to install {}: proxy authentication "
-                        "required".format(package_name),
-                    )
+                    return False, _format_proxy_login_help(package_name)
                 if _is_network_error(install_error_msg):
-                    return (
-                        False, "Failed to install {}: network error".format(package_name), )
+                    return False, _format_network_help(package_name)
+                if not stopped:
+                    # Not the network: nothing that may be damaged is kept for the next try.
+                    _forget_downloads()
                 if _is_corrupted_venv_error(install_error_msg):
                     return False, _format_corrupted_venv_help()
                 if _is_application_control_error(install_error_msg):
@@ -3120,7 +3379,8 @@ def install_dependencies(
                 installed = _get_installed_versions(
                     python_path, ("torch",), env, subprocess_kwargs,
                 )
-                constraints_path = _write_torch_constraints(venv_dir, installed, host_lines)
+                constraints_path = _write_torch_constraints(
+                    venv_dir, installed, torch_host_lines)
                 if constraints_path:
                     phase_a_constraint_args = ["--constraint", constraints_path]
 
@@ -3357,14 +3617,9 @@ def install_dependencies(
                         "error".format(failed_pkg),
                     )
                 if _is_proxy_auth_error(error_output):
-                    return (
-                        False,
-                        "Failed to install {}: proxy authentication "
-                        "required".format(failed_pkg),
-                    )
+                    return False, _format_proxy_login_help(failed_pkg)
                 if _is_network_error(error_output):
-                    return (
-                        False, "Failed to install {}: network error".format(failed_pkg), )
+                    return False, _format_network_help(failed_pkg)
                 if _is_corrupted_venv_error(error_output):
                     return False, _format_corrupted_venv_help()
                 if _is_application_control_error(error_output):
@@ -3382,7 +3637,7 @@ def install_dependencies(
                         "(code {})".format(failed_pkg, result.returncode),
                     )
                 return (False, "Failed to install {}: {}".format(
-                    failed_pkg, error_output[:200]), )
+                    failed_pkg, error_output[:1500]), )
 
         except proc.TimeoutExpired:
             _log("Batch install timed out", Qgis.MessageLevel.Critical)
@@ -3434,6 +3689,7 @@ def install_dependencies(
                 )
         elif selected_cuda_index is not None:
             _log(
+                newer_python_text() if python_too_new_for_spconv() else
                 f"No spconv wheel for {selected_cuda_index}; the models that "
                 "need spconv will be unavailable on this GPU (the Airborne standard "
                 "engine still works).",
@@ -3483,7 +3739,10 @@ def _get_verification_code(package_name: str) -> str:
     (e.g. ``numpy_indexed`` not ``numpy-indexed``).
     """
     if package_name == "torch":
-        return "import torch; t = torch.tensor([1, 2, 3]); print(t.sum())"
+        # The exchange with NumPy too: a PyTorch built for NumPy 1 imports and
+        # computes next to NumPy 2, and fails at the first classification.
+        return ("import torch, numpy; t = torch.tensor([1, 2, 3]); print(t.sum()); "
+                "print(torch.from_numpy(numpy.arange(3)).numpy().sum())")
     if package_name == "torchvision":
         return "import torchvision; print(torchvision.__version__)"
     if package_name == "laspy":
@@ -4522,6 +4781,9 @@ def _create_venv_and_install(
     rosetta_warning = _check_rosetta_warning()
     if rosetta_warning:
         _log(rosetta_warning, Qgis.MessageLevel.Warning)
+    problem = intel_mac_problem()
+    if problem:
+        return False, problem           # before anything is downloaded
 
     # Step 1: Download Python standalone (0-10%)
     if not standalone_python_exists():
@@ -4574,6 +4836,11 @@ def _create_venv_and_install(
                     return False, ("Failed to download Python: {}\n"
                                    "No suitable system Python found. {}").format(
                                        msg, _linux_python_advice())
+            elif python_too_new_for_spconv():
+                return False, (
+                    f"This QGIS runs Python {sys.version_info.major}.{sys.version_info.minor}, for "
+                    "which the plugin has no portable Python on this system yet. Use a QGIS "
+                    "with Python 3.9 to 3.13.")
             else:
                 return False, f"Failed to download Python: {msg}"
 
@@ -4644,6 +4911,7 @@ def _create_venv_and_install(
     )
 
     if not success:
+        _forget_downloads(partial_only=True)
         return False, msg
 
     # Which torch build ends up in the venv (recorded in the install
@@ -4690,6 +4958,7 @@ def _create_venv_and_install(
             return False, ("PyTorch was installed but its GPU (CUDA) test failed on this computer. Update the NVIDIA driver and click Reinstall Dependencies, or install the CPU version (button below).")
 
     if not is_valid:
+        _forget_downloads()         # the packages may be damaged: the next try gets them anew
         return False, f"Verification failed: {verify_msg}"
 
     # The imports above prove the packages work for the venv's Python,
@@ -4749,6 +5018,7 @@ def _create_venv_and_install(
         "host_numpy": (_host_numpy_pin(VENV_DIR) or "==").split("==", 1)[1] or None,
     })
 
+    _forget_downloads()
     removed_venvs = cleanup_old_venv_directories()
     if removed_venvs:
         _log(f"Removed {len(removed_venvs)} stale environment(s) of other Python versions",

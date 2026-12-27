@@ -384,8 +384,8 @@ class _ClassifyAlgorithmBase(QgsProcessingAlgorithm):
             QgsProcessingParameterBoolean(
                 self.TILE_STREAMING,
                 self.tr(
-                    "Always stream from disk (otherwise automatic when the "
-                    "file does not fit in RAM)"
+                    "Always stream from disk (with tiling on, a file that does not fit "
+                    "in RAM is streamed automatically)"
                 ),
                 defaultValue=False,
             )
@@ -616,7 +616,13 @@ class _ClassifyAlgorithmBase(QgsProcessingAlgorithm):
             units_idx = 0
         units_override = UNIT_OVERRIDES[units_idx][0]
 
-        output_folder.mkdir(parents=True, exist_ok=True)
+        # Before anything is computed: a folder that can only be read (a network
+        # share) takes no result.
+        from ..utils.output_safety import OutputFolderError, require_writable_folder
+        try:
+            require_writable_folder(output_folder)
+        except OutputFolderError as exc:
+            raise QgsProcessingException(self.tr(str(exc))) from exc
 
         # Resolve the compute device ("cuda", "mps" or "cpu"). The venv
         # was made importable above.
@@ -753,9 +759,9 @@ class _ClassifyAlgorithmBase(QgsProcessingAlgorithm):
         if mode == "too_large":
             raise QgsProcessingException(self.tr(
                 f"Not enough memory to classify {input_path.name} in one piece: {reason} "
-                "Set 'Tile large files' (TILE_ENABLED) and run again: the file is then "
-                "classified tile by tile, and streamed from disk when it does not fit "
-                "in memory."))
+                "Tick 'Process in spatial tiles' (TILE_ENABLED, under Advanced parameters) and "
+                "run again: the file is then classified tile by tile, and streamed from disk "
+                "when it does not fit in memory."))
         if reason:
             feedback.pushInfo(self.tr(f"{input_path.name}: {reason}"))
         if not tile_enabled and mode == "streaming":

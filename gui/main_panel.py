@@ -7,6 +7,7 @@ QgsMessageBar) and stays out of the way when unused.
 """
 
 import html
+import os
 import sys
 import time
 from datetime import datetime
@@ -32,6 +33,7 @@ from qgis.PyQt.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMessageBox,
     QProgressBar,
     QPushButton,
     QScrollArea,
@@ -78,7 +80,7 @@ from ..utils.class_mapping import (
 )
 from ..utils.helpers import get_gpu_info, truncate_name
 from ..utils.las_units import UNIT_OVERRIDES
-from ..utils.las_utils import find_las_files
+from ..utils.las_utils import list_las_files, split_display_copies
 from ..utils.logger import LOG_TAG, log_error, log_info, log_warning, message_log_signal
 from ..utils.model_manager import ModelManager
 from ..widgets.drag_drop_list import DragDropList
@@ -159,6 +161,38 @@ def _format_elapsed(seconds: float) -> str:
     return f"{hours} h {minutes:02d} min"
 
 
+# The QGIS message bar shows about one line: a longer reason goes under
+# "Show more" (as in the panels of the tools), and in full in the panel.
+_BAR_TEXT_LIMIT = 90
+_BAR_LONG_FAILURE = ("The classification did not complete. The reason is in the panel, and under "
+                     "Show more.")
+
+
+def _sentence(text) -> str:
+    """``text`` with an end, for another sentence after it."""
+    text = str(text).strip()
+    return text if text.endswith((".", "!", "?")) else text + "."
+
+
+def _in_one_line(text) -> str:
+    """The lines of an error without a Python trace, joined: libraries break
+    their messages into many."""
+    lines = []
+    for line in str(text).splitlines():
+        if line.strip().startswith("Traceback"):
+            break
+        if line.strip():
+            lines.append(line.strip())
+    return " ".join(lines) or str(text)
+
+
+def _some_names(names, most=3) -> str:
+    """The first names of a list, and how many more there are."""
+    names = list(names)
+    more = f" and {len(names) - most} more" if len(names) > most else ""
+    return ", ".join(names[:most]) + more
+
+
 # ---------------------------------------------------------------------------
 # Dock widget
 # ---------------------------------------------------------------------------
@@ -210,7 +244,16 @@ class ClassifierDockWidget(QDockWidget):
         self._log_twins = {}
         self._run_started = 0.0
         self._loaders: list[FileInfoLoader] = []
-        self._auto_output_set = False
+        self._shown_before = False
+        # The output folder: put in the field by the panel (next to the first
+        # file) and not chosen by the user, and a list that starts new (see
+        # _propose_output_folder). The first one is a setting (_load_settings).
+        self._folder_proposed = False
+        self._proposing_folder = False
+        self._list_is_new = True
+        # {result: (file it was made from, size, time)} of the runs of this
+        # panel (see _results_in_the_way).
+        self._own_results = {}
         # Weights of the selected model present on disk, and the model
         # able to run on the current compute device.
         self.model_ready = False
@@ -255,23 +298,29 @@ class ClassifierDockWidget(QDockWidget):
 
     def closeEvent(self, event):  # noqa: N802 - Qt API
         self._save_settings()
-        self._stop_background_work()
-        running = self._running
-        if self._stop_task() and running:
-            # The dock is only hidden: when it is shown again it must be
-            # able to start a new run. A run already over keeps its summary.
-            self._set_running(False)
-            self._check_model()
-            self.current_file_label.setText("Cancelled when the panel was closed.")
+        if self._running:
+            # Closing hides the panel, as its toolbar button does and as in
+            # the panels of the tools: a run that took hours is not thrown
+            # away. It goes on, stays connected, and its end is told in the
+            # message bar of QGIS.
+            if self.iface is not None:
+                self.iface.messageBar().pushMessage(
+                    PLUGIN_NAME,
+                    "The classification goes on while the panel is closed. To follow or cancel it, "
+                    "open the panel again with its toolbar button.",
+                    level=Qgis.MessageLevel.Info, duration=12)
+        else:
+            self._stop_background_work()
+            self._stop_task()
 
         self.closed.emit()
         super().closeEvent(event)
 
     def shutdown(self) -> bool:
-        """The plugin is unloaded (reload, update, turned off, QGIS exit):
-        what closing the panel does, without a closeEvent (removeDockWidget
-        and deleteLater send none). Saves the settings, stops the file
-        scans, cancels the running classification and disconnects it.
+        """The plugin is unloaded (reload, update, turned off, QGIS exit;
+        removeDockWidget and deleteLater send no closeEvent). Saves the
+        settings, stops the file scans, cancels the running classification
+        and disconnects it.
         Returns True when a run in progress was cancelled."""
         try:
             self._save_settings()
@@ -337,6 +386,13 @@ class ClassifierDockWidget(QDockWidget):
     def showEvent(self, event):  # noqa: N802 - Qt API
         # closeEvent disconnects the log; reconnect when the dock reopens.
         self._connect_log()
+        if self._shown_before and not self._running and (
+                self.gpu_info.get("reason") == "torch_import_failed"):
+            # Run is off because PyTorch did not load. A repair may have put
+            # that right since the panel was made: look again.
+            self._check_gpu()
+            self._check_model()
+        self._shown_before = True
         super().showEvent(event)
 
     def _connect_log(self):
@@ -387,6 +443,10 @@ class ClassifierDockWidget(QDockWidget):
             f"{SETTINGS_PREFIX}/use_gpu", True, type=bool
         )
         self._saved_output_dir = s.value(f"{SETTINGS_PREFIX}/output_dir", "")
+        # 1.8.1: whether the panel had put that folder there itself. A folder
+        # saved by an older version counts as the user's and stays.
+        self._folder_proposed = bool(s.value(
+            f"{SETTINGS_PREFIX}/output_dir_proposed", False, type=bool))
         self._saved_tile_enabled = s.value(
             f"{SETTINGS_PREFIX}/tile_enabled", False, type=bool
         )
@@ -456,6 +516,7 @@ class ClassifierDockWidget(QDockWidget):
             s.setValue(
                 f"{SETTINGS_PREFIX}/output_dir", self.output_widget.filePath()
             )
+            s.setValue(f"{SETTINGS_PREFIX}/output_dir_proposed", self._folder_proposed)
         s.setValue(
             f"{SETTINGS_PREFIX}/tile_enabled", self.tile_check.isChecked()
         )
@@ -790,7 +851,7 @@ class ClassifierDockWidget(QDockWidget):
         self.output_widget.setDialogTitle("Select output folder")
         if self._saved_output_dir:
             self.output_widget.setFilePath(self._saved_output_dir)
-        self.output_widget.fileChanged.connect(self._update_run_button)
+        self.output_widget.fileChanged.connect(self._on_output_folder_changed)
         form.addRow("Folder:", self.output_widget)
 
         self.suffix_edit = QLineEdit(self._saved_suffix)
@@ -1346,8 +1407,8 @@ class ClassifierDockWidget(QDockWidget):
         Not while a run is in progress: a key that ends or leaves this
         computer during a run of its model would hide that run's Cancel,
         progress and log until it ends. The lock then waits for the end of
-        the run (_on_task_completed / _on_task_terminated / closeEvent call
-        _check_model after _set_running(False)), and the panel says so."""
+        the run (_on_task_completed / _on_task_terminated call _check_model
+        after _set_running(False)), and the panel says so."""
         locked = classifier.locked
         if locked and self._running:
             if self._lock_notice is None:
@@ -1513,6 +1574,13 @@ class ClassifierDockWidget(QDockWidget):
 
     def _gate(self, spec, device):
         """(runs, colour, status, explanation) for ``spec`` on ``device``."""
+        if self.gpu_info.get("reason") == "torch_import_failed":
+            # Before the device: every engine needs PyTorch, the standard one
+            # on the processor too.
+            return False, _ERROR, "PyTorch not loaded", (
+                "PyTorch could not be loaded in QGIS (see the Log). Use "
+                f"Plugins > {PLUGIN_NAME} > Repair dependencies, then restart QGIS."
+            )
         ok = spec.supports_device(device)
         dependency_message = ""
         if ok and spec.family == "litept":
@@ -1546,11 +1614,6 @@ class ClassifierDockWidget(QDockWidget):
                 f"The {spec.short_name} runs on NVIDIA CUDA GPUs only. PyTorch has "
                 "CUDA support but sees no GPU: update the NVIDIA driver, then "
                 "restart QGIS."
-            )
-        if self.gpu_info.get("reason") == "torch_import_failed":
-            return False, _ERROR, "PyTorch not loaded", (
-                "PyTorch could not be loaded in QGIS (see the Log). Use "
-                f"Plugins > {PLUGIN_NAME} > Repair dependencies, then restart QGIS."
             )
         return False, _ERROR, "Needs an NVIDIA GPU", (
             f"The {spec.short_name} runs on NVIDIA CUDA GPUs only."
@@ -1613,6 +1676,15 @@ class ClassifierDockWidget(QDockWidget):
     # ------------------------------------------------------------------
 
     def _on_files_dropped(self, files):
+        # The copies QGIS makes of a file it has shown (tile.copc.laz beside
+        # tile.laz) hold the same points: said, and left out.
+        files, copies = split_display_copies(files)
+        if copies:
+            self.message_bar.pushMessage(
+                f"{len(copies)} display cop{'y' if len(copies) == 1 else 'ies'} left out (QGIS makes "
+                f"them of the files it shows): {_some_names(path.name for path in copies)}. To "
+                "classify one, add it by itself.",
+                Qgis.MessageLevel.Info, duration=12)
         for f in files:
             if f in self.files:
                 continue
@@ -1634,11 +1706,34 @@ class ClassifierDockWidget(QDockWidget):
             loader.start()
             self._loaders.append(loader)
 
-        if not self._auto_output_set and self.files and not self.output_widget.filePath():
-            self.output_widget.setFilePath(str(self.files[0].parent))
-            self._auto_output_set = True
-
+        self._propose_output_folder()
         self._update_stats()
+        self._update_run_button()
+
+    def _propose_output_folder(self):
+        """The results go next to the first file of a list, unless the user
+        chose a folder: the folder the panel put in the field for one list
+        does not stay for the next one, whose files may have the same names.
+
+        During a run the field shows the folder of the run: a list made
+        meanwhile gets its folder when the run ends (_set_running)."""
+        if self._running or not self.files:
+            return
+        new_list, self._list_is_new = self._list_is_new, False
+        if self.output_widget.filePath() and not (new_list and self._folder_proposed):
+            return
+        self._proposing_folder = True
+        try:
+            self.output_widget.setFilePath(str(self.files[0].parent))
+        finally:
+            self._proposing_folder = False
+        self._folder_proposed = True
+
+    def _on_output_folder_changed(self, *_):
+        """A folder that changes in the field is the user's choice, except the
+        one the panel puts there itself."""
+        if not self._proposing_folder:
+            self._folder_proposed = False
         self._update_run_button()
 
     def _reap_loader(self, loader):
@@ -1662,7 +1757,7 @@ class ClassifierDockWidget(QDockWidget):
     def _add_files(self):
         paths, _ = QFileDialog.getOpenFileNames(
             self, "Select LAS / LAZ files", "",
-            "Point clouds (*.las *.laz);;All files (*)"
+            "Point clouds (*.las *.laz *.LAS *.LAZ);;All files (*)"
         )
         if paths:
             self._on_files_dropped([Path(p) for p in paths])
@@ -1671,7 +1766,7 @@ class ClassifierDockWidget(QDockWidget):
         folder = QFileDialog.getExistingDirectory(
             self, "Select folder of LAS/LAZ files")
         if folder:
-            found = find_las_files(folder)
+            found = list_las_files(folder)
             if not found:
                 self.message_bar.pushMessage(
                     "No LAS / LAZ files found in this folder.",
@@ -1768,17 +1863,13 @@ class ClassifierDockWidget(QDockWidget):
 
     @staticmethod
     def _layer_source_path(layer) -> Optional[Path]:
-        """Return the on-disk LAS/LAZ path backing ``layer``, or None."""
-        src = layer.source() if layer is not None else None
-        if not src:
+        """Return the on-disk LAS/LAZ path backing ``layer``, or None. For the
+        plugin's own viewing copy of a result: the result itself."""
+        if layer is None or not layer.source():
             return None
-        # PDAL/COPC sources can be plain paths or have provider URI options;
-        # strip after a '|' separator if present.
-        path_part = src.split("|", 1)[0]
-        path = Path(path_part)
-        if path.suffix.lower() in (".las", ".laz") and path.exists():
-            return path
-        return None
+        from .point_cloud_input import layer_file
+        path = layer_file(layer)
+        return Path(path) if path else None
 
     def _remove_files(self):
         selected_paths = [
@@ -1793,13 +1884,14 @@ class ClassifierDockWidget(QDockWidget):
                     self.file_list.takeItem(row)
                     break
         self.files = [f for f in self.files if f not in selected_paths]
+        self._list_is_new = self._list_is_new or not self.files
         self._update_stats()
         self._update_run_button()
 
     def _clear_files(self):
         self.files.clear()
         self.file_list.clear()
-        self._auto_output_set = False
+        self._list_is_new = True
         self._update_stats()
         self._update_run_button()
 
@@ -1852,6 +1944,10 @@ class ClassifierDockWidget(QDockWidget):
         if not self.model_ready:
             text += (f" Its weights ({spec.weights_size_mb:.0f} MB) download "
                      "automatically first.")
+        folder = self.output_widget.filePath()
+        if os.path.normcase(os.path.normpath(folder)) != os.path.normcase(str(self.files[0].parent)):
+            # Not next to the files (a folder kept from an earlier list).
+            text += f" The results go to {folder}."
         self.current_file_label.setText(text)
 
     # ------------------------------------------------------------------
@@ -1891,6 +1987,8 @@ class ClassifierDockWidget(QDockWidget):
         self.cancel_btn.setEnabled(self._running)
         if self._running:
             self.run_btn.setEnabled(False)
+        else:
+            self._propose_output_folder()       # for files added during the run
 
     def _show_running_status(self):
         """Status line during a run: the engine and device of the task."""
@@ -1912,6 +2010,9 @@ class ClassifierDockWidget(QDockWidget):
             self.message_bar.pushMessage(
                 "Choose an output folder first.", Qgis.MessageLevel.Warning, duration=4
             )
+            return
+        in_the_way = self._results_in_the_way(out_dir)
+        if in_the_way and not self._confirm_replace(in_the_way, out_dir):
             return
 
         self._set_running(True)
@@ -1998,6 +2099,56 @@ class ClassifierDockWidget(QDockWidget):
             self.task = None
             self._run_not_started("QGIS did not accept the task.")
 
+    def _results_in_the_way(self, out_dir) -> list:
+        """The files this run would replace, without the results this panel
+        wrote for the same files in this session and nobody changed since."""
+        from ..workers.classifier_task import _resolve_output_path
+        folder = Path(out_dir)
+        try:
+            present = {os.path.normcase(name) for name in os.listdir(str(folder))}
+        except OSError:
+            return []       # not made yet; a folder that cannot be read is said by the run
+        found = []
+        for source in self.files:
+            output = _resolve_output_path(source, folder, self.suffix_edit.text() or "_classified")
+            if os.path.normcase(output.name) not in present:
+                continue
+            own = self._own_results.get(os.path.normcase(str(output)))
+            if own is None or own != self._result_mark(output, source):
+                found.append(output)
+        return found
+
+    @staticmethod
+    def _result_mark(output, source):
+        """What tells a result written by this panel from any other file."""
+        try:
+            info = os.stat(str(output))
+        except OSError:
+            return ()
+        return str(source), info.st_size, info.st_mtime_ns
+
+    def _confirm_replace(self, existing, out_dir) -> bool:
+        """Ask once before results are replaced that this panel did not just
+        write for the same files: those of another survey with the same file
+        names, or of an earlier day, maybe corrected by hand since."""
+        names = _some_names(path.name for path in existing)
+        them = "them" if len(existing) > 1 else "it"
+        if len(self.files) == 1:
+            found = f"The result {names} already exists in {out_dir}."
+        else:
+            found = (f"{len(existing)} of the {len(self.files)} results already "
+                     f"{'exists' if len(existing) == 1 else 'exist'} in {out_dir}: {names}.")
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle(PLUGIN_NAME)
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText(f"{found}\n\nThis run replaces {them}. To keep {them}, cancel and choose another "
+                    "folder or suffix under Output.")
+        replace = box.addButton("Replace", QMessageBox.ButtonRole.AcceptRole)
+        box.setDefaultButton(box.addButton(QMessageBox.StandardButton.Cancel))
+        box.exec()
+        return box.clickedButton() == replace
+
     def _run_not_started(self, reason: str):
         """The task could not be created or queued: back to the idle state."""
         self._log(f"ERROR: the classification could not start: {reason}")
@@ -2014,9 +2165,11 @@ class ClassifierDockWidget(QDockWidget):
         if self.task and getattr(self.task, "status_text", ""):
             self.current_file_label.setText(self.task.status_text)
         elif self.task and self.task.current_file_name:
+            failed = len(getattr(self.task, "failures", None) or [])
             self.current_file_label.setText(
                 f"Processing: {self.task.current_file_name} "
                 f"({self.task.files_processed + 1}/{len(self.task.files)})"
+                + (f". {failed} failed so far (see the Log)" if failed else "")
             )
 
     def _on_task_completed(self):
@@ -2025,12 +2178,46 @@ class ClassifierDockWidget(QDockWidget):
         self._check_model()
         self.progress_bar.setValue(100)
         outputs = list(self.task.output_files) if self.task else []
+        failures = self._failures_of_run()
         count = len(outputs)
         elapsed = _format_elapsed(time.monotonic() - self._run_started)
         summary = f"Classification complete: {count} file(s) in {elapsed}"
-        self.current_file_label.setText(summary + ".")
+        if failures:
+            line = f"{count} of {self._files_of_run()} files {'was' if count == 1 else 'were'} classified"
+            summary = (f"{line} in {elapsed}. {len(failures)} failed: "
+                       f"{_some_names(name for name, _why in failures)}")
+        self.current_file_label.setText(summary + (". The reasons are in the Log." if failures else "."))
         self._log(summary)
+        if failures:
+            self._log_failures(failures)
+            self.log_btn.setChecked(True)      # as after a run that failed
+            self._push_end_message(f"{line}. {len(failures)} failed.",
+                                   self._run_details(outputs, failures),
+                                   Qgis.MessageLevel.Warning, outputs)
+        self._load_finished(outputs)
+        if not failures:
+            self._push_completion_message(summary, outputs)
+        self._push_unit_warnings()
+        self._push_run_notices()
 
+    def _failures_of_run(self) -> list:
+        """[(file name, reason)] of the files the run could not classify."""
+        from ..utils.neutral import neutral_text
+        return [(Path(path).name, neutral_text(reason))
+                for path, reason in (getattr(self.task, "failures", None) or [])]
+
+    def _log_failures(self, failures):
+        self._log("Not classified:\n" + "\n".join(f"{name}: {why}" for name, why in failures))
+
+    def _remember_results(self):
+        """The files this run wrote (see _results_in_the_way)."""
+        for output, source in (getattr(self.task, "result_sources", None) or {}).items():
+            self._own_results[os.path.normcase(str(output))] = self._result_mark(output, source)
+
+    def _load_finished(self, outputs):
+        """The classified files of a run: remembered as this panel's own, and
+        loaded when the user asked for it."""
+        self._remember_results()
         if self.load_result_check.isChecked() and outputs:
             views = getattr(self.task, "view_files", {}) if self.task else {}
             # A viewing copy is loaded under the classified file's name.
@@ -2038,9 +2225,60 @@ class ClassifierDockWidget(QDockWidget):
                                      names=[path.stem for path in outputs])
             self._remove_stale_views(outputs, views)
 
-        self._push_completion_message(summary, outputs)
-        self._push_unit_warnings()
-        self._push_run_notices()
+    def _files_of_run(self) -> int:
+        return len(getattr(self.task, "files", None) or [])
+
+    def _files_not_started(self) -> int:
+        """Files a run that stopped left alone; 0 when it stopped before the
+        first one (its reason says it all)."""
+        total = self._files_of_run()
+        begun = int(getattr(self.task, "files_begun", total))
+        return max(0, total - begun) if begun else 0
+
+    def _run_details(self, outputs, failures, reason="") -> str:
+        """Every file of a run that did not go as asked, for "Show more"."""
+        parts = [reason] if reason else []
+        if failures and (len(failures) > 1 or not reason):
+            parts.append(f"Not classified ({len(failures)}):\n"
+                         + "\n".join(f"{name}: {why}" for name, why in failures))
+        waiting = self._files_not_started()
+        if waiting:
+            parts.append(f"Not started: {waiting} file(s).")
+        if outputs:
+            parts.append(f"Classified and kept in {outputs[0].parent} ({len(outputs)}):\n"
+                         + "\n".join(path.name for path in outputs))
+        return "\n\n".join(parts)
+
+    def _push_end_message(self, text, details, level, outputs):
+        """The end of a run in the QGIS message bar, until it is closed: one
+        line, the rest under "Show more", and the folder of what was written."""
+        bar = self.iface.messageBar()
+        shown = html.escape(text, quote=False)
+        try:
+            item = bar.createMessage(PLUGIN_NAME, shown)
+            if outputs:
+                folder = str(outputs[0].parent)
+                open_btn = QPushButton("Open folder")
+                open_btn.clicked.connect(
+                    lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(folder)))
+                item.layout().addWidget(open_btn)
+            if details:
+                more_btn = QPushButton("Show more")
+                more_btn.clicked.connect(lambda: self._show_details(details))
+                item.layout().addWidget(more_btn)
+            bar.pushWidget(item, level, 0)
+        except Exception:
+            _LOG.debug("Ignored non-fatal error", exc_info=True)
+            bar.pushMessage(PLUGIN_NAME, shown, details, level=level, duration=0)
+
+    def _show_details(self, details):
+        """The text under "Show more", as QGIS shows it (plain text). The
+        message can outlive this panel."""
+        from qgis.gui import QgsMessageViewer
+        viewer = QgsMessageViewer(self.iface.mainWindow())
+        viewer.setWindowTitle(PLUGIN_NAME)
+        viewer.setMessageAsPlainText(details)
+        viewer.showMessage()
 
     def _push_run_notices(self):
         """After a run: what can change the result (metres assumed for a file
@@ -2147,24 +2385,52 @@ class ClassifierDockWidget(QDockWidget):
             # or its folder: the model is named instead (utils.neutral).
             from ..utils.neutral import neutral_text
             failure = neutral_text(self.task.error_message)
-            self.current_file_label.setText("Error: see the Log.")
-            self._log(f"ERROR: {failure}")
+            done = list(self.task.output_files)
+            failures = self._failures_of_run()
+            waiting = self._files_not_started()
+            # What became of the other files of the list.
+            rest = ""
+            if done or waiting:
+                rest = (f"{len(done)} of {self._files_of_run() or len(done)} files "
+                        f"{'was' if len(done) == 1 else 'were'} classified")
+                rest += f" and kept in {done[0].parent}." if done else "."
+                rest += f" {waiting} {'was' if waiting == 1 else 'were'} not started." if waiting else ""
+            # In full: the line wraps, however long the reason and its advice are.
+            self.current_file_label.setText(
+                f"Error: {_sentence(_in_one_line(failure))} {rest}".strip())
+            self._log(f"ERROR: {_sentence(failure)} {rest}".strip())
+            if len(failures) > 1:
+                self._log_failures(failures)
+            if done:
+                self._log("Classified files kept: " + ", ".join(str(path) for path in done))
             self.log_btn.setChecked(True)      # a failed run opens its log
-            self.iface.messageBar().pushMessage(
-                PLUGIN_NAME,
-                html.escape(f"Classification failed: {failure[:200]}", quote=False),
-                level=Qgis.MessageLevel.Critical, duration=0,
-            )
+            line = f"Classification failed: {_in_one_line(failure)}"
+            if rest or len(line) > _BAR_TEXT_LIMIT:
+                self._push_end_message(
+                    f"The classification stopped. {rest}" if rest else _BAR_LONG_FAILURE,
+                    self._run_details(done, failures, failure), Qgis.MessageLevel.Critical, done)
+            else:
+                self._push_end_message(line, "", Qgis.MessageLevel.Critical, done)
+            self._load_finished(done)
         elif self.task and self.task.output_files:
             done = list(self.task.output_files)
+            failures = self._failures_of_run()
             self.current_file_label.setText(
-                f"Cancelled after {len(done)} file(s) were classified; they are kept.")
+                f"Cancelled after {len(done)} file(s) were classified; they are kept."
+                + (f" {len(failures)} failed: see the Log." if failures else ""))
             self._log("Classification cancelled by user. Classified files kept: "
                       + ", ".join(str(path) for path in done))
+            if failures:
+                self._log_failures(failures)
+            self._remember_results()
         else:
+            failures = self._failures_of_run()
             self.current_file_label.setText(
-                "Cancelled. Existing output files were left unchanged.")
+                "Cancelled. Existing output files were left unchanged."
+                + (f" {len(failures)} file(s) failed: see the Log." if failures else ""))
             self._log("Classification cancelled by user.")
+            if failures:
+                self._log_failures(failures)
 
     def _cancel(self):
         if self.task:

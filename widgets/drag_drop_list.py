@@ -3,7 +3,7 @@
 from qgis.PyQt.QtCore import pyqtSignal
 from qgis.PyQt.QtWidgets import QAbstractItemView, QListWidget
 
-from ..utils.las_utils import find_las_files
+from ..utils.las_utils import list_las_files
 
 
 class DragDropList(QListWidget):
@@ -31,7 +31,8 @@ class DragDropList(QListWidget):
     def dropEvent(self, e):  # noqa: N802 - Qt API
         files = []
         for url in e.mimeData().urls():
-            files.extend(find_las_files(url.toLocalFile()))
+            # (The panel leaves out the display copies of QGIS and says so.)
+            files.extend(list_las_files(url.toLocalFile()))
         if files:
             self.filesAdded.emit(files)
         e.acceptProposedAction()

@@ -5,7 +5,9 @@ import hashlib
 import logging
 import os
 from pathlib import Path
-import tempfile
+import stat
+import time
+import uuid
 
 import numpy as np
 
@@ -22,16 +24,136 @@ def paths_alias(left, right):
         return False
 
 
-def validate_output_paths(inputs, outputs):
-    """Check the entire batch, including symlinks and existing hard links."""
+def _identities(path):
+    """What paths_alias compares, once per path: its real path, and for a file
+    that exists its device and file number (a hard link, another name of the
+    same drive or share). A file system that gives no file number has 0."""
+    path = Path(path)
+    found = [os.path.normcase(str(path.resolve()))]
+    try:
+        info = os.stat(str(path))
+    except OSError:
+        return found
+    if info.st_ino:
+        found.append((info.st_dev, info.st_ino))
+    return found
+
+
+def _same_output_message(inputs, outputs, first, second):
+    """Two files of the list (``first`` and ``second``: their places) whose
+    results have one name; the two are named so that the user can act."""
+    output = outputs[second]
+    if len(inputs) != len(outputs):
+        return f"Two inputs have the same output: {output}. Use separate output folders."
+    one, other = Path(inputs[first]), Path(inputs[second])
+    if one.name != other.name:
+        one, other = one.name, other.name
+    return (f"Two inputs have the same output: {one} and {other} would both be written to {output}. "
+            "Remove one of them from the list, or classify them in separate runs with another "
+            "output folder or suffix.")
+
+
+def validate_output_paths(inputs, outputs, cancel_callback=None):
+    """Check the entire batch, including symlinks and existing hard links.
+
+    Every path is resolved on the disk once and looked up: comparing each file
+    with each other one took more than ten minutes for 300 tiles."""
     inputs, outputs = list(inputs), list(outputs)
-    for i, output in enumerate(outputs):
-        for source in inputs:
-            if paths_alias(source, output):
-                raise ValueError(f"Output would overwrite an input: {output}. Choose another folder or suffix.")
-        for previous in outputs[:i]:
-            if paths_alias(previous, output):
-                raise ValueError(f"Two inputs have the same output: {output}. Use separate output folders.")
+
+    def identities(path):
+        if cancel_callback is not None and cancel_callback():
+            raise InterruptedError("Cancelled while the list of files was checked.")
+        return _identities(path)
+
+    sources = {identity for source in inputs for identity in identities(source)}
+    seen = {}
+    for place, output in enumerate(outputs):
+        found = identities(output)
+        if any(identity in sources for identity in found):
+            raise ValueError(f"Output would overwrite an input: {output}. Choose another folder or suffix.")
+        for identity in found:
+            if identity in seen:
+                raise ValueError(_same_output_message(inputs, outputs, seen[identity], place))
+        seen.update((identity, place) for identity in found)
+
+
+class OutputFolderError(PermissionError):
+    """The output folder does not take a file. The text says which folder and
+    what to do."""
+
+
+def _folder_refused(folder, error):
+    reason = getattr(error, "strerror", None) or str(error) or type(error).__name__
+    return OutputFolderError(
+        f"The output folder {folder} cannot be written ({reason}). Choose another output folder.")
+
+
+def require_writable_folder(folder, subfolder=False):
+    """Make ``folder`` when it is missing, and check that a file (or, with
+    ``subfolder``, a folder) can be made and removed in it: before anything is
+    computed, so that a folder that can only be read is said at once. Raises
+    OutputFolderError."""
+    folder = Path(folder)
+    probe = folder / f".alc_write_test_{uuid.uuid4().hex[:12]}"
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        if subfolder:
+            probe.mkdir()
+        else:
+            with open(str(probe), "xb"):
+                pass
+    except OSError as error:
+        raise _folder_refused(folder, error) from error
+    for attempt in range(10):
+        try:
+            if subfolder:
+                probe.rmdir()
+            else:
+                probe.unlink()
+            return
+        except FileNotFoundError:
+            return
+        except OSError as error:
+            # A virus scanner may hold a new file for a moment.
+            if attempt == 9:
+                raise _folder_refused(folder, error) from error
+            time.sleep(0.2)
+
+
+def _new_partial_file(destination):
+    """An empty file of its own next to ``destination``.
+
+    Not tempfile.mkstemp: in a folder of Windows where no file can be made it
+    tries two thousand million names, without an end and without looking at
+    Cancel. On Linux and macOS it makes a file that only its owner can read,
+    and the result would keep that; a file made here gets the permissions of
+    every other new file of the user."""
+    for _attempt in range(100):
+        temporary = destination.with_name(
+            f".{destination.stem}.partial-{uuid.uuid4().hex[:8]}{destination.suffix}")
+        try:
+            with open(str(temporary), "xb"):
+                return temporary
+        except FileExistsError as error:
+            taken = error
+        except OSError as error:
+            raise _folder_refused(destination.parent, error) from error
+    raise _folder_refused(destination.parent, taken)
+
+
+def _keep_permissions(temporary, destination, system=os.name):
+    """On Linux and macOS a result that replaces a file keeps the permissions
+    of that file (a file the group could read stays readable). On Windows the
+    permissions come from the folder."""
+    if system == "nt":
+        return
+    try:
+        os.chmod(str(temporary), stat.S_IMODE(os.stat(str(destination)).st_mode))
+    except FileNotFoundError:
+        return
+    except OSError:
+        # A drive that keeps no permissions: the result is written all the same.
+        _LOG.debug("The permissions of %s were not kept", destination, exc_info=True)
 
 
 @contextmanager
@@ -43,14 +165,12 @@ def atomic_output_path(destination, before_publish=None):
     (a cancelled run, an input that changed during the run)."""
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    fd, name = tempfile.mkstemp(prefix=f".{destination.stem}.partial-",
-                                suffix=destination.suffix, dir=str(destination.parent))
-    os.close(fd)
-    temporary = Path(name)
+    temporary = _new_partial_file(destination)
     try:
         yield temporary
         if before_publish is not None:
             before_publish()
+        _keep_permissions(temporary, destination)
         os.replace(str(temporary), str(destination))
     finally:
         temporary.unlink(missing_ok=True)
@@ -373,10 +493,17 @@ def validate_metadata_layout(path, after_points="raise"):
 def read_complete(reader, name=None):
     """Every point of an open laspy reader; TruncatedFileError, naming
     ``name`` (the file's base name) with both counts, when the file holds
-    fewer points than its header declares."""
+    fewer points than its header declares. A file cut inside a point or a
+    compressed block gives an error of the reader: worded the same way."""
     validate_waveform_storage(reader.header)
     declared = int(reader.header.point_count)
-    result = reader.read()
+    try:
+        result = reader.read()
+    except (MemoryError, OSError):
+        raise
+    except Exception as exc:
+        what = f"{name}: its" if name else "Its"
+        raise TruncatedFileError(f"{what} points could not be read ({exc}): {_TRUNCATED_ADVICE}") from exc
     if len(result.points) != declared:
         raise TruncatedFileError(truncated_message(name, declared, len(result.points)))
     return result

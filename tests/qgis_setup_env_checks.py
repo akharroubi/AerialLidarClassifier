@@ -128,10 +128,10 @@ def _base_python():
 
 
 def _environment(extra):
-    def context():
+    def context(proxy=True):
         from importlib import import_module
         venv = import_module(ROOT.name + ".utils.venv_manager")
-        env = venv._get_clean_env_for_venv()
+        env = venv._get_clean_env_for_venv(proxy)
         env.update(extra)
         return env, {}
     return context
@@ -1038,6 +1038,514 @@ class WorkingFolderChecks(unittest.TestCase):
                     settings.setValue(name, value)
 
 
+class _PackageIndex:
+    """PyTorch's index in small, on this computer: three wheels, served as the
+    real one does (metadata beside each wheel, an ETag). ``served`` counts how
+    often each wheel was sent."""
+
+    def __init__(self):
+        import hashlib
+        import io
+
+        files = self.files = {}
+        served = self.served = {}
+
+        def add(project, version, requires=(), size=0):
+            name = f"{project}-{version}-py3-none-any.whl"
+            info = f"{project}-{version}.dist-info"
+            metadata = (f"Metadata-Version: 2.1\nName: {project}\nVersion: {version}\n"
+                        + "".join(f"Requires-Dist: {item}\n" for item in requires)).encode()
+            data = io.BytesIO()
+            with zipfile.ZipFile(data, "w") as wheel:
+                wheel.writestr(f"{project}/__init__.py", "")
+                wheel.writestr(f"{project}/data.bin", os.urandom(size))
+                wheel.writestr(f"{info}/METADATA", metadata)
+                wheel.writestr(f"{info}/WHEEL", "Wheel-Version: 1.0\nGenerator: test\n"
+                                                "Root-Is-Purelib: true\nTag: py3-none-any\n")
+                wheel.writestr(f"{info}/RECORD", "".join(f"{item},,\n" for item in (
+                    f"{project}/__init__.py", f"{project}/data.bin", f"{info}/METADATA",
+                    f"{info}/WHEEL", f"{info}/RECORD")))
+            data = data.getvalue()
+            base, url_name = f"/whl/cu126/{project}/", name.replace("+", "%2B")
+            files[base + url_name] = data
+            files[base + url_name + ".metadata"] = metadata
+            files[base] = (f'<a href="{url_name}#sha256={hashlib.sha256(data).hexdigest()}" '
+                           f'data-dist-info-metadata="sha256={hashlib.sha256(metadata).hexdigest()}">'
+                           f'{name}</a>').encode()
+        add("torch", "2.14.0+cu126", size=300000)
+        add("torchvision", "0.29.0+cu126", ("numpy", "torch==2.14.0"))
+        add("numpy", "2.2.6")
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                data = files.get(self.path)
+                if data is None:
+                    self.send_error(404)
+                    return
+                tag = '"' + hashlib.sha256(data).hexdigest()[:20] + '"'
+                same = self.headers.get("If-None-Match") == tag
+                self.send_response(304 if same else 200)
+                self.send_header("ETag", tag)
+                if not same:
+                    self.send_header("Content-Type", "text/html" if self.path.endswith("/")
+                                     else "application/octet-stream")
+                    self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                if not same:
+                    if self.path.endswith(".whl"):
+                        project = self.path.split("/")[-2]
+                        served[project] = served.get(project, 0) + 1
+                    self.wfile.write(data)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.server.server_port}/whl/"
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class SlowLineChecks(unittest.TestCase):
+    """The GPU version of PyTorch (2.5 GB) was stopped after 40 minutes, however
+    far it was, and the next Setup started from its first byte."""
+
+    WRITER = ("import sys, time\n"
+              "with open(sys.argv[1], 'wb', buffering=0) as f:\n"
+              "    for _ in range(int(sys.argv[2])):\n"
+              "        f.write(b'x' * 1000); time.sleep(0.25)\n"
+              "    time.sleep(float(sys.argv[3]))\n")
+
+    def _write(self, folder, pieces, then_silent, watch=True):
+        python = _base_python() or sys.executable
+        with patch.object(venv, "_SILENCE_LIMIT_S", 5.0), patch.object(venv, "_SILENCE_LOOK_S", 0.5):
+            return venv._run_pip_install(
+                [python, "-c", self.WRITER, os.path.join(folder, "part"), str(pieces), str(then_silent)],
+                timeout=3, env=venv._get_clean_env_for_venv(), subprocess_kwargs={},
+                label="x", progress_start=0, progress_end=1,
+                **({"watch": (folder,)} if watch else {}))
+
+    def test_90_a_slow_download_goes_on_while_something_arrives(self):
+        with tempfile.TemporaryDirectory() as folder:
+            start = time.monotonic()
+            result = self._write(folder, 36, 0)         # 9 s, three times the limit in ``timeout``
+            print(f"MEASURE slow writer ended after {time.monotonic() - start:.1f} s", flush=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(os.path.getsize(os.path.join(folder, "part")), 36000)
+
+    def test_91_a_download_that_stands_still_is_stopped(self):
+        with tempfile.TemporaryDirectory() as folder:
+            start = time.monotonic()
+            with self.assertRaises(proc.TimeoutExpired):
+                self._write(folder, 4, 300)
+            self.assertLess(time.monotonic() - start, 60)
+
+    def test_92_what_arrived_is_not_downloaded_again(self):
+        """The plugin's own commands and its real uv, against an index on this
+        computer: a setup that fails after PyTorch, then a second one."""
+        python = _base_python()
+        if python is None or not uv.uv_exists():
+            self.skipTest("the plugin's portable Python or uv is not installed on this computer")
+        clean, real_pip = venv._get_clean_env_for_venv, venv._run_pip_install
+        index = _PackageIndex()
+        try:
+            with tempfile.TemporaryDirectory() as cache:
+                def pip(cmd, **kwargs):
+                    if "--index-url" not in cmd:        # the packages that follow, from PyPI
+                        return types.SimpleNamespace(returncode=1, stdout="",
+                                                     stderr="invalid peer certificate: UnknownIssuer")
+                    cmd = [a.replace("https://download.pytorch.org/whl/", index.url) for a in cmd]
+                    return real_pip(cmd, **kwargs)
+
+                def env(*_args, **_kwargs):
+                    values = clean(False)
+                    values.update(UV_NO_CONFIG="1", UV_PYTHON_DOWNLOADS="never",
+                                  UV_CACHE_DIR=os.path.join(cache, "the_cache_of_uv"),
+                                  NO_PROXY="127.0.0.1")
+                    return values
+                with patch.object(venv, "CACHE_DIR", cache), \
+                        patch.object(venv, "_host_numpy_version", return_value=None), \
+                        patch.object(venv, "_get_clean_env_for_venv", env), \
+                        patch.object(venv, "_run_pip_install", side_effect=pip), \
+                        patch.object(venv, "detect_nvidia_gpu", return_value=(True, {"name": "A10"})), \
+                        patch.object(venv, "_select_cuda_index", return_value="cu126"):
+                    for number in (1, 2):
+                        folder = os.path.join(cache, f"venv_{number}")
+                        made = proc.run([uv.get_uv_path(), "venv", "--python", python, folder],
+                                        timeout=120, env=env())
+                        self.assertEqual(made.returncode, 0, made.stderr)
+                        ok, message = venv.install_dependencies(venv_dir=folder, cuda_enabled=True)
+                        self.assertFalse(ok)
+                        self.assertIn("SSL certificate error", message)
+                        got = venv._get_installed_versions(
+                            venv.get_venv_python_path(folder), ("torch", "torchvision"), env(), {})
+                        print(f"MEASURE setup {number}: {got}, sent so far: {index.served}", flush=True)
+                        self.assertEqual(got, {"torch": "2.14.0+cu126", "torchvision": "0.29.0+cu126"})
+                    self.assertEqual(index.served["torch"], 1, "PyTorch was downloaded again")
+                    kept = getattr(venv, "_download_cache_dir", lambda: "")()
+                    self.assertTrue(os.path.isdir(kept))
+                    venv._forget_downloads()            # as a setup that succeeds does
+                    self.assertFalse(os.path.exists(kept))
+                    self.assertTrue(os.path.getsize(os.path.join(
+                        venv.get_venv_site_packages(folder), "torch", "data.bin")) == 300000)
+        finally:
+            index.close()
+
+    def test_93_downloads_are_removed_with_success_and_kept_after_a_network_failure(self):
+        python_manager = module("utils.python_manager")
+
+        def setup(install, verified=(True, "ready")):
+            with tempfile.TemporaryDirectory() as cache, patch.object(venv, "CACHE_DIR", cache), \
+                    patch.object(venv, "VENV_DIR", os.path.join(cache, "venv_py3.97")), \
+                    patch.object(python_manager, "standalone_python_exists", return_value=True), \
+                    patch.object(uv, "uv_exists", return_value=True), \
+                    patch.object(venv, "_log_system_info"), \
+                    patch.object(venv, "venv_exists", return_value=True), \
+                    patch.object(venv, "install_dependencies", return_value=install), \
+                    patch.object(venv, "verify_venv", return_value=verified), \
+                    patch.object(venv, "_quick_check_packages", return_value=(True, "")), \
+                    patch.object(venv, "_get_installed_versions", return_value={}), \
+                    patch.object(venv, "_write_install_marker"), \
+                    patch.object(venv, "_write_deps_hash"), patch.object(venv, "_write_cuda_flag"):
+                kept = Path(venv._download_cache_dir())
+                (kept / "archive-v0").mkdir(parents=True)
+                (kept / ".tmpAbC").mkdir()
+                result = venv._create_venv_and_install()
+                return result[0], sorted(p.name for p in kept.iterdir()) if kept.is_dir() else None
+        self.assertEqual(setup((True, "ok")), (True, None))
+        self.assertEqual(setup((False, venv._format_network_help("timm"))), (False, ["archive-v0"]))
+        self.assertEqual(setup((True, "ok"), (False, "Package torch is broken")), (False, None))
+
+    def test_94_network_failures_say_what_to_check(self):
+        for text in ("error: Failed to fetch: `https://pypi.org/simple/timm/`\n  Caused by: Request failed "
+                     "after 3 retries\n  Caused by: error sending request for url (https://pypi.org/simple/timm/)"
+                     "\n  Caused by: operation timed out",
+                     "Failed to download distribution due to network timeout. Try increasing UV_HTTP_TIMEOUT"):
+            self.assertTrue(venv._is_network_error(text), text)
+        refused = ("error sending request for url (https://download.pytorch.org/whl/cu126/torch/)\n"
+                   "  Caused by: client error (Connect)\n  Caused by: proxy authorization required")
+        self.assertTrue(venv._is_proxy_auth_error(refused))
+        self.assertFalse(venv._is_network_error(refused))
+        for text in (venv._format_network_help("torch"), venv._format_proxy_login_help("torch")):
+            self.assertIn("Settings > Options > Network", text)
+            self.assertIn("click Reinstall Dependencies", text)
+
+
+class ProxyOfQgisChecks(unittest.TestCase):
+    """Setup downloads through the proxy QGIS itself uses."""
+
+    # The names of the settings up to QGIS 4.1, and those of QGIS 4.2.
+    OLD = {"proxyEnabled": "proxy-enabled", "proxyType": "proxy-type", "proxyHost": "proxy-host",
+           "proxyPort": "proxy-port", "proxyUser": "proxy-user", "proxyPassword": "proxy-password",
+           "authcfg": "auth-cfg"}
+    NAMES = tuple("proxy/" + name for pair in OLD.items() for name in pair)
+
+    def setUp(self):
+        from qgis.core import QgsNetworkAccessManager, QgsSettings
+        self.settings = QgsSettings()
+        self.manager = QgsNetworkAccessManager.instance()
+        self.before = {name: self.settings.value(name) for name in self.NAMES}
+        self.kept = {name: os.environ.pop(name) for name in list(os.environ)
+                     if name.upper() in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")}
+        getattr(venv, "_system_proxy_answer", {}).clear()
+
+    def tearDown(self):
+        os.environ.update(self.kept)
+        for name, value in self.before.items():
+            if value is None:
+                self.settings.remove(name)
+            else:
+                self.settings.setValue(name, value)
+        self.manager.setupDefaultProxyAndCache()
+        getattr(venv, "_system_proxy_answer", {}).clear()
+
+    def use(self, renamed=None, **values):
+        """The proxy as this QGIS keeps it (``renamed``: as QGIS 4.2 does)."""
+        from qgis.core import Qgis
+        renamed = Qgis.versionInt() >= 40200 if renamed is None else renamed
+        for name in self.NAMES:
+            self.settings.remove(name)
+        for name, value in {"proxyEnabled": True, **values}.items():
+            self.settings.setValue("proxy/" + (self.OLD[name] if renamed else name), value)
+
+    def test_98_the_settings_are_read_under_both_their_names(self):
+        for renamed in (False, True):
+            self.use(renamed, proxyType="HttpProxy", proxyHost="proxy.example", proxyPort="8080",
+                     proxyUser="anna", proxyPassword="x")
+            self.assertEqual(venv._get_qgis_proxy_settings(), "http://anna:x@proxy.example:8080")
+        # Those of this QGIS are the ones its own network manager follows.
+        self.use(proxyType="HttpProxy", proxyHost="proxy.example", proxyPort="8080")
+        self.manager.setupDefaultProxyAndCache()
+        self.assertEqual(self.manager.fallbackProxy().hostName(), "proxy.example")
+        self.assertEqual(venv._get_qgis_proxy_settings(), "http://proxy.example:8080")
+        # Switched off in QGIS 4.2 while the names of before are still there.
+        self.settings.setValue("proxy/proxyEnabled", True)
+        self.settings.setValue("proxy/proxyHost", "an-old-host")
+        self.settings.setValue("proxy/proxy-enabled", False)
+        self.assertIsNone(venv._get_qgis_proxy_settings())
+
+    def test_95_the_proxy_of_the_system_is_asked_from_qt(self):
+        from qgis.PyQt.QtNetwork import QNetworkProxy, QNetworkProxyFactory
+        kinds = getattr(QNetworkProxy, "ProxyType", QNetworkProxy)
+        asked = []
+
+        def script(query):          # an automatic configuration script
+            asked.append(query.url().host())
+            return [QNetworkProxy(kinds.HttpProxy, "proxy.example", 3128)]
+        self.use(proxyType="DefaultProxy", proxyHost="an-old-host", proxyPort="1")
+        with patch.object(QNetworkProxyFactory, "systemProxyForQuery", script):
+            for _ in range(3):
+                env = venv._get_clean_env_for_venv()
+                self.assertEqual(env.get("HTTPS_PROXY"), "http://proxy.example:3128")
+        self.assertEqual(asked, ["download.pytorch.org"])       # a script can take seconds
+        venv._system_proxy_answer.clear()
+        # The real one, on this computer: no error, whatever it answers.
+        host, port, user, password = venv._system_proxy()
+        self.assertTrue(all(isinstance(part, str) for part in (host, port, user, password)))
+        venv._system_proxy_answer.clear()
+        with patch.object(QNetworkProxyFactory, "systemProxyForQuery",
+                          lambda _query: [QNetworkProxy(kinds.NoProxy)]):
+            self.assertNotIn("HTTPS_PROXY", venv._get_clean_env_for_venv())
+
+    def test_96_a_login_in_an_authentication_configuration_is_used(self):
+        from qgis.core import QgsAuthMethodConfig
+        auth = QgsApplication.authManager()
+        self.assertTrue(auth.setMasterPassword("only-for-this-check", True))
+        config = QgsAuthMethodConfig("Basic")
+        config.setName("proxy")
+        config.setConfig("username", "anna")
+        config.setConfig("password", "a:b@c")
+        stored = auth.storeAuthenticationConfig(config)
+        self.assertTrue(stored[0] if isinstance(stored, tuple) else stored)
+        config_id = (stored[1] if isinstance(stored, tuple) else config).id()
+        try:
+            self.use(proxyType="HttpProxy", proxyHost="proxy.example", proxyPort="8080",
+                     authcfg=config_id)
+            self.manager.setupDefaultProxyAndCache()            # as QGIS does when it starts
+            self.assertEqual(venv._get_qgis_proxy_settings(), "http://anna:a%3Ab%40c@proxy.example:8080")
+        finally:
+            auth.removeAuthenticationConfig(config_id)
+
+    def test_97_the_password_is_never_on_a_command_line(self):
+        self.use(proxyType="HttpProxy", proxyHost="proxy.example", proxyPort="8080",
+                 proxyUser="anna", proxyPassword="test-secret")
+        self.assertEqual(venv._get_pip_proxy_args(), [])
+        # pip finds it in its environment.
+        self.assertEqual(venv._get_clean_env_for_venv()["HTTPS_PROXY"],
+                         "http://anna:test-secret@proxy.example:8080")
+        # The proxy of QGIS stays the one pip uses when the user has set another.
+        with patch.dict(os.environ, {"HTTPS_PROXY": "http://another.example:1"}):
+            self.assertEqual(venv._get_clean_env_for_venv()["PIP_PROXY"],
+                             "http://anna:test-secret@proxy.example:8080")
+
+
+class UnsupportedComputerChecks(unittest.TestCase):
+    """What cannot work is said before anything is downloaded."""
+
+    def _install(self, version):
+        """install_dependencies for an NVIDIA GPU in a QGIS with Python
+        ``version``, every external step replaced: (ok, message, commands)."""
+        commands = []
+
+        def pip(cmd, **_kwargs):
+            commands.append(list(cmd))
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(venv, "sys", _HostPython(version)), \
+                patch.object(venv, "_host_numpy_version", return_value=None), \
+                patch.object(venv, "venv_exists", return_value=True), \
+                patch.object(uv, "uv_exists", return_value=True), \
+                patch.object(uv, "get_uv_path", return_value="uv"), \
+                patch.object(venv, "_is_cpu_torch_installed", return_value=False), \
+                patch.object(venv, "detect_nvidia_gpu", return_value=(True, {"name": "A10"})), \
+                patch.object(venv, "_select_cuda_index", return_value="cu126"), \
+                patch.object(venv, "_get_installed_versions", return_value={"torch": "2.14.0+cu126"}), \
+                patch.object(venv, "_run_pip_install", side_effect=pip), \
+                patch.object(venv.proc, "run", return_value=proc.CompletedProcess([], 0, "", "")):
+            ok, message = venv.install_dependencies(venv_dir=folder, cuda_enabled=True)
+        return ok, message, [cmd[-1] for cmd in commands]
+
+    def test_a0_python_3_14_is_set_up_without_spconv(self):
+        ok, message, last = self._install((3, 14))
+        self.assertTrue(ok, message)
+        self.assertNotIn("spconv-cu126", last)
+        with patch.object(venv, "sys", _HostPython((3, 14))):
+            self.assertEqual(venv._spconv_extra_for("cu126"), [])       # not asked for by the check either
+            self.assertEqual(venv._spconv_extra_for("cu128"), [])
+            text = venv.newer_python_text()
+        self.assertIn("runs Python 3.14", text)
+        self.assertIn("Python 3.9 to 3.13", text)
+        # Every Python that worked installs what it did.
+        for version in ((3, 9), (3, 12), (3, 13)):
+            ok, message, last = self._install(version)
+            self.assertTrue(ok, message)
+            self.assertIn("spconv-cu126", last)
+            with patch.object(venv, "sys", _HostPython(version)):
+                self.assertEqual(venv._spconv_extra_for("cu128"), ["spconv-cu126"])
+
+    def test_a1_the_panel_says_so_before_the_setup(self):
+        dialogs = module("dialogs.deps_install_dialog")
+        gpu = {"name": "NVIDIA RTX A4000", "driver_version": "580.1", "compute_cap": 8.6}
+        with patch.object(venv, "detect_nvidia_gpu", return_value=(True, gpu)):
+            dock = dialogs.DepsInstallDockWidget(None)
+            try:
+                dock._gpu_probe.wait(10000)
+                app.processEvents()
+                self.assertIn("every model of the plugin can run", dock.gpu_label.text())
+                with patch.object(venv, "sys", _HostPython((3, 14))):
+                    dock._show_gpu(True, gpu)
+                text = dock.gpu_label.text()
+                print("MEASURE panel on Python 3.14:", text, flush=True)
+                self.assertNotIn("every model of the plugin can run", text)
+                self.assertIn("runs Python 3.14", text)
+            finally:
+                dock.close()
+                dock.deleteLater()
+                app.processEvents()
+
+    def test_a2_intel_mac_with_numpy_2_stops_before_any_download(self):
+        class Mac(_HostPython):
+            def __init__(self, version):
+                super().__init__(version)
+                self.platform = "darwin"
+        cases = (((3, 12), "x86_64", "2.1.0", "NumPy 2.1.0"), ((3, 13), "x86_64", "1.26.4", "Python 3.13"),
+                 ((3, 12), "x86_64", "1.26.4", ""), ((3, 9), "x86_64", "1.20.2", ""),
+                 ((3, 13), "arm64", "2.1.0", ""), ((3, 12), "x86_64", None, ""))
+        for version, machine, numpy_version, why in cases:
+            with self.subTest(case=(version, machine, numpy_version)), \
+                    patch.object(venv, "sys", Mac(version)), \
+                    patch.object(venv.platform, "machine", return_value=machine), \
+                    patch.object(venv, "_host_numpy_version", return_value=numpy_version):
+                text = venv.intel_mac_problem()
+                self.assertEqual(bool(text), bool(why), text)
+                self.assertIn(why, text)
+        with tempfile.TemporaryDirectory() as cache, patch.object(venv, "CACHE_DIR", cache), \
+                patch.object(venv, "sys", Mac((3, 12))), \
+                patch.object(venv.platform, "machine", return_value="x86_64"), \
+                patch.object(venv, "_host_numpy_version", return_value="2.1.0"), \
+                patch.object(venv, "_log_system_info"), \
+                patch.object(venv, "_check_rosetta_warning", return_value=None), \
+                patch.object(pm, "standalone_python_exists", return_value=False), \
+                patch.object(pm, "download_python_standalone",
+                             side_effect=AssertionError("downloaded for a QGIS that cannot use it")):
+            ok, message = venv._create_venv_and_install()
+        self.assertFalse(ok)
+        self.assertIn("NumPy 2.1.0", message)
+        # Nothing changes on this computer.
+        self.assertEqual(venv.intel_mac_problem(), "")
+
+    def test_a3_a_pytorch_that_cannot_use_numpy_is_not_called_ready(self):
+        code = venv._get_verification_code("torch")
+
+        def no_numpy(*_args):
+            raise RuntimeError("Numpy is not available")
+        import numpy
+        torch = types.ModuleType("torch")
+        torch.tensor = lambda values: numpy.array(values)
+        torch.from_numpy = no_numpy
+        with patch.dict(sys.modules, {"torch": torch}):
+            with self.assertRaises(RuntimeError):
+                exec(code, {})
+            torch.from_numpy = lambda array: types.SimpleNamespace(numpy=lambda: array)
+            exec(code, {})
+
+
+class PolicyChecks(unittest.TestCase):
+    """A policy of the organisation blocks programs in the user's folder: the
+    user gets the text to send to IT, not advice about the antivirus or the
+    internet connection."""
+
+    BLOCKED = ("Could not start python: Process failed to start: This program is blocked by group "
+               "policy. For more information, contact your system administrator.")
+
+    def assert_for_it(self, message):
+        self.assertIn("Send this exact request to IT", message)
+        self.assertNotIn("Check the internet connection", message)
+        self.assertNotIn("quarantine", message)
+
+    def test_a5_every_program_that_does_not_start_gives_the_text_for_it(self):
+        blocked = FileNotFoundError(self.BLOCKED)
+        with tempfile.TemporaryDirectory() as folder, patch.object(proc, "run", side_effect=blocked), \
+                patch.object(uv, "UV_DIR", folder):
+            python = Path(venv.get_venv_python_path(folder))
+            python.parent.mkdir(parents=True, exist_ok=True)
+            python.write_bytes(b"")
+            Path(uv.get_uv_path()).write_bytes(b"")
+            for ok, message in (venv._verify_venv_python_runs(folder),
+                                pm.verify_standalone_python(str(python)), uv.verify_uv()):
+                self.assertFalse(ok)
+                self.assert_for_it(message)
+            with patch.object(venv, "_get_system_python", return_value=str(python)):
+                ok, message = venv.create_venv(os.path.join(folder, "new"))
+            self.assertFalse(ok)
+            self.assert_for_it(message)
+
+    def test_a6_a_tool_says_it_too(self):
+        text = "Verification failed: " + venv._format_application_control_help()
+        with tempfile.TemporaryDirectory() as cache, patch.object(venv, "CACHE_DIR", cache), \
+                patch.object(pm, "standalone_python_exists", return_value=True), \
+                patch.object(uv, "uv_exists", return_value=False), \
+                patch.object(uv, "download_uv", return_value=(False, text)):
+            with self.assertRaises(te.ToolSetupError) as raised:
+                te._create(lambda _text: None, lambda: False)
+        self.assert_for_it(str(raised.exception))
+
+    def test_a7_the_words_of_windows_are_recognised_and_others_are_not(self):
+        for words in ("Your organization used Device Guard to block this app.",
+                      "Ce programme est bloqu\u00e9 par une strat\u00e9gie de groupe.",
+                      "Dieses Programm wurde durch eine Gruppenrichtlinie geblockt."):
+            self.assertTrue(venv._is_application_control_error("Could not start x: " + words), words)
+        with tempfile.TemporaryDirectory() as folder:
+            python = Path(venv.get_venv_python_path(folder))
+            python.parent.mkdir(parents=True)
+            python.write_bytes(b"")
+            with patch.object(proc, "run", side_effect=FileNotFoundError("Could not start x: bad image")):
+                ok, message = venv._verify_venv_python_runs(folder)
+        self.assertFalse(ok)
+        self.assertIn("bad image", message)
+        self.assertNotIn("disappeared", message)        # the file is there
+
+
+class LockScreenDeviceChecks(unittest.TestCase):
+    """The lock screen offers a licence: it says first what the model needs
+    and whether this computer has it."""
+
+    def notice(self, known, answer=(False, {})):
+        overlay = module("widgets.lock_overlay")
+        registry = module("core.registry")
+        notice = overlay.LockNotice()
+        classifier = next(c for c in registry.CLASSIFIERS if c.access)
+        with patch.object(venv, "_gpu_detect_cache", known), \
+                patch.object(venv, "detect_nvidia_gpu", return_value=answer):
+            notice.set_classifier(classifier)
+            shown = [label.text() for label in notice.findChildren(type(notice.title))
+                     if not label.isHidden()]
+            probe = getattr(notice, "_probe", None)
+            if probe is not None:
+                probe.wait(10000)
+                app.processEvents()
+        later = [label.text() for label in notice.findChildren(type(notice.title)) if not label.isHidden()]
+        notice.deleteLater()
+        app.processEvents()
+        return "\n".join(shown), "\n".join(later)
+
+    def test_a8_the_gpu_is_named_before_the_licence_is_bought(self):
+        shown, _later = self.notice((False, {}))
+        print("MEASURE lock screen without a GPU:", shown.replace("\n", " | "), flush=True)
+        self.assertIn("needs an NVIDIA GPU, and none was found on this computer", shown)
+        shown, _later = self.notice((True, {"name": "NVIDIA RTX A4000"}))
+        self.assertIn("needs an NVIDIA GPU. Found here: NVIDIA RTX A4000", shown)
+        # Not asked yet: the window does not wait for the driver.
+        shown, later = self.notice(None, (False, {}))
+        self.assertIn("This model needs an NVIDIA GPU.", shown)
+        self.assertNotIn("none was found", shown)
+        self.assertIn("none was found on this computer", later)
+
+
 class InterpreterMessageChecks(unittest.TestCase):
 
     def test_70_missing_interpreter_message_names_the_folder_only(self):
@@ -1211,6 +1719,59 @@ class SetupPanelStateChecks(unittest.TestCase):
         self.assertEqual(dock.welcome_group.title(), "Welcome")
         self.assertIn("needs to install its AI dependencies before you can run it",
                       dock.welcome_text.text())
+
+    def test_86_a_complete_installation_is_said_to_be_there_and_is_not_removed_at_a_click(self):
+        _fake_environment(self.cache, marker=_marker())
+        self.assertTrue(venv.get_venv_status()[0])
+        dock = self.panel()
+        text = dock.welcome_text.text()
+        print(f"MEASURE panel: [{dock.welcome_group.title()}] {text}", flush=True)
+        self.assertNotIn("needs to install its AI dependencies", text)
+        self.assertIn("installed and complete", text)
+        self.assertIn("removes the present installation first", text)
+        self.assertEqual(dock.install_button.text(), "Reinstall Dependencies")
+        started, asked = [], []
+        dock.install_requested.connect(lambda: started.append(True))
+        answer = [False]
+        with patch.object(self.dialogs, "_confirm_reinstall",
+                          lambda parent: asked.append(parent) or answer[0], create=True):
+            dock.install_button.click()
+            self.assertEqual((len(asked), started), (1, []))
+            # The buttons after a failed setup that left it as it was ask too.
+            dock.show_complete_ui(False, "loaded in this QGIS session")
+            dock.reinstall_button.click()
+            self.assertEqual((len(asked), started), (2, []))
+            self.assertFalse(dock.reinstall_button.isHidden())
+            dock._on_cpu_retry_clicked()
+            self.assertEqual((len(asked), started, dock.cpu_only.isChecked()), (3, [], False))
+            answer[0] = True
+            dock.reinstall_button.click()
+            self.assertEqual((len(asked), started), (4, [True]))
+            # Nothing that works is lost otherwise: no question.
+            import shutil
+            shutil.rmtree(self.venv_dir)
+            dock.install_button.click()
+            self.assertEqual((len(asked), started), (4, [True, True]))
+
+    def test_87_the_question_names_what_happens(self):
+        from qgis.PyQt.QtCore import QTimer
+        from qgis.PyQt.QtWidgets import QApplication, QMessageBox
+        seen = []
+
+        def answer(label):
+            def click():
+                box = QApplication.activeModalWidget()
+                seen.append((box.text(), box.informativeText(), box.defaultButton().text()))
+                next(b for b in box.buttons() if b.text() == label).click()
+            return click
+        for label, expected in (("Keep the installation", False), ("Remove and reinstall", True)):
+            QTimer.singleShot(200, answer(label))
+            self.assertIs(self.dialogs._confirm_reinstall(None), expected)
+        self.assertIsInstance(QMessageBox, type)
+        for text, more, default in seen:
+            self.assertIn("installed and complete", text)
+            self.assertIn("removed first", more)
+            self.assertEqual(default, "Keep the installation")
 
     def test_84_missing_packages_are_named_with_their_button(self):
         _fake_environment(self.cache, marker=_marker(cuda_mode="cuda", cuda_index="cu128"))
