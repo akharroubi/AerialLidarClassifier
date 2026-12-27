@@ -126,8 +126,8 @@ TOOLS_TESTS = ("test_polygon_classify.py", "test_footprints_mosaic.py",
 # not collected, a filter, a class-level skip). Raise a number when its suite
 # grows; a suite that is not listed must still execute at least one test.
 MIN_EXECUTED = {
-    "pytest": 614,
-    "tools tests": 487,
+    "pytest": 625,
+    "tools tests": 500,
     "qgis_release_checks.py": 27,
     "qgis_mls_checks.py": 15,
     "qgis_rail_checks.py": 21,

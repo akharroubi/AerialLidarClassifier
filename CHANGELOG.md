@@ -76,7 +76,8 @@ the installation: nothing has to be installed again.
 - The download of PyTorch goes on over a slow line as long as something
   arrives, and packages that arrived are kept for the next try.
 - Downloads use the proxy that QGIS uses, with its login.
-- *Repair* asks before it removes an installation that works.
+- *Repair* asks before it removes an installation that works, and a Setup that
+  did not finish is called that.
 - Python 3.14 and Intel Macs are told what cannot work before anything is
   downloaded. When a policy of the computer blocks programs, Setup gives the
   text to send to the IT department.

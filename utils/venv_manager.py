@@ -4418,15 +4418,14 @@ def get_venv_status() -> Tuple[bool, str]:
     marker = _read_install_marker()
     if marker is None:
         _log(
-            "get_venv_status: no install marker - venv was built by a "
-            "plugin release that pre-dates the marker (typically "
-            "v1.0.0). Triggering reinstall so the install-pipeline "
-            "fixes in newer releases apply.",
+            "get_venv_status: no install marker - a setup did not finish, or the "
+            "environment was built by a plugin release that pre-dates the marker "
+            "(v1.0.0). Triggering reinstall.",
             Qgis.MessageLevel.Warning,
         )
         return False, (
-            "An older version of the plugin installed these AI dependencies, "
-            "and this version has to install them again: click Reinstall "
+            "The installation of the AI dependencies is not complete (the last Setup did not "
+            "finish, or the first version of the plugin made it): click Reinstall "
             f"Dependencies in the Setup panel (Plugins > {PLUGIN_NAME} > "
             "Repair dependencies opens it)."
         )

@@ -799,15 +799,24 @@ class TreeSegmentationChecks(unittest.TestCase):
         geopackage = WORK / "held_trees_trees.gpkg"
         run({"INPUT": str(self.plot), "OUTPUT": str(output), "STEP": 2})
         before, before_trees = sha(output), sha(geopackage)
-        # Held open by another program: Windows refuses to move it.
+        # Held open by another program: Windows refuses to move it. Said before the run; opened
+        # during the run, the finished point cloud is kept under a free name.
+        algorithm = module("processing.treeseg_algorithm")
         with open(geopackage, "rb"):
             if sys.platform != "win32":
                 self.skipTest("only Windows refuses to move an open file")
             with self.assertRaises(QgsProcessingException) as caught:
                 run({"INPUT": str(self.plot), "OUTPUT": str(output), "STEP": 2})
+            self.assertIn("Nothing was run", str(caught.exception))
+            self.assertFalse((WORK / "held_trees_2.laz").exists())
+            with mock.patch.object(algorithm, "check_outputs", lambda *paths: None), \
+                    self.assertRaises(QgsProcessingException) as caught:
+                run({"INPUT": str(self.plot), "OUTPUT": str(output), "STEP": 2})
         self.assertIn("Nothing was replaced", str(caught.exception))
+        self.assertIn("held_trees_2.laz", str(caught.exception))
         self.assertEqual(sha(output), before)
         self.assertEqual(sha(geopackage), before_trees)
+        self.assertGreater((WORK / "held_trees_2.laz").stat().st_size, 0)
         self.assertFalse(list(WORK.glob(".held_trees*")))
 
     @needs_model

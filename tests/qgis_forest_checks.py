@@ -1563,9 +1563,9 @@ class ForestPanel(unittest.TestCase):
                                         "plot: canopy height (CHM)",
                                         "plot: trees (point cloud)"]))
         # (QGIS may add the display index of the point cloud, .copc.laz, and
-        # its file while it builds it, .laz-indexing.)
+        # its files while it builds it, .laz-indexing and .copc.laz_tmp.)
         written = [name for name in listing(output)
-                   if not name.endswith((".copc.laz", ".laz-indexing"))]
+                   if not name.endswith((".copc.laz", ".laz-indexing", ".copc.laz_tmp"))]
         self.assertEqual(written, sorted(
             f"plot{suffix}" for suffix in ("_trees.laz", "_trees.gpkg", "_trees.csv",
                                            "_chm.tif", "_stand.csv", "_report.html",
