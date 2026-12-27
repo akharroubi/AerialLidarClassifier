@@ -1672,8 +1672,10 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
                     elif str(fp_config.BUILDING_CLASS) not in classes:
                         without_buildings.append(path.name)
                 if classify:
-                    units[tile["id"]] = classifier_units(path.name, las_info(path, feedback), crs,
-                                                         wrong=wrong)
+                    # (The header is read again only when a CRS was given: with 300 tiles that takes minutes.)
+                    if mode != CLASSIFICATION_AUTO:
+                        info = las_info(path, feedback) if crs.isValid() else {}
+                    units[tile["id"]] = classifier_units(path.name, info, crs, wrong=wrong)
                     to_classify.append(tile)
                 feedback.setProgress(5 + 2 * number / len(tiles))
             if without_buildings:
