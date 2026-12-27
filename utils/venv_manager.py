@@ -4364,6 +4364,17 @@ def _write_install_marker(
         _log(f"Could not write install marker: {exc}", Qgis.MessageLevel.Warning)
 
 
+def setup_was_interrupted() -> bool:
+    """Whether the environment was left by a Setup that did not finish: it has
+    no install marker, and it is not the one of version 1.0.0, the only
+    version that wrote none. It lacks packages then, or it holds the file a
+    later Setup writes once PyTorch is installed."""
+    if _read_install_marker() is not None:
+        return False
+    return (os.path.exists(os.path.join(VENV_DIR, "torch_constraints.txt"))
+            or not _quick_check_packages()[0])
+
+
 def _read_install_marker(venv_dir: str = None) -> Optional[dict]:
     """Return the parsed marker dict, or None if missing / unreadable."""
     import json
@@ -4423,10 +4434,12 @@ def get_venv_status() -> Tuple[bool, str]:
             "(v1.0.0). Triggering reinstall.",
             Qgis.MessageLevel.Warning,
         )
+        what = ("The last Setup did not finish, so the AI dependencies are incomplete"
+                if setup_was_interrupted() else
+                "An older version of the plugin installed these AI dependencies, "
+                "and this version has to install them again")
         return False, (
-            "The installation of the AI dependencies is not complete (the last Setup did not "
-            "finish, or the first version of the plugin made it): click Reinstall "
-            f"Dependencies in the Setup panel (Plugins > {PLUGIN_NAME} > "
+            f"{what}: click Reinstall Dependencies in the Setup panel (Plugins > {PLUGIN_NAME} > "
             "Repair dependencies opens it)."
         )
 

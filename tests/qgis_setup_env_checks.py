@@ -1709,6 +1709,20 @@ class SetupPanelStateChecks(unittest.TestCase):
         self.assert_install_again(older=False)
         self.assertEqual(self.dialogs.setup_state(), "incomplete")
 
+    def test_89_a_setup_that_did_not_finish_is_called_that(self):
+        """It leaves no marker, as 1.0.0 did: stopped during PyTorch, or after it."""
+        for packages in (False, True):
+            folder = Path(_fake_environment(self.cache, marker="absent", packages=packages))
+            if packages:
+                (folder / "torch_constraints.txt").write_text("torch==2.9.0", encoding="utf-8")
+            self.assert_install_again(older=False)
+            self.assertEqual(self.dialogs.setup_state(), "incomplete")
+            _ready, status = venv.get_venv_status()
+            self.assertIn("The last Setup did not finish", status)
+            self.assertEqual(self.named(status), ["Reinstall Dependencies"])
+            import shutil
+            shutil.rmtree(folder)
+
     def test_83_first_installation_keeps_its_text_and_button(self):
         dock = self.panel()
         self.assertEqual(dock.install_button.text(), "Install Dependencies")

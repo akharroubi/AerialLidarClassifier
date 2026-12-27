@@ -60,6 +60,8 @@ def setup_state() -> str:
         if not vm.venv_exists():
             return "install"
         marker = vm._read_install_marker()
+        if marker is None and vm.setup_was_interrupted():
+            return "incomplete"
         if marker is None or marker.get("install_schema_version") != vm._INSTALL_SCHEMA_VERSION:
             return "older"
         present, _why = vm._quick_check_packages()
