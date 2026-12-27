@@ -990,6 +990,9 @@ class _ClassifyAlgorithmBase(QgsProcessingAlgorithm):
 
         add_label_metadata(las.header, spec, field_name)
         _strip_copc_vlrs(las)
+        from ..utils.output_safety import make_writable
+        for note in make_writable(las.header):
+            feedback.pushInfo(self.tr(note))
 
         output_path = _resolve_output_path(input_path, output_folder, suffix)
         self._guard_input_output_collision(input_path, output_path)

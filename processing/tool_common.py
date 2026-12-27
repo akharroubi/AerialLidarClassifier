@@ -187,6 +187,56 @@ def units_of_crs(crs):
     return None if found is None or found.angular else found
 
 
+def classifier_units(name, info, crs, wrong=False) -> int:
+    """The choice of 'Input units' for a classifier of the plugin that reads
+    the point cloud ``name``, whose file states no CRS (``info``: its
+    las_info), or a wrong one (``wrong``): the unit of ``crs``, the CRS the
+    user gave. 0, as the file says, when there is nothing to tell. Refuses a
+    CRS a classifier cannot be told: it takes one unit for X, Y and Z."""
+    from ..utils import las_units
+    if not crs.isValid() or (info.get("crs_record") and not wrong):
+        return 0
+    units, label = units_of_crs(crs), crs.authid() or crs.description()
+    if units is None:
+        raise QgsProcessingException(
+            f"{name} has to be classified first, which needs a CRS in metres or feet: {label} is in "
+            "degrees, or its unit is not known. Reproject the point cloud to a projected CRS "
+            "(Processing > Point cloud data management > Reproject), then run the tool again. "
+            "Nothing was classified.")
+    choice = las_units.override_choice(units)
+    if not choice:
+        raise QgsProcessingException(
+            f"{name} has to be classified first, and a classifier can be told one unit for X, Y and "
+            f"Z. {label} has {units.describe()}, which a classifier reads only from the file: write "
+            "this CRS into the file (Processing > Point cloud data management > Assign projection), "
+            "then run the tool again. Nothing was classified.")
+    return choice
+
+
+def refuse_without_nvidia(tool, model) -> None:
+    """Refuse a tool whose model needs the library spconv on a computer that
+    cannot have it, before the Setup is asked for or anything is downloaded:
+    the Setup installs spconv only with an NVIDIA GPU, and the model needs it
+    for a run on the processor as well."""
+    from ..utils import venv_manager
+    marker = venv_manager._read_install_marker() or {}
+    if marker.get("cuda_mode") == "cuda" or venv_manager.detect_nvidia_gpu()[0]:
+        return
+    raise QgsProcessingException(
+        f"The {tool} tool needs a computer with an NVIDIA GPU, and none was found on this one. "
+        f"{model} needs a library (spconv) that the Setup of the plugin installs only with such a "
+        "GPU, also for a run on the processor. Nothing was downloaded or run.")
+
+
+def being_edited(path) -> bool:
+    """Whether the GeoPackage ``path`` is being edited in QGIS or another
+    program: SQLite then keeps the edits in a file <name>-wal next to it. A
+    new file put in the place of the first would take in what that file
+    holds, and the edits would be lost. Windows refuses to replace an open
+    file; Linux and macOS do not."""
+    return os.path.lexists(f"{path}-wal")
+
+
 def point_cloud_crs(path, layer, declared, info, label="point cloud"):
     """The CRS the coordinates of ``path`` are in, and where it comes from.
 

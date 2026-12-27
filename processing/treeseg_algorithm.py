@@ -59,6 +59,7 @@ from ..core.credits import forpt_model_credit, forpt_model_credit_html
 from ..utils.compat import scoped_enum
 from .tool_common import (
     POINT_CLOUD_FILTER,
+    being_edited,
     field_type,
     force_layer_name,
     full_path,
@@ -66,6 +67,7 @@ from .tool_common import (
     open_sqlite,
     place_in_group,
     point_cloud_file,
+    refuse_without_nvidia,
     register_point_cloud_output,
 )
 from .woodleaf_algorithm import DEVICES, UNITS, _stamp, outcome_text
@@ -353,9 +355,10 @@ class TreeSegmentationAlgorithm(QgsProcessingAlgorithm):
             "the file; metres, international feet and US survey feet are handled. Set "
             "<i>Units of the point cloud</i> for a file without a CRS. Geographic coordinates "
             "(degrees) cannot be used: reproject the file first.</p>"
-            "<p><b>What it needs.</b> The AI environment of the classifiers (their Setup "
-            "installs it). An NVIDIA GPU is strongly advised: the processor (CPU) works but is "
-            "many times slower. The whole file is read into memory: about "
+            "<p><b>What it needs.</b> A computer with an NVIDIA GPU, and the AI environment of "
+            "the classifiers (their Setup installs it). The model needs a library, spconv, that "
+            "the Setup installs only with such a GPU, also for a run on the processor (CPU), "
+            "which is many times slower. The whole file is read into memory: about "
             f"{treeseg_config.HOST_GIB_PER_MILLION_POINTS:g} GB per million points, an "
             "estimate. The model (90 MB) is downloaded once from the page of its authors at "
             "the first run, and its checksum is verified.</p>"
@@ -464,6 +467,7 @@ class TreeSegmentationAlgorithm(QgsProcessingAlgorithm):
         if output.exists() and paths_alias(source_path, output):
             raise QgsProcessingException(
                 "The output would replace the input file. Choose another output file.")
+        refuse_without_nvidia("Tree segmentation", "The tree model")
         ready, status = get_venv_status()
         if not ready:
             from ..dialogs.deps_install_dialog import setup_button_label
@@ -477,7 +481,12 @@ class TreeSegmentationAlgorithm(QgsProcessingAlgorithm):
         geopackage = trees_geopackage(output)
         if geopackage.exists():
             # Checked before any work: a file of that name that is not a
-            # GeoPackage is never replaced.
+            # GeoPackage is never replaced, nor one that is being edited.
+            if being_edited(geopackage):
+                raise QgsProcessingException(
+                    f"{geopackage.name} is being edited in QGIS or another program. Save the "
+                    "edits and remove its layers from the project, or choose another output "
+                    "file, then run the tool again. Nothing was run.")
             kept = [name for name in geopackage_tables(geopackage) if name not in TREE_LAYERS]
             feedback.pushInfo(
                 f"{geopackage.name} exists: its layers tree_tops and crowns will be replaced"
@@ -698,6 +707,10 @@ class TreeSegmentationAlgorithm(QgsProcessingAlgorithm):
             if feedback.isCanceled():
                 raise QgsProcessingException(
                     "Cancelled before the results replaced the output files: nothing was "
+                    "replaced.")
+            if being_edited(geopackage):
+                raise QgsProcessingException(
+                    f"{geopackage.name} is being edited in QGIS or another program, and was not "
                     "replaced.")
             from ..utils.output_safety import publish_together
             try:

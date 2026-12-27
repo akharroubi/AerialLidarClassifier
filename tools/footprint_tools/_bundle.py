@@ -69,6 +69,12 @@ def safe_bundle(dst: Path, inputs: list[Path]):
     tmp = work / dst.name
     try:
         yield tmp
+        if os.path.lexists(f"{dst}-wal"):
+            # SQLite keeps the edits of an open layer there (Windows refuses the replacement
+            # by itself; Linux and macOS would make it, and the edits would be lost).
+            sys.exit(f"REFUSED: {dst.name} is being edited in QGIS or another program: save the "
+                     "edits, remove its layers from the project and run the tool again. The "
+                     "file was not replaced")
         os.replace(tmp, dst)
     finally:
         shutil.rmtree(work, ignore_errors=True)

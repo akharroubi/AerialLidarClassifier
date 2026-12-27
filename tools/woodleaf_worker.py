@@ -386,8 +386,10 @@ def run(job) -> dict:
                 f"The output holds {result['points_written']:,} points for {points:,} in the "
                 "input. Nothing was published: report it on the issue tracker of the plugin.")
 
+    for note in safety.make_writable(las.header):
+        emit(info=note)
     with safety.atomic_output_path(output, before_publish=check) as temporary:
-        las.write(str(temporary))
+        safety.write_las(las, temporary, laspy)
         # Inspect the completed temporary file and prepare the response before
         # replacing an existing output. A late process/reporting failure can
         # still occur after replacement; publication is not a parent-acknowledged transaction.

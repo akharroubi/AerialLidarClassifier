@@ -458,6 +458,9 @@ def run(job) -> dict:
     # of a COPC file describe the order of its own points, and the writer
     # refuses a header that has them, after all the work.
     load_module("alc_woodleaf_worker", PLUGIN / "tools" / "woodleaf_worker.py").strip_copc(las.header)
+    # Nor does it write LAS 1.0, or a text that is not ASCII.
+    for note in safety.make_writable(las.header, records_in_ascii=True, texts_in_ascii=True):
+        emit(warning=note)
     lost = records_not_copied(las)
     xyz = np.column_stack([las.x * crs.h_to_m, las.y * crs.h_to_m, las.z * crs.v_to_m])
     boundary = job.get("boundary")

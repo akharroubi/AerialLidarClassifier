@@ -62,8 +62,8 @@ from .profiles_algorithm import (
     cloud_units,
 )
 from .tool_common import (
-    POINT_CLOUD_FILTER, force_layer_name, full_path, geopackage_layers, las_header_crs, place_in_group, prepare_tools,
-    refuse_unwritable, tool_output_lock,
+    POINT_CLOUD_FILTER, classifier_units, force_layer_name, full_path, geopackage_layers, las_header_crs, las_info,
+    place_in_group, prepare_tools, refuse_unwritable, tool_output_lock,
 )
 
 _LOG = logging.getLogger(__name__)
@@ -729,8 +729,21 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
         index = registry.CLASSIFIERS.index(registry.POWER_LINES)
         return index, not registry.POWER_LINES.locked
 
-    def _classify_first(self, sources, output_folder, context, feedback) -> list:
-        """The files classified with the Power lines classifier of the plugin."""
+    def _input_units(self, parameters, context, feedback, sources) -> int:
+        """The classifier's choice of input units for ``sources``: the units set in this tool, else
+        those of the CRS that is given for a point cloud without one."""
+        from ..utils import las_units
+        chosen = UNITS[self.parameterAsEnum(parameters, self.UNITS, context)][0]
+        if chosen is not None:
+            return [key for key, _label in las_units.UNIT_OVERRIDES].index(chosen)
+        crs = self.parameterAsCrs(parameters, self.CRS, context)
+        if crs is None or not crs.isValid():
+            return 0
+        return classifier_units(sources[0].name, las_info(sources[0], feedback), crs)
+
+    def _classify_first(self, sources, output_folder, context, feedback, units=0) -> list:
+        """The files classified with the Power lines classifier of the plugin. ``units``: its choice of
+        input units."""
         import processing
         index, open_here = self._power_lines()
         if not open_here:
@@ -755,7 +768,7 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
                 result = processing.run(
                     "aeriallidar:classify_point_cloud",
                     {"INPUT": str(source), "CLASSIFIER": index, "OUTPUT_FOLDER": str(target),
-                     "SUFFIX": suffix, "LOAD_AS_LAYER": False},
+                     "SUFFIX": suffix, "UNITS": units, "LOAD_AS_LAYER": False},
                     context=context, feedback=feedback, is_child_algorithm=True)
             except QgsProcessingException as exc:
                 try:
@@ -847,7 +860,8 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
             self._release(feedback, output_folder, DELIVERY)
             classify = self.parameterAsEnum(parameters, self.CLASSIFY, context)
             if classify == CLASSIFY_FIRST and review is None:
-                sources = self._classify_first(sources, output_folder, context, feedback)
+                sources = self._classify_first(sources, output_folder, context, feedback,
+                                               units=self._input_units(parameters, context, feedback, sources))
             staging = Path(tempfile.mkdtemp(prefix=".powerlines_staging_", dir=str(output_folder)))
             job = {
                 "work": str(staging), "classes": classes, "near": near, "far": far,
@@ -1022,7 +1036,8 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
                     "Power lines classifier is made for power lines, and finds conductors, poles, "
                     f"vegetation, buildings and ground in one run. {locked}")
             feedback.pushWarning(f"{reason} The point cloud is classified first with the Power lines classifier.")
-            sources[:] = self._classify_first(sources, output_folder, context, feedback)
+            sources[:] = self._classify_first(sources, output_folder, context, feedback,
+                                              units=self._input_units(parameters, context, feedback, sources))
         raise QgsProcessingException("The point cloud could not be read. Nothing was written.")
 
     # ------------------------------------------------------------------

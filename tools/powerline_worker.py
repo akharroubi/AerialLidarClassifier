@@ -702,7 +702,9 @@ class NearWriter:
             description=f"to assumed positions ({unit})" if assumed else f"{text} ({unit})")
             for name, (_, text) in zip(self.names, self.FIELDS)])
         self.header = header
-        self.writer = laspy.open(str(path), mode="w", header=header)
+        safety = load_module("alc_output_safety", PLUGIN / "utils" / "output_safety.py")
+        safety.make_writable(header)
+        self.writer = safety.open_writer(path, header, laspy)
         self.count = 0
 
     def add(self, points, index, distance, horizontal, vertical):

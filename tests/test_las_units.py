@@ -398,6 +398,17 @@ def test_depth_named_by_a_vertical_crs_key():
     assert not units._epsg_vertical_down(5714) and not units._epsg_vertical_down(5703)
 
 
+def test_the_choice_of_input_units_is_the_one_unit_of_a_crs():
+    foot, survey = units.INTERNATIONAL_FOOT, units.US_SURVEY_FOOT
+
+    def choice(plan, height):
+        return units.override_choice(units.LinearUnits(plan, height, "test"))
+
+    assert [choice(f, f) for f in (1.0, foot, survey)] == [1, 2, 3]
+    # The heights in another unit, a depth, a unit that is not in the list.
+    assert [choice(survey, 1.0), choice(1.0, -1.0), choice(1000.0, 1000.0), choice(foot, survey)] == [0] * 4
+
+
 def test_unit_label_ignores_the_sign_of_a_depth():
     assert units.unit_label(-1.0) == "metre" and units.unit_label(-FT_US) == "US survey foot"
 

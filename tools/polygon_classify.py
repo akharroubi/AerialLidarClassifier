@@ -559,45 +559,6 @@ def _require_complete_evlrs(path, header):
             position += EVLR_HEADER_BYTES + length
 
 
-USER_ID_CHARS = 15        # 16 bytes in the file, the last one a null for laspy
-DESCRIPTION_CHARS = 31    # 32 bytes, the same
-
-
-def _ascii_text(value, limit):
-    """``value`` as laspy can write it: ASCII, at most ``limit`` characters."""
-    raw = value if isinstance(value, (bytes, bytearray)) else str(value).encode("utf-8", "replace")
-    text = "".join(ch if 32 <= ord(ch) < 127 else "?" for ch in bytes(raw).decode("latin-1"))
-    return text[:limit]
-
-
-def _make_records_writable(header):
-    """laspy writes a record's user id on 15 characters and its description
-    on 31, in ASCII only; a longer or non-ASCII one makes the writer cut it or
-    stop with an error at the very end of the run. Shorten them now (the data
-    of the records is not touched) and return the user ids that changed."""
-    changed = []
-    for kind in ("vlrs", "evlrs"):
-        for record in getattr(header, kind, None) or []:
-            if hasattr(record, "_user_id"):
-                user_id = record._user_id
-                writable = _ascii_text(user_id, USER_ID_CHARS)
-                if writable != user_id:
-                    record._user_id = writable
-                    changed.append(f"'{user_id}' (record {getattr(record, 'record_id', '?')}) "
-                                   f"written as '{writable}'")
-            if hasattr(record, "_description"):
-                description = record._description
-                writable = _ascii_text(description, DESCRIPTION_CHARS)
-                if writable != description:
-                    record._description = writable
-                    shown = (description.decode("latin-1") if isinstance(description, (bytes, bytearray))
-                             else str(description))
-                    changed.append(f"description '{shown}' of record "
-                                   f"'{getattr(record, 'user_id', '')}' "
-                                   f"{getattr(record, 'record_id', '?')} written as '{writable}'")
-    return changed
-
-
 def _class_list(values):
     if values is None:
         return None
@@ -733,14 +694,8 @@ def classify(job, report=None, cancelled=None):
 
         out_header = copy.deepcopy(header)
         _strip_copc(out_header)
-        renamed = _make_records_writable(out_header)
-        if renamed:
-            report("warning",
-                   f"{len(renamed)} name(s) or description(s) of metadata records of the input "
-                   "can only be written shorter or in plain ASCII by the LAS library: "
-                   + "; ".join(renamed[:3])
-                   + (f" (and {len(renamed) - 3} more)" if len(renamed) > 3 else "")
-                   + ". Check these records if another program relies on them.")
+        for note in safety.make_writable(out_header, records_in_ascii=True):
+            report("warning", note)
         # Every record of the input except the COPC index is carried over,
         # the extended ones (EVLR, after the points) included.
         expected_records = _metadata_records(_as_laspy_writes_them(out_header))
@@ -787,7 +742,7 @@ def classify(job, report=None, cancelled=None):
                 raise RuntimeError("Cancelled")
 
         with safety.atomic_output_path(destination, before_publish) as temporary:
-            with laspy.open(str(temporary), mode="w", header=out_header) as writer:
+            with safety.open_writer(temporary, out_header, laspy) as writer:
                 for points in reader.chunk_iterator(chunk_points):
                     if cancelled():
                         raise RuntimeError("Cancelled")

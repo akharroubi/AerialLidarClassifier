@@ -45,7 +45,8 @@ about=Classifies airborne and mobile mapping LiDAR point clouds
     (terrestrial, mobile, handheld or drone scans): every point gets the
     number of its tree and the class ground, wood or leaf, with tree tops
     and crown outlines as layers; its model is downloaded from the site
-    of its authors and verified at the first run. An eighth tool, Power
+    of its authors and verified at the first run, and the tool needs a
+    computer with an NVIDIA GPU. An eighth tool, Power
     line clearance, turns the wire points of a classified point cloud into
     conductors (one 3D line per cable and span), finds the supports and
     spans, and lists the vegetation, buildings and ground closer to them

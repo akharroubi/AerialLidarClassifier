@@ -55,6 +55,17 @@ _OVERRIDE_FACTORS = {
 }
 
 
+def override_choice(units) -> int:
+    """The place in UNIT_OVERRIDES of the unit that X, Y and Z share in
+    ``units`` (a LinearUnits); 0 when there is none: the heights have a unit
+    of their own or point down, or the unit is not in the list."""
+    for number, (key, _label) in enumerate(UNIT_OVERRIDES):
+        factor = _OVERRIDE_FACTORS.get(key)
+        if factor and abs(units.xy_to_m - factor) < 1e-9 and abs(units.z_to_m - factor) < 1e-9:
+            return number
+    return 0
+
+
 def unit_label(factor: float) -> str:
     """Human-readable name of a unit given its length in metres (the sign of
     a factor for a downward axis is not part of the unit)."""

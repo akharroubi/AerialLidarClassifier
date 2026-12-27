@@ -37,7 +37,7 @@ from ..utils.output_safety import (output_record_length,  # noqa: F401 (Processi
                                    read_complete, checked_predictions, label_values, assign_labels,
                                    add_label_metadata, upgrade_header_preserving_fields,
                                    convert_points_preserving_fields, extra_dim_description,
-                                   promotion_crs_note, promotion_crs_warning,
+                                   promotion_crs_note, promotion_crs_warning, make_writable, write_las,
                                    OutputFolderError, require_writable_folder)
 import logging
 
@@ -135,7 +135,7 @@ def _write_las(las, out_path: Path, laspy_module, cancel_callback=None) -> None:
         kwargs = {}
         if out_path.suffix.lower() == ".laz":
             kwargs["laz_backend"] = laspy_module.LazBackend.LazrsParallel
-        las.write(str(temporary), **kwargs)
+        write_las(las, temporary, laspy_module, **kwargs)
         with laspy_module.open(str(temporary)) as check:
             if check.header.point_count != len(las.points):
                 raise ValueError("Output point-count verification failed.")
@@ -1028,6 +1028,8 @@ class ClassificationTask(QgsTask):
 
         add_label_metadata(las.header, self.spec, field)
         _strip_copc_vlrs(las)
+        for note in make_writable(las.header):
+            log_info(note)
         _write_las(las, out_path, laspy, cancel_callback=self.isCanceled)
         return out_path
 

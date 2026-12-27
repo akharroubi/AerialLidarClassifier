@@ -65,7 +65,7 @@ from ..core import forest_config
 from ..utils.compat import scoped_enum
 from .tool_common import (
     POINT_CLOUD_FILTER, force_layer_name, full_path, geopackage_layers as _layer_names, las_header_crs,
-    place_in_group, point_cloud_file, register_point_cloud_output,
+    place_in_group, point_cloud_file, refuse_without_nvidia, register_point_cloud_output,
 )
 
 _LOG = logging.getLogger(__name__)
@@ -1129,6 +1129,7 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
                 "output folder.")
 
         # ---- licence, environment, engine --------------------------------
+        refuse_without_nvidia("Forest inventory", "The tree model")
         if not forest_engine.licence_accepted():
             if not self.parameterAsBoolean(parameters, self.ACCEPT_LICENCE, context):
                 raise QgsProcessingException(LICENCE_MISSING)

@@ -127,7 +127,7 @@ from .polygon_class_algorithm import (
     _FILE, _FLAG_ADVANCED, _METERS, _NUMBER_DOUBLE, _NUMBER_INTEGER, _POLYGON_GEOMETRY,
 )
 from .tool_common import (
-    POINT_CLOUD_FILTER, TOOLS_DIR, force_layer_name, full_path, las_info, open_sqlite,
+    POINT_CLOUD_FILTER, TOOLS_DIR, being_edited, force_layer_name, full_path, las_info, open_sqlite,
     point_cloud_crs, point_cloud_file, prepare_tools, tool_output_lock,
 )
 
@@ -150,10 +150,13 @@ def default_jobs(cores) -> int:
 
 
 def replaceable(path) -> bool:
-    """False when ``path`` exists and cannot be replaced now (open in a program)."""
+    """False when ``path`` exists and cannot be replaced now (open in a program, or, on every
+    system, a GeoPackage that is being edited)."""
     path = Path(path)
     if not path.exists():
         return True
+    if being_edited(path):
+        return False
     try:
         os.rename(path, path)
     except OSError:

@@ -90,6 +90,30 @@ for layer in ("review_queue", "review_queue_closed"):
 print("TASKS " + json.dumps(out))
 """
 
+_WITHOUT_CRS = """
+import sys
+import laspy
+las = laspy.read(sys.argv[1])
+for place in reversed(range(len(las.header.vlrs))):
+    if las.header.vlrs[place].user_id.strip() == "LASF_Projection":
+        las.header.vlrs.pop(place)
+las.header.global_encoding.wkt = False
+las.write(sys.argv[2])
+"""
+
+_ONE_DELIVERY = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from _bundle import safe_bundle
+try:
+    with safe_bundle(Path(sys.argv[2]), []) as temporary:
+        temporary.write_bytes(b"new")
+    print("REPLACED")
+except SystemExit as refusal:
+    print(refusal)
+"""
+
 _SECOND_RUN = """
 import sys
 sys.path.insert(0, sys.argv[2])
@@ -531,6 +555,122 @@ class RerunChecks(unittest.TestCase):
         remove, differ = algorithm.outputs_to_retire(folder, dict.fromkeys(names, same), {})
         self.assertEqual((remove, differ), ([own], []))
         shutil.rmtree(top, ignore_errors=True)
+
+    def test_a_missing_crs_is_said_before_the_classification_which_gets_its_units(self):
+        """A classification can take hours. What the header lacks is asked for before it, and
+        the classifier is told the unit of the CRS that is given for a file without one."""
+        algorithm, common = q.module("processing.footprints_algorithm"), q.module("processing.tool_common")
+        kind = algorithm.BuildingFootprintsAlgorithm
+        plain, asked = self.out / "no_crs.las", []
+        q.tools_python(["-c", _WITHOUT_CRS], self.west, plain)
+        self.assertEqual([common.las_info(path, q.Feedback())["crs_record"] for path in (self.west, plain)],
+                         [True, False])
+
+        def classify(tool, source_path, output_folder, context, feedback, suffix="_classified", units=0):
+            asked.append(units)
+            tool._classified.append(Path(output_folder) / "classified" / "no_crs_classified.las")
+            raise QgsProcessingException("stopped by the test")
+
+        def refusal(source, planned=None, **settings):
+            planned = planned or kind._plan
+            with mock.patch.object(kind, "_classify_first", classify), \
+                    mock.patch.object(kind, "_plan", planned), \
+                    self.assertRaises(QgsProcessingException) as caught:
+                q.run(dict({"INPUT": str(source), "OUTPUT": str(self.out / "crs_first")}, **settings))
+            return str(caught.exception)
+
+        for mode in (0, 1, 2):                          # automatic, the classes of the file, classify first
+            text = refusal(plain, CLASSIFICATION=mode)
+            self.assertIn("'CRS (only if the file has none)'", text)
+            self.assertNotIn("--epsg", text)
+        self.assertEqual(asked, [])
+        text = refusal(plain, CLASSIFICATION=2, CRS=f"EPSG:{q.METRES}" if hasattr(q, "METRES") else "EPSG:25832")
+        self.assertEqual(asked, [1])                    # metres
+        self.assertIn("is kept", text)
+        self.assertIn("no_crs_classified.las", text)
+        refusal(plain, planned=lambda *a, **k: {}, CLASSIFICATION=2, CRS="EPSG:2263")
+        refusal(plain, planned=lambda *a, **k: {}, CLASSIFICATION=2, CRS="EPSG:2222")
+        self.assertEqual(asked, [1, 3, 2])              # US survey feet, international feet
+        refusal(self.west, CLASSIFICATION=2)
+        self.assertEqual(asked, [1, 3, 2, 0])           # as the file says
+        text = refusal(self.west, CLASSIFICATION=2, CRS="EPSG:2154")
+        self.assertEqual(len(asked), 4)                 # another CRS than that of the file: said first
+        self.assertNotIn("--epsg", text)
+        self.assertIn("'CRS (only if the file has none)'", text)
+
+    def test_a_crs_a_classifier_cannot_be_told_is_refused(self):
+        """A classifier takes one unit for X, Y and Z."""
+        from qgis.core import QgsCoordinateReferenceSystem as Crs
+        common = q.module("processing.tool_common")
+        none, some = {"crs_record": False}, {"crs_record": True}
+        feet = Crs("EPSG:2263")
+        self.assertEqual([common.classifier_units("a.las", none, feet), common.classifier_units("a.las", some, feet),
+                          common.classifier_units("a.las", some, feet, wrong=True),
+                          common.classifier_units("a.las", none, Crs())], [3, 0, 3, 0])
+        try:
+            from qgis.core import Qgis
+            text = feet.toWkt(Qgis.CrsWktVariant.Wkt1Gdal)
+        except AttributeError:
+            text = feet.toWkt(Crs.WKT1_GDAL)
+        mixed = Crs.fromWkt(
+            f'COMPD_CS["feet and metres",{text},VERT_CS["NAVD88 height",VERT_DATUM["North American Vertical '
+            'Datum 1988",2005],UNIT["metre",1],AXIS["Gravity-related height",UP]]]')
+        self.assertTrue(mixed.isValid())
+        for crs, said in ((mixed, "Assign projection"), (Crs("EPSG:4326"), "Reproject")):
+            with self.assertRaises(QgsProcessingException) as caught:
+                common.classifier_units("a.las", none, crs)
+            self.assertIn(said, str(caught.exception))
+            self.assertIn("Nothing was classified", str(caught.exception))
+
+    def test_a_stop_after_a_classification_names_the_classified_files(self):
+        algorithm = q.module("processing.footprints_algorithm")
+        kind = algorithm.BuildingFootprintsAlgorithm
+        folder = self.out / "stopped" / "classified"
+        for number in (0, 1, 8):
+            def stop(tool, *_arguments, number=number):
+                tool._classified += [folder / f"tile_{i}_classified.laz" for i in range(number)]
+                raise QgsProcessingException("Cancelled before a step.")
+            with mock.patch.object(kind, "_process_one", stop), \
+                    self.assertRaises(QgsProcessingException) as caught:
+                q.run({"INPUT": self.west, "OUTPUT": str(folder.parent)})
+            text = str(caught.exception)
+            self.assertIn("Cancelled before a step.", text)
+            self.assertEqual("without classifying" in text, number > 0, text)
+            self.assertEqual("tile_0_classified.laz" in text, number > 0)
+            self.assertEqual("and 2 more" in text, number == 8)
+
+    def test_a_delivery_that_is_being_edited_is_not_replaced(self):
+        """QGIS keeps the edits of a layer in <name>-wal next to the GeoPackage. Windows refuses
+        to replace the open file; Linux and macOS would do it, and the edits would be lost."""
+        from qgis.core import QgsVectorLayer
+        algorithm = q.module("processing.footprints_algorithm")
+        buildings = q.module("processing.buildings3d_algorithm")
+        folder = self.out / "edited"
+        folder.mkdir()
+        delivery = folder / "roofs.gpkg"
+        shutil.copyfile(self.truth, delivery)
+        side = Path(f"{delivery}-wal")
+        layer = QgsVectorLayer(str(delivery), "edited", "ogr")
+        self.assertTrue(layer.isValid())
+        self.assertFalse(side.exists())
+        self.assertTrue(layer.startEditing())
+        self.assertTrue(side.exists(), "QGIS no longer keeps the edits next to the file")
+        layer.rollBack()
+        del layer
+        delivery, side = folder / "other.gpkg", folder / "other.gpkg-wal"
+        delivery.write_bytes(b"old")
+        tools = str(ROOT / "tools" / "footprint_tools")
+        side.write_bytes(b"")
+        with self.assertRaises(algorithm.FilesInUse):
+            algorithm.check_replaceable([delivery])
+        self.assertFalse(buildings.replaceable(delivery))
+        self.assertIn("REFUSED: other.gpkg is being edited", q.tools_python(["-c", _ONE_DELIVERY], tools, delivery))
+        self.assertEqual(delivery.read_bytes(), b"old")
+        side.unlink()
+        algorithm.check_replaceable([delivery])
+        self.assertTrue(buildings.replaceable(delivery))
+        self.assertIn("REPLACED", q.tools_python(["-c", _ONE_DELIVERY], tools, delivery))
+        self.assertEqual(delivery.read_bytes(), b"new")
 
     def test_the_engine_never_works_in_a_folder_of_the_user(self):
         """Python programs, and the worker processes they start, look for
