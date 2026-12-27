@@ -60,6 +60,7 @@ from ..utils.compat import scoped_enum
 from .tool_common import (
     POINT_CLOUD_FILTER,
     being_edited,
+    check_outputs,
     field_type,
     force_layer_name,
     full_path,
@@ -479,6 +480,7 @@ class TreeSegmentationAlgorithm(QgsProcessingAlgorithm):
                 "again. Nothing was run.")
         python = get_venv_python_path()
         geopackage = trees_geopackage(output)
+        check_outputs(output, geopackage)
         if geopackage.exists():
             # Checked before any work: a file of that name that is not a
             # GeoPackage is never replaced, nor one that is being edited.

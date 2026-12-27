@@ -95,6 +95,30 @@ def test_a_writer_that_takes_ascii_only_gets_ascii_only(tmp_path):
     assert len(laspy.read(str(tmp_path / "out.laz")).points) == POINTS
 
 
+def test_a_work_folder_has_the_rights_of_the_folder_it_is_in(tmp_path):
+    """A result that is moved out of a private folder stays private, in a folder shared with
+    colleagues too (tempfile.mkdtemp since Python 3.12.4 on Windows)."""
+    import os
+    import subprocess
+    folder = safety.new_folder(tmp_path, ".staging_")
+    result = folder / "result.gpkg"
+    result.write_bytes(b"x")
+    os.replace(result, tmp_path / "result.gpkg")
+    if os.name == "nt":
+        for path in (folder, tmp_path / "result.gpkg"):
+            rights = subprocess.run(["icacls", str(path)], capture_output=True, text=True, errors="replace").stdout
+            listed = [line for line in rights.splitlines() if ":(" in line]
+            assert listed and all("(I)" in line for line in listed), rights       # all inherited
+    else:
+        mask = os.umask(0)
+        os.umask(mask)
+        assert folder.stat().st_mode & 0o777 == 0o777 & ~mask
+    for path in ("tools/footprints/io_out.py", "tools/footprint_tools/_bundle.py", "processing/powerline_algorithm.py",
+                 "processing/profiles_algorithm.py", "utils/pointcloud_view.py"):
+        text = (Path(__file__).resolve().parents[1] / path).read_text(encoding="utf-8")
+        assert "tempfile.mkdtemp(" not in text, path
+
+
 def test_an_ordinary_file_is_not_touched(tmp_path):
     source = _awkward(tmp_path / "source.las", accents=False)
     las = laspy.read(str(source))

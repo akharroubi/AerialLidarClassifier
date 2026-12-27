@@ -20,7 +20,7 @@ from __future__ import annotations
 import os
 import shutil
 import sys
-import tempfile
+import uuid
 import warnings
 from contextlib import contextmanager
 from pathlib import Path
@@ -65,7 +65,10 @@ def safe_bundle(dst: Path, inputs: list[Path]):
         if _same(dst, Path(p)):
             sys.exit(f"the output must be a different file from the input ({p})")
     dst.parent.mkdir(parents=True, exist_ok=True)
-    work = Path(tempfile.mkdtemp(prefix=".footprints_tmp_", dir=dst.parent))
+    # Not tempfile.mkdtemp: its folder is private, since Python 3.12.4 on Windows as well, and the
+    # files moved out of it would stay private in a folder shared with colleagues.
+    work = dst.parent / f".footprints_tmp_{uuid.uuid4().hex[:8]}"
+    work.mkdir()
     tmp = work / dst.name
     try:
         yield tmp

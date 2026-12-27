@@ -545,6 +545,48 @@ def recorded_outputs(folder, name) -> dict:
         return {}
 
 
+def record_delivery(final, record_path) -> None:
+    """Write the SHA-256 of the delivered GeoPackage into the record of its run: the next run
+    into the folder sees by it whether somebody changed the file."""
+    record_path = Path(record_path)
+    part = record_path.with_name(f".{record_path.name}.part")
+    try:
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+        record["delivered"] = {"file": Path(final).name, "sha256": file_sha256(final)}
+        part.write_text(json.dumps(record, indent=2, default=str), encoding="utf-8")
+        os.replace(part, record_path)
+    except (OSError, ValueError, TypeError):
+        _LOG.warning("The state of %s was not recorded", final, exc_info=True)
+        part.unlink(missing_ok=True)
+
+
+def keep_changed_delivery(folder, name):
+    """A copy of the delivery ``name`` in ``folder`` when it is not (or cannot be told to be) as
+    its run wrote it, before a new run replaces it. Status and notes of the worklist are carried
+    over; outlines corrected by hand and layers that were added are not. Returns the path of
+    the copy, None when none is needed."""
+    folder = Path(folder)
+    delivery = folder / f"{name}_delivery.gpkg"
+    if not delivery.is_file():
+        return None
+    try:
+        record = json.loads((folder / f"{name}_run.json").read_text(encoding="utf-8"))
+        known = record["delivered"]["sha256"]
+    except (OSError, ValueError, KeyError, TypeError):
+        known = None
+    now = file_sha256(delivery)
+    if now == known:
+        return None
+    changed = time.strftime("%Y%m%d_%H%M%S", time.localtime(delivery.stat().st_mtime))
+    copy, number = folder / f"{name}_delivery_{changed}.gpkg", 2
+    while copy.exists() and file_sha256(copy) != now:
+        copy = folder / f"{name}_delivery_{changed}_{number}.gpkg"
+        number += 1
+    if not copy.exists():
+        shutil.copy2(delivery, copy)
+    return copy
+
+
 def _inside(path, folder) -> bool:
     """Whether a file lies in a folder, links followed: the record of a folder
     that somebody else made may name any file."""
@@ -1141,6 +1183,7 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
         # What the earlier run of this name wrote (its verification record), read before the
         # extraction replaces that record.
         earlier = recorded_outputs(output_folder, name)
+        self._keep_changed(output_folder, name, feedback)
 
         feedback.setProgress(1)
         if sys.version_info < fp_config.MIN_PYTHON:
@@ -1324,8 +1367,26 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
                 "worklist as possible misses.")
         return outcome
 
+    @staticmethod
+    def _keep_changed(output_folder, name, feedback) -> None:
+        """Keep a copy of the earlier delivery when it was changed by hand, and say so."""
+        try:
+            copy = keep_changed_delivery(output_folder, name)
+        except OSError as exc:
+            raise QgsProcessingException(
+                f"{name}_delivery.gpkg was changed since it was written, and could not be copied "
+                f"before the new delivery replaces it ({exc}). Copy it yourself or choose another "
+                "output folder. Nothing was written.") from exc
+        if copy is not None:
+            feedback.pushWarning(
+                f"{name}_delivery.gpkg of the earlier run was changed since (or comes from a "
+                f"version before 1.8.1, which does not tell). It is kept as {copy.name}: the new "
+                "delivery takes over the status and the notes of the worklist, not outlines "
+                "corrected by hand or layers that were added.")
+
     def _report(self, final, name, run_record, output_folder, parameters, context, feedback):
         """The numbers of the delivery in the log, the layers to load, the outputs."""
+        record_delivery(final, output_folder / f"{name}_run.json")
         buildings = int(run_record.get("n_buildings") or 0)
         # The layer is written only when there is something in it. It is opened by name
         # only when the delivery has it: asking OGR for a layer that is not there writes
@@ -1530,6 +1591,7 @@ class BuildingFootprintsAlgorithm(QgsProcessingAlgorithm):
             check_replaceable([tiles_dir] + delivery_targets(output_folder, name))
         except FilesInUse as exc:
             raise in_use_refusal(exc.path) from None
+        self._keep_changed(output_folder, name, feedback)
         feedback.pushInfo(f"{len(sources)} point clouds: one delivery for all of them "
                           f"({name}_delivery.gpkg).")
 

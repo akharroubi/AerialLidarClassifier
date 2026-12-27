@@ -594,6 +594,7 @@ def run(job) -> dict:
             run_record["products"] = list(products)
             run_record["products_not_written"] = not_written
             run_record["files"] = {key: str(folder / name) for key, name in names.items()}
+            run_record["files_kept"] = files_kept(folder, built["run"].name, names.values())
             part = built["run"].with_name(built["run"].name + ".part")
             part.write_text(json.dumps(run_record, indent=2, default=str), encoding="utf-8")
             os.replace(part, built["run"])
@@ -752,6 +753,18 @@ def keep_layers(path, layers) -> None:
         connection.execute("VACUUM")
     finally:
         connection.close()
+
+
+def files_kept(folder: Path, record_name: str, written) -> list:
+    """The files of earlier runs of this tool that stay in ``folder`` next to
+    those this run writes: the products that are not ticked this time."""
+    try:
+        record = json.loads((folder / record_name).read_text(encoding="utf-8"))
+        names = [Path(str(path)).name for path in record["files"].values()]
+        names += [str(name) for name in record.get("files_kept") or []]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return []
+    return sorted({name for name in names if name not in set(written) and (folder / name).is_file()})
 
 
 def publish(stage: Path, folder: Path, names, committed=None) -> None:

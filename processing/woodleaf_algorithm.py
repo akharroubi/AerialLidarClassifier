@@ -40,7 +40,8 @@ from ..core import woodleaf_config
 from ..core.credits import forpt_model_credit, forpt_model_credit_html
 from ..utils.compat import scoped_enum
 from .tool_common import (
-    POINT_CLOUD_FILTER, full_path, point_cloud_file, refuse_without_nvidia, register_point_cloud_output,
+    POINT_CLOUD_FILTER, check_outputs, full_path, point_cloud_file, refuse_without_nvidia,
+    register_point_cloud_output,
 )
 
 _LOG = logging.getLogger(__name__)
@@ -296,6 +297,7 @@ class WoodLeafSeparationAlgorithm(QgsProcessingAlgorithm):
                 f"classifier from the toolbar opens it too) and click {setup_button_label()}. "
                 "Then run this tool again. Nothing was run.")
         python = get_venv_python_path()
+        check_outputs(output)
         try:
             weights = woodleaf_model.ensure(feedback.pushInfo, feedback.isCanceled)
         except woodleaf_model.WoodLeafModelUnavailable as exc:

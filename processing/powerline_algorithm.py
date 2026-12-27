@@ -61,6 +61,7 @@ from .profiles_algorithm import (
     _FILE, _FLAG_ADVANCED, _NUMBER_DOUBLE, _POINT_CLOUD, UNITS, ProfilesAlgorithm, _name,
     cloud_units,
 )
+from ..utils.output_safety import new_folder
 from .tool_common import (
     POINT_CLOUD_FILTER, classifier_units, force_layer_name, full_path, geopackage_layers, las_header_crs, las_info,
     place_in_group, prepare_tools, refuse_unwritable, tool_output_lock,
@@ -862,7 +863,7 @@ class PowerLineClearanceAlgorithm(QgsProcessingAlgorithm):
             if classify == CLASSIFY_FIRST and review is None:
                 sources = self._classify_first(sources, output_folder, context, feedback,
                                                units=self._input_units(parameters, context, feedback, sources))
-            staging = Path(tempfile.mkdtemp(prefix=".powerlines_staging_", dir=str(output_folder)))
+            staging = new_folder(output_folder, ".powerlines_staging_")
             job = {
                 "work": str(staging), "classes": classes, "near": near, "far": far,
                 "ground_limit": metres(self.GROUND_LIMIT), "search": metres(self.SEARCH) or max(10.0, far),

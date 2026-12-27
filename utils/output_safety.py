@@ -141,6 +141,24 @@ def _new_partial_file(destination):
     raise _folder_refused(destination.parent, taken)
 
 
+def new_folder(parent, prefix) -> Path:
+    """A new empty folder in ``parent``, with the rights of ``parent``.
+
+    Not tempfile.mkdtemp: since Python 3.12.4 its folder is private on Windows
+    as well, and a result that is moved out of it keeps the rights it was made
+    with, so that colleagues could not open it in a shared folder. (And in a
+    folder of Windows that takes no new one it tries two thousand million
+    names.)"""
+    for _attempt in range(100):
+        folder = Path(parent) / f"{prefix}{uuid.uuid4().hex[:8]}"
+        try:
+            folder.mkdir()
+            return folder
+        except FileExistsError as error:
+            taken = error
+    raise taken
+
+
 def _keep_permissions(temporary, destination, system=os.name):
     """On Linux and macOS a result that replaces a file keeps the permissions
     of that file (a file the group could read stays readable). On Windows the

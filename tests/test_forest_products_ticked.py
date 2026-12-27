@@ -6,6 +6,7 @@ moves the ticked files into the output folder together
 (tools/forest_worker.publish), leaving the other files of the folder alone.
 """
 import importlib.util
+import json
 import sqlite3
 import sys
 from pathlib import Path
@@ -22,6 +23,21 @@ spec = importlib.util.spec_from_file_location("alc_forest_worker_ticked",
 worker = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(worker)
 config = load_plugin_module("core.forest_config")
+
+
+def test_the_record_names_the_files_of_earlier_runs(tmp_path):
+    """A run with fewer products ticked leaves the files of the earlier one: the tool must know
+    them as its own (processing/forest_algorithm._refuse_other_files)."""
+    kept = worker.files_kept
+    assert kept(tmp_path, "plot_run.json", ["plot_chm.tif"]) == []
+    for name in ("plot_trees.csv", "plot_trees.laz", "plot_chm.tif", "plot_report.html"):
+        (tmp_path / name).write_text("x", encoding="utf-8")
+    record = {"files": {"csv": str(tmp_path / "plot_trees.csv"), "chm": "elsewhere/plot_chm.tif"},
+              "files_kept": ["plot_trees.laz", "plot_gone.gpkg"]}
+    (tmp_path / "plot_run.json").write_text(json.dumps(record), encoding="utf-8")
+    assert kept(tmp_path, "plot_run.json", ["plot_chm.tif", "plot_run.json"]) == ["plot_trees.csv", "plot_trees.laz"]
+    (tmp_path / "plot_run.json").write_text("[]", encoding="utf-8")
+    assert kept(tmp_path, "plot_run.json", []) == []
 
 
 def _engine_geopackage(path):

@@ -1733,13 +1733,16 @@ def deliver(files, output_folder, cancelled, retire=()) -> list:
                 raise QgsProcessingException("Cancelled.")
             temporary = output_folder / deliver_temporary(token, position)
             moved.append(temporary)
+            # Copied, not moved: a moved file keeps the rights of the private work folder it was
+            # made in, and colleagues could not open the result in a shared folder.
             try:
-                os.replace(staged, temporary)
-            except OSError:
                 if staged.is_dir():
                     copy_tree(staged, temporary, cancelled)
                 else:
                     copy_file(staged, temporary, cancelled)
+            except OSError:                         # (no room for a copy, for example)
+                _discard(temporary)
+                os.replace(staged, temporary)
     except OSError as exc:
         for temporary in moved:
             _discard(temporary)

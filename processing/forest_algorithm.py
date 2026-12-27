@@ -1167,6 +1167,7 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
         except LockWaitCancelled:
             raise QgsProcessingException("Cancelled: nothing was run.") from None
 
+        self._refuse_other_files(output_folder, files)
         self._release_layers(feedback, output_folder, name, files)
         locked = [path.name for path in files.values() if not replaceable(path)]
         if locked:
@@ -1184,6 +1185,29 @@ class ForestInventoryAlgorithm(QgsProcessingAlgorithm):
                              ToolCancelled, before, existed)
         finally:
             shutil.rmtree(work, ignore_errors=True)
+
+    @staticmethod
+    def _refuse_other_files(output_folder, files) -> None:
+        """Files with the names of this tool's results that it did not make (Tree segmentation
+        and Building footprints use some of the same names) are never replaced. The record of a
+        run lists its files and those of earlier runs it left there (since 1.8.1; the names in an
+        older record are taken to be ours, as before)."""
+        try:
+            record = json.loads(files["run"].read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            record = None
+        own = set()
+        if isinstance(record, dict) and {"stand", "stems", "segmentation"} & set(record):
+            listed, kept = record.get("files"), record.get("files_kept")
+            own = ({Path(str(path)).name for path in listed.values()} | set(map(str, kept))
+                   | {files["run"].name} if isinstance(listed, dict) and isinstance(kept, list) else
+                   {path.name for path in files.values()})
+        there = [path.name for path in files.values() if path.name not in own and path.exists()]
+        if there:
+            raise QgsProcessingException(
+                "The output folder holds files with the names of this tool's results that it did "
+                f"not make: {', '.join(there)}. Choose another output folder, so that they are not "
+                "replaced. Nothing was run.")
 
     def _leave_folder_as_it_was(self, output_folder, name, before, existed, feedback):
         """After a run that wrote no result: the output folder as before it.

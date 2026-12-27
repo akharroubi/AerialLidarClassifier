@@ -117,7 +117,8 @@ GPU_SCRIPTS = ("qgis_mls_gpu.py", "qgis_rail_gpu.py", "qgis_power_gpu.py", "qgis
 # plugin's environment (appended last, so the tools' own packages win).
 TOOLS_TESTS = ("test_polygon_classify.py", "test_footprints_mosaic.py",
                "test_footprints_synthetic.py", "test_tools_safety.py",
-               "test_profile_sections.py", "test_powerline.py", "test_powerline_review.py")
+               "test_profile_sections.py", "test_powerline.py", "test_powerline_review.py",
+               "test_awkward_headers.py")
 
 # Fewest tests each suite must have executed (run and not skipped) to count
 # as passed: the numbers of release 1.8.1. Tests are added, not removed, so a
@@ -150,12 +151,12 @@ MIN_EXECUTED = {
     "qgis_message_wrap_checks.py": 11,
     "file lock checks": 7,
     "qgis_promotion_crs_checks.py": 12,
-    "qgis_footprints_rerun_checks.py": 13,
+    "qgis_footprints_rerun_checks.py": 14,
     "qgis_footprints_units_checks.py": 8,
-    "qgis_forest_checks.py": 42,
+    "qgis_forest_checks.py": 43,
     "qgis_woodleaf_checks.py": 16,
-    "qgis_profiles_checks.py": 28,
-    "qgis_treeseg_checks.py": 24,
+    "qgis_profiles_checks.py": 29,
+    "qgis_treeseg_checks.py": 25,
     "qgis_powerline_checks.py": 86,
 }
 

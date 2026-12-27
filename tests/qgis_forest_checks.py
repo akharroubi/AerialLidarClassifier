@@ -483,6 +483,34 @@ class ForestChecks(unittest.TestCase):
 
     # ---- a first run ------------------------------------------------------
     @needs_engine
+    def test_19_files_this_tool_did_not_make_are_not_replaced(self):
+        """Tree segmentation writes <name>_trees.laz and _trees.gpkg too, and Building
+        footprints a <name>_run.json."""
+        algorithm = module("processing.forest_algorithm")
+        folder = WORK / "names_of_others"
+        folder.mkdir(exist_ok=True)
+        files = {key: folder / name for key, name in algorithm.product_names("plot").items()}
+        check = algorithm.ForestInventoryAlgorithm._refuse_other_files
+        check(folder, files)                                            # an empty folder
+        files["laz"].write_text("a result of Tree segmentation", encoding="utf-8")
+        with self.assertRaises(QgsProcessingException) as caught:
+            check(folder, files)
+        self.assertIn("plot_trees.laz", str(caught.exception))
+        for record, refused in (({"n_buildings": 3, "files": {}}, ["plot_run.json", "plot_trees.laz"]),
+                                ({"stand": {}, "files": {"csv": "plot_trees.csv"}}, []),        # before 1.8.1
+                                ({"stand": {}, "files": {"csv": "plot_trees.csv"}, "files_kept": []}, ["plot_trees.laz"]),
+                                ({"stand": {}, "files": {"csv": "x/plot_trees.csv"}, "files_kept": ["plot_trees.laz"]}, []),
+                                ({"stand": {}, "files": {"laz": str(files["laz"])}, "files_kept": []}, [])):
+            files["run"].write_text(json.dumps(record), encoding="utf-8")
+            if not refused:
+                check(folder, files)
+                continue
+            with self.assertRaises(QgsProcessingException) as caught:
+                check(folder, files)
+            for name in ("plot_run.json", "plot_trees.laz"):
+                self.assertEqual(name in str(caught.exception), name in refused, (name, record))
+        self.assertEqual(files["laz"].read_text(encoding="utf-8"), "a result of Tree segmentation")
+
     def test_20_first_run_installs_the_engine_and_writes_every_result(self):
         forest_engine.withdraw_licence()
         shutil.rmtree(forest_engine.root_dir(), ignore_errors=True)

@@ -639,6 +639,33 @@ class RerunChecks(unittest.TestCase):
             self.assertEqual("tile_0_classified.laz" in text, number > 0)
             self.assertEqual("and 2 more" in text, number == 8)
 
+    def test_a_delivery_changed_by_hand_is_kept_before_it_is_replaced(self):
+        """Status and notes are carried over to the new delivery; outlines corrected by hand and
+        added layers are not."""
+        algorithm = q.module("processing.footprints_algorithm")
+        folder = self.out / "corrected"
+        folder.mkdir()
+        delivery, record = folder / "roofs_delivery.gpkg", folder / "roofs_run.json"
+        keep = algorithm.keep_changed_delivery
+        self.assertIsNone(keep(folder, "roofs"))                    # nothing there yet
+        delivery.write_bytes(b"as the tool wrote it")
+        record.write_text(json.dumps({"n_buildings": 3}), encoding="utf-8")
+        algorithm.record_delivery(delivery, record)
+        self.assertEqual(json.loads(record.read_text(encoding="utf-8"))["n_buildings"], 3)
+        self.assertIsNone(keep(folder, "roofs"))                    # as it was written
+        delivery.write_bytes(b"an outline was corrected")
+        copy = keep(folder, "roofs")
+        self.assertEqual((copy.read_bytes(), delivery.read_bytes()), (b"an outline was corrected",) * 2)
+        self.assertEqual(keep(folder, "roofs"), copy)               # the same change is kept once
+        record.write_text(json.dumps({"n_buildings": 3}), encoding="utf-8")
+        self.assertEqual(keep(folder, "roofs"), copy)               # a record of an older version
+        said = []
+        feedback = mock.Mock(pushWarning=said.append)
+        algorithm.BuildingFootprintsAlgorithm._keep_changed(folder, "roofs", feedback)
+        self.assertIn(copy.name, said[0])
+        self.assertEqual(sorted(p.name for p in folder.iterdir()),
+                         sorted([delivery.name, record.name, copy.name]))
+
     def test_a_delivery_that_is_being_edited_is_not_replaced(self):
         """QGIS keeps the edits of a layer in <name>-wal next to the GeoPackage. Windows refuses
         to replace the open file; Linux and macOS would do it, and the edits would be lost."""

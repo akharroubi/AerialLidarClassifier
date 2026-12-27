@@ -607,7 +607,9 @@ Things to know before relying on the result:
   with nothing written.
   The `status` and `note` written in `review_queue` are kept for the tasks
   that still exist; tasks that no longer exist go to `review_queue_closed`
-  with their notes. Shapefile copies of an earlier run are removed when the
+  with their notes. When the earlier delivery was changed by hand since it
+  was written, a copy of it is kept as `<name>_delivery_<date>.gpkg`:
+  outlines you corrected are not carried over to the new delivery. Shapefile copies of an earlier run are removed when the
   new run does not write them. One run at a time writes into an output
   folder.
 - **Time and memory.** A dense 1 km tile takes minutes to more than an hour.

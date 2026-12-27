@@ -497,6 +497,25 @@ class TreeSegmentationChecks(unittest.TestCase):
             algorithm_module.geopackage_tables(missing)
         self.assertFalse(missing.exists())
 
+    def test_07_an_output_that_is_open_is_said_before_the_run(self):
+        """The model runs for minutes or hours; the files are replaced at its end."""
+        check = module("processing.tool_common").check_outputs
+        folder = WORK / "open_outputs"
+        folder.mkdir(exist_ok=True)
+        cloud, trees = folder / "plot_trees.las", folder / "plot_trees.gpkg"
+        check(cloud, trees)
+        check(folder / "not" / "made" / "yet.las")
+        self.assertFalse((folder / "not").exists())
+        trees.write_bytes(b"x")
+        check(cloud, trees)
+        if os.name != "nt":
+            return
+        with open(trees, "rb"):
+            with self.assertRaises(QgsProcessingException) as caught:
+                check(cloud, trees)
+        self.assertIn("plot_trees.gpkg cannot be replaced", str(caught.exception))
+        self.assertNotIn("plot_trees.las", str(caught.exception))
+
     def test_06_a_finished_point_cloud_is_kept_when_its_trees_cannot_be_written(self):
         """The model has run and every point was counted: whatever becomes of the tree layers,
         that point cloud is not deleted, and no earlier result is replaced by half of a new one."""

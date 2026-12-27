@@ -66,6 +66,7 @@ from ..utils import profile_drawing, profile_outputs, profile_plan
 from ..utils.compat import scoped_enum
 from .footprints_algorithm import _entries, file_stem, same_file_key, tile_file
 from .forest_algorithm import _Layers, replaceable
+from ..utils.output_safety import new_folder
 from .tool_common import (
     POINT_CLOUD_FILTER, force_layer_name, full_path, geopackage_layers, las_header_crs, place_in_group,
     point_cloud_file, prepare_tools, refuse_unwritable, tool_output_lock, units_of_crs,
@@ -1061,9 +1062,9 @@ class ProfilesAlgorithm(QgsProcessingAlgorithm):
         staging = None
         try:
             refuse_unwritable(output_folder)
+            self._refuse_other_files(output_folder, targets)
             self._release(feedback, output_folder, targets)
-            staging = Path(tempfile.mkdtemp(prefix=".profiles_staging_",
-                                            dir=str(output_folder)))
+            staging = new_folder(output_folder, ".profiles_staging_")
             if plan_only:
                 counts = profile_outputs.write_geopackage(
                     staging / PREVIEW, self._wkt(cloud_crs), profiles, None,
@@ -1136,6 +1137,28 @@ class ProfilesAlgorithm(QgsProcessingAlgorithm):
         if feedback.isCanceled():
             raise QgsProcessingException("Cancelled: no output was written.")
 
+    @staticmethod
+    def _own_files(output_folder) -> set:
+        """The files of the output folder that this tool made, as its record lists them. (The
+        preview has a name of its own and no record.)"""
+        try:
+            record = json.loads((Path(output_folder) / RECORD).read_text(encoding="utf-8"))
+            listed = record.get("files") if record.get("tool") == TOOL else None
+        except (OSError, ValueError, AttributeError):
+            listed = None
+        return {str(name) for name in listed} | {RECORD, PREVIEW} if isinstance(listed, list) else {PREVIEW}
+
+    def _refuse_other_files(self, output_folder, names) -> None:
+        """Files with the names of this tool's results that it did not make are never
+        replaced."""
+        own = self._own_files(output_folder)
+        there = [name for name in names if name not in own and (output_folder / name).exists()]
+        if there:
+            raise QgsProcessingException(
+                "The output folder holds files with the names of this tool's results that it did "
+                f"not make: {', '.join(there)}. Choose another output folder, so that they are not "
+                "replaced. Nothing was run.")
+
     def _release(self, feedback, output_folder, names) -> None:
         """Take the layers of the previous results out of the project, and
         refuse when a file to replace is open in a program."""
@@ -1165,7 +1188,7 @@ class ProfilesAlgorithm(QgsProcessingAlgorithm):
         output folder, and remove the files of ``stale`` (results of an
         earlier run that this run does not make). All or nothing: when a
         file cannot be moved, what was there before is put back."""
-        backup = Path(tempfile.mkdtemp(prefix=".previous_", dir=str(output_folder)))
+        backup = new_folder(output_folder, ".previous_")
         moved_old, moved_new = [], []
         try:
             try:
@@ -1362,7 +1385,8 @@ class ProfilesAlgorithm(QgsProcessingAlgorithm):
         except OSError:
             _LOG.debug("Ignored non-fatal error", exc_info=True)
         self._check_cancel(feedback)
-        stale = [name for name in DELIVERY if name not in written]
+        own = self._own_files(output_folder)
+        stale = [name for name in DELIVERY if name not in written and name in own]
         self._publish(staging, output_folder, written, stale, feedback)
         self._say_result(feedback, summary, tolerance, max_points)
         feedback.pushInfo(f"Written in {output_folder}: {', '.join(written)}.")

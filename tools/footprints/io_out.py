@@ -168,12 +168,15 @@ def write_outputs(roof: gpd.GeoDataFrame, wall: gpd.GeoDataFrame, out_dir: str |
     A failed export leaves `<name>_export_failed.json` with the reason."""
     import os
     import shutil
-    import tempfile
+    import uuid
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     failed = out / f"{name}_export_failed.json"
     vfile = out / f"{name}_verification.json"
-    stage = Path(tempfile.mkdtemp(prefix=".footprints_tmp_", dir=out))
+    # Not tempfile.mkdtemp: its folder is private, since Python 3.12.4 on Windows as well, and the
+    # files moved out of it would stay private in a folder shared with colleagues.
+    stage = out / f".footprints_tmp_{uuid.uuid4().hex[:8]}"
+    stage.mkdir()
     try:
         try:
             written = _write_staged(roof, wall, stage, name, formats, meta, split_candidates)

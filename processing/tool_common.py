@@ -281,6 +281,23 @@ def refuse_unwritable(folder) -> None:
             "written.") from exc
 
 
+def check_outputs(*paths) -> None:
+    """Before the work of a tool that writes the files ``paths``: their folder
+    takes a new file, and none of them is open in a program that keeps it
+    from being replaced (Windows)."""
+    from .forest_algorithm import replaceable
+    folder = Path(paths[0]).parent
+    while not folder.is_dir() and folder != folder.parent:
+        folder = folder.parent                      # (the folder is made with the result)
+    refuse_unwritable(folder)
+    held = [Path(path).name for path in paths if not replaceable(path)]
+    if held:
+        raise QgsProcessingException(
+            f"{' and '.join(held)} cannot be replaced: open in QGIS or another program. Remove the "
+            "layers from the project (or close the program), or choose another output file, then "
+            "run the tool again. Nothing was run.")
+
+
 def force_layer_name(details) -> None:
     """Keep the name given to a result layer even when the Processing option
     "Use filename as layer name" is on (four layers of one GeoPackage would

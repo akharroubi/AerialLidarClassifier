@@ -699,6 +699,30 @@ class ProfileChecks(unittest.TestCase):
                 self.assertAlmostEqual(found.z_to_m, z, 12, code)
         self.assertIsNone(units(QgsCoordinateReferenceSystem("EPSG:4326")))
 
+    def test_34_files_this_tool_did_not_make_are_not_replaced(self):
+        kind = algorithm_module.ProfilesAlgorithm
+        folder = WORK / f"names_of_others_{int(time.time())}"
+        folder.mkdir()
+        drawing, record = folder / "profiles.dxf", folder / "run.json"
+        kind()._refuse_other_files(folder, algorithm_module.DELIVERY)
+        drawing.write_text("a drawing of the user", encoding="utf-8")
+        for text, refused in ((None, ["profiles.dxf"]),
+                              ({"tool": "Power line clearance", "files": ["profiles.dxf", "run.json"]},
+                               ["profiles.dxf", "run.json"]),
+                              ({"tool": algorithm_module.TOOL, "files": ["profiles.gpkg", "run.json"]}, ["profiles.dxf"]),
+                              ({"tool": algorithm_module.TOOL, "files": ["profiles.dxf", "run.json"]}, [])):
+            if text is not None:
+                record.write_text(json.dumps(text), encoding="utf-8")
+            if not refused:
+                kind()._refuse_other_files(folder, algorithm_module.DELIVERY)
+                self.assertIn("profiles.dxf", kind._own_files(folder))
+                continue
+            with self.assertRaises(QgsProcessingException) as caught:
+                kind()._refuse_other_files(folder, algorithm_module.DELIVERY)
+            for name in refused:
+                self.assertIn(name, str(caught.exception))
+        self.assertEqual(drawing.read_text(encoding="utf-8"), "a drawing of the user")
+
     def test_33_a_line_drawn_over_a_point_cloud_without_crs(self):
         """The map shows a point cloud without a CRS at the coordinates of its file: a line
         drawn on it with the button of the panel has those coordinates, whatever the CRS of the
