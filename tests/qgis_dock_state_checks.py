@@ -353,6 +353,19 @@ class UpgradeKeepsTheAirborneField(unittest.TestCase):
         self.assertEqual(self.saved('airborne_field_name'), 'old_field')
 
 
+class LongFileNames(unittest.TestCase):
+    def test_the_tiles_of_a_survey_are_told_apart_in_the_list(self):
+        shorten = module("utils.helpers").shorten_file_name
+        names = [f"USGS_LPC_CA_SanFrancisco_B23_10SEG00{number}{end}.laz"
+                 for number in (45, 46) for end in ("", "_classified")]
+        shown = [shorten(name) for name in names]
+        self.assertEqual(len(set(shown)), 4, shown)
+        self.assertEqual({len(text) for text in shown}, {40}, shown)
+        self.assertEqual([text.endswith("_classified.laz") for text in shown], [False, True, False, True])
+        self.assertTrue(all(text.startswith("USGS_LPC") for text in shown), shown)
+        self.assertEqual(shorten("tile.las"), "tile.las")
+
+
 class PanelCase(unittest.TestCase):
     """A classification panel with stand-ins for QGIS, settings, task and GPU."""
 
@@ -944,7 +957,7 @@ class FileToolbarSize(PanelCase):
 
 if __name__ == '__main__':
     suite = unittest.TestSuite()
-    for case in (IconsFollowTheTheme, UpgradeKeepsTheAirborneField, RunState, FilesAndFolder,
+    for case in (IconsFollowTheTheme, UpgradeKeepsTheAirborneField, LongFileNames, RunState, FilesAndFolder,
                  FileToolbarSize):
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(case))
     result = unittest.TextTestRunner(verbosity=2).run(suite)

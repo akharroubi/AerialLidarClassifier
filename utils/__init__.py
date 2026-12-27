@@ -4,7 +4,7 @@ def __getattr__(name):
     # Pure helpers such as weight verification must also work outside QGIS.
     from importlib import import_module
     groups = {
-        "helpers": ("get_gpu_info", "truncate_name"),
+        "helpers": ("get_gpu_info", "shorten_file_name", "truncate_name"),
         "las_utils": ("find_las_files", "get_las_info", "get_folder_info"),
         "logger": ("LOG_TAG", "log_error", "log_info", "log_success", "log_warning"),
     }
@@ -23,5 +23,6 @@ __all__ = [
     "log_info",
     "log_success",
     "log_warning",
+    "shorten_file_name",
     "truncate_name",
 ]

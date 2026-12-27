@@ -994,9 +994,11 @@ class Clearance(unittest.TestCase):
             algorithm._power_lines, processing_module.run = kept, real
             # The units set in this tool are those of the classification too.
             context, setting = QgsProcessingContext(), algorithm.UNITS
+            made = QgsApplication.processingRegistry().createAlgorithmById(ALGORITHM)
             for number in range(4):
-                self.assertEqual(tool._input_units({setting: number}, context, Feedback(), [CLOUD]), number)
-            self.assertEqual(tool._input_units({"CRS": "EPSG:2263"}, context, Feedback(), [CLOUD]), 0)   # it has a CRS
+                self.assertEqual(made._input_units({setting: number}, context, Feedback(), [CLOUD]), number)
+            for cloud, number in ((CLOUD, 0), (NO_CRS, 3)):             # a CRS counts for a file without one
+                self.assertEqual(made._input_units({"CRS": "EPSG:2263"}, context, Feedback(), [cloud]), number)
         self.assertEqual(asked, ["_powerlines", "_powerlines_2", "_powerlines"])
         self.assertEqual(len(set(out)), 3)
         for path in out:

@@ -138,6 +138,15 @@ def get_gpu_info() -> dict:
     }
 
 
+def shorten_file_name(name: str, max_len: int = 40) -> str:
+    """A long file name without its middle: the tiles of a survey differ at
+    the end of their names, and a classified copy ends in _classified."""
+    if len(name) <= max_len:
+        return name
+    end = (max_len - 3) * 3 // 5
+    return f"{name[:max_len - 3 - end]}...{name[-end:]}"
+
+
 def truncate_name(name: str, max_len: int = 35) -> str:
     """Truncate a filename with an ellipsis, preserving the extension."""
     if len(name) <= max_len:

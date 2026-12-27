@@ -67,6 +67,8 @@ the installation: nothing has to be installed again.
 - The panel no longer proposes an output folder that holds an earlier result.
 - Power line clearance says when the poles are in the class of the Mobile
   mapping classifier.
+- Tree segmentation names a point that lies far from the plot, at 0, 0 for
+  example, instead of filling the memory of the computer.
 
 ### Fixed: Setup
 - Setup finishes in a QGIS whose own NumPy is older than 1.26, as on Ubuntu
