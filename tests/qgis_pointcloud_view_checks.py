@@ -141,7 +141,7 @@ class PointCloudViews(unittest.TestCase):
         class Process:
             returncode = 7 if mode == 'failure' else 0
 
-            def __init__(self, command, stdout, stderr):
+            def __init__(self, command, stdout, stderr, cwd=None):
                 state['command'] = command
                 state['work'] = Path(stderr).parent
                 self.active = mode in ('cancel', 'timeout')

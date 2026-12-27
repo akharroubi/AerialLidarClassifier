@@ -46,14 +46,27 @@ class BackendReadiness(unittest.TestCase):
         self.assertIn("plugin/torch.py", reason)
         self.assertIn("RTX 3500 Ada", reason)
 
-    def _with_marker(self, marker, fallback=True):
+    def _with_marker(self, marker, fallback=True, too_new=False):
         """A stand-in venv_manager: the real one imports qgis."""
         fake = types.SimpleNamespace(
             _read_install_marker=lambda: marker,
             _spconv_is_fallback=lambda index: fallback,
+            python_too_new_for_spconv=lambda: too_new,
+            newer_python_text=lambda: "there is none for this Python yet",
         )
         name = readiness.__name__.rsplit(".", 1)[0] + ".venv_manager"
         return patch.dict(sys.modules, {name: fake})
+
+    def test_a_python_without_spconv_is_not_sent_to_repair(self):
+        marker = {"cuda_mode": "cuda", "cuda_index": "cu126", "packages": ["torch"]}
+        with patch.object(readiness, "_prepare_environment", return_value=True), \
+             patch.object(importlib, "import_module",
+                          side_effect=[ImportError("No module named 'spconv'")]), \
+             self._with_marker(marker, too_new=True):
+            ready, reason = readiness.litept_dependency_status()
+        self.assertFalse(ready)
+        self.assertIn("there is none for this Python yet", reason)
+        self.assertNotIn("existing environment", reason)
 
     def test_rtx50_environment_without_spconv_explains_the_completion(self):
         marker = {"cuda_mode": "cuda", "cuda_index": "cu128", "packages": ["torch"]}
