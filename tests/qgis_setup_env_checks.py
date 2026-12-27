@@ -128,10 +128,10 @@ def _base_python():
 
 
 def _environment(extra):
-    def context():
+    def context(proxy=True):
         from importlib import import_module
         venv = import_module(ROOT.name + ".utils.venv_manager")
-        env = venv._get_clean_env_for_venv()
+        env = venv._get_clean_env_for_venv(proxy)
         env.update(extra)
         return env, {}
     return context
