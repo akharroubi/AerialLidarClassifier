@@ -1459,8 +1459,8 @@ environment of the classifiers instead, as a separate process.
 
 | Environment | Status |
 |-------------|--------|
-| Windows 10, QGIS 3.44.10 LTR (Qt 5.15), Python 3.12, RTX 3090 | Tested for 1.4.0: the four classifiers and all four NVIDIA GPU models on CUDA, the Airborne classifier's standard engine on the CPU, the three tools of that version (3D buildings with roofer's Windows build), dock, Processing, Graphical Modeler, `qgis_process`, data-integrity suite, upgrade from earlier versions |
-| Windows 10, QGIS 4.2.2 (Qt 6.11, PyQt 6.11), Python 3.12, RTX 3090 | Tested for 1.4.0: the same as QGIS 3.44 |
+| Windows 10, QGIS 3.44.10 LTR (Qt 5.15), Python 3.12, RTX 3090 | Tested for 1.8.1: the four classifiers and all four NVIDIA GPU models on CUDA, the Airborne classifier's standard engine on the CPU, the eight tools (3D buildings with roofer's Windows build), dock, Processing, Graphical Modeler, `qgis_process`, data-integrity suite, upgrade from 1.5.0, 1.6.0, 1.7.0 and 1.8.0 |
+| Windows 10, QGIS 4.2.2 (Qt 6.11, PyQt 6.11), Python 3.12, RTX 3090 | Tested for 1.8.1: the same as QGIS 3.44 |
 | Windows 10, QGIS 4.4.1 (Qt 6.11, PyQt 6.12), Python 3.12, RTX 3090 | Tested for 1.8.0: the panels, the Processing batch, the NVIDIA GPU models and every QGIS check suite |
 | Linux x86_64 | Not tested since 1.3.0 (for 1.3.0, the installer and runtime were tested outside the QGIS GUI under WSL, Python 3.10) |
 | macOS, Apple Silicon (MPS) | Code path present, not tested; reports welcome |

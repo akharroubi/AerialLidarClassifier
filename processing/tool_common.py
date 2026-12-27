@@ -281,15 +281,21 @@ def refuse_unwritable(folder) -> None:
             "written.") from exc
 
 
+def check_output_folder(path) -> None:
+    """Before the work of a tool that writes the file ``path``: its folder, or
+    the one it will be made in, takes a new file."""
+    folder = Path(path).parent
+    while not folder.is_dir() and folder != folder.parent:
+        folder = folder.parent
+    refuse_unwritable(folder)
+
+
 def check_outputs(*paths) -> None:
     """Before the work of a tool that writes the files ``paths``: their folder
     takes a new file, and none of them is open in a program that keeps it
     from being replaced (Windows)."""
     from .forest_algorithm import replaceable
-    folder = Path(paths[0]).parent
-    while not folder.is_dir() and folder != folder.parent:
-        folder = folder.parent                      # (the folder is made with the result)
-    refuse_unwritable(folder)
+    check_output_folder(paths[0])
     held = [Path(path).name for path in paths if not replaceable(path)]
     if held:
         raise QgsProcessingException(

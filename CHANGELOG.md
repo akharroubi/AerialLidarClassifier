@@ -4,26 +4,86 @@ All notable changes to **LiDAR AI Classifier** will be documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project follows [Semantic Versioning](https://semver.org/).
 
-## [1.8.1] - 2026-12-26
+## [1.8.1] - 2026-12-28
 
-Corrections for *Power line clearance*, the tool of 1.8.0. Nothing else
-changed.
+A version of corrections, for every part of the plugin. The models and their
+results are the same as in 1.8.0, and so are the settings, the licences and
+the installation: nothing has to be installed again.
 
-### Fixed
-- **A warning no longer gets lost when corrections are saved.** The tool warns
-  when a classifier took cables for a building, and calls the spans concerned
-  partly measured. *Check conductors* left this information out of the file it
-  writes. After corrections were saved, *Update distances* dropped the warning
-  and could show such a span as measured, although cables were missing. The
-  first run on a point cloud was right, and so are results without this
-  warning. If a result with this warning was corrected with 1.8.0, run the
-  tool on the point cloud again.
-- **Reject acts on what is marked.** With a row of *Close places* marked,
-  *Reject* and its key R rejected the conductor behind the place, so that it
-  was not measured any more. The buttons and keys that change a conductor now
-  wait until its curve or its row is clicked.
-- A key that is held answers once. A, R and N repeated before, and could
-  approve or reject conductors nobody had looked at.
+### Fixed: results that were lost or wrong
+- **Power line clearance: a warning no longer gets lost when corrections are
+  saved.** The tool warns when a classifier took cables for a building, and
+  calls the spans concerned partly measured. *Check conductors* left this
+  information out of the file it writes, so that *Update distances* could show
+  such a span as measured. If a result with this warning was corrected with
+  1.8.0, run the tool on the point cloud again.
+- **Check conductors: Reject acts on what is marked.** With a row of *Close
+  places* marked, *Reject* and its key R rejected the conductor behind the
+  place. The buttons and keys that change a conductor now wait until its curve
+  or its row is clicked. A key that is held answers once.
+- **Tree segmentation** failed at its last step in QGIS 3.34 and 3.36, and
+  when the output was on a Windows network drive. Both work now. When the tree
+  tops and crowns cannot be written for another reason, the finished point
+  cloud is kept, and the message says where.
+- **Building footprints on a Windows network drive** reported that no building
+  was flagged for review, and did not warn about outlines cut at the borders of
+  the tiles.
+- **A point cloud without a CRS** is no longer classified in the wrong unit.
+  Building footprints asks for the CRS before the classification, which can
+  take hours, and classifies in the units of that CRS. Power line clearance
+  classifies in the units you set.
+- **Profiles and cross-sections** uses the unit of the CRS you give for a file
+  without one: a point cloud in feet was cut as if it were in metres. A line
+  drawn on the map over a point cloud without a CRS works.
+- **An accent in the header of a LAS file** (the name of a program, a company
+  or a place) and files of the old version LAS 1.0 stopped the plugin when it
+  wrote the result, after the whole run. They are written now, with the texts
+  as they were; LAS 1.0 becomes LAS 1.2.
+- **A second run into the same folder.** Forest inventory and Profiles no
+  longer replace files they did not make. Building footprints keeps a copy of
+  a delivery you corrected by hand. A layer that is being edited is not
+  replaced, on Linux and macOS too.
+- **Results in a shared folder of Windows** can be opened by your colleagues.
+  The files of several tools were readable by their author only.
+
+### Fixed: classifiers
+- One file that cannot be classified no longer ends the batch: the others go
+  on, and a report names the file and the reason. The batch still stops when
+  the disk is full or the GPU is gone.
+- The output folder is checked before the model runs, not after it.
+- The proposed output folder follows the files you choose, and existing results
+  are replaced only after a question.
+- Closing the panel hides it, and a run goes on.
+- Folders are searched for files with capital extensions (`.LAS`) too, and the
+  display copies of the plugin are left out.
+
+### Fixed: tools
+- Forest inventory, Wood and leaf separation and Tree segmentation say that
+  they need a computer with an NVIDIA GPU before the Setup is asked for or
+  anything is downloaded. The help said that the processor works too.
+- After *Cancel*, the panel says what became of the results.
+- After a stop, Building footprints says where the tiles it has classified are,
+  to go on without classifying them again.
+- The panel no longer proposes an output folder that holds an earlier result.
+- Power line clearance says when the poles are in the class of the Mobile
+  mapping classifier.
+
+### Fixed: Setup
+- Setup finishes in a QGIS whose own NumPy is older than 1.26, as on Ubuntu
+  22.04 and Debian 12.
+- The download of PyTorch goes on over a slow line as long as something
+  arrives, and packages that arrived are kept for the next try.
+- Downloads use the proxy that QGIS uses, with its login.
+- *Repair* asks before it removes an installation that works.
+- Python 3.14 and Intel Macs are told what cannot work before anything is
+  downloaded. When a policy of the computer blocks programs, Setup gives the
+  text to send to the IT department.
+
+### Security
+- Nothing that lies in a folder of data is run. The record of an earlier run
+  cannot remove a file outside its folder, and a text from a file or a folder
+  name is never shown as HTML.
+- System programs are started by their complete path.
 
 ## [1.8.0] - 2026-12-25
 

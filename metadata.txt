@@ -87,14 +87,34 @@ server=False
 
 changelog=
     1.8.1
+        - Corrections for every part of the plugin. The models and their
+          results are unchanged, and nothing has to be installed again.
         - Power line clearance: after corrections were saved in Check
           conductors, Update distances could drop the warning about
-          cables that a classifier took for a building, and show a span
-          as measured. If you corrected a result that had this warning
-          with 1.8.0, run the tool on that point cloud again.
-        - Check conductors: while a close place is marked, no button
-          acts on the conductor behind it, and a key that is held
-          answers once.
+          cables that a classifier took for a building. If you corrected
+          a result that had this warning with 1.8.0, run the tool on
+          that point cloud again. Reject acts only on the conductor that
+          is marked.
+        - Tree segmentation works in QGIS 3.34 and 3.36 and on a network
+          drive of Windows, and keeps a finished point cloud.
+        - Building footprints: right numbers on a network drive, the CRS
+          is asked for before a long classification, and a delivery you
+          corrected by hand is kept as a copy.
+        - Profiles: a point cloud in feet without a CRS is cut in feet
+          when you give its CRS.
+        - Files with an accent in their header and LAS 1.0 files are
+          written; the result was lost before.
+        - Results in a shared folder of Windows can be opened by your
+          colleagues. Tools no longer replace files they did not make.
+        - Classifiers: one bad file no longer ends a batch, the output
+          folder is checked first, and existing results are replaced
+          only after a question.
+        - The forest tools say that they need an NVIDIA GPU before they
+          download anything.
+        - Setup: works with the NumPy of Ubuntu 22.04 and Debian 12, on
+          slow lines and behind the proxy of QGIS, and Repair asks
+          before it removes a working installation.
+        - Security: nothing in a folder of data is run.
         - Includes every change of 1.8.0 below.
     1.8.0
         - New tool, Power line clearance: from a classified point cloud,
